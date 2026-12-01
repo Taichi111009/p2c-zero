@@ -32,9 +32,10 @@ CORE_HDRS := \
 
 SEARCH_HDRS := \
 	src/search/tt.hpp \
+	src/search/stability.hpp \
 	src/search/endgame.hpp
 
-.PHONY: all test bench-bb check-arm64 clean
+.PHONY: all test test-ffo20 bench-bb check-arm64 clean
 
 all: $(TEST_BINS) $(BENCH_BINS)
 
@@ -64,7 +65,10 @@ test: $(TEST_BINS)
 	./$(BUILD_DIR)/test_tt
 	./$(BUILD_DIR)/test_layer1
 	./$(BUILD_DIR)/test_layer2
-	./$(BUILD_DIR)/test_layer3_ffo
+	./$(BUILD_DIR)/test_layer3_ffo --limit 8
+
+test-ffo20: $(BUILD_DIR)/test_layer3_ffo
+	./$(BUILD_DIR)/test_layer3_ffo --all
 
 bench-bb: $(BUILD_DIR)/bench_bitboard
 	./$(BUILD_DIR)/bench_bitboard

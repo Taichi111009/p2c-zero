@@ -45,10 +45,12 @@ static std::vector<FfoProblem> load_ffo_file(const char* path) {
 int main(int argc, char** argv) {
     size_t limit = 1; // M1-b pre-optimization baseline: FFO #40
     size_t tt_mb = 128;
+    bool tt_explicit = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--all") {
             limit = 20;
+            if (!tt_explicit) tt_mb = 256;
         } else if (arg == "--limit" && i + 1 < argc) {
             int n = std::atoi(argv[++i]);
             if (n < 1) n = 1;
@@ -56,7 +58,10 @@ int main(int argc, char** argv) {
             limit = static_cast<size_t>(n);
         } else if (arg == "--tt-mb" && i + 1 < argc) {
             int m = std::atoi(argv[++i]);
-            if (m >= 1) tt_mb = static_cast<size_t>(m);
+            if (m >= 1) {
+                tt_mb = static_cast<size_t>(m);
+                tt_explicit = true;
+            }
         }
     }
 

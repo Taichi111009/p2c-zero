@@ -92,7 +92,14 @@ static void test_tt_semantics() {
     assert(out.score_lo == 100 && out.score_hi == 200);
     assert(out.best_move == 19 && out.second_move == MOVE_NONE);
 
-    // 4. second_move retention
+    // 4. fail-low best_move protection & second_move retention
+    // A fail-low (lo == -SCORE_INF) must NOT demote/overwrite existing valid best_move=19
+    tt.store(k1, 12, false, 0, -SCORE_INF, 180, 26, 1);
+    assert(tt.probe(k1, out));
+    assert(out.score_lo == 100 && out.score_hi == 180);
+    assert(out.best_move == 19 && out.second_move == MOVE_NONE);
+
+    // A fail-high / exact (lo > -SCORE_INF) promotes 26 to best_move and 19 to second_move
     tt.store(k1, 12, false, 0, 120, 180, 26, 1);
     assert(tt.probe(k1, out));
     assert(out.score_lo == 120 && out.score_hi == 180);
@@ -116,13 +123,36 @@ static void test_tt_semantics() {
     assert(out.score_lo == 150 && out.score_hi == SCORE_INF);
     assert(out.best_move == 44 && out.second_move == 37);
 
+    // Different-condition fail-low overwrite MUST still protect existing best_move=44!
+    tt.store(k2, 14, false, 0, -SCORE_INF, 180, 19, 1);
+    assert(tt.probe(k2, out));
+    assert(out.depth == 14 && out.score_lo == -SCORE_INF && out.score_hi == 180);
+    assert(out.best_move == 44 && out.second_move == 37);
+
     // Overwrite midgame (is_exact=false) with exact endgame (is_exact=true, raw [-64, +64])
     tt.store(k2, 14, true, 0, -SCORE_INF, 12, 44, 1);
     assert(tt.probe(k2, out));
     assert(out.is_exact && out.depth == 14);
     assert(out.score_lo == -SCORE_INF && out.score_hi == 12);
 
-    // 6. Prefetch smoke test & clear()
+    // 6. Verify both even and odd bucket indices are populated (no bit-0 dead buckets)
+    {
+        TranspositionTable btt = TranspositionTable::with_buckets(16);
+        SplitMix64 brng(0x77123456ULL);
+        bool saw_even = false, saw_odd = false;
+        for (int i = 0; i < 64; ++i) {
+            uint64_t P = brng.next();
+            uint64_t O = brng.next() & ~P;
+            uint64_t hk = hash_board(P, O);
+            size_t idx = btt.bucket_index(hk);
+            if ((idx & 1ULL) == 0ULL) saw_even = true;
+            else saw_odd = true;
+            btt.store(hk, 10, true, 0, 2, 2, 19, 1);
+        }
+        assert(saw_even && saw_odd);
+    }
+
+    // 7. Prefetch smoke test & clear()
     tt.prefetch(k1);
     tt.clear();
     assert(!tt.probe(k1, out));

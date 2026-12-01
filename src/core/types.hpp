@@ -52,4 +52,42 @@ constexpr std::array<uint8_t, 64> make_quadrant_bits() noexcept {
 
 constexpr std::array<uint8_t, 64> QUADRANT_BIT = make_quadrant_bits();
 
+constexpr std::array<uint64_t, 16> make_parity_masks() noexcept {
+    std::array<uint64_t, 16> arr{};
+    for (int p = 0; p < 16; ++p) {
+        uint64_t m = 0ULL;
+        if (p & 1) m |= QUADRANT_MASK[0];
+        if (p & 2) m |= QUADRANT_MASK[1];
+        if (p & 4) m |= QUADRANT_MASK[2];
+        if (p & 8) m |= QUADRANT_MASK[3];
+        arr[p] = m;
+    }
+    return arr;
+}
+
+constexpr std::array<uint64_t, 16> PARITY_MASK = make_parity_masks();
+
+constexpr std::array<uint64_t, 64> make_neighbor_masks() noexcept {
+    std::array<uint64_t, 64> arr{};
+    for (int sq = 0; sq < 64; ++sq) {
+        int r0 = sq >> 3;
+        int c0 = sq & 7;
+        uint64_t mask = 0ULL;
+        for (int dr = -1; dr <= 1; ++dr) {
+            for (int dc = -1; dc <= 1; ++dc) {
+                if (dr == 0 && dc == 0) continue;
+                int r = r0 + dr;
+                int c = c0 + dc;
+                if (r >= 0 && r < 8 && c >= 0 && c < 8) {
+                    mask |= (1ULL << (r * 8 + c));
+                }
+            }
+        }
+        arr[sq] = mask;
+    }
+    return arr;
+}
+
+constexpr std::array<uint64_t, 64> NEIGHBOR_MASK = make_neighbor_masks();
+
 } // namespace p2c

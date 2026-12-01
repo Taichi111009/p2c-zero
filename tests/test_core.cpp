@@ -6,6 +6,7 @@
 #include "core/board.hpp"
 #include "core/types.hpp"
 #include "search/endgame.hpp"
+#include "search/stability.hpp"
 
 using namespace p2c;
 
@@ -191,10 +192,124 @@ static void test_pass_and_terminal_signs() {
     std::printf("[PASS] pass sign-flip & early double-pass terminal tests\n");
 }
 
+struct SplitMix64Core {
+    uint64_t state;
+    explicit SplitMix64Core(uint64_t seed) : state(seed) {}
+    uint64_t next() noexcept {
+        uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+};
+
+static bool check_never_flipped(uint64_t P, uint64_t O, uint64_t watch_mask, bool watch_is_P) {
+    // Verify recursively across ALL legal continuations that no bit in watch_mask leaves watch side
+    uint64_t watched = watch_is_P ? P : O;
+    if ((watched & watch_mask) != watch_mask) return false;
+    if ((P | O) == ~0ULL) return true;
+
+    uint64_t moves = bb::get_moves(P, O);
+    if (moves == 0ULL) {
+        if (bb::get_moves(O, P) == 0ULL) return true;
+        return check_never_flipped(O, P, watch_mask, !watch_is_P);
+    }
+    while (moves) {
+        int sq = bb::ctz(moves);
+        uint64_t fl = bb::calc_flip(P, O, sq);
+        if (!check_never_flipped(O ^ fl, P ^ fl ^ (1ULL << sq), watch_mask, !watch_is_P)) {
+            return false;
+        }
+        moves &= (moves - 1);
+    }
+    return true;
+}
+
+static void test_stability_soundness() {
+    SplitMix64Core rng(0x57AB11177ULL);
+
+    // 1. Verify compute_full_lines against naive coordinate oracle on 100,000 boards
+    for (int iter = 0; iter < 100000; ++iter) {
+        uint64_t occ = rng.next() | (rng.next() & rng.next());
+        auto fl = search::compute_full_lines(occ);
+
+        auto line_full = [&](int r0, int c0, int dr, int dc) -> bool {
+            for (int sign : {-1, 1}) {
+                int r = r0 + sign * dr;
+                int c = c0 + sign * dc;
+                while (r >= 0 && r < 8 && c >= 0 && c < 8) {
+                    if (((occ >> (r * 8 + c)) & 1ULL) == 0ULL) return false;
+                    r += sign * dr;
+                    c += sign * dc;
+                }
+            }
+            return ((occ >> (r0 * 8 + c0)) & 1ULL) != 0ULL;
+        };
+
+        uint64_t ref_h = 0, ref_v = 0, ref_d7 = 0, ref_d9 = 0;
+        for (int sq = 0; sq < 64; ++sq) {
+            int r = sq >> 3, c = sq & 7;
+            uint64_t bit = 1ULL << sq;
+            if (line_full(r, c, 0, 1))  ref_h  |= bit;
+            if (line_full(r, c, 1, 0))  ref_v  |= bit;
+            if (line_full(r, c, 1, -1)) ref_d7 |= bit;
+            if (line_full(r, c, 1, 1))  ref_d9 |= bit;
+        }
+        assert(fl.h  == ref_h);
+        assert(fl.v  == ref_v);
+        assert(fl.d7 == ref_d7);
+        assert(fl.d9 == ref_d9);
+    }
+
+    // 2. Exhaustive game-tree soundness on 300 random endgame positions (empties 1..8)
+    int tested = 0;
+    int non_zero_stable = 0;
+    while (tested < 300) {
+        Board b = Board::initial();
+        int consec_pass = 0;
+        while (true) {
+            int emp = b.empties();
+            if (emp >= 1 && emp <= 8 && ((rng.next() & 3ULL) == 0ULL || emp <= 4)) {
+                uint64_t sP = search::get_stable_discs(b.P, b.P | b.O);
+                uint64_t sO = search::get_stable_discs(b.O, b.P | b.O);
+                if (sP != 0ULL) {
+                    assert((sP & b.P) == sP);
+                    assert(check_never_flipped(b.P, b.O, sP, true));
+                    ++non_zero_stable;
+                }
+                if (sO != 0ULL) {
+                    assert((sO & b.O) == sO);
+                    assert(check_never_flipped(b.P, b.O, sO, false));
+                    ++non_zero_stable;
+                }
+                ++tested;
+                if (tested >= 300) break;
+            }
+            if (emp == 0 || consec_pass >= 2) break;
+            uint64_t m = bb::get_moves(b.P, b.O);
+            if (m == 0ULL) {
+                b = apply_pass(b);
+                ++consec_pass;
+            } else {
+                consec_pass = 0;
+                int cnt = bb::popcount(m);
+                int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                for (int k = 0; k < pick; ++k) m &= (m - 1);
+                int sq = bb::ctz(m);
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+        }
+    }
+    assert(non_zero_stable > 0);
+    std::printf("[PASS] stability soundness (100k full-lines + 300 exhaustive endgame trees, %d stable sets verified)\n",
+                non_zero_stable);
+}
+
 int main() {
     test_div128();
     test_final_disc_diff();
     test_pass_and_terminal_signs();
+    test_stability_soundness();
     std::printf("All test_core checks PASSED!\n");
     return 0;
 }

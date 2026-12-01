@@ -63,12 +63,16 @@ public:
         }
     }
 
+    size_t bucket_index(uint64_t key) const noexcept {
+        return static_cast<size_t>((key >> 1) & mask_);
+    }
+
     void prefetch(uint64_t key) const noexcept {
-        __builtin_prefetch(&buckets_[key & mask_], 0, 1);
+        __builtin_prefetch(&buckets_[bucket_index(key)], 0, 1);
     }
 
     bool probe(uint64_t key, TTData& out) const noexcept {
-        const TTBucket& b = buckets_[key & mask_];
+        const TTBucket& b = buckets_[bucket_index(key)];
         for (int w = 0; w < 4; ++w) {
             uint64_t d = b.entries[w].data.load(std::memory_order_relaxed);
             uint64_t k = b.entries[w].key_xor_data.load(std::memory_order_relaxed);
@@ -82,10 +86,11 @@ public:
 
     void store(uint64_t key, uint8_t depth, bool is_exact, uint8_t mpc_level,
                int16_t lo, int16_t hi, uint8_t move, uint8_t gen) noexcept {
-        TTBucket& b = buckets_[key & mask_];
+        TTBucket& b = buckets_[bucket_index(key)];
         const uint8_t g = static_cast<uint8_t>(gen & 0x7FU);
         const uint8_t d_clamped = static_cast<uint8_t>(depth & 0x3FU);
         const uint8_t mpc_clamped = static_cast<uint8_t>(mpc_level & 0x7U);
+        const bool is_lower_proved = (lo > -SCORE_INF);
 
         // 1. Check for existing slot with matching key
         for (int w = 0; w < 4; ++w) {
@@ -108,7 +113,7 @@ public:
                     if (move < 64) {
                         if (old.best_move >= 64) {
                             new_best = move;
-                        } else if (move != old.best_move) {
+                        } else if (is_lower_proved && move != old.best_move) {
                             new_sec  = old.best_move;
                             new_best = move;
                         }
@@ -133,10 +138,17 @@ public:
                 }
 
                 // CRITICAL: reset stale opposite bound (never inherit old bounds!)
-                uint8_t new_best = (move < 64) ? move : old.best_move;
-                uint8_t new_sec  = (move < 64 && old.best_move < 64 && old.best_move != move)
-                                       ? old.best_move
-                                       : old.second_move;
+                // Also protect valid old.best_move when storing a fail-low bound.
+                uint8_t new_best = old.best_move;
+                uint8_t new_sec  = old.second_move;
+                if (move < 64) {
+                    if (old.best_move >= 64) {
+                        new_best = move;
+                    } else if (is_lower_proved && move != old.best_move) {
+                        new_sec  = old.best_move;
+                        new_best = move;
+                    }
+                }
                 uint64_t packed = pack(lo, hi, d_clamped, is_exact,
                                        mpc_clamped, new_best, new_sec, g);
                 b.entries[w].data.store(packed, std::memory_order_relaxed);
@@ -156,7 +168,7 @@ public:
             }
             TTData old = unpack(raw_d);
             int prio = ((old.gen == g) ? 1024 : 0) +
-                       (old.is_exact ? 256 : 0) +
+                       (old.is_exact ? 512 : 0) +
                        static_cast<int>(old.depth) * 4 -
                        static_cast<int>(old.mpc_level);
             if (prio < min_prio) {
