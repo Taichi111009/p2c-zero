@@ -1,0 +1,9 @@
+build/
+*.o
+*.d
+*.p2z
+*.mmap
+*.bin
+*.log
+*.tmp
+.DS_Store
