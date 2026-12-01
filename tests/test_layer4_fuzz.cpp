@@ -1,0 +1,338 @@
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "core/bitboard_simd.hpp"
+#include "core/board.hpp"
+#include "core/types.hpp"
+#include "eval/eval_baseline.hpp"
+#include "search/endgame.hpp"
+#include "search/mpc.hpp"
+#include "search/search.hpp"
+#include "search/tt.hpp"
+
+using namespace p2c;
+using namespace p2c::search;
+
+struct SplitMix64 {
+    uint64_t state;
+    explicit SplitMix64(uint64_t seed) : state(seed) {}
+    uint64_t next() noexcept {
+        uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+};
+
+static void verify_tt_integrity(const TranspositionTable& tt) {
+    const size_t n_buckets = tt.num_buckets();
+    const TTBucket* buckets = tt.data_ptr();
+    size_t populated = 0;
+
+    for (size_t i = 0; i < n_buckets; ++i) {
+        for (int w = 0; w < 4; ++w) {
+            uint64_t d = buckets[i].entries[w].data.load(std::memory_order_relaxed);
+            if ((d >> 63) == 0ULL) continue;
+            ++populated;
+
+            int16_t lo = static_cast<int16_t>(static_cast<uint16_t>(d & 0xFFFFULL));
+            int16_t hi = static_cast<int16_t>(static_cast<uint16_t>((d >> 16) & 0xFFFFULL));
+            bool is_exact = ((d >> 38) & 1ULL) != 0ULL;
+
+            assert(std::abs(lo) < SCORE_ABORT);
+            assert(std::abs(hi) < SCORE_ABORT);
+            if (is_exact) {
+                assert(lo == -SCORE_INF || (lo >= -64 && lo <= 64));
+                assert(hi ==  SCORE_INF || (hi >= -64 && hi <= 64));
+            } else {
+                assert(lo == -SCORE_INF || (lo >= -SCORE_MAX && lo <= SCORE_MAX));
+                assert(hi ==  SCORE_INF || (hi >= -SCORE_MAX && hi <= SCORE_MAX));
+            }
+            if (lo > -SCORE_INF && hi < SCORE_INF) {
+                assert(lo <= hi);
+            }
+        }
+    }
+    assert(populated > 0);
+}
+
+static void test_mpc_eg_d2_and_csv() {
+    constexpr std::array<int, 8> kExpectedShallow = {1, 2, 1, 2, 3, 4, 3, 4};
+    for (int d = 3; d <= 10; ++d) {
+        assert(eg_d2_shallow_depth(d) == kExpectedShallow[d - 3]);
+    }
+
+    MpcTable mpc;
+    assert(mpc.load_csv("data/mpc_default.csv"));
+
+    for (int pb = 0; pb < 6; ++pb) {
+        for (int d = 3; d <= 10; ++d) {
+            MpcEntry e{};
+            assert(mpc.get_entry(pb * 10, d, e));
+            assert(e.valid && e.sigma > 0.0f);
+        }
+    }
+
+    // Dynamic t schedule increases monotonically when empties <= 24
+    float t25 = mpc.effective_t(1.28f, 25, true);
+    float t24 = mpc.effective_t(1.28f, 24, true);
+    float t16 = mpc.effective_t(1.28f, 16, true);
+    assert(t25 == 1.28f);
+    assert(t24 == 1.28f);
+    assert(t16 > t24);
+    assert(mpc.effective_t(1.28f, 10, false) == 1.28f);
+
+    // Neural-MPC scale clamp [0.6, 1.8] and fallback 1.0 when sigma == 0
+    assert(mpc.neural_scale(0, 20) == 1.0f);
+    assert(mpc.neural_scale(1, 20) == 0.6f);
+    assert(mpc.neural_scale(10000, 20) == 1.8f);
+
+    std::printf("[PASS] eg_d2 8 pairs, CSV load, dyn-t & Neural-MPC scale tests\n");
+}
+
+static void test_abort_non_pollution() {
+    // 1. Pre-aborted call must return SCORE_ABORT and write ZERO entries to empty TT
+    {
+        TranspositionTable empty_tt = TranspositionTable::with_buckets(1024);
+        std::atomic<bool> pre_stop{true};
+        AbortGuard guard{&pre_stop, false, {}, true};
+        uint64_t nodes = 0; // (0 & 1023) == 0 triggers immediate check
+        Board b = Board::initial();
+        int sc = detail::solve_endgame_tt_abort(
+            b.P, b.O, -64, 64, compute_parity(b.P, b.O), 20, empty_tt, 1, nodes, guard, 0
+        );
+        assert(sc == SCORE_ABORT);
+
+        const TTBucket* buckets = empty_tt.data_ptr();
+        for (size_t i = 0; i < empty_tt.num_buckets(); ++i) {
+            for (int w = 0; w < 4; ++w) {
+                assert((buckets[i].entries[w].data.load(std::memory_order_relaxed) >> 63) == 0ULL);
+            }
+        }
+    }
+
+    // 2. Forced 1ms abort on 4-thread SearchEngine leaves zero SCORE_ABORT in TT
+    {
+        MpcTable mpc;
+        assert(mpc.load_csv("data/mpc_default.csv"));
+        TranspositionTable tt(4);
+        SearchEngine<eval::MobilityEval> eng(tt, &mpc);
+        SearchConfig cfg;
+        cfg.max_depth = 30;
+        cfg.time_limit_ms = 1;
+        cfg.num_threads = 4;
+        cfg.mpc_enabled = true;
+
+        Board b = Board::initial();
+        SearchResult res = eng.search(b.P, b.O, 0, cfg);
+        assert(std::abs(res.score) <= SCORE_MAX);
+        assert(res.best_move >= 0 && res.best_move < 64);
+        assert(((bb::get_moves(b.P, b.O) >> res.best_move) & 1ULL) != 0ULL);
+        verify_tt_integrity(tt);
+    }
+
+    std::printf("[PASS] SCORE_ABORT immediate propagation & TT non-pollution test\n");
+}
+
+static std::vector<std::pair<Board, int>> generate_fuzz_positions(size_t count) {
+    std::vector<std::pair<Board, int>> out;
+    out.reserve(count);
+    SplitMix64 rng(0xF022123456789ABCULL);
+
+    // Inject explicit single-pass and double-pass positions
+    {
+        uint64_t empty2 = (1ULL << 54) | (1ULL << 63);
+        uint64_t O_pass = (1ULL << 61);
+        uint64_t P_pass = (~empty2) ^ O_pass;
+        out.push_back({Board{P_pass, O_pass}, 58});
+
+        uint64_t empty4 = (1ULL << 63) | (1ULL << 62) | (1ULL << 55) | (1ULL << 54);
+        uint64_t O_iso = (1ULL << 2);
+        uint64_t X_iso = (~empty4) ^ O_iso;
+        out.push_back({Board{X_iso, O_iso}, 56});
+    }
+
+    while (out.size() < count) {
+        Board b = Board::initial();
+        int ply = 0;
+        int consec_pass = 0;
+        while (out.size() < count) {
+            if ((rng.next() & 3ULL) == 0ULL || ply >= 46) {
+                out.push_back({b, ply});
+            }
+            if (b.empties() == 0 || consec_pass >= 2) break;
+            uint64_t m = bb::get_moves(b.P, b.O);
+            if (m == 0ULL) {
+                b = apply_pass(b);
+                ++consec_pass;
+            } else {
+                consec_pass = 0;
+                int cnt = bb::popcount(m);
+                int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                for (int k = 0; k < pick; ++k) m &= (m - 1);
+                int sq = bb::ctz(m);
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                ++ply;
+            }
+        }
+    }
+    return out;
+}
+
+static void test_4thread_fuzz_10000() {
+    MpcTable mpc;
+    assert(mpc.load_csv("data/mpc_default.csv"));
+
+    TranspositionTable tt(16);
+    SearchEngine<eval::MobilityEval> eng_mob(tt, &mpc);
+    SearchEngine<eval::NullEval>     eng_null(tt, &mpc);
+
+    const auto positions = generate_fuzz_positions(256);
+    SplitMix64 rng(0x9988776655443322ULL);
+
+    constexpr int kIterations = 10000;
+    uint64_t total_nodes = 0;
+    auto t0 = std::chrono::steady_clock::now();
+
+    for (int iter = 0; iter < kIterations; ++iter) {
+        const auto& [b, ply] = positions[rng.next() % positions.size()];
+        SearchConfig cfg;
+        cfg.max_depth             = 60;
+        cfg.endgame_exact_empties = 14;
+        cfg.time_limit_ms         = 1 + static_cast<int>(rng.next() % 5ULL); // 1..5 ms
+        cfg.num_threads           = 4;
+        cfg.mpc_enabled           = (rng.next() & 1ULL) != 0ULL;
+        cfg.mpc_dyn_t             = true;
+        cfg.mpc_t_base            = 1.28f;
+
+        SearchResult res = ((iter & 7) == 0)
+                               ? eng_null.search(b.P, b.O, ply, cfg)
+                               : eng_mob.search(b.P, b.O, ply, cfg);
+
+        assert(std::abs(res.score) <= SCORE_MAX);
+        total_nodes += res.nodes;
+
+        uint64_t moves = bb::get_moves(b.P, b.O);
+        if (moves == 0ULL) {
+            if (bb::get_moves(b.O, b.P) == 0ULL) {
+                assert(res.best_move == MOVE_NONE);
+                assert(res.score == final_disc_diff(b.P, b.O) * SCORE_UNIT);
+            } else {
+                assert(res.best_move == MOVE_PASS);
+            }
+        } else {
+            assert(res.best_move >= 0 && res.best_move < 64);
+            assert(((moves >> res.best_move) & 1ULL) != 0ULL);
+        }
+    }
+
+    auto t1 = std::chrono::steady_clock::now();
+    double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    verify_tt_integrity(tt);
+
+    std::printf("[PASS] Layer 4 CI: 10,000 forced-timeout (1-5ms) 4-thread Lazy SMP fuzz iterations: "
+                "0 crashes, 0 hangs, 0 TT corruptions (%.1f ms, total_nodes=%llu)\n",
+                ms, static_cast<unsigned long long>(total_nodes));
+}
+
+struct FfoEntry {
+    int id;
+    std::string board64;
+    char side;
+    int expected_score;
+};
+
+static std::vector<FfoEntry> load_ffo_8() {
+    std::ifstream ifs("data/ffo40_59.pos");
+    assert(static_cast<bool>(ifs));
+    std::vector<FfoEntry> out;
+    std::string line, mv;
+    while (std::getline(ifs, line) && out.size() < 8) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream iss(line);
+        FfoEntry e{};
+        if (iss >> e.id >> e.board64 >> e.side >> e.expected_score >> mv) {
+            out.push_back(e);
+        }
+    }
+    assert(out.size() == 8);
+    return out;
+}
+
+static void test_smp_ffo_40_47() {
+    auto probs = load_ffo_8();
+    TranspositionTable tt(128);
+
+    std::printf("=== 4-Thread Lazy SMP Scaling on FFO #40-#47 (TT=128 MiB) ===\n");
+    std::printf("  ID   Emp   Exp   1T_Time(ms)  4T_Time(ms)  Speedup   4T_Nodes       4T_MNPS\n");
+
+    double sum_1t_ms = 0.0;
+    double sum_4t_ms = 0.0;
+    uint64_t sum_1t_nodes = 0;
+    uint64_t sum_4t_nodes = 0;
+
+    for (const auto& p : probs) {
+        Board b = board_from_string(p.board64, p.side);
+        int emp = b.empties();
+
+        tt.clear();
+        int bm1 = MOVE_NONE;
+        uint64_t n1 = 0;
+        auto t0 = std::chrono::steady_clock::now();
+        int sc1 = solve_endgame_nws_smp(b.P, b.O, tt, 1, 1, bm1, n1, 0);
+        auto t1 = std::chrono::steady_clock::now();
+        double ms1 = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        assert(sc1 == p.expected_score);
+
+        tt.clear();
+        int bm4 = MOVE_NONE;
+        uint64_t n4 = 0;
+        auto t2 = std::chrono::steady_clock::now();
+        int sc4 = solve_endgame_nws_smp(b.P, b.O, tt, 2, 4, bm4, n4, 0);
+        auto t3 = std::chrono::steady_clock::now();
+        double ms4 = std::chrono::duration<double, std::milli>(t3 - t2).count();
+        assert(sc4 == p.expected_score);
+        uint64_t legal = bb::get_moves(b.P, b.O);
+        assert(bm4 >= 0 && bm4 < 64 && ((legal >> bm4) & 1ULL));
+
+        double sp = (ms4 > 0.0) ? (ms1 / ms4) : 0.0;
+        double mnps4 = (ms4 > 0.0) ? (static_cast<double>(n4) / (ms4 * 1000.0)) : 0.0;
+        std::printf("  #%-2d   %2d   %+4d   %10.2f   %10.2f   %6.2fx  %12llu   %7.2f\n",
+                    p.id, emp, p.expected_score, ms1, ms4, sp,
+                    static_cast<unsigned long long>(n4), mnps4);
+        std::fflush(stdout);
+
+        sum_1t_ms += ms1;
+        sum_4t_ms += ms4;
+        sum_1t_nodes += n1;
+        sum_4t_nodes += n4;
+    }
+
+    double total_sp = (sum_4t_ms > 0.0) ? (sum_1t_ms / sum_4t_ms) : 0.0;
+    double total_mnps4 = (sum_4t_ms > 0.0) ? (static_cast<double>(sum_4t_nodes) / (sum_4t_ms * 1000.0)) : 0.0;
+    std::printf("--------------------------------------------------------------------------------\n");
+    std::printf("  TOTAL (8/8 PASS): 1T=%.2f s (%llu nodes) | 4T=%.2f s (%llu nodes, %.2f MNPS) | Speedup=%.2fx\n",
+                sum_1t_ms / 1000.0, static_cast<unsigned long long>(sum_1t_nodes),
+                sum_4t_ms / 1000.0, static_cast<unsigned long long>(sum_4t_nodes),
+                total_mnps4, total_sp);
+}
+
+int main() {
+    test_mpc_eg_d2_and_csv();
+    test_abort_non_pollution();
+    test_4thread_fuzz_10000();
+    test_smp_ffo_40_47();
+    std::printf("All Layer 4 CI checks PASSED!\n");
+    return 0;
+}
