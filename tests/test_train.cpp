@@ -469,6 +469,30 @@ static void test_4t_determinism() {
         std::printf("[PASS] CandA-Full 1T vs 4T deterministic gradient merge: max_diff=%.2e\n", max_diff);
     }
 
+    // Regression: ply_smooth_lambda = 0.01f (race-free post-join smoothing on fused_w_ + rest_w_)
+    {
+        TrainConfig s_cfg1 = cfg1; s_cfg1.ply_smooth_lambda = 0.01f;
+        TrainConfig s_cfg4 = cfg4; s_cfg4.ply_smooth_lambda = 0.01f;
+        FusedNTupleTrainer tr1(true), tr4(true);
+        tr1.init_phase2_nonlinear(0x3344ULL, true);
+        tr4.init_phase2_nonlinear(0x3344ULL, true);
+        for (int s = 0; s < 4; ++s) {
+            tr1.train_step(batch, s_cfg1);
+            tr4.train_step(batch, s_cfg4);
+        }
+        double max_diff = 0.0;
+        for (size_t i = 0; i < tr1.dense().size(); ++i)
+            max_diff = std::max<double>(max_diff, std::abs(tr1.dense()[i] - tr4.dense()[i]));
+        for (size_t i = 0; i < tr1.fused_w().size(); ++i)
+            max_diff = std::max<double>(max_diff, std::abs(tr1.fused_w()[i] - tr4.fused_w()[i]));
+        for (size_t i = 0; i < tr1.fused_h().size(); ++i)
+            max_diff = std::max<double>(max_diff, std::abs(tr1.fused_h()[i] - tr4.fused_h()[i]));
+        for (size_t i = 0; i < tr1.rest_w().size(); ++i)
+            max_diff = std::max<double>(max_diff, std::abs(tr1.rest_w()[i] - tr4.rest_w()[i]));
+        assert(max_diff < 1e-6);
+        std::printf("[PASS] CandA-Full ply_smooth_lambda=0.01 1T vs 4T race-free parity: max_diff=%.2e\n", max_diff);
+    }
+
     auto check_b_det = [&](auto tag, const char* name) {
         constexpr int D = decltype(tag)::value;
         L2HybridTrainer<D> tr1(0x4444ULL + D), tr4a(0x4444ULL + D), tr4b(0x4444ULL + D);
@@ -624,6 +648,59 @@ static void test_selfplay_and_throughput() {
         assert(checked_off);
         std::printf("[PASS] Off-policy truncation (FLAG_OFFPOLICY_TRUNCATE forces lambda=1.0, count=%llu)\n",
                     static_cast<unsigned long long>(st_off.offpolicy_samples));
+    }
+
+    // 3. Regression: fake child TT fail-high cutoff (score_lo = -res.score, score_hi = +SCORE_INF)
+    //    on a real blunder MUST NEVER fool prove_move_ge() into accepting it as a tie-break move.
+    {
+        auto items = generate_synthetic_batch(64, 0xBAD77ULL);
+        search::TranspositionTable tt(8);
+        eval::MobilityEval mob_ev;
+        search::SearchEngine<eval::MobilityEval> engine(tt, nullptr, mob_ev);
+        search::SearchConfig scfg{};
+        scfg.max_depth = 4;
+        scfg.endgame_exact_empties = 0;
+        scfg.mpc_enabled = false;
+
+        bool tested = false;
+        for (const auto& it : items) {
+            uint64_t moves = bb::get_moves(it.sample.P, it.sample.O);
+            if (bb::popcount(moves) < 4) continue;
+            const auto res = engine.search(it.sample.P, it.sample.O, it.sample.ply, scfg);
+            // Find an inferior move whose true score at depth 3 is worse than res.score - 256 (2 discs)
+            int bad_sq = -1;
+            uint64_t m = moves & ~(1ULL << res.best_move);
+            while (m) {
+                const int sq = bb::ctz(m);
+                m &= (m - 1);
+                uint64_t dummy = 0;
+                if (!engine.prove_move_ge(it.sample.P, it.sample.O, sq, scfg.max_depth,
+                                          it.sample.ply, res.score - 256, scfg, dummy)) {
+                    bad_sq = sq;
+                    break;
+                }
+            }
+            if (bad_sq < 0) continue;
+
+            // Inject deceptive TT entry for bad_sq: score_lo = -res.score, score_hi = +SCORE_INF
+            const uint64_t fl = bb::calc_flip(it.sample.P, it.sample.O, bad_sq);
+            const uint64_t cP = it.sample.O ^ fl;
+            const uint64_t cO = it.sample.P ^ fl ^ (1ULL << bad_sq);
+            const uint64_t ckey = hash_board(cP, cO);
+            tt.store(ckey, static_cast<uint8_t>(scfg.max_depth - 1), false, 0,
+                     static_cast<int16_t>(std::clamp(-res.score, -SCORE_MAX, SCORE_MAX)),
+                     SCORE_INF, MOVE_NONE, engine.generation());
+
+            uint64_t nodes = 0;
+            const bool accepted = engine.prove_move_ge(it.sample.P, it.sample.O, bad_sq,
+                                                       scfg.max_depth, it.sample.ply,
+                                                       res.score - 64, scfg, nodes);
+            assert(!accepted);
+            tested = true;
+            break;
+        }
+        assert(tested);
+        std::printf("[PASS] Tie-break TT bound regression: deceptive score_hi=+SCORE_INF blunder rejected\n");
     }
 
     // 3. 4-Core Training Throughput Benchmark (16 batches x 1024 = 16,384 samples)

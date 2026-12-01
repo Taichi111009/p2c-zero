@@ -336,17 +336,13 @@ inline int play_search_game(search::SearchEngine<Eval>& engine,
             int ncand = 0;
             candidates[ncand++] = chosen_sq;
 
+            const int threshold = res.score - cfg.midgame_tie_margin;
             uint64_t rem = moves & ~(1ULL << chosen_sq);
             while (rem) {
                 const int sq = bb::ctz(rem);
                 rem &= (rem - 1);
-                const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
-                const uint64_t cP = b.O ^ fl;
-                const uint64_t cO = b.P ^ fl ^ (1ULL << sq);
-                search::TTData ctd{};
-                if (tt.probe(hash_board(cP, cO), ctd) && !ctd.is_exact &&
-                    ctd.score_lo > -SCORE_INF &&
-                    -static_cast<int>(ctd.score_lo) >= res.score - cfg.midgame_tie_margin) {
+                if (engine.prove_move_ge(b.P, b.O, sq, scfg.max_depth, ply, threshold,
+                                         scfg, worker_stats.total_nodes)) {
                     candidates[ncand++] = sq;
                 }
             }

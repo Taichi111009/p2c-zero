@@ -1,0 +1,188 @@
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "arena/sprt.hpp"
+#include "arena/xot.hpp"
+#include "core/bitboard_simd.hpp"
+#include "core/board.hpp"
+#include "core/types.hpp"
+#include "search/mpc.hpp"
+#include "search/search.hpp"
+#include "search/tt.hpp"
+
+namespace p2c::arena {
+
+struct ArenaConfig {
+    int        depth           = 4;
+    int        time_limit_ms   = 0;
+    int        endgame_empties = 12;
+    int        num_threads     = 4;
+    size_t     tt_mb           = 32;
+    bool       smp             = false; // false: num_threads parallel pair workers; true: num_threads Lazy SMP per move
+    bool       mpc_enabled     = false;
+    bool       mpc_dyn_t       = true;
+    float      mpc_t_base      = 1.28f;
+    SprtConfig sprt{};
+};
+
+struct ArenaResult {
+    PentanomialSprt sprt;
+    SprtState       final_state = SprtState::RUNNING;
+    double          elapsed_sec = 0.0;
+    uint64_t        total_nodes = 0;
+
+    explicit ArenaResult(SprtConfig s = SprtConfig{}) : sprt(s) {}
+};
+
+template <typename EvalBlack, typename EvalWhite>
+inline int play_single_arena_game(search::SearchEngine<EvalBlack>& eng_b,
+                                  search::SearchEngine<EvalWhite>& eng_w,
+                                  const XotOpening& op,
+                                  const search::SearchConfig& cfg,
+                                  uint64_t& nodes_out) {
+    Board b = op.board;
+    int ply = op.ply;
+    bool stm_is_black = ((ply & 1) == 0);
+    int consec_pass = 0;
+
+    while (b.empties() > 0 && consec_pass < 2) {
+        const uint64_t m = bb::get_moves(b.P, b.O);
+        if (m == 0ULL) {
+            if (bb::get_moves(b.O, b.P) == 0ULL) break;
+            b = apply_pass(b);
+            stm_is_black = !stm_is_black;
+            ++consec_pass;
+            continue;
+        }
+        consec_pass = 0;
+
+        search::SearchResult res{};
+        if (stm_is_black) {
+            res = eng_b.search(b.P, b.O, ply, cfg);
+        } else {
+            res = eng_w.search(b.P, b.O, ply, cfg);
+        }
+        nodes_out += res.nodes;
+
+        int sq = res.best_move;
+        if (sq < 0 || sq >= 64 || !((m >> sq) & 1ULL)) {
+            sq = bb::ctz(m);
+        }
+        b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+        stm_is_black = !stm_is_black;
+        ++ply;
+    }
+
+    // Disc diff from Black's perspective
+    return stm_is_black ? final_disc_diff(b.P, b.O) : final_disc_diff(b.O, b.P);
+}
+
+template <typename CandEval, typename BaseEval>
+inline ArenaResult run_xot_arena(const CandEval& cand_eval,
+                                 const search::MpcTable* cand_mpc,
+                                 const BaseEval& base_eval,
+                                 const search::MpcTable* base_mpc,
+                                 const std::vector<XotOpening>& openings,
+                                 const ArenaConfig& cfg) {
+    ArenaResult result(cfg.sprt);
+    if (openings.empty() || cfg.sprt.max_games <= 0) return result;
+
+    const int max_pairs = (cfg.sprt.max_games + 1) / 2;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    if (cfg.smp) {
+        search::TranspositionTable tt_c(cfg.tt_mb);
+        search::TranspositionTable tt_b(cfg.tt_mb);
+        search::SearchEngine<CandEval> eng_c(tt_c, cand_mpc, cand_eval);
+        search::SearchEngine<BaseEval> eng_b(tt_b, base_mpc, base_eval);
+
+        search::SearchConfig scfg{};
+        scfg.max_depth             = cfg.depth;
+        scfg.time_limit_ms         = cfg.time_limit_ms;
+        scfg.endgame_exact_empties = cfg.endgame_empties;
+        scfg.num_threads           = std::max(1, cfg.num_threads);
+        scfg.mpc_enabled           = cfg.mpc_enabled;
+        scfg.mpc_dyn_t             = cfg.mpc_dyn_t;
+        scfg.mpc_t_base            = cfg.mpc_t_base;
+
+        for (int pid = 0; pid < max_pairs; ++pid) {
+            const auto& op = openings[static_cast<size_t>(pid) % openings.size()];
+            tt_c.clear();
+            tt_b.clear();
+            const int blk_diff1 = play_single_arena_game(eng_c, eng_b, op, scfg, result.total_nodes);
+            tt_c.clear();
+            tt_b.clear();
+            const int blk_diff2 = play_single_arena_game(eng_b, eng_c, op, scfg, result.total_nodes);
+
+            result.sprt.record_pair(blk_diff1, -blk_diff2);
+            if (result.sprt.state() != SprtState::RUNNING) break;
+        }
+    } else {
+        const int nthreads = std::max(1, std::min(cfg.num_threads, max_pairs));
+        std::atomic<int> next_pair{0};
+        std::atomic<bool> stop{false};
+        std::atomic<uint64_t> nodes_sum{0};
+        std::mutex sprt_mtx;
+
+        std::vector<std::thread> workers;
+        workers.reserve(static_cast<size_t>(nthreads));
+        for (int tid = 0; tid < nthreads; ++tid) {
+            workers.emplace_back([&, tid]() {
+                (void)tid;
+                search::TranspositionTable tt_c(cfg.tt_mb);
+                search::TranspositionTable tt_b(cfg.tt_mb);
+                search::SearchEngine<CandEval> eng_c(tt_c, cand_mpc, cand_eval);
+                search::SearchEngine<BaseEval> eng_b(tt_b, base_mpc, base_eval);
+
+                search::SearchConfig scfg{};
+                scfg.max_depth             = cfg.depth;
+                scfg.time_limit_ms         = cfg.time_limit_ms;
+                scfg.endgame_exact_empties = cfg.endgame_empties;
+                scfg.num_threads           = 1;
+                scfg.mpc_enabled           = cfg.mpc_enabled;
+                scfg.mpc_dyn_t             = cfg.mpc_dyn_t;
+                scfg.mpc_t_base            = cfg.mpc_t_base;
+
+                uint64_t local_nodes = 0;
+                while (!stop.load(std::memory_order_relaxed)) {
+                    const int pid = next_pair.fetch_add(1, std::memory_order_relaxed);
+                    if (pid >= max_pairs) break;
+                    const auto& op = openings[static_cast<size_t>(pid) % openings.size()];
+                    tt_c.clear();
+                    tt_b.clear();
+                    const int blk_diff1 = play_single_arena_game(eng_c, eng_b, op, scfg, local_nodes);
+                    tt_c.clear();
+                    tt_b.clear();
+                    const int blk_diff2 = play_single_arena_game(eng_b, eng_c, op, scfg, local_nodes);
+
+                    std::lock_guard<std::mutex> lk(sprt_mtx);
+                    if (result.sprt.state() == SprtState::RUNNING) {
+                        result.sprt.record_pair(blk_diff1, -blk_diff2);
+                        if (result.sprt.state() != SprtState::RUNNING) {
+                            stop.store(true, std::memory_order_relaxed);
+                        }
+                    } else {
+                        stop.store(true, std::memory_order_relaxed);
+                    }
+                }
+                nodes_sum.fetch_add(local_nodes, std::memory_order_relaxed);
+            });
+        }
+        for (auto& th : workers) th.join();
+        result.total_nodes = nodes_sum.load(std::memory_order_relaxed);
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    result.elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
+    result.final_state = result.sprt.state();
+    return result;
+}
+
+} // namespace p2c::arena

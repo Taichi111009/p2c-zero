@@ -104,6 +104,91 @@ public:
     void bump_generation() noexcept { gen_ = static_cast<uint8_t>((gen_ + 1) & 0x7F); }
     uint8_t generation() const noexcept { return gen_; }
 
+    // Prove via TT bounds or a narrow NWS on (cP, cO) that playing `sq` from (P, O)
+    // yields score >= threshold (i.e. child value <= -threshold).
+    bool prove_move_ge(uint64_t P, uint64_t O, int sq, int depth, int ply,
+                       int threshold, const SearchConfig& cfg, uint64_t& out_nodes) noexcept {
+        if (sq < 0 || sq >= 64) return false;
+        const uint64_t fl = bb::calc_flip(P, O, sq);
+        if (fl == 0ULL) return false;
+        const uint64_t cP = O ^ fl;
+        const uint64_t cO = P ^ fl ^ (1ULL << sq);
+        const int c_empties = 64 - bb::popcount(cP | cO);
+        const int c_depth = std::max(0, depth - 1);
+        const uint8_t mpc_lvl = (cfg.mpc_enabled && mpc_ != nullptr) ? cfg.mpc_level : 0;
+
+        TTData ctd{};
+        if (tt_.probe(hash_board(cP, cO), ctd)) {
+            if (ctd.is_exact && ctd.mpc_level == 0 && ctd.depth >= c_empties) {
+                if (ctd.score_lo > -SCORE_INF && -static_cast<int>(ctd.score_lo) * SCORE_UNIT < threshold) {
+                    return false;
+                }
+                if (ctd.score_hi < SCORE_INF && -static_cast<int>(ctd.score_hi) * SCORE_UNIT >= threshold) {
+                    return true;
+                }
+            } else if (!ctd.is_exact && ctd.depth >= c_depth && ctd.mpc_level <= mpc_lvl) {
+                if (ctd.score_lo > -SCORE_INF && -static_cast<int>(ctd.score_lo) < threshold) {
+                    return false;
+                }
+                if (ctd.score_hi < SCORE_INF && -static_cast<int>(ctd.score_hi) >= threshold) {
+                    return true;
+                }
+            }
+        }
+
+        const int t = std::clamp(-threshold, -SCORE_INF + 2, SCORE_INF - 2);
+        Eval ev = base_eval_;
+        ev.reset(cP, cO);
+        detail::ThreadState ts{};
+        ts.tid = 0;
+        ts.nodes = 0;
+        std::atomic<bool> never_stop{false};
+        ts.abort = AbortGuard{&never_stop, false, {}, false};
+        ts.clear_heuristics();
+
+        const int sc = pvs(cP, cO, c_depth, t, t + 1, ply + 1, false, mpc_lvl, cfg, ev, ts);
+        out_nodes += ts.nodes;
+        if (std::abs(sc) >= SCORE_ABORT) return false;
+        return sc <= t;
+    }
+
+    // Fast non-MPC full-width iterative deepening 1..max_depth for MPC calibration.
+    void search_depths_for_mpc(uint64_t P, uint64_t O, int ply, int max_depth,
+                               std::array<int, 16>& out_scores,
+                               std::array<bool, 16>& out_valid,
+                               uint64_t& out_nodes) noexcept {
+        out_scores.fill(0);
+        out_valid.fill(false);
+        const int empties = 64 - bb::popcount(P | O);
+        const int limit = std::min({max_depth, empties - 1, 15});
+        if (limit < 1 || bb::get_moves(P, O) == 0ULL) return;
+
+        bump_generation();
+        SearchConfig cfg{};
+        cfg.max_depth = limit;
+        cfg.endgame_exact_empties = 0;
+        cfg.num_threads = 1;
+        cfg.mpc_enabled = false;
+
+        Eval ev = base_eval_;
+        ev.reset(P, O);
+        detail::ThreadState ts{};
+        ts.tid = 0;
+        ts.nodes = 0;
+        std::atomic<bool> never_stop{false};
+        ts.abort = AbortGuard{&never_stop, false, {}, false};
+        ts.clear_heuristics();
+
+        int best_m = bb::ctz(bb::get_moves(P, O));
+        for (int d = 1; d <= limit; ++d) {
+            int sc = search_root(P, O, d, ply, 0, cfg, ev, ts, best_m);
+            if (std::abs(sc) >= SCORE_ABORT) break;
+            out_scores[d] = std::clamp(sc, -SCORE_MAX, SCORE_MAX);
+            out_valid[d] = true;
+        }
+        out_nodes += ts.nodes;
+    }
+
     SearchResult search(uint64_t P, uint64_t O, int ply, const SearchConfig& cfg) {
         bump_generation();
         stop_flag_.store(false, std::memory_order_relaxed);

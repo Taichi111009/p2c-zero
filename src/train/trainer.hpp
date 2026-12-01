@@ -473,49 +473,14 @@ public:
 
             reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.fw_g[shard]; },
                           fused_w_, m_fw_, v_fw_, 16.0f, 2047.0f);
+            sw.fw_touched = sw.touched;
             if (use_nonlinear_) {
                 reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.fh_g[shard]; },
                               fused_h_, m_fh_, v_fh_, 1.0f, 127.0f);
             }
             reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.rw_g[shard]; },
                           rest_w_, m_rw_, v_rw_, 16.0f, 2047.0f);
-
-            // Optional same-parity adjacent ply smoothing on touched Rest-40 weights
-            if (cfg.ply_smooth_lambda > 0.0f) {
-                const float alpha_s = cfg.ply_smooth_lambda;
-                sw.touched.clear();
-                const uint32_t st2 = ++sw.stamp_gen;
-                if (st2 == 0) {
-                    std::fill(sw.stamps.begin(), sw.stamps.end(), 0u);
-                    sw.stamp_gen = 1u;
-                }
-                for (int t = 0; t < active_threads; ++t) {
-                    for (const auto& kv : work_[static_cast<size_t>(t)].rw_g[shard]) {
-                        const uint32_t lidx = kv.idx >> 2;
-                        if (sw.stamps[lidx] != sw.stamp_gen) {
-                            sw.stamps[lidx] = sw.stamp_gen;
-                            const uint32_t ply_c = kv.idx / static_cast<uint32_t>(kRest40States);
-                            const uint32_t state = kv.idx % static_cast<uint32_t>(kRest40States);
-                            double sum_nbr = 0.0;
-                            int cnt_nbr = 0;
-                            if (ply_c >= 2) {
-                                sum_nbr += rest_w_[static_cast<size_t>(ply_c - 2) * kRest40States + state];
-                                ++cnt_nbr;
-                            }
-                            if (ply_c + 2 < static_cast<uint32_t>(kNumPlies)) {
-                                sum_nbr += rest_w_[static_cast<size_t>(ply_c + 2) * kRest40States + state];
-                                ++cnt_nbr;
-                            }
-                            if (cnt_nbr > 0) {
-                                const double avg = sum_nbr / static_cast<double>(cnt_nbr);
-                                rest_w_[kv.idx] = static_cast<float>(
-                                    rest_w_[kv.idx] - alpha_s * (rest_w_[kv.idx] - avg)
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            sw.rw_touched = sw.touched;
         };
 
         if (active_threads == 1) {
@@ -527,6 +492,66 @@ public:
                 ths.emplace_back(update_shard, s);
             }
             for (auto& th : ths) th.join();
+        }
+
+        // Post-join race-free same-parity adjacent-ply smoothing for both rest_w_ and fused_w_
+        if (cfg.ply_smooth_lambda > 0.0f) {
+            const double alpha_s = static_cast<double>(cfg.ply_smooth_lambda);
+            std::vector<std::pair<uint32_t, float>> rw_updates;
+            std::vector<std::pair<uint32_t, float>> fw_updates;
+
+            for (int s = 0; s < reduce_shards; ++s) {
+                const auto& sw = shard_work_[static_cast<size_t>(s)];
+                for (uint32_t idx : sw.rw_touched) {
+                    const int ply_c = static_cast<int>(idx / static_cast<uint32_t>(kRest40States));
+                    const uint32_t state = idx % static_cast<uint32_t>(kRest40States);
+                    double sum_nbr = 0.0;
+                    int cnt_nbr = 0;
+                    if (ply_c >= 2) {
+                        sum_nbr += rest_w_[static_cast<size_t>(ply_c - 2) * kRest40States + state];
+                        ++cnt_nbr;
+                    }
+                    if (ply_c + 2 < kNumPlies) {
+                        sum_nbr += rest_w_[static_cast<size_t>(ply_c + 2) * kRest40States + state];
+                        ++cnt_nbr;
+                    }
+                    if (cnt_nbr > 0) {
+                        const double avg = sum_nbr / static_cast<double>(cnt_nbr);
+                        const double cur = static_cast<double>(rest_w_[idx]);
+                        const float nv = std::clamp(static_cast<float>(cur - alpha_s * (cur - avg)), -2047.0f, 2047.0f);
+                        rw_updates.emplace_back(idx, nv);
+                    }
+                }
+                for (uint32_t idx : sw.fw_touched) {
+                    const uint32_t flat  = idx >> 2;
+                    const int      sub   = static_cast<int>(idx & 3u);
+                    const int      blk   = static_cast<int>(flat / static_cast<uint32_t>(kFusedStates));
+                    const uint32_t state = flat % static_cast<uint32_t>(kFusedStates);
+                    const int      ply_c = (blk / 2) * 8 + sub * 2 + (blk & 1);
+                    if (ply_c < 0 || ply_c >= kNumPlies) continue;
+
+                    double sum_nbr = 0.0;
+                    int cnt_nbr = 0;
+                    for (int delta : {-2, 2}) {
+                        const int np = ply_c + delta;
+                        if (np < 0 || np >= kNumPlies) continue;
+                        const int nblk = (np / 8) * 2 + (np & 1);
+                        const int nsub = (np / 2) & 3;
+                        const size_t nidx = (static_cast<size_t>(nblk) * kFusedStates + state) * 4u
+                                          + static_cast<size_t>(nsub);
+                        sum_nbr += fused_w_[nidx];
+                        ++cnt_nbr;
+                    }
+                    if (cnt_nbr > 0) {
+                        const double avg = sum_nbr / static_cast<double>(cnt_nbr);
+                        const double cur = static_cast<double>(fused_w_[idx]);
+                        const float nv = std::clamp(static_cast<float>(cur - alpha_s * (cur - avg)), -2047.0f, 2047.0f);
+                        fw_updates.emplace_back(idx, nv);
+                    }
+                }
+            }
+            for (const auto& kv : rw_updates) rest_w_[kv.first]  = kv.second;
+            for (const auto& kv : fw_updates) fused_w_[kv.first] = kv.second;
         }
 
         return metrics;
@@ -592,6 +617,8 @@ private:
         std::vector<uint32_t> stamps;
         std::vector<double>   acc;
         std::vector<uint32_t> touched;
+        std::vector<uint32_t> fw_touched;
+        std::vector<uint32_t> rw_touched;
         uint32_t              stamp_gen = 0;
     };
 
