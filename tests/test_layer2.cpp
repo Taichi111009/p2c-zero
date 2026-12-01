@@ -3,12 +3,14 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <thread>
 #include <vector>
 
 #include "core/bitboard_simd.hpp"
 #include "core/board.hpp"
 #include "search/endgame.hpp"
+#include "search/tt.hpp"
 
 using namespace p2c;
 
@@ -24,8 +26,6 @@ struct SplitMix64 {
 };
 
 static std::vector<Board> generate_endgame_positions() {
-    // Target 1,000 positions across empties = 1..12:
-    // empties 1..10: 90 each (900), empties 11: 50, empties 12: 50
     int quota[13] = {0, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 50, 50};
     int collected[13] = {};
     int remaining = 1000;
@@ -34,17 +34,16 @@ static std::vector<Board> generate_endgame_positions() {
     out.reserve(1000);
     SplitMix64 rng(0xCAFEBABE12345678ULL);
 
-    // Seed explicit pass / early-double-pass test positions first
-    // 1) Double-pass early terminal at 4 empties
+    // Double-pass early terminal at 4 empties
     {
         uint64_t empty4 = (1ULL << 63) | (1ULL << 62) | (1ULL << 55) | (1ULL << 54);
-        uint64_t O_iso = 1ULL;
+        uint64_t O_iso = (1ULL << 2);
         uint64_t X_iso = (~empty4) ^ O_iso;
         out.push_back(Board{X_iso, O_iso});
         ++collected[4];
         --remaining;
     }
-    // 2) Single-pass at 2 empties
+    // Single-pass at 2 empties
     {
         uint64_t empty2 = (1ULL << 54) | (1ULL << 63);
         uint64_t O_pass = (1ULL << 61);
@@ -60,7 +59,6 @@ static std::vector<Board> generate_endgame_positions() {
         while (true) {
             int emp = b.empties();
             if (emp >= 1 && emp <= 12 && collected[emp] < quota[emp]) {
-                // Sample with slight probability so we don't just take correlated consecutive plies
                 if ((rng.next() & 3ULL) == 0ULL || emp <= 4 || bb::get_moves(b.P, b.O) == 0ULL) {
                     out.push_back(b);
                     ++collected[emp];
@@ -102,33 +100,47 @@ int main() {
 
     std::vector<std::thread> workers;
     for (unsigned int t = 0; t < num_threads; ++t) {
-        workers.emplace_back([&]() {
+        workers.emplace_back([&, t]() {
+            search::TranspositionTable tt(8); // 8 MiB per worker
+            uint8_t gen = static_cast<uint8_t>(t + 1);
             while (true) {
                 size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
                 if (i >= positions.size()) break;
                 const Board b = positions[i];
 
                 int naive_sc = search::solve_minimax_naive(b.P, b.O);
-                int best_move = -1;
-                int ab_sc = search::solve_endgame_ab_root(b.P, b.O, best_move);
+
+                int bm_ab = -1;
+                int ab_sc = search::solve_endgame_ab_root(b.P, b.O, bm_ab);
                 assert(ab_sc == naive_sc);
+
+                int bm_nws = -1;
+                uint64_t nodes = 0;
+                gen = static_cast<uint8_t>((gen + 1) & 0x7F);
+                int nws_sc = search::solve_endgame_nws(b.P, b.O, tt, gen, bm_nws, nodes, 0);
+                assert(nws_sc == naive_sc);
 
                 uint64_t moves = bb::get_moves(b.P, b.O);
                 if (moves == 0ULL) {
                     if (bb::get_moves(b.O, b.P) == 0ULL) {
-                        assert(best_move == MOVE_NONE);
+                        assert(bm_ab == MOVE_NONE);
+                        assert(bm_nws == MOVE_NONE);
                         double_pass_positions.fetch_add(1, std::memory_order_relaxed);
                     } else {
-                        assert(best_move == MOVE_PASS);
+                        assert(bm_ab == MOVE_PASS);
+                        assert(bm_nws == MOVE_PASS);
                         pass_positions.fetch_add(1, std::memory_order_relaxed);
                     }
                 } else {
-                    assert(best_move >= 0 && best_move < 64);
-                    assert(((moves >> best_move) & 1ULL) != 0ULL);
-                    uint64_t fl = bb::calc_flip(b.P, b.O, best_move);
-                    Board child = apply_move(b, best_move, fl);
-                    int child_naive = -search::solve_minimax_naive(child.P, child.O);
-                    assert(child_naive == naive_sc);
+                    assert(bm_ab >= 0 && bm_ab < 64 && ((moves >> bm_ab) & 1ULL));
+                    assert(bm_nws >= 0 && bm_nws < 64 && ((moves >> bm_nws) & 1ULL));
+                    uint64_t fl_ab = bb::calc_flip(b.P, b.O, bm_ab);
+                    Board ch_ab = apply_move(b, bm_ab, fl_ab);
+                    assert(-search::solve_minimax_naive(ch_ab.P, ch_ab.O) == naive_sc);
+
+                    uint64_t fl_nws = bb::calc_flip(b.P, b.O, bm_nws);
+                    Board ch_nws = apply_move(b, bm_nws, fl_nws);
+                    assert(-search::solve_minimax_naive(ch_nws.P, ch_nws.O) == naive_sc);
                 }
             }
         });
@@ -137,7 +149,7 @@ int main() {
 
     auto t1 = std::chrono::steady_clock::now();
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    std::printf("[PASS] Layer 2 CI: 1,000/1,000 endgame positions (empties 1..12) 0 errors, 100%% optimal move match "
+    std::printf("[PASS] Layer 2 CI: 1,000/1,000 endgame positions (TT OFF + TT ON/NWS) 0 errors, 100%% optimal move match "
                 "(passes=%d, double_pass=%d, %.1f ms on %u threads)\n",
                 pass_positions.load(), double_pass_positions.load(), ms, num_threads);
     return 0;
