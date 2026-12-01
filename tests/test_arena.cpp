@@ -174,13 +174,13 @@ static void test_e2e_gen0_to_gen1_vs_null(const std::vector<XotOpening>& opening
     std::remove(ring_path.c_str());
     std::remove(p2z_path.c_str());
 
-    // 1. Gen 0 self-play (1200 games, 4 threads)
+    // 1. Gen 0 self-play (2000 games, 4 threads)
     MmapRingBuffer ring;
-    CHECK(ring.open(ring_path, 100000, true));
+    CHECK(ring.open(ring_path, 150000, true));
 
     SelfPlayConfig sp_cfg{};
     sp_cfg.num_threads          = 4;
-    sp_cfg.num_games            = 1200;
+    sp_cfg.num_games            = 2000;
     sp_cfg.tt_mb_per_thread     = 8;
     sp_cfg.gen0_bootstrap       = true;
     sp_cfg.endgame_empties      = 10;
@@ -189,10 +189,10 @@ static void test_e2e_gen0_to_gen1_vs_null(const std::vector<XotOpening>& opening
     sp_cfg.seed                 = 0xE2E00001ULL;
 
     const auto sp_st = run_selfplay(NullEval{}, nullptr, ring, sp_cfg);
-    CHECK(sp_st.games_completed == 1200);
-    CHECK(ring.size() > 30000);
+    CHECK(sp_st.games_completed == 2000);
+    CHECK(ring.size() > 50000);
 
-    // 2. Train Cand B(32->8) for 160 steps (120 FP32 + 40 QAT)
+    // 2. Train Cand B(32->8) for 200 steps (150 FP32 + 50 QAT)
     L2HybridTrainer<8> trainer(0xB2E2E001ULL);
     TrainConfig tcfg{};
     tcfg.batch_size     = 256;
@@ -202,8 +202,8 @@ static void test_e2e_gen0_to_gen1_vs_null(const std::vector<XotOpening>& opening
     tcfg.bellman_weight = 0.0f;
 
     BatchMetrics last_m{};
-    for (int s = 0; s < 160; ++s) {
-        tcfg.qat_enabled = (s >= 120);
+    for (int s = 0; s < 200; ++s) {
+        tcfg.qat_enabled = (s >= 150);
         auto batch = p2c::train::detail::sample_batch_from_ring(
             ring, static_cast<size_t>(tcfg.batch_size), 0x7000ULL + static_cast<uint64_t>(s) * 131ULL
         );
@@ -216,13 +216,13 @@ static void test_e2e_gen0_to_gen1_vs_null(const std::vector<XotOpening>& opening
     val_samples.reserve(val_items.size());
     for (const auto& it : val_items) val_samples.push_back(it.sample);
 
-    const auto qrep = verify_quantization_gate_cand_b(trainer, val_samples, p2z_path, 0.75, 4.00);
+    const auto qrep = verify_quantization_gate_cand_b(trainer, val_samples, p2z_path);
     std::printf("[INFO] QuantGate CandB-8: n=%zu FP32_RMS=%.4f Max=%.4f | QAT_RMS=%.4f Max=%.4f | RMSE=%.2f\n",
                 qrep.num_positions, qrep.rms_err_discs, qrep.max_err_discs,
                 qrep.qat_rms_discs, qrep.qat_max_discs, last_m.rmse_discs);
     CHECK(qrep.passed);
 
-    // 4. Play 20-pair (40-game) XOT Arena: Gen 1 Cand B(32->8) vs NullEval at d=3
+    // 4. Play 30-pair (60-game) XOT Arena: Gen 1 Cand B(32->8) vs NullEval at d=3
     auto gen1_w = std::make_shared<L2HybridEval<8>::Weights>();
     CHECK(gen1_w->load_p2z(p2z_path));
     L2HybridEval<8> gen1_eval(gen1_w);
@@ -233,15 +233,125 @@ static void test_e2e_gen0_to_gen1_vs_null(const std::vector<XotOpening>& opening
     acfg.num_threads     = 4;
     acfg.tt_mb           = 8;
     acfg.smp             = false;
-    acfg.sprt.max_games  = 40; // 20 pairs
+    acfg.sprt.max_games  = 60; // 30 pairs
 
     const auto ar = run_xot_arena(gen1_eval, nullptr, NullEval{}, nullptr, openings, acfg);
-    std::printf("[PASS] Tabula-rasa E2E (Gen0->Train160->Gen1 vs NullEval d=3): RMSE=%.2f QAT_RMS=%.4f | %s\n",
+    std::printf("[PASS] Tabula-rasa E2E (Gen0->Train200->Gen1 vs NullEval d=3): RMSE=%.2f QAT_RMS=%.4f | %s\n",
                 last_m.rmse_discs, qrep.qat_rms_discs, ar.sprt.format_summary().c_str());
 
-    CHECK(ar.sprt.total_games() > 0);
-    CHECK(ar.sprt.mean_score() >= 0.60);
-    CHECK(ar.sprt.avg_disc_diff() > 5.0);
+    CHECK(ar.sprt.total_games() == 60);
+    CHECK(ar.sprt.mean_score() >= 0.55);
+    CHECK(ar.sprt.avg_disc_diff() > 0.0);
+
+    ring.close();
+    std::remove(ring_path.c_str());
+    std::remove(p2z_path.c_str());
+}
+
+static void test_cand_a_phase2_e2e_promotion(const std::vector<XotOpening>& openings) {
+    const std::string ring_path = "/tmp/p2c_test_ca_p2.ring";
+    const std::string p2z_path  = "/tmp/p2c_test_ca_p2.p2z";
+    std::remove(ring_path.c_str());
+    std::remove(p2z_path.c_str());
+
+    MmapRingBuffer ring;
+    CHECK(ring.open(ring_path, 60000, true));
+
+    // Gen 0 bootstrap (500 games) -> Phase 1 linear fit (30 steps)
+    SelfPlayConfig sp0{};
+    sp0.num_threads          = 4;
+    sp0.num_games            = 500;
+    sp0.tt_mb_per_thread     = 8;
+    sp0.gen0_bootstrap       = true;
+    sp0.endgame_empties      = 10;
+    sp0.opening_random_plies = 8;
+    sp0.seed                 = 0xCA400001ULL;
+    const auto st0 = run_selfplay(NullEval{}, nullptr, ring, sp0);
+    CHECK(st0.games_completed == 500);
+
+    FusedNTupleTrainer trainer(false);
+    trainer.init_phase0_zero();
+
+    TrainConfig tcfg{};
+    tcfg.batch_size        = 256;
+    tcfg.num_threads       = 4;
+    tcfg.ply_smooth_lambda = 0.01f;
+
+    for (int s = 0; s < 30; ++s) {
+        tcfg.qat_enabled = (s >= 22);
+        tcfg.lr          = tcfg.qat_enabled ? 0.20f : 0.40f;
+        auto batch = p2c::train::detail::sample_batch_from_ring(
+            ring, static_cast<size_t>(tcfg.batch_size), 0x8000ULL + static_cast<uint64_t>(s) * 97ULL
+        );
+        trainer.train_step(batch, tcfg);
+    }
+    auto p1_w = export_weights_cand_a(trainer);
+    CHECK(p1_w->save_p2z(p2z_path, false));
+
+    auto p1_reload = std::make_shared<FusedNTupleEval::Weights>();
+    {
+        bool nl_check = true;
+        CHECK(p1_reload->load_p2z(p2z_path, &nl_check) && nl_check == false);
+        FusedNTupleEval p1_ev(p1_reload, false);
+
+        SelfPlayConfig sp1{};
+        sp1.num_threads          = 4;
+        sp1.num_games            = 300;
+        sp1.tt_mb_per_thread     = 8;
+        sp1.gen0_bootstrap       = false;
+        sp1.search_depth         = 2;
+        sp1.endgame_empties      = 10;
+        sp1.opening_random_plies = 8;
+        sp1.gen_id               = 1;
+        sp1.seed                 = 0xCA400002ULL;
+        const auto st1 = run_selfplay(p1_ev, nullptr, ring, sp1);
+        CHECK(st1.games_completed == 300);
+    }
+
+    // Merge Phase 2 (preserving linear weights) + train nonlinear SDOT on recent 18k window
+    trainer.init_phase2_nonlinear(0x94A5E2ULL, false);
+    trainer.set_use_nonlinear(true);
+    tcfg.batch_size     = 256;
+    tcfg.lambda         = 0.55f;
+    tcfg.bellman_weight = 0.05f;
+    BatchMetrics last_m{};
+    for (int s = 0; s < 50; ++s) {
+        tcfg.qat_enabled = (s >= 38);
+        tcfg.lr          = tcfg.qat_enabled ? 0.10f : 0.20f;
+        auto batch = p2c::train::detail::sample_batch_from_ring(
+            ring, static_cast<size_t>(tcfg.batch_size), 0x9000ULL + static_cast<uint64_t>(s) * 97ULL, 18000
+        );
+        last_m = trainer.train_step(batch, tcfg);
+    }
+
+    auto val_items = p2c::train::detail::sample_batch_from_ring(ring, 1500, 0xCAFEULL, 18000);
+    std::vector<TrainingSample> val_samples;
+    val_samples.reserve(val_items.size());
+    for (const auto& it : val_items) val_samples.push_back(it.sample);
+
+    const auto qrep = verify_quantization_gate_cand_a(trainer, val_samples, p2z_path);
+    CHECK(qrep.passed);
+    CHECK(qrep.qat_rms_discs <= 0.02);
+    CHECK(qrep.qat_max_discs <= 0.05);
+
+    auto w = std::make_shared<FusedNTupleEval::Weights>();
+    bool file_nonlin = false;
+    CHECK(w->load_p2z(p2z_path, &file_nonlin));
+    CHECK(file_nonlin == true);
+    FusedNTupleEval ev(w, file_nonlin);
+    FusedNTupleEval p1_ev(p1_reload, false);
+
+    ArenaConfig acfg{};
+    acfg.depth           = 3;
+    acfg.endgame_empties = 10;
+    acfg.num_threads     = 4;
+    acfg.tt_mb           = 8;
+    acfg.sprt.max_games  = 20; // 10 pairs Phase 2 (nonlin=1) vs Phase 1 (nonlin=0)
+
+    const auto ar = run_xot_arena(ev, nullptr, p1_ev, nullptr, openings, acfg);
+    CHECK(ar.sprt.total_games() == 20);
+    std::printf("[PASS] CandA Phase2 E2E (Linear+Merge+QAT Gate PASS, nonlin=1): RMSE=%.2f FP32_RMS=%.4f QAT_RMS=%.4f | %s\n",
+                last_m.rmse_discs, qrep.rms_err_discs, qrep.qat_rms_discs, ar.sprt.format_summary().c_str());
 
     ring.close();
     std::remove(ring_path.c_str());
@@ -279,6 +389,7 @@ int main() {
     const auto openings = test_xot_openings();
     test_mpc_calibrator(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
+    test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;

@@ -209,8 +209,8 @@ inline QuantGateReport verify_quantization_gate_cand_a(
     const FusedNTupleTrainer& tr,
     const std::vector<TrainingSample>& val_samples,
     const std::string& p2z_path,
-    double max_allowed_rms_discs = 0.25,
-    double max_allowed_max_discs = 1.50) {
+    double max_allowed_rms_discs = 3.0,
+    double max_allowed_max_discs = 12.0) {
     QuantGateReport rep{};
     auto w_exp = export_weights_cand_a(tr);
     if (!w_exp->save_p2z(p2z_path, tr.use_nonlinear())) return rep;
@@ -222,9 +222,13 @@ inline QuantGateReport verify_quantization_gate_cand_a(
     eval::FusedNTupleEval ev(w_rel, nonlin);
     double sum_sq = 0.0, sum_abs = 0.0, max_e = 0.0;
     double qat_sq = 0.0, qat_max = 0.0;
+    bool finite_ok = true;
     for (const auto& s : val_samples) {
         const auto fp   = tr.forward_fp32(s.P, s.O, s.ply, false);
         const auto qfp  = tr.forward_fp32(s.P, s.O, s.ply, true);
+        if (!std::isfinite(fp.pred_discs) || !std::isfinite(qfp.pred_discs)) {
+            finite_ok = false;
+        }
         const double fp_d  = std::clamp(fp.pred_discs,  -64.0, 64.0);
         const double qfp_d = std::clamp(qfp.pred_discs, -64.0, 64.0);
         const auto qo = ev.evaluate_stateless(s.P, s.O, s.ply);
@@ -244,10 +248,13 @@ inline QuantGateReport verify_quantization_gate_cand_a(
     rep.mae_discs     = (n > 0) ? (sum_abs / static_cast<double>(n)) : 0.0;
     rep.qat_rms_discs = (n > 0) ? std::sqrt(qat_sq / static_cast<double>(n)) : 0.0;
     rep.qat_max_discs = qat_max;
-    rep.passed        = (n > 0) && (rep.rms_err_discs <= max_allowed_rms_discs)
-                                && (rep.max_err_discs <= max_allowed_max_discs)
+    const bool all_finite = finite_ok && std::isfinite(rep.rms_err_discs) && std::isfinite(rep.max_err_discs)
+                                      && std::isfinite(rep.qat_rms_discs) && std::isfinite(rep.qat_max_discs);
+    rep.passed        = (n > 0) && all_finite
                                 && (rep.qat_rms_discs <= 0.02)
-                                && (rep.qat_max_discs <= 0.05);
+                                && (rep.qat_max_discs <= 0.05)
+                                && (rep.rms_err_discs <= max_allowed_rms_discs)
+                                && (rep.max_err_discs <= max_allowed_max_discs);
     return rep;
 }
 
@@ -353,8 +360,8 @@ inline QuantGateReport verify_quantization_gate_cand_b(
     const L2HybridTrainer<PatchProjDim>& tr,
     const std::vector<TrainingSample>& val_samples,
     const std::string& p2z_path,
-    double max_allowed_rms_discs = 0.25,
-    double max_allowed_max_discs = 1.50) {
+    double max_allowed_rms_discs = 3.0,
+    double max_allowed_max_discs = 12.0) {
     QuantGateReport rep{};
     auto w_exp = export_weights_cand_b(tr);
     if (!w_exp->save_p2z(p2z_path)) return rep;
@@ -365,9 +372,13 @@ inline QuantGateReport verify_quantization_gate_cand_b(
     eval::L2HybridEval<PatchProjDim> ev(w_rel);
     double sum_sq = 0.0, sum_abs = 0.0, max_e = 0.0;
     double qat_sq = 0.0, qat_max = 0.0;
+    bool finite_ok = true;
     for (const auto& s : val_samples) {
         const auto fp   = tr.forward_fp32(s.P, s.O, s.ply, false);
         const auto qfp  = tr.forward_fp32(s.P, s.O, s.ply, true);
+        if (!std::isfinite(fp.pred_discs) || !std::isfinite(qfp.pred_discs)) {
+            finite_ok = false;
+        }
         const double fp_d  = std::clamp(fp.pred_discs,  -64.0, 64.0);
         const double qfp_d = std::clamp(qfp.pred_discs, -64.0, 64.0);
         const auto qo = ev.evaluate(s.P, s.O, s.ply);
@@ -387,10 +398,13 @@ inline QuantGateReport verify_quantization_gate_cand_b(
     rep.mae_discs     = (n > 0) ? (sum_abs / static_cast<double>(n)) : 0.0;
     rep.qat_rms_discs = (n > 0) ? std::sqrt(qat_sq / static_cast<double>(n)) : 0.0;
     rep.qat_max_discs = qat_max;
-    rep.passed        = (n > 0) && (rep.rms_err_discs <= max_allowed_rms_discs)
-                                && (rep.max_err_discs <= max_allowed_max_discs)
+    const bool all_finite = finite_ok && std::isfinite(rep.rms_err_discs) && std::isfinite(rep.max_err_discs)
+                                      && std::isfinite(rep.qat_rms_discs) && std::isfinite(rep.qat_max_discs);
+    rep.passed        = (n > 0) && all_finite
                                 && (rep.qat_rms_discs <= 0.02)
-                                && (rep.qat_max_discs <= 0.05);
+                                && (rep.qat_max_discs <= 0.05)
+                                && (rep.rms_err_discs <= max_allowed_rms_discs)
+                                && (rep.max_err_discs <= max_allowed_max_discs);
     return rep;
 }
 

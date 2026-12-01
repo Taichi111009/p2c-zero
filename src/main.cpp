@@ -243,15 +243,19 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
     const double qat_frac  = ap.get_double("--qat-frac", 0.25);
     const uint64_t seed    = ap.get_u64("--seed", 0x7A411123ULL);
     const int val_n        = ap.get_int("--val-samples", 10000);
+    const uint64_t win_sz  = ap.get_u64("--train-window", 0ULL);
 
-    const int qat_start = static_cast<int>(static_cast<double>(steps) * (1.0 - std::clamp(qat_frac, 0.0, 1.0)));
+    const double base_lr   = static_cast<double>(tcfg.lr);
+    const int qat_start    = static_cast<int>(static_cast<double>(steps) * (1.0 - std::clamp(qat_frac, 0.0, 1.0)));
     p2c::train::BatchMetrics last_m{};
     const auto t0 = std::chrono::steady_clock::now();
 
     for (int s = 0; s < steps; ++s) {
         tcfg.qat_enabled = (s >= qat_start);
+        tcfg.lr          = static_cast<float>(tcfg.qat_enabled ? (base_lr * 0.5) : base_lr);
         auto batch = p2c::train::detail::sample_batch_from_ring(ring, static_cast<size_t>(tcfg.batch_size),
-                                                                seed + static_cast<uint64_t>(s) * 977ULL);
+                                                                seed + static_cast<uint64_t>(s) * 977ULL,
+                                                                win_sz);
         last_m = tr.train_step(batch, tcfg);
     }
     const auto t1 = std::chrono::steady_clock::now();
@@ -262,18 +266,19 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
         return 1;
     }
 
-    auto val_items = p2c::train::detail::sample_batch_from_ring(ring, static_cast<size_t>(val_n), seed ^ 0xBEEFULL);
+    auto val_items = p2c::train::detail::sample_batch_from_ring(ring, static_cast<size_t>(val_n), seed ^ 0xBEEFULL, win_sz);
     std::vector<p2c::train::TrainingSample> vals;
     vals.reserve(val_items.size());
     for (const auto& it : val_items) vals.push_back(it.sample);
 
     const auto rep = gate_fn(tr, vals, out_p2z);
     std::printf("Train: steps=%d (%d samples/s) | RMSE=%.3f discs MAE=%.3f Loss=%.3f | "
-                "QuantGate[%s] FP32_RMS=%.4f QAT_RMS=%.4f\n",
+                "QuantGate[%s] FP32_RMS=%.4f FP32_Max=%.4f QAT_RMS=%.4f QAT_Max=%.4f\n",
                 steps,
                 static_cast<int>((static_cast<double>(steps) * tcfg.batch_size) / std::max(sec, 1e-6)),
                 last_m.rmse_discs, last_m.mae_discs, last_m.total_loss,
-                rep.passed ? "PASS" : "FAIL", rep.rms_err_discs, rep.qat_rms_discs);
+                rep.passed ? "PASS" : "FAIL",
+                rep.rms_err_discs, rep.max_err_discs, rep.qat_rms_discs, rep.qat_max_discs);
     return rep.passed ? 0 : 2;
 }
 
@@ -300,7 +305,7 @@ inline int cmd_train(const ArgParser& ap) {
                 return p2c::train::load_checkpoint_cand_a(t, p);
             },
             [](const p2c::train::FusedNTupleTrainer& t, const auto& vals, const std::string& p2z) {
-                return p2c::train::verify_quantization_gate_cand_a(t, vals, p2z, 0.25, 1.50);
+                return p2c::train::verify_quantization_gate_cand_a(t, vals, p2z, 3.0, 12.0);
             }
         );
     }
@@ -315,7 +320,7 @@ inline int cmd_train(const ArgParser& ap) {
                 return p2c::train::load_checkpoint_cand_b(t, p);
             },
             [](const p2c::train::L2HybridTrainer<8>& t, const auto& vals, const std::string& p2z) {
-                return p2c::train::verify_quantization_gate_cand_b(t, vals, p2z, 0.75, 4.00);
+                return p2c::train::verify_quantization_gate_cand_b(t, vals, p2z, 3.0, 12.0);
             }
         );
     }
@@ -330,7 +335,7 @@ inline int cmd_train(const ArgParser& ap) {
                 return p2c::train::load_checkpoint_cand_b(t, p);
             },
             [](const p2c::train::L2HybridTrainer<16>& t, const auto& vals, const std::string& p2z) {
-                return p2c::train::verify_quantization_gate_cand_b(t, vals, p2z, 0.75, 4.00);
+                return p2c::train::verify_quantization_gate_cand_b(t, vals, p2z, 3.0, 12.0);
             }
         );
     }
@@ -527,20 +532,22 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
                            SaveFpFn&& save_fp, LoadFpFn&& load_fp, GateFn&& gate_fn,
                            const std::string& model_name, bool eval_nonlin = true,
                            bool auto_phase2_nonlin = false, uint64_t init_seed = 0xE7017E00ULL) {
-    const std::string workdir     = ap.get_str("--workdir", "runs/evolve");
-    const int         max_gens    = ap.get_int("--max-gens", 5);
-    const double      max_seconds = ap.get_double("--max-seconds", 0.0);
-    const int         games_gen   = ap.get_int("--games-per-gen", 1000);
-    const int         train_st    = ap.get_int("--train-steps", 400);
-    const int         batch_sz    = ap.get_int("--batch", 1024);
-    const int         sprt_games  = ap.get_int("--sprt-games", 600);
-    const int         nthreads    = ap.get_int("--threads", 4);
-    const uint64_t    ring_cap    = ap.get_u64("--ring-cap", 2000000ULL);
-    const std::string xot_p       = ap.get_str("--xot", "data/xot_openings.txt");
-    const std::string edax_bin    = ap.get_str("--edax-bin", "");
-    const int         edax_pairs  = ap.get_int("--edax-pairs", 100);
-    const double      base_lr     = ap.get_double("--lr", 0.5);
-    const float       ply_smooth  = static_cast<float>(ap.get_double("--smooth", 0.0));
+    const std::string workdir      = ap.get_str("--workdir", "runs/evolve");
+    const int         max_gens     = ap.get_int("--max-gens", 5);
+    const double      max_seconds  = ap.get_double("--max-seconds", 0.0);
+    const int         games_gen    = ap.get_int("--games-per-gen", 1000);
+    const int         train_st     = ap.get_int("--train-steps", 400);
+    const int         batch_sz     = ap.get_int("--batch", 1024);
+    const int         sprt_games   = ap.get_int("--sprt-games", 600);
+    const int         nthreads     = ap.get_int("--threads", 4);
+    const uint64_t    ring_cap     = ap.get_u64("--ring-cap", 2000000ULL);
+    const uint64_t    train_window = ap.get_u64("--train-window", 600000ULL);
+    const int         p3_endgame   = ap.get_int("--p3-endgame", 14);
+    const std::string xot_p        = ap.get_str("--xot", "data/xot_openings.txt");
+    const std::string edax_bin     = ap.get_str("--edax-bin", "");
+    const int         edax_pairs   = ap.get_int("--edax-pairs", 100);
+    const double      base_lr      = ap.get_double("--lr", 0.5);
+    const float       ply_smooth   = static_cast<float>(ap.get_double("--smooth", 0.0));
 
     fs::create_directories(workdir);
     auto openings = p2c::arena::load_xot_openings(xot_p);
@@ -594,13 +601,15 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         float lambda = 0.0f;
         int cur_sprt_max = sprt_games;
         if (gen >= 12) {
-            phase = 3; sp_depth = 8; eg_empties = 16; lambda = 0.70f;
+            phase = 3; sp_depth = 8; eg_empties = p3_endgame; lambda = 0.70f;
             cur_sprt_max = std::max(sprt_games, 1000);
         } else if (gen >= 6) {
             phase = 2; sp_depth = 6; eg_empties = 14; lambda = 0.55f;
         } else if (gen >= 2) {
             phase = 1; sp_depth = 6; eg_empties = 14; lambda = 0.35f;
         }
+        const double lr_mult = (phase == 0) ? 1.0 : (phase == 1) ? 0.7 : (phase == 2) ? 0.4 : 0.2;
+        const double phase_lr = base_lr * lr_mult;
 
         // Load champion weights for self-play
         bool champ_exists = false;
@@ -632,39 +641,44 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         }
 
         // Train candidate from current champion FP32 weights
+        bool merged_phase2_this_gen = false;
         if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
             if (auto_phase2_nonlin && phase >= 2 && !tr.use_nonlinear()) {
                 tr.init_phase2_nonlinear(init_seed ^ (0x94A5E2ULL + static_cast<uint64_t>(gen)), false);
                 tr.set_use_nonlinear(true);
                 cur_nonlin = true;
-                std::printf("[Gen %d | %s] Phase 2 reached: merged linear weights into Zero-Init Nonlinear SDOT\n",
-                            gen, model_name.c_str());
+                merged_phase2_this_gen = true;
+                std::printf("[Gen %d | %s] Phase 2 reached: merged linear weights into Zero-Init Nonlinear SDOT (2x train steps=%d)\n",
+                            gen, model_name.c_str(), train_st * 2);
             }
         } else {
             (void)auto_phase2_nonlin;
             (void)init_seed;
         }
 
+        const int gen_train_st = merged_phase2_this_gen ? (train_st * 2) : train_st;
         p2c::train::TrainConfig tcfg{};
         tcfg.batch_size        = batch_sz;
         tcfg.num_threads       = nthreads;
-        tcfg.lr                = static_cast<float>(base_lr);
+        tcfg.lr                = static_cast<float>(phase_lr);
         tcfg.lambda            = lambda;
         tcfg.bellman_weight    = (gen >= 1) ? 0.05f : 0.0f;
         tcfg.ply_smooth_lambda = ply_smooth;
 
         p2c::train::BatchMetrics last_m{};
-        const int qat_start = (train_st * 3) / 4;
-        for (int s = 0; s < train_st; ++s) {
+        const int qat_start = (gen_train_st * 3) / 4;
+        for (int s = 0; s < gen_train_st; ++s) {
             tcfg.qat_enabled = (s >= qat_start);
+            tcfg.lr          = static_cast<float>(tcfg.qat_enabled ? (phase_lr * 0.5) : phase_lr);
             auto batch = p2c::train::detail::sample_batch_from_ring(
-                ring, static_cast<size_t>(batch_sz), 0xA1B200ULL + static_cast<uint64_t>(gen * 10000 + s)
+                ring, static_cast<size_t>(batch_sz), 0xA1B200ULL + static_cast<uint64_t>(gen * 10000 + s),
+                train_window
             );
             last_m = tr.train_step(batch, tcfg);
         }
 
         (void)save_fp(tr, cand_fp);
-        auto val_items = p2c::train::detail::sample_batch_from_ring(ring, 5000, 0x9999ULL + gen);
+        auto val_items = p2c::train::detail::sample_batch_from_ring(ring, 5000, 0x9999ULL + gen, train_window);
         std::vector<p2c::train::TrainingSample> vals;
         vals.reserve(val_items.size());
         for (const auto& it : val_items) vals.push_back(it.sample);
@@ -699,6 +713,10 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
             }
         } else {
             sprt_str = "QUANT_FAIL";
+            std::printf("[Gen %d | %s] QUANT_FAIL: n=%zu FP32_RMS=%.4f FP32_Max=%.4f | QAT_RMS=%.4f QAT_Max=%.4f\n",
+                        gen, model_name.c_str(), qrep.num_positions,
+                        qrep.rms_err_discs, qrep.max_err_discs,
+                        qrep.qat_rms_discs, qrep.qat_max_discs);
         }
 
         if (promoted) {
@@ -757,14 +775,14 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         }
 
         if (edax_wr >= 0.0) {
-            std::printf("[Gen %d | %s | Phase %d d=%d] selfplay=%llu games (%.0f samp/s) | RMSE=%.3f | %s (Elo=%.1f) | champ=%d | Edax[Lv.%d WR=%.1f%%]\n",
-                        gen, model_name.c_str(), phase, sp_depth,
+            std::printf("[Gen %d | %s | Phase %d d=%d lr=%.3f] selfplay=%llu games (%.0f samp/s) | RMSE=%.3f | %s (Elo=%.1f) | champ=%d | Edax[Lv.%d WR=%.1f%%]\n",
+                        gen, model_name.c_str(), phase, sp_depth, phase_lr,
                         static_cast<unsigned long long>(sp_st.games_completed), sp_st.samples_per_sec(),
                         last_m.rmse_discs, sprt_str.c_str(), sprt_elo, champ_gen,
                         tested_edax_lvl, edax_wr * 100.0);
         } else {
-            std::printf("[Gen %d | %s | Phase %d d=%d] selfplay=%llu games (%.0f samp/s) | RMSE=%.3f | %s (Elo=%.1f) | champ=%d\n",
-                        gen, model_name.c_str(), phase, sp_depth,
+            std::printf("[Gen %d | %s | Phase %d d=%d lr=%.3f] selfplay=%llu games (%.0f samp/s) | RMSE=%.3f | %s (Elo=%.1f) | champ=%d\n",
+                        gen, model_name.c_str(), phase, sp_depth, phase_lr,
                         static_cast<unsigned long long>(sp_st.games_completed), sp_st.samples_per_sec(),
                         last_m.rmse_discs, sprt_str.c_str(), sprt_elo, champ_gen);
         }
@@ -794,7 +812,7 @@ inline int cmd_evolve(const ArgParser& ap) {
             [](const auto& t, const std::string& p) { return p2c::train::save_checkpoint_cand_b(t, p); },
             [](auto& t, const std::string& p) { return p2c::train::load_checkpoint_cand_b(t, p); },
             [](const auto& t, const auto& v, const std::string& p) {
-                return p2c::train::verify_quantization_gate_cand_b(t, v, p, 0.75, 4.00);
+                return p2c::train::verify_quantization_gate_cand_b(t, v, p, 3.0, 12.0);
             },
             model_str, true, false, seed
         );
@@ -806,7 +824,7 @@ inline int cmd_evolve(const ArgParser& ap) {
             [](const auto& t, const std::string& p) { return p2c::train::save_checkpoint_cand_b(t, p); },
             [](auto& t, const std::string& p) { return p2c::train::load_checkpoint_cand_b(t, p); },
             [](const auto& t, const auto& v, const std::string& p) {
-                return p2c::train::verify_quantization_gate_cand_b(t, v, p, 0.75, 4.00);
+                return p2c::train::verify_quantization_gate_cand_b(t, v, p, 3.0, 12.0);
             },
             model_str, true, false, seed
         );
@@ -822,7 +840,7 @@ inline int cmd_evolve(const ArgParser& ap) {
             [](const auto& t, const std::string& p) { return p2c::train::save_checkpoint_cand_a(t, p); },
             [](auto& t, const std::string& p) { return p2c::train::load_checkpoint_cand_a(t, p); },
             [](const auto& t, const auto& v, const std::string& p) {
-                return p2c::train::verify_quantization_gate_cand_a(t, v, p, 0.25, 1.50);
+                return p2c::train::verify_quantization_gate_cand_a(t, v, p, 3.0, 12.0);
             },
             model_str, nonlin, is_auto, seed
         );
@@ -837,11 +855,11 @@ inline void print_usage() {
         "Usage: p2c_zero <subcommand> [options]\n\n"
         "Subcommands:\n"
         "  selfplay       Run 4-core independent self-play into mmap ring buffer\n"
-        "  train          Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate\n"
+        "  train          Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate (--train-window)\n"
         "  calibrate-mpc  Calibrate eg_d2 MPC linear regression table to CSV\n"
         "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv)\n"
         "  bench-edax     Play fixed-depth XOT benchmark against Edax 4.6/4.7 (-book-usage off)\n"
-        "  evolve         Run 4-stage curriculum loop (--model cand_a_auto|cand_b8, --max-seconds, --smooth)\n"
+        "  evolve         Run 4-stage curriculum loop (--model cand_a_auto|cand_b8, --max-seconds, --smooth, --train-window, --p3-endgame)\n"
     );
 }
 

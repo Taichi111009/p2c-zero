@@ -746,6 +746,134 @@ static void test_selfplay_and_throughput() {
     std::remove(ring_path.c_str());
 }
 
+static void test_sliding_window_sampling() {
+    const std::string ring_path = "/tmp/p2c_test_win.ring";
+    std::remove(ring_path.c_str());
+
+    auto push_sample = [](MmapRingBuffer& r, uint16_t gen_id, uint64_t tag) {
+        std::vector<TrainingSample> v(1);
+        v[0].P            = 0x0000000810000000ULL ^ tag;
+        v[0].O            = 0x0000001008000000ULL ^ tag;
+        v[0].ply          = 20;
+        v[0].gen_id       = gen_id;
+        v[0].search_depth = 4;
+        r.append_game(v, -1);
+    };
+
+    // 1. Non-wrapped ring: 120 samples in cap=500, last 30 have gen_id=77
+    {
+        MmapRingBuffer ring;
+        assert(ring.open(ring_path, 500, true));
+        for (uint64_t i = 0; i < 90; ++i)  push_sample(ring, 1, i);
+        for (uint64_t i = 0; i < 30; ++i)  push_sample(ring, 77, 1000 + i);
+        assert(ring.size() == 120 && ring.write_pos() == 120);
+
+        auto pure_win = train::detail::sample_batch_from_ring(ring, 2000, 0x1111ULL, 30, 1.0);
+        int cnt77 = 0;
+        for (const auto& it : pure_win) {
+            if (it.sample.gen_id == 77) ++cnt77;
+        }
+        assert(cnt77 == 2000);
+        ring.close();
+    }
+
+    // 2. Wrapped ring: cap=200, 350 writes -> write_pos=150, last 50 (indices 100..149) have gen_id=99
+    {
+        MmapRingBuffer ring;
+        assert(ring.open(ring_path, 200, true));
+        for (uint64_t i = 0; i < 300; ++i) push_sample(ring, 1, i);
+        for (uint64_t i = 0; i < 50; ++i)  push_sample(ring, 99, 5000 + i);
+        assert(ring.size() == 200 && ring.write_pos() == 150);
+
+        // 100% from recent window=50 (including across/before write_pos wrap)
+        auto b100 = train::detail::sample_batch_from_ring(ring, 2000, 0x2222ULL, 50, 1.0);
+        int c100 = 0;
+        for (const auto& it : b100) {
+            if (it.sample.gen_id == 99) ++c100;
+        }
+        assert(c100 == 2000);
+
+        // 80% recent + 20% uniform: expected P(gen 99) = 0.80 + 0.20 * (50/200) = 0.85
+        auto bmix = train::detail::sample_batch_from_ring(ring, 4000, 0x3333ULL, 50, 0.80);
+        int cmix = 0;
+        for (const auto& it : bmix) {
+            if (it.sample.gen_id == 99) ++cmix;
+        }
+        const double ratio_mix = static_cast<double>(cmix) / 4000.0;
+        assert(ratio_mix >= 0.80 && ratio_mix <= 0.90);
+        assert(cmix < 4000);
+
+        // window_size = 0 (full buffer uniform): expected P(gen 99) = 50/200 = 0.25
+        auto ball = train::detail::sample_batch_from_ring(ring, 4000, 0x4444ULL, 0, 0.80);
+        int call = 0;
+        for (const auto& it : ball) {
+            if (it.sample.gen_id == 99) ++call;
+        }
+        const double ratio_all = static_cast<double>(call) / 4000.0;
+        assert(ratio_all >= 0.18 && ratio_all <= 0.32);
+
+        std::printf("[PASS] Sliding-window wrap-around sampling: win100=%d/2000 mix=%.3f full=%.3f\n",
+                    c100, ratio_mix, ratio_all);
+        ring.close();
+    }
+
+    std::remove(ring_path.c_str());
+}
+
+static void test_cand_a_phase2_merge_quant_gate() {
+    auto train_b = generate_synthetic_batch(1024, 0xCA021111ULL);
+    auto val_b   = generate_synthetic_batch(2000, 0xCA022222ULL);
+    std::vector<TrainingSample> val_samples;
+    val_samples.reserve(val_b.size());
+    for (const auto& it : val_b) val_samples.push_back(it.sample);
+
+    const std::string p2z_lin = "/tmp/p2c_test_ca_p1.p2z";
+    const std::string p2z_nl  = "/tmp/p2c_test_ca_p2.p2z";
+    std::remove(p2z_lin.c_str());
+    std::remove(p2z_nl.c_str());
+
+    FusedNTupleTrainer tr(false);
+    tr.init_phase0_zero();
+
+    TrainConfig cfg{};
+    cfg.num_threads       = 4;
+    cfg.ply_smooth_lambda = 0.005f;
+    for (int s = 0; s < 20; ++s) {
+        cfg.qat_enabled = (s >= 15);
+        cfg.lr          = cfg.qat_enabled ? 0.25f : 0.5f;
+        tr.train_step(train_b, cfg);
+    }
+    const auto rep1 = verify_quantization_gate_cand_a(tr, val_samples, p2z_lin);
+    assert(rep1.passed && rep1.qat_rms_discs <= 0.02);
+    {
+        eval::FusedNTupleEval::Weights w;
+        bool nonlin = true;
+        assert(w.load_p2z(p2z_lin, &nonlin) && nonlin == false);
+    }
+
+    // Merge linear -> Zero-Init Nonlinear (preserving linear weights) + QAT training
+    tr.init_phase2_nonlinear(0x94A5E2ULL, false);
+    tr.set_use_nonlinear(true);
+    for (int s = 0; s < 40; ++s) {
+        cfg.qat_enabled = (s >= 30);
+        cfg.lr          = cfg.qat_enabled ? 0.10f : 0.20f;
+        tr.train_step(train_b, cfg);
+    }
+    const auto rep2 = verify_quantization_gate_cand_a(tr, val_samples, p2z_nl);
+    assert(rep2.passed);
+    assert(rep2.qat_rms_discs <= 0.02 && rep2.qat_max_discs <= 0.05);
+    {
+        eval::FusedNTupleEval::Weights w;
+        bool nonlin = false;
+        assert(w.load_p2z(p2z_nl, &nonlin) && nonlin == true);
+    }
+
+    std::remove(p2z_lin.c_str());
+    std::remove(p2z_nl.c_str());
+    std::printf("[PASS] CandA Phase2 merge QAT QuantGate: P1_QAT=%.4f P2_FP32_RMS=%.4f P2_QAT_RMS=%.4f (nonlin=1)\n",
+                rep1.qat_rms_discs, rep2.rms_err_discs, rep2.qat_rms_discs);
+}
+
 } // namespace
 
 int main() {
@@ -755,6 +883,8 @@ int main() {
     test_4t_determinism();
     test_checkpoints_and_quant_gate();
     test_selfplay_and_throughput();
+    test_sliding_window_sampling();
+    test_cand_a_phase2_merge_quant_gate();
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }

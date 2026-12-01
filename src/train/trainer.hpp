@@ -119,10 +119,14 @@ inline double sigma_nll_loss_and_grad(double u_logit, double pred_detached, doub
 
 inline std::vector<TrainBatchItem> sample_batch_from_ring(const MmapRingBuffer& ring,
                                                           size_t batch_size,
-                                                          uint64_t seed) {
+                                                          uint64_t seed,
+                                                          uint64_t window_size = 0,
+                                                          double recent_ratio = 0.80) {
     std::vector<TrainBatchItem> items;
-    const uint64_t sz = ring.size();
-    if (sz == 0 || batch_size == 0) return items;
+    const uint64_t sz  = ring.size();
+    const uint64_t cap = ring.capacity();
+    const uint64_t wp  = ring.write_pos();
+    if (sz == 0 || cap == 0 || batch_size == 0) return items;
     items.reserve(batch_size);
 
     uint64_t st = seed ^ 0x9E3779B97F4A7C15ULL;
@@ -133,8 +137,17 @@ inline std::vector<TrainBatchItem> sample_batch_from_ring(const MmapRingBuffer& 
         return z ^ (z >> 31);
     };
 
+    const bool use_window = (window_size > 0 && window_size < sz);
+    const uint64_t ratio_thresh = static_cast<uint64_t>(std::clamp(recent_ratio, 0.0, 1.0) * 10000.0);
+
     for (size_t i = 0; i < batch_size; ++i) {
-        const uint64_t idx = next_u64() % sz;
+        uint64_t idx = 0;
+        if (use_window && (next_u64() % 10000ULL) < ratio_thresh) {
+            const uint64_t back = 1ULL + (next_u64() % window_size);
+            idx = (wp >= back) ? (wp - back) : (wp + cap - back);
+        } else {
+            idx = next_u64() % sz;
+        }
         TrainBatchItem it{};
         it.sample = ring.at(idx);
         if (ring.has_next_in_game(idx)) {
