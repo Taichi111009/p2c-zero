@@ -149,7 +149,8 @@ public:
     }
 
     bool play_move(bool is_black, int sq) {
-        const std::string cmd = std::string("play ") + (is_black ? "black " : "white ") + sq_to_str(sq);
+        const std::string mv_str = (sq == MOVE_PASS) ? std::string("pass") : sq_to_str(sq);
+        const std::string cmd = std::string("play ") + (is_black ? "black " : "white ") + mv_str;
         std::string resp;
         return send_command(cmd, resp);
     }
@@ -243,6 +244,7 @@ struct EdaxBenchResult {
     int                draws           = 0;
     int                losses          = 0;
     int                protocol_errors = 0;
+    int                pass_syncs      = 0;
     std::array<int, 5> penta{};
     double             win_rate        = 0.5;
     double             avg_disc_diff   = 0.0;
@@ -257,8 +259,10 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
                                  const XotOpening& op,
                                  bool engine_is_black,
                                  const search::SearchConfig& scfg,
-                                 bool& ok) {
+                                 bool& ok,
+                                 int& pass_count) {
     ok = true;
+    pass_count = 0;
     if (!edax.clear_board()) { ok = false; return 0; }
     for (size_t i = 0; i < op.moves.size(); ++i) {
         const bool mv_is_black = ((i & 1u) == 0u);
@@ -274,10 +278,13 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
         const uint64_t m = bb::get_moves(b.P, b.O);
         if (m == 0ULL) {
             if (bb::get_moves(b.O, b.P) == 0ULL) break;
-            if (stm_is_black != engine_is_black) {
+            if (stm_is_black == engine_is_black) {
+                if (!edax.play_move(stm_is_black, MOVE_PASS)) { ok = false; break; }
+            } else {
                 const int emv = edax.genmove(stm_is_black);
-                if (emv == -1) { ok = false; break; }
+                if (emv != MOVE_PASS) { ok = false; break; }
             }
+            ++pass_count;
             b = apply_pass(b);
             stm_is_black = !stm_is_black;
             ++consec_pass;
@@ -324,6 +331,7 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
     PentanomialSprt agg(SprtConfig{0.0, 15.0, 0.05, 0.05, cfg.num_pairs * 2});
     std::atomic<bool> start_ok{true};
     std::atomic<int>  proto_errs{0};
+    std::atomic<int>  pass_sum{0};
 
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<std::thread> workers;
@@ -351,12 +359,14 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
                 if (pid >= cfg.num_pairs) break;
                 const XotOpening& op = openings[static_cast<size_t>(pid) % openings.size()];
                 bool ok1 = true, ok2 = true;
+                int p1 = 0, p2 = 0;
                 tt.clear();
-                const int d_black = play_single_edax_game(engine, edax, op, true, scfg, ok1);
+                const int d_black = play_single_edax_game(engine, edax, op, true, scfg, ok1, p1);
                 tt.clear();
-                const int d_white = play_single_edax_game(engine, edax, op, false, scfg, ok2);
+                const int d_white = play_single_edax_game(engine, edax, op, false, scfg, ok2, p2);
                 if (!ok1) proto_errs.fetch_add(1, std::memory_order_relaxed);
                 if (!ok2) proto_errs.fetch_add(1, std::memory_order_relaxed);
+                pass_sum.fetch_add(p1 + p2, std::memory_order_relaxed);
 
                 std::lock_guard<std::mutex> lk(sprt_mtx);
                 agg.record_pair(d_black, d_white);
@@ -376,6 +386,7 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
     out.draws           = agg.draws();
     out.losses          = agg.losses();
     out.protocol_errors = proto_errs.load(std::memory_order_relaxed);
+    out.pass_syncs      = pass_sum.load(std::memory_order_relaxed);
     out.penta           = agg.pentanomial();
     out.win_rate      = agg.mean_score();
     out.avg_disc_diff = agg.avg_disc_diff();

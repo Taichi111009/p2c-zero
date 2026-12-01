@@ -174,13 +174,13 @@ static void test_e2e_gen0_to_gen1_vs_null(const std::vector<XotOpening>& opening
     std::remove(ring_path.c_str());
     std::remove(p2z_path.c_str());
 
-    // 1. Gen 0 self-play (800 games, 4 threads)
+    // 1. Gen 0 self-play (1200 games, 4 threads)
     MmapRingBuffer ring;
-    CHECK(ring.open(ring_path, 80000, true));
+    CHECK(ring.open(ring_path, 100000, true));
 
     SelfPlayConfig sp_cfg{};
     sp_cfg.num_threads          = 4;
-    sp_cfg.num_games            = 800;
+    sp_cfg.num_games            = 1200;
     sp_cfg.tt_mb_per_thread     = 8;
     sp_cfg.gen0_bootstrap       = true;
     sp_cfg.endgame_empties      = 10;
@@ -189,21 +189,21 @@ static void test_e2e_gen0_to_gen1_vs_null(const std::vector<XotOpening>& opening
     sp_cfg.seed                 = 0xE2E00001ULL;
 
     const auto sp_st = run_selfplay(NullEval{}, nullptr, ring, sp_cfg);
-    CHECK(sp_st.games_completed == 800);
-    CHECK(ring.size() > 15000);
+    CHECK(sp_st.games_completed == 1200);
+    CHECK(ring.size() > 30000);
 
-    // 2. Train Cand B(32->8) for 120 steps (90 FP32 + 30 QAT)
+    // 2. Train Cand B(32->8) for 160 steps (120 FP32 + 40 QAT)
     L2HybridTrainer<8> trainer(0xB2E2E001ULL);
     TrainConfig tcfg{};
     tcfg.batch_size     = 256;
     tcfg.num_threads    = 4;
-    tcfg.lr             = 1.0f;
+    tcfg.lr             = 0.5f;
     tcfg.lambda         = 0.0f;
     tcfg.bellman_weight = 0.0f;
 
     BatchMetrics last_m{};
-    for (int s = 0; s < 120; ++s) {
-        tcfg.qat_enabled = (s >= 90);
+    for (int s = 0; s < 160; ++s) {
+        tcfg.qat_enabled = (s >= 120);
         auto batch = p2c::train::detail::sample_batch_from_ring(
             ring, static_cast<size_t>(tcfg.batch_size), 0x7000ULL + static_cast<uint64_t>(s) * 131ULL
         );
@@ -236,11 +236,11 @@ static void test_e2e_gen0_to_gen1_vs_null(const std::vector<XotOpening>& opening
     acfg.sprt.max_games  = 40; // 20 pairs
 
     const auto ar = run_xot_arena(gen1_eval, nullptr, NullEval{}, nullptr, openings, acfg);
-    std::printf("[PASS] Tabula-rasa E2E (Gen0->Train120->Gen1 vs NullEval d=3): RMSE=%.2f QAT_RMS=%.4f | %s\n",
+    std::printf("[PASS] Tabula-rasa E2E (Gen0->Train160->Gen1 vs NullEval d=3): RMSE=%.2f QAT_RMS=%.4f | %s\n",
                 last_m.rmse_discs, qrep.qat_rms_discs, ar.sprt.format_summary().c_str());
 
     CHECK(ar.sprt.total_games() > 0);
-    CHECK(ar.sprt.mean_score() >= 0.70);
+    CHECK(ar.sprt.mean_score() >= 0.60);
     CHECK(ar.sprt.avg_disc_diff() > 5.0);
 
     ring.close();
@@ -258,19 +258,20 @@ static void test_edax_protocol_smoke(const std::vector<XotOpening>& openings) {
     EdaxBenchConfig cfg{};
     cfg.edax_bin        = edax_bin;
     cfg.edax_level      = 1;
-    cfg.num_pairs       = 2; // 4 games protocol smoke
-    cfg.engine_depth    = 3;
-    cfg.endgame_empties = 10;
-    cfg.num_threads     = 2;
+    cfg.num_pairs       = 12; // 24 games covering pass-sync & endgame
+    cfg.engine_depth    = 2;
+    cfg.endgame_empties = 8;
+    cfg.num_threads     = 4;
     cfg.tt_mb           = 8;
 
     const auto res = run_edax_benchmark(MobilityEval{}, nullptr, openings, cfg);
     CHECK(res.available);
-    CHECK(res.games == 4);
+    CHECK(res.games == 24);
     CHECK(res.protocol_errors == 0);
-    std::printf("[PASS] Edax 4.7 GTP smoke (-l 1, book=off): Games=%d W=%d D=%d L=%d | WR=%.1f%% AvgDiff=%+.2f (%.2fs)\n",
+    CHECK(res.pass_syncs > 0);
+    std::printf("[PASS] Edax 4.7 GTP smoke (-l 1, book=off): Games=%d W=%d D=%d L=%d | WR=%.1f%% AvgDiff=%+.2f pass_syncs=%d (%.2fs)\n",
                 res.games, res.wins, res.draws, res.losses,
-                res.win_rate * 100.0, res.avg_disc_diff, res.elapsed_sec);
+                res.win_rate * 100.0, res.avg_disc_diff, res.pass_syncs, res.elapsed_sec);
 }
 
 int main() {

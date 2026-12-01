@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -35,6 +36,7 @@ enum class ModelKind {
     Mobility,
     CandALinear,
     CandAFull,
+    CandAAuto,
     CandB8,
     CandB16
 };
@@ -44,6 +46,7 @@ inline bool parse_model_kind(const std::string& s, ModelKind& out) {
     if (s == "mobility")        { out = ModelKind::Mobility; return true; }
     if (s == "cand_a_lin")      { out = ModelKind::CandALinear; return true; }
     if (s == "cand_a")          { out = ModelKind::CandAFull; return true; }
+    if (s == "cand_a_auto")     { out = ModelKind::CandAAuto; return true; }
     if (s == "cand_b8")         { out = ModelKind::CandB8; return true; }
     if (s == "cand_b16")        { out = ModelKind::CandB16; return true; }
     return false;
@@ -55,6 +58,7 @@ inline const char* model_kind_name(ModelKind mk) noexcept {
         case ModelKind::Mobility:    return "mobility";
         case ModelKind::CandALinear: return "cand_a_lin";
         case ModelKind::CandAFull:   return "cand_a";
+        case ModelKind::CandAAuto:   return "cand_a_auto";
         case ModelKind::CandB8:      return "cand_b8";
         case ModelKind::CandB16:     return "cand_b16";
     }
@@ -119,6 +123,18 @@ inline bool dispatch_eval(ModelKind mk, const std::string& weights_path, Fn&& fn
                 }
             }
             fn(FusedNTupleEval(w, nonlin));
+            return true;
+        }
+        case ModelKind::CandAAuto: {
+            bool file_nonlin = false;
+            auto w = std::make_shared<FusedNTupleEval::Weights>();
+            if (!weights_path.empty()) {
+                if (!w->load_p2z(weights_path, &file_nonlin)) {
+                    std::fprintf(stderr, "Error: failed to load Cand A .p2z from '%s'\n", weights_path.c_str());
+                    return false;
+                }
+            }
+            fn(FusedNTupleEval(w, file_nonlin));
             return true;
         }
         case ModelKind::CandB8: {
@@ -379,20 +395,34 @@ inline int cmd_arena(const ArgParser& ap) {
     if (!parse_model_kind(ap.get_str("--cand-model", "cand_b8"), mk_cand)) return 1;
     if (!parse_model_kind(ap.get_str("--base-model", "null"), mk_base)) return 1;
 
-    const std::string cand_w = ap.get_str("--cand-weights", "");
-    const std::string base_w = ap.get_str("--base-weights", "");
-    const std::string xot_p  = ap.get_str("--xot", "data/xot_openings.txt");
-    const std::string mpc_p  = ap.get_str("--mpc-csv", "");
+    const std::string cand_w     = ap.get_str("--cand-weights", "");
+    const std::string base_w     = ap.get_str("--base-weights", "");
+    const std::string xot_p      = ap.get_str("--xot", "data/xot_openings.txt");
+    const std::string mpc_shared = ap.get_str("--mpc-csv", "");
+    const std::string cand_mpc_p = ap.get_str("--cand-mpc-csv", mpc_shared);
+    const std::string base_mpc_p = ap.get_str("--base-mpc-csv", mpc_shared);
 
     auto openings = p2c::arena::load_xot_openings(xot_p);
     if (openings.empty()) {
         openings = p2c::arena::generate_xot_openings(300);
     }
 
-    p2c::search::MpcTable mpc;
-    const p2c::search::MpcTable* mpc_ptr = nullptr;
-    if (!mpc_p.empty() && p2c::train::load_calibrated_mpc(mpc_p, mpc)) {
-        mpc_ptr = &mpc;
+    p2c::search::MpcTable cand_mpc, base_mpc;
+    const p2c::search::MpcTable* cand_mpc_ptr = nullptr;
+    const p2c::search::MpcTable* base_mpc_ptr = nullptr;
+    if (!cand_mpc_p.empty()) {
+        if (!p2c::train::load_calibrated_mpc(cand_mpc_p, cand_mpc)) {
+            std::fprintf(stderr, "Error: failed to load candidate MPC CSV '%s'\n", cand_mpc_p.c_str());
+            return 1;
+        }
+        cand_mpc_ptr = &cand_mpc;
+    }
+    if (!base_mpc_p.empty()) {
+        if (!p2c::train::load_calibrated_mpc(base_mpc_p, base_mpc)) {
+            std::fprintf(stderr, "Error: failed to load baseline MPC CSV '%s'\n", base_mpc_p.c_str());
+            return 1;
+        }
+        base_mpc_ptr = &base_mpc;
     }
 
     p2c::arena::ArenaConfig cfg{};
@@ -402,7 +432,7 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.num_threads     = ap.get_int("--threads", 4);
     cfg.tt_mb           = static_cast<size_t>(ap.get_int("--tt-mb", 32));
     cfg.smp             = ap.has_flag("--smp");
-    cfg.mpc_enabled     = (mpc_ptr != nullptr);
+    cfg.mpc_enabled     = (cand_mpc_ptr != nullptr || base_mpc_ptr != nullptr);
     cfg.sprt.elo0       = ap.get_double("--elo0", 0.0);
     cfg.sprt.elo1       = ap.get_double("--elo1", 15.0);
     cfg.sprt.max_games  = ap.get_int("--max-games", 600);
@@ -410,7 +440,7 @@ inline int cmd_arena(const ArgParser& ap) {
     bool ok2 = false;
     bool ok = dispatch_eval(mk_cand, cand_w, [&](const auto& c_ev) {
         ok2 = dispatch_eval(mk_base, base_w, [&](const auto& b_ev) {
-            const auto res = p2c::arena::run_xot_arena(c_ev, mpc_ptr, b_ev, mpc_ptr, openings, cfg);
+            const auto res = p2c::arena::run_xot_arena(c_ev, cand_mpc_ptr, b_ev, base_mpc_ptr, openings, cfg);
             std::printf("%s (%.2fs, %llu nodes)\n",
                         res.sprt.format_summary().c_str(), res.elapsed_sec,
                         static_cast<unsigned long long>(res.total_nodes));
@@ -474,22 +504,43 @@ inline EvalT make_evolve_eval(const std::shared_ptr<typename EvalT::Weights>& w,
     }
 }
 
+template <typename EvalT>
+inline EvalT load_evolve_eval(const std::string& p2z_path, bool default_nonlin,
+                              bool auto_from_file, bool& loaded_ok) {
+    auto w = std::make_shared<typename EvalT::Weights>();
+    bool use_nl = default_nonlin;
+    loaded_ok = false;
+    if (!p2z_path.empty() && fs::exists(p2z_path)) {
+        if constexpr (std::is_same_v<EvalT, p2c::eval::FusedNTupleEval>) {
+            bool file_nl = default_nonlin;
+            loaded_ok = w->load_p2z(p2z_path, &file_nl);
+            if (loaded_ok && auto_from_file) use_nl = file_nl;
+        } else {
+            loaded_ok = w->load_p2z(p2z_path);
+        }
+    }
+    return make_evolve_eval<EvalT>(w, use_nl);
+}
+
 template <typename TrainerT, typename EvalT, typename SaveFpFn, typename LoadFpFn, typename GateFn>
 inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
                            SaveFpFn&& save_fp, LoadFpFn&& load_fp, GateFn&& gate_fn,
-                           const std::string& model_name, bool eval_nonlin = true) {
-    const std::string workdir    = ap.get_str("--workdir", "runs/evolve");
-    const int         max_gens   = ap.get_int("--max-gens", 5);
-    const int         games_gen  = ap.get_int("--games-per-gen", 1000);
-    const int         train_st   = ap.get_int("--train-steps", 400);
-    const int         batch_sz   = ap.get_int("--batch", 1024);
-    const int         sprt_games = ap.get_int("--sprt-games", 600);
-    const int         nthreads   = ap.get_int("--threads", 4);
-    const uint64_t    ring_cap   = ap.get_u64("--ring-cap", 2000000ULL);
-    const std::string xot_p      = ap.get_str("--xot", "data/xot_openings.txt");
-    const std::string edax_bin   = ap.get_str("--edax-bin", "");
-    const int         edax_pairs = ap.get_int("--edax-pairs", 100);
-    const double      base_lr    = ap.get_double("--lr", 0.5);
+                           const std::string& model_name, bool eval_nonlin = true,
+                           bool auto_phase2_nonlin = false, uint64_t init_seed = 0xE7017E00ULL) {
+    const std::string workdir     = ap.get_str("--workdir", "runs/evolve");
+    const int         max_gens    = ap.get_int("--max-gens", 5);
+    const double      max_seconds = ap.get_double("--max-seconds", 0.0);
+    const int         games_gen   = ap.get_int("--games-per-gen", 1000);
+    const int         train_st    = ap.get_int("--train-steps", 400);
+    const int         batch_sz    = ap.get_int("--batch", 1024);
+    const int         sprt_games  = ap.get_int("--sprt-games", 600);
+    const int         nthreads    = ap.get_int("--threads", 4);
+    const uint64_t    ring_cap    = ap.get_u64("--ring-cap", 2000000ULL);
+    const std::string xot_p       = ap.get_str("--xot", "data/xot_openings.txt");
+    const std::string edax_bin    = ap.get_str("--edax-bin", "");
+    const int         edax_pairs  = ap.get_int("--edax-pairs", 100);
+    const double      base_lr     = ap.get_double("--lr", 0.5);
+    const float       ply_smooth  = static_cast<float>(ap.get_double("--smooth", 0.0));
 
     fs::create_directories(workdir);
     auto openings = p2c::arena::load_xot_openings(xot_p);
@@ -513,20 +564,27 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
     int start_gen = 0;
     int champ_gen = 0;
     int edax_lvl  = 1;
+    bool cur_nonlin = eval_nonlin;
     {
         std::ifstream ifs(state_path);
+        int nl_flag = cur_nonlin ? 1 : 0;
         if (ifs && (ifs >> start_gen >> champ_gen >> edax_lvl)) {
+            if (ifs >> nl_flag) cur_nonlin = (nl_flag != 0);
             if (fs::exists(champ_fp)) {
                 (void)load_fp(tr, champ_fp);
             }
-            std::printf("Resuming evolve in '%s' at gen=%d champ_gen=%d edax_lvl=%d (ring=%llu)\n",
-                        workdir.c_str(), start_gen, champ_gen, edax_lvl,
+            if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
+                cur_nonlin = tr.use_nonlinear();
+            }
+            std::printf("Resuming evolve in '%s' at gen=%d champ_gen=%d edax_lvl=%d nonlin=%d (ring=%llu)\n",
+                        workdir.c_str(), start_gen, champ_gen, edax_lvl, cur_nonlin ? 1 : 0,
                         static_cast<unsigned long long>(ring.size()));
         }
     }
 
     p2c::search::MpcTable mpc_tbl;
     bool has_mpc = fs::exists(mpc_path) && p2c::train::load_calibrated_mpc(mpc_path, mpc_tbl);
+    const auto evolve_t0 = std::chrono::steady_clock::now();
 
     for (int gen = start_gen; gen < max_gens; ++gen) {
         // 4-stage automatic curriculum schedule
@@ -545,12 +603,8 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         }
 
         // Load champion weights for self-play
-        auto champ_w = std::make_shared<typename EvalT::Weights>();
-        bool champ_exists = fs::exists(champ_p2z);
-        if (champ_exists) {
-            (void)champ_w->load_p2z(champ_p2z);
-        }
-        EvalT champ_ev = make_evolve_eval<EvalT>(champ_w, eval_nonlin);
+        bool champ_exists = false;
+        EvalT champ_ev = load_evolve_eval<EvalT>(champ_p2z, cur_nonlin, auto_phase2_nonlin, champ_exists);
 
         p2c::train::SelfPlayConfig sp_cfg{};
         sp_cfg.num_threads     = nthreads;
@@ -578,12 +632,26 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         }
 
         // Train candidate from current champion FP32 weights
+        if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
+            if (auto_phase2_nonlin && phase >= 2 && !tr.use_nonlinear()) {
+                tr.init_phase2_nonlinear(init_seed ^ (0x94A5E2ULL + static_cast<uint64_t>(gen)), false);
+                tr.set_use_nonlinear(true);
+                cur_nonlin = true;
+                std::printf("[Gen %d | %s] Phase 2 reached: merged linear weights into Zero-Init Nonlinear SDOT\n",
+                            gen, model_name.c_str());
+            }
+        } else {
+            (void)auto_phase2_nonlin;
+            (void)init_seed;
+        }
+
         p2c::train::TrainConfig tcfg{};
-        tcfg.batch_size     = batch_sz;
-        tcfg.num_threads    = nthreads;
-        tcfg.lr             = static_cast<float>(base_lr);
-        tcfg.lambda         = lambda;
-        tcfg.bellman_weight = (gen >= 1) ? 0.05f : 0.0f;
+        tcfg.batch_size        = batch_sz;
+        tcfg.num_threads       = nthreads;
+        tcfg.lr                = static_cast<float>(base_lr);
+        tcfg.lambda            = lambda;
+        tcfg.bellman_weight    = (gen >= 1) ? 0.05f : 0.0f;
+        tcfg.ply_smooth_lambda = ply_smooth;
 
         p2c::train::BatchMetrics last_m{};
         const int qat_start = (train_st * 3) / 4;
@@ -610,9 +678,8 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
                 promoted = true;
                 sprt_str = "BOOT_PROMOTE";
             } else {
-                auto cand_w = std::make_shared<typename EvalT::Weights>();
-                (void)cand_w->load_p2z(cand_p2z);
-                EvalT cand_ev = make_evolve_eval<EvalT>(cand_w, eval_nonlin);
+                bool cand_ok = false;
+                EvalT cand_ev = load_evolve_eval<EvalT>(cand_p2z, cur_nonlin, auto_phase2_nonlin, cand_ok);
 
                 p2c::arena::ArenaConfig acfg{};
                 acfg.depth           = sp_depth;
@@ -641,15 +708,19 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         } else if (fs::exists(champ_fp)) {
             (void)load_fp(tr, champ_fp);
         }
+        if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
+            cur_nonlin = tr.use_nonlinear();
+        }
 
+        const int tested_edax_lvl = edax_lvl;
         double edax_wr = -1.0;
         if (p2c::arena::EdaxProcess::is_available(edax_bin)) {
-            auto cw = std::make_shared<typename EvalT::Weights>();
-            if (cw->load_p2z(champ_p2z)) {
-                EvalT cur_champ = make_evolve_eval<EvalT>(cw, eval_nonlin);
+            bool cw_ok = false;
+            EvalT cur_champ = load_evolve_eval<EvalT>(champ_p2z, cur_nonlin, auto_phase2_nonlin, cw_ok);
+            if (cw_ok) {
                 p2c::arena::EdaxBenchConfig ec{};
                 ec.edax_bin        = edax_bin;
-                ec.edax_level      = edax_lvl;
+                ec.edax_level      = tested_edax_lvl;
                 ec.num_pairs       = edax_pairs;
                 ec.engine_depth    = sp_depth;
                 ec.endgame_empties = eg_empties;
@@ -660,7 +731,7 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
                 const auto er = p2c::arena::run_edax_benchmark(cur_champ, ec.mpc_enabled ? &mpc_tbl : nullptr, openings, ec);
                 if (er.available) {
                     edax_wr = er.win_rate;
-                    if (edax_wr >= 0.55) {
+                    if (edax_wr >= 0.70) {
                         if (edax_lvl == 1) edax_lvl = 5;
                         else if (edax_lvl == 5) edax_lvl = 10;
                         else if (edax_lvl == 10) edax_lvl = 15;
@@ -671,7 +742,7 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
 
         {
             std::ofstream st_ofs(state_path);
-            st_ofs << (gen + 1) << ' ' << champ_gen << ' ' << edax_lvl << '\n';
+            st_ofs << (gen + 1) << ' ' << champ_gen << ' ' << edax_lvl << ' ' << (cur_nonlin ? 1 : 0) << '\n';
         }
         {
             bool need_hdr = !fs::exists(evo_csv);
@@ -682,14 +753,30 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
             lofs << gen << ',' << phase << ',' << sp_depth << ',' << ring.size() << ','
                  << last_m.rmse_discs << ',' << qrep.qat_rms_discs << ','
                  << sprt_str << ',' << sprt_elo << ',' << (promoted ? 1 : 0) << ','
-                 << champ_gen << ',' << edax_lvl << ',' << edax_wr << '\n';
+                 << champ_gen << ',' << tested_edax_lvl << ',' << edax_wr << '\n';
         }
 
-        std::printf("[Gen %d | %s | Phase %d d=%d] selfplay=%llu games (%.0f samp/s) | RMSE=%.3f | %s (Elo=%.1f) | champ=%d\n",
-                    gen, model_name.c_str(), phase, sp_depth,
-                    static_cast<unsigned long long>(sp_st.games_completed), sp_st.samples_per_sec(),
-                    last_m.rmse_discs, sprt_str.c_str(), sprt_elo, champ_gen);
+        if (edax_wr >= 0.0) {
+            std::printf("[Gen %d | %s | Phase %d d=%d] selfplay=%llu games (%.0f samp/s) | RMSE=%.3f | %s (Elo=%.1f) | champ=%d | Edax[Lv.%d WR=%.1f%%]\n",
+                        gen, model_name.c_str(), phase, sp_depth,
+                        static_cast<unsigned long long>(sp_st.games_completed), sp_st.samples_per_sec(),
+                        last_m.rmse_discs, sprt_str.c_str(), sprt_elo, champ_gen,
+                        tested_edax_lvl, edax_wr * 100.0);
+        } else {
+            std::printf("[Gen %d | %s | Phase %d d=%d] selfplay=%llu games (%.0f samp/s) | RMSE=%.3f | %s (Elo=%.1f) | champ=%d\n",
+                        gen, model_name.c_str(), phase, sp_depth,
+                        static_cast<unsigned long long>(sp_st.games_completed), sp_st.samples_per_sec(),
+                        last_m.rmse_discs, sprt_str.c_str(), sprt_elo, champ_gen);
+        }
         std::fflush(stdout);
+
+        const double elapsed_wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - evolve_t0).count();
+        if (max_seconds > 0.0 && elapsed_wall >= max_seconds) {
+            std::printf("Stopped evolve after gen %d: wall-clock limit %.1fs reached (elapsed=%.1fs)\n",
+                        gen, max_seconds, elapsed_wall);
+            std::fflush(stdout);
+            break;
+        }
     }
     return 0;
 }
@@ -709,7 +796,7 @@ inline int cmd_evolve(const ArgParser& ap) {
             [](const auto& t, const auto& v, const std::string& p) {
                 return p2c::train::verify_quantization_gate_cand_b(t, v, p, 0.75, 4.00);
             },
-            model_str
+            model_str, true, false, seed
         );
     }
     if (mk == ModelKind::CandB16) {
@@ -721,11 +808,12 @@ inline int cmd_evolve(const ArgParser& ap) {
             [](const auto& t, const auto& v, const std::string& p) {
                 return p2c::train::verify_quantization_gate_cand_b(t, v, p, 0.75, 4.00);
             },
-            model_str
+            model_str, true, false, seed
         );
     }
-    if (mk == ModelKind::CandAFull || mk == ModelKind::CandALinear) {
-        const bool nonlin = (mk == ModelKind::CandAFull);
+    if (mk == ModelKind::CandAFull || mk == ModelKind::CandALinear || mk == ModelKind::CandAAuto) {
+        const bool is_auto = (mk == ModelKind::CandAAuto);
+        const bool nonlin  = (mk == ModelKind::CandAFull);
         p2c::train::FusedNTupleTrainer tr(nonlin);
         if (nonlin) tr.init_phase2_nonlinear(seed, true);
         else        tr.init_phase0_zero();
@@ -736,7 +824,7 @@ inline int cmd_evolve(const ArgParser& ap) {
             [](const auto& t, const auto& v, const std::string& p) {
                 return p2c::train::verify_quantization_gate_cand_a(t, v, p, 0.25, 1.50);
             },
-            model_str, nonlin
+            model_str, nonlin, is_auto, seed
         );
     }
     std::fprintf(stderr, "Model '%s' is not supported for evolve.\n", model_str.c_str());
@@ -751,9 +839,9 @@ inline void print_usage() {
         "  selfplay       Run 4-core independent self-play into mmap ring buffer\n"
         "  train          Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate\n"
         "  calibrate-mpc  Calibrate eg_d2 MPC linear regression table to CSV\n"
-        "  arena          Play paired XOT Pentanomial SPRT match between two models\n"
+        "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv)\n"
         "  bench-edax     Play fixed-depth XOT benchmark against Edax 4.6/4.7 (-book-usage off)\n"
-        "  evolve         Run 4-stage automatic self-evolution loop with checkpoint resume\n"
+        "  evolve         Run 4-stage curriculum loop (--model cand_a_auto|cand_b8, --max-seconds, --smooth)\n"
     );
 }
 
