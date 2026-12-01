@@ -29,7 +29,7 @@ public:
     static constexpr int kMaxDepth   = 16;
 
     MpcTable() noexcept {
-        mean_sigma_.fill(640.0f);
+        mean_leaf_sigma_.fill(640.0f);
     }
 
     // CSV columns: ply_bucket,depth,d_shallow,a,b,sigma
@@ -38,8 +38,6 @@ public:
         if (!ifs) return false;
 
         std::array<std::array<MpcEntry, kMaxDepth + 1>, kNumBuckets> tmp{};
-        std::array<float, kNumBuckets> sigma_sum{};
-        std::array<int, kNumBuckets> sigma_cnt{};
 
         std::string line;
         int loaded = 0;
@@ -56,22 +54,34 @@ public:
             if (!(iss >> pb >> d >> ds >> a >> b >> sig)) continue;
             if (pb < 0 || pb >= kNumBuckets || d < 3 || d > kMaxDepth) continue;
             if (ds != eg_d2_shallow_depth(d)) continue;
-            if (sig < 0.0f) continue;
+            if (a <= 0.1f || sig < 0.0f) continue;
 
             tmp[pb][d] = MpcEntry{a, b, sig, true};
-            sigma_sum[pb] += sig;
-            ++sigma_cnt[pb];
             ++loaded;
         }
         if (loaded == 0) return false;
 
         entries_ = tmp;
-        for (int pb = 0; pb < kNumBuckets; ++pb) {
-            mean_sigma_[pb] = (sigma_cnt[pb] > 0)
-                                  ? (sigma_sum[pb] / static_cast<float>(sigma_cnt[pb]))
-                                  : 640.0f;
-        }
         return true;
+    }
+
+    void set_mean_leaf_sigma(int bucket, float val) noexcept {
+        if (bucket >= 0 && bucket < kNumBuckets && val > 1.0f) {
+            mean_leaf_sigma_[bucket] = val;
+        }
+    }
+
+    void set_mean_leaf_sigma(const std::array<float, kNumBuckets>& vals) noexcept {
+        for (int pb = 0; pb < kNumBuckets; ++pb) {
+            if (vals[pb] > 1.0f) {
+                mean_leaf_sigma_[pb] = vals[pb];
+            }
+        }
+    }
+
+    float mean_leaf_sigma(int bucket) const noexcept {
+        const int pb = std::clamp(bucket, 0, kNumBuckets - 1);
+        return mean_leaf_sigma_[pb];
     }
 
     bool get_entry(int ply, int depth, MpcEntry& out) const noexcept {
@@ -90,7 +100,7 @@ public:
     float neural_scale(uint16_t leaf_sigma, int ply) const noexcept {
         if (leaf_sigma == 0) return 1.0f;
         const int pb = std::clamp(ply / 10, 0, kNumBuckets - 1);
-        const float mean_s = (mean_sigma_[pb] > 1.0f) ? mean_sigma_[pb] : 640.0f;
+        const float mean_s = (mean_leaf_sigma_[pb] > 1.0f) ? mean_leaf_sigma_[pb] : 640.0f;
         return std::clamp(static_cast<float>(leaf_sigma) / mean_s, 0.6f, 1.8f);
     }
 
@@ -107,7 +117,7 @@ public:
 
 private:
     std::array<std::array<MpcEntry, kMaxDepth + 1>, kNumBuckets> entries_{};
-    std::array<float, kNumBuckets> mean_sigma_{};
+    std::array<float, kNumBuckets> mean_leaf_sigma_{};
 };
 
 } // namespace p2c::search

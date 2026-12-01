@@ -468,7 +468,13 @@ private:
             if (bb::get_moves(O, P) == 0ULL) {
                 return final_disc_diff(P, O) * SCORE_UNIT;
             }
+            if constexpr (Eval::kIncremental) {
+                eval.make_pass();
+            }
             int sc = pvs(O, P, depth, -beta, -alpha, ply, is_pv, mpc_lvl, cfg, eval, ts);
+            if constexpr (Eval::kIncremental) {
+                eval.unmake_pass();
+            }
             if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
             return -sc;
         }
@@ -509,11 +515,9 @@ private:
             }
         }
 
-        // Static eval ONLY for Neural-MPC scaling & Safe Eval-Margin LMR (NO Razoring/Futility!)
+        // Lazy static eval: before MPC only when Eval::kHasSigma, else lazily at move_index == 3 for LMR
         eval::EvalOutput static_eo{0, 0};
-        if (!is_pv && depth >= 3) {
-            static_eo = eval.evaluate(P, O, ply);
-        }
+        bool has_static_eval = false;
 
         // eg_d2 Multi-ProbCut (non-PV nodes, depth 3..10)
         if (!is_pv && mpc_lvl > 0 && cfg.mpc_enabled && mpc_ != nullptr &&
@@ -521,6 +525,10 @@ private:
             std::abs(alpha) < SCORE_MAX && std::abs(beta) < SCORE_MAX) {
             MpcEntry me{};
             if (mpc_->get_entry(ply, depth, me)) {
+                if constexpr (Eval::kHasSigma) {
+                    static_eo = eval.evaluate(P, O, ply);
+                    has_static_eval = true;
+                }
                 const int ds = eg_d2_shallow_depth(depth);
                 const uint16_t leaf_sig = Eval::kHasSigma ? static_eo.sigma : 0;
                 const int margin = mpc_->calc_margin(me, cfg.mpc_t_base, ply, empties, leaf_sig, cfg.mpc_dyn_t);
@@ -528,7 +536,7 @@ private:
                 // Beta cutoff probe
                 const int bound_b = beta + margin;
                 if (bound_b <= SCORE_MAX) {
-                    const int t_b = static_cast<int>(std::lround((static_cast<float>(bound_b) - me.b) / me.a));
+                    const int t_b = static_cast<int>(std::ceil((static_cast<float>(bound_b) - me.b) / me.a));
                     int sc = pvs(P, O, ds, t_b - 1, t_b, ply, false, 0, cfg, eval, ts);
                     if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
                     if (MpcTable::predict_score(me, sc) >= bound_b) {
@@ -539,7 +547,7 @@ private:
                 // Alpha cutoff probe
                 const int bound_a = alpha - margin;
                 if (bound_a >= -SCORE_MAX) {
-                    const int t_a = static_cast<int>(std::lround((static_cast<float>(bound_a) - me.b) / me.a));
+                    const int t_a = static_cast<int>(std::floor((static_cast<float>(bound_a) - me.b) / me.a));
                     int sc = pvs(P, O, ds, t_a, t_a + 1, ply, false, 0, cfg, eval, ts);
                     if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
                     if (MpcTable::predict_score(me, sc) <= bound_a) {
@@ -557,6 +565,10 @@ private:
         int move_index = 0;
 
         auto run_child_move = [&](int sq, uint64_t fl, uint64_t cP, uint64_t cO) -> bool {
+            if (!is_pv && move_index >= 3 && depth >= 3 && !has_static_eval) {
+                static_eo = eval.evaluate(P, O, ply);
+                has_static_eval = true;
+            }
             if (empties - 1 > cfg.endgame_exact_empties || depth - 1 < empties - 1) {
                 tt_.prefetch(hash_board(cP, cO));
             }

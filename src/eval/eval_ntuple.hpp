@@ -1,0 +1,821 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <vector>
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#include "core/bitboard_simd.hpp"
+#include "core/board.hpp"
+#include "core/types.hpp"
+#include "eval/eval_common.hpp"
+#include "eval/eval_interface.hpp"
+
+namespace p2c::eval {
+
+// -----------------------------------------------------------------------------
+// Candidate A: FusedNTupleEval (FusedEntry16 + Rest-40 + 48-term Cross + SDOT MLP)
+// - 16 pattern types, 64 instances, 410,022 base states:
+//     Key-14    (idx  0..13): 91,854 states
+//     Center-10 (idx 14..23): 19,683 states
+//     Rest-40   (idx 24..63): 298,485 states
+// - FusedEntry16 (16 EO-separated blocks): 16 * 111,537 * 16B = ~27.23 MiB
+// - Rest-40 (60 plies): 60 * 298,485 * 2B = ~34.16 MiB
+// - L1D-resident Cross + SDOT 32->16->2(4) MLP for all 60 plies: ~44.3 KiB
+// - Supports both RAW_NTUPLE_64 linear mode (use_nonlinear = false) and full SDOT.
+// -----------------------------------------------------------------------------
+class FusedNTupleEval {
+public:
+    static constexpr bool kIncremental = true;
+    static constexpr bool kHasSigma    = true;
+
+    static constexpr int kNumTypes       = 16;
+    static constexpr int kNumPatterns    = 64;
+    static constexpr int kNumKey14       = 14;
+    static constexpr int kNumCenter10    = 10;
+    static constexpr int kNumFused       = 24;
+    static constexpr int kKey14States    = 91854;
+    static constexpr int kCenter10States = 19683;
+    static constexpr int kFusedStates    = 111537; // 91,854 + 19,683
+    static constexpr int kRest40States   = 298485;
+    static constexpr int kTotalStates    = 410022;
+    static constexpr int kNumPlies       = 60;
+    static constexpr int kNumEo16Blocks  = 16;
+
+    struct alignas(16) FusedEntry16 {
+        int16_t w[4];
+        int8_t  h[8];
+    };
+    static_assert(sizeof(FusedEntry16) == 16, "FusedEntry16 must be 16 bytes");
+
+    struct alignas(64) DenseHead {
+        int32_t linear_bias[kNumPlies]{};
+        int16_t beta[kNumPlies][48]{};
+        int8_t  w1[kNumPlies][4 * 8 * 16]{}; // 32 -> 16 (30 KiB total)
+        int32_t b1[kNumPlies][16]{};
+        int8_t  w2[kNumPlies][1 * 4 * 16]{}; // 16 -> 4  (3.75 KiB total; lane0=score, lane1=sigma)
+        int32_t b2[kNumPlies][4]{};
+    };
+
+    struct PatSpec {
+        uint8_t  type_id     = 0;
+        uint8_t  num_cells   = 0;
+        uint8_t  group       = 0; // 0=Key14, 1=Center10, 2=Rest40
+        uint32_t max_idx     = 0; // 3^k - 1
+        uint32_t empty_idx   = 0; // (3^k - 1) / 2
+        uint32_t state_count = 0; // 3^k
+        uint32_t table_offset = 0; // offset inside fused (if group<2) or rest (if group==2)
+        uint8_t  cells[10]{};
+    };
+
+    struct SqPatUpdate {
+        uint16_t pow3   = 0;
+        uint8_t  pat_id = 0;
+    };
+
+    struct TypeSymInfo {
+        uint8_t  num_cells   = 0;
+        uint8_t  group       = 0;
+        uint32_t state_count = 0;
+        uint32_t table_offset = 0;
+        uint8_t  num_stab    = 0;
+        uint8_t  stab_perms[8][10]{};
+    };
+
+    struct PatternTables {
+        std::array<PatSpec, kNumPatterns>         pats{};
+        std::array<TypeSymInfo, kNumTypes>        types{};
+        std::array<std::array<SqPatUpdate, 20>, 64> sq_updates{};
+        std::array<uint8_t, 64>                   sq_count{};
+    };
+
+    static const PatternTables& tables() {
+        static const PatternTables tbl = build_tables();
+        return tbl;
+    }
+
+    struct Weights {
+        std::vector<FusedEntry16> fused; // kNumEo16Blocks * kFusedStates
+        std::vector<int16_t>      rest;  // kNumPlies * kRest40States
+        DenseHead                 head{};
+
+        Weights() { zero_init(); }
+
+        void zero_init() {
+            fused.assign(static_cast<size_t>(kNumEo16Blocks) * kFusedStates, FusedEntry16{});
+            rest.assign(static_cast<size_t>(kNumPlies) * kRest40States, int16_t{0});
+            head = DenseHead{};
+        }
+
+        size_t memory_bytes() const noexcept {
+            return fused.size() * sizeof(FusedEntry16)
+                 + rest.size() * sizeof(int16_t)
+                 + sizeof(DenseHead);
+        }
+
+        // Enforce strict D4 symmetry for every pattern type with |Stab| > 1
+        // and symmetric cross/MLP channels across mirror-equivalent orbits.
+        void symmetrize() {
+            const auto& tbl = tables();
+            std::vector<int> pow3_arr(11, 1);
+            for (int i = 1; i <= 10; ++i) pow3_arr[i] = pow3_arr[i - 1] * 3;
+
+            for (int tid = 0; tid < kNumTypes; ++tid) {
+                const auto& ts = tbl.types[tid];
+                if (ts.num_stab <= 1) continue;
+
+                const int k = ts.num_cells;
+                const uint32_t sc = ts.state_count;
+                std::vector<uint8_t> digits(static_cast<size_t>(k), 0);
+
+                for (uint32_t s = 0; s < sc; ++s) {
+                    uint32_t tmp = s;
+                    for (int i = 0; i < k; ++i) {
+                        digits[i] = static_cast<uint8_t>(tmp % 3u);
+                        tmp /= 3u;
+                    }
+                    uint32_t canon = s;
+                    for (int si = 1; si < ts.num_stab; ++si) {
+                        uint32_t ps = 0;
+                        for (int i = 0; i < k; ++i) {
+                            ps += static_cast<uint32_t>(digits[ts.stab_perms[si][i]])
+                                * static_cast<uint32_t>(pow3_arr[i]);
+                        }
+                        if (ps < canon) canon = ps;
+                    }
+                    if (canon == s) continue;
+
+                    if (ts.group < 2) {
+                        for (int blk = 0; blk < kNumEo16Blocks; ++blk) {
+                            const size_t base = static_cast<size_t>(blk) * kFusedStates + ts.table_offset;
+                            fused[base + s] = fused[base + canon];
+                        }
+                    } else {
+                        for (int p = 0; p < kNumPlies; ++p) {
+                            const size_t base = static_cast<size_t>(p) * kRest40States + ts.table_offset;
+                            rest[base + s] = rest[base + canon];
+                        }
+                    }
+                }
+            }
+        }
+
+        void randomize(uint64_t seed, bool extreme = false) {
+            auto next_rng = [](uint64_t& st) -> uint64_t {
+                uint64_t z = (st += 0x9E3779B97F4A7C15ULL);
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                return z ^ (z >> 31);
+            };
+            uint64_t st = seed ^ 0xA0761D6478BD642FULL;
+
+            const auto& tbl = tables();
+            (void)tbl;
+
+            fused.resize(static_cast<size_t>(kNumEo16Blocks) * kFusedStates);
+            rest.resize(static_cast<size_t>(kNumPlies) * kRest40States);
+
+            for (size_t i = 0; i < fused.size(); ++i) {
+                auto& e = fused[i];
+                for (int j = 0; j < 4; ++j) {
+                    uint64_t r = next_rng(st);
+                    if (extreme) {
+                        e.w[j] = (r & 1ULL) ? static_cast<int16_t>(2047) : static_cast<int16_t>(-2047);
+                    } else {
+                        e.w[j] = static_cast<int16_t>(static_cast<int>(r % 1025ULL) - 512);
+                    }
+                }
+                for (int j = 0; j < 8; ++j) {
+                    uint64_t r = next_rng(st);
+                    if (extreme) {
+                        e.h[j] = (r & 1ULL) ? static_cast<int8_t>(127) : static_cast<int8_t>(-127);
+                    } else {
+                        e.h[j] = static_cast<int8_t>(static_cast<int>(r % 255ULL) - 127);
+                    }
+                }
+            }
+
+            for (size_t i = 0; i < rest.size(); ++i) {
+                uint64_t r = next_rng(st);
+                if (extreme) {
+                    rest[i] = (r & 1ULL) ? static_cast<int16_t>(2047) : static_cast<int16_t>(-2047);
+                } else {
+                    rest[i] = static_cast<int16_t>(static_cast<int>(r % 1025ULL) - 512);
+                }
+            }
+
+            for (int p = 0; p < kNumPlies; ++p) {
+                uint64_t rb = next_rng(st);
+                head.linear_bias[p] = extreme
+                    ? ((rb & 1ULL) ? 2047 : -2047)
+                    : static_cast<int32_t>(static_cast<int>(rb % 2049ULL) - 1024);
+
+                for (int k = 0; k < 48; ++k) {
+                    uint64_t r = next_rng(st);
+                    head.beta[p][k] = extreme
+                        ? ((r & 1ULL) ? static_cast<int16_t>(1023) : static_cast<int16_t>(-1023))
+                        : static_cast<int16_t>(static_cast<int>(r % 2047ULL) - 1023);
+                }
+                for (size_t i = 0; i < sizeof(head.w1[p]); ++i) {
+                    uint64_t r = next_rng(st);
+                    head.w1[p][i] = extreme
+                        ? ((r & 1ULL) ? static_cast<int8_t>(127) : static_cast<int8_t>(-127))
+                        : static_cast<int8_t>(static_cast<int>(r % 255ULL) - 127);
+                }
+                for (int i = 0; i < 16; ++i) {
+                    uint64_t r = next_rng(st);
+                    head.b1[p][i] = extreme
+                        ? ((r & 1ULL) ? 2047 : -2047)
+                        : static_cast<int32_t>(static_cast<int>(r % 4097ULL) - 2048);
+                }
+                std::memset(head.w2[p], 0, sizeof(head.w2[p]));
+                for (int o = 0; o < 2; ++o) {
+                    for (int in = 0; in < 16; ++in) {
+                        uint64_t r = next_rng(st);
+                        const int8_t val = extreme
+                            ? ((r & 1ULL) ? static_cast<int8_t>(127) : static_cast<int8_t>(-127))
+                            : static_cast<int8_t>(static_cast<int>(r % 255ULL) - 127);
+                        head.w2[p][sdot_weight_offset(16, o, in)] = val;
+                    }
+                }
+                for (int o = 0; o < 2; ++o) {
+                    uint64_t r = next_rng(st);
+                    head.b2[p][o] = extreme
+                        ? ((r & 1ULL) ? 2047 : -2047)
+                        : static_cast<int32_t>(static_cast<int>(r % 4097ULL) - 2048);
+                }
+                head.b2[p][2] = 0;
+                head.b2[p][3] = 0;
+            }
+
+            symmetrize();
+        }
+
+        bool save_p2z(const std::string& path, bool nonlinear_mode = true) const {
+            const uint64_t fused_bytes = static_cast<uint64_t>(fused.size()) * sizeof(FusedEntry16);
+            const uint64_t rest_bytes  = static_cast<uint64_t>(rest.size()) * sizeof(int16_t);
+            const uint64_t head_bytes  = sizeof(DenseHead);
+            const uint64_t payload     = fused_bytes + rest_bytes + head_bytes;
+
+            uint64_t cksum = 0xCBF29CE484222325ULL;
+            auto mix = [&](const void* ptr, size_t len) {
+                const auto* p = static_cast<const uint8_t*>(ptr);
+                for (size_t i = 0; i < len; ++i) {
+                    cksum ^= static_cast<uint64_t>(p[i]);
+                    cksum *= 0x100000001B3ULL;
+                }
+            };
+            mix(fused.data(), fused_bytes);
+            mix(rest.data(), rest_bytes);
+            mix(&head, head_bytes);
+
+            const P2zHeader hdr = make_p2z_header(1u, nonlinear_mode ? 1u : 0u, payload, cksum);
+            std::ofstream ofs(path, std::ios::binary);
+            if (!ofs) return false;
+            ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+            ofs.write(reinterpret_cast<const char*>(fused.data()), static_cast<std::streamsize>(fused_bytes));
+            ofs.write(reinterpret_cast<const char*>(rest.data()), static_cast<std::streamsize>(rest_bytes));
+            ofs.write(reinterpret_cast<const char*>(&head), static_cast<std::streamsize>(head_bytes));
+            return static_cast<bool>(ofs);
+        }
+
+        bool load_p2z(const std::string& path, bool* out_nonlinear = nullptr) {
+            std::ifstream ifs(path, std::ios::binary);
+            if (!ifs) return false;
+
+            P2zHeader hdr{};
+            ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+            if (!ifs) return false;
+
+            const uint64_t fused_bytes = static_cast<uint64_t>(kNumEo16Blocks) * kFusedStates * sizeof(FusedEntry16);
+            const uint64_t rest_bytes  = static_cast<uint64_t>(kNumPlies) * kRest40States * sizeof(int16_t);
+            const uint64_t head_bytes  = sizeof(DenseHead);
+            const uint64_t expected_payload = fused_bytes + rest_bytes + head_bytes;
+
+            if (hdr.sub_config > 1u) return false;
+            if (!validate_p2z_header(hdr, 1u, hdr.sub_config, expected_payload)) return false;
+
+            std::vector<FusedEntry16> tmp_fused(static_cast<size_t>(kNumEo16Blocks) * kFusedStates);
+            std::vector<int16_t> tmp_rest(static_cast<size_t>(kNumPlies) * kRest40States);
+            DenseHead tmp_head{};
+
+            ifs.read(reinterpret_cast<char*>(tmp_fused.data()), static_cast<std::streamsize>(fused_bytes));
+            ifs.read(reinterpret_cast<char*>(tmp_rest.data()), static_cast<std::streamsize>(rest_bytes));
+            ifs.read(reinterpret_cast<char*>(&tmp_head), static_cast<std::streamsize>(head_bytes));
+            if (!ifs) return false;
+
+            uint64_t cksum = 0xCBF29CE484222325ULL;
+            auto mix = [&](const void* ptr, size_t len) {
+                const auto* p = static_cast<const uint8_t*>(ptr);
+                for (size_t i = 0; i < len; ++i) {
+                    cksum ^= static_cast<uint64_t>(p[i]);
+                    cksum *= 0x100000001B3ULL;
+                }
+            };
+            mix(tmp_fused.data(), fused_bytes);
+            mix(tmp_rest.data(), rest_bytes);
+            mix(&tmp_head, head_bytes);
+            if (cksum != hdr.checksum_fnv1a64) return false;
+
+            fused = std::move(tmp_fused);
+            rest  = std::move(tmp_rest);
+            head  = tmp_head;
+            if (out_nonlinear) *out_nonlinear = (hdr.sub_config != 0u);
+            return true;
+        }
+    };
+
+    explicit FusedNTupleEval(std::shared_ptr<const Weights> weights = nullptr,
+                             bool use_nonlinear = true)
+        : weights_(weights ? std::move(weights) : default_zero_weights()),
+          use_nonlinear_(use_nonlinear) {
+        reset(Board::initial().P, Board::initial().O);
+    }
+
+    void set_weights(std::shared_ptr<const Weights> w) noexcept {
+        weights_ = w ? std::move(w) : default_zero_weights();
+    }
+    const std::shared_ptr<const Weights>& weights() const noexcept { return weights_; }
+
+    void set_use_nonlinear(bool v) noexcept { use_nonlinear_ = v; }
+    bool use_nonlinear() const noexcept { return use_nonlinear_; }
+
+    // EvaluatorConcept incremental hooks (absolute-color encoding + 1-sub PTM)
+    void reset(uint64_t P, uint64_t O) noexcept {
+        stm_ = 0;
+        compute_indices_rel(P, O, idx_);
+    }
+
+    void make_move(uint64_t, uint64_t, int sq, uint64_t flipped) noexcept {
+        const auto& tbl = tables();
+        if (stm_ == 0) {
+            // stm==0 corresponds to trit=0: empty(1)->0 (-pow3), opp(2)->0 (-2*pow3)
+            const uint8_t sc = tbl.sq_count[sq];
+            const auto& su   = tbl.sq_updates[sq];
+            for (uint8_t i = 0; i < sc; ++i) {
+                idx_[su[i].pat_id] = static_cast<uint16_t>(idx_[su[i].pat_id] - su[i].pow3);
+            }
+            uint64_t f = flipped;
+            while (f) {
+                int fsq = bb::ctz(f);
+                f &= (f - 1);
+                const uint8_t fc = tbl.sq_count[fsq];
+                const auto& fu   = tbl.sq_updates[fsq];
+                for (uint8_t i = 0; i < fc; ++i) {
+                    idx_[fu[i].pat_id] = static_cast<uint16_t>(idx_[fu[i].pat_id] - 2u * fu[i].pow3);
+                }
+            }
+        } else {
+            // stm==1 corresponds to trit=2: empty(1)->2 (+pow3), opp(0)->2 (+2*pow3)
+            const uint8_t sc = tbl.sq_count[sq];
+            const auto& su   = tbl.sq_updates[sq];
+            for (uint8_t i = 0; i < sc; ++i) {
+                idx_[su[i].pat_id] = static_cast<uint16_t>(idx_[su[i].pat_id] + su[i].pow3);
+            }
+            uint64_t f = flipped;
+            while (f) {
+                int fsq = bb::ctz(f);
+                f &= (f - 1);
+                const uint8_t fc = tbl.sq_count[fsq];
+                const auto& fu   = tbl.sq_updates[fsq];
+                for (uint8_t i = 0; i < fc; ++i) {
+                    idx_[fu[i].pat_id] = static_cast<uint16_t>(idx_[fu[i].pat_id] + 2u * fu[i].pow3);
+                }
+            }
+        }
+        stm_ ^= 1u;
+    }
+
+    void unmake_move(uint64_t, uint64_t, int sq, uint64_t flipped) noexcept {
+        stm_ ^= 1u;
+        const auto& tbl = tables();
+        if (stm_ == 0) {
+            const uint8_t sc = tbl.sq_count[sq];
+            const auto& su   = tbl.sq_updates[sq];
+            for (uint8_t i = 0; i < sc; ++i) {
+                idx_[su[i].pat_id] = static_cast<uint16_t>(idx_[su[i].pat_id] + su[i].pow3);
+            }
+            uint64_t f = flipped;
+            while (f) {
+                int fsq = bb::ctz(f);
+                f &= (f - 1);
+                const uint8_t fc = tbl.sq_count[fsq];
+                const auto& fu   = tbl.sq_updates[fsq];
+                for (uint8_t i = 0; i < fc; ++i) {
+                    idx_[fu[i].pat_id] = static_cast<uint16_t>(idx_[fu[i].pat_id] + 2u * fu[i].pow3);
+                }
+            }
+        } else {
+            const uint8_t sc = tbl.sq_count[sq];
+            const auto& su   = tbl.sq_updates[sq];
+            for (uint8_t i = 0; i < sc; ++i) {
+                idx_[su[i].pat_id] = static_cast<uint16_t>(idx_[su[i].pat_id] - su[i].pow3);
+            }
+            uint64_t f = flipped;
+            while (f) {
+                int fsq = bb::ctz(f);
+                f &= (f - 1);
+                const uint8_t fc = tbl.sq_count[fsq];
+                const auto& fu   = tbl.sq_updates[fsq];
+                for (uint8_t i = 0; i < fc; ++i) {
+                    idx_[fu[i].pat_id] = static_cast<uint16_t>(idx_[fu[i].pat_id] - 2u * fu[i].pow3);
+                }
+            }
+        }
+    }
+
+    void make_pass() noexcept { stm_ ^= 1u; }
+    void unmake_pass() noexcept { stm_ ^= 1u; }
+
+    EvalOutput evaluate(uint64_t P, uint64_t O, int ply) const noexcept {
+        return evaluate_with_indices_neon(P, O, ply, idx_, stm_);
+    }
+
+    EvalOutput evaluate_stateless(uint64_t P, uint64_t O, int ply) const noexcept {
+        uint16_t local_idx[kNumPatterns];
+        compute_indices_rel(P, O, local_idx);
+        return evaluate_with_indices_neon(P, O, ply, local_idx, 0u);
+    }
+
+    EvalOutput evaluate_scalar_ref(uint64_t P, uint64_t O, int ply) const noexcept {
+        return evaluate_with_indices_scalar(P, O, ply, idx_, stm_);
+    }
+
+    EvalOutput evaluate_stateless_scalar_ref(uint64_t P, uint64_t O, int ply) const noexcept {
+        uint16_t local_idx[kNumPatterns];
+        compute_indices_rel(P, O, local_idx);
+        return evaluate_with_indices_scalar(P, O, ply, local_idx, 0u);
+    }
+
+    const uint16_t* raw_indices() const noexcept { return idx_; }
+    uint8_t stm() const noexcept { return stm_; }
+
+private:
+    static std::shared_ptr<const Weights> default_zero_weights() {
+        static auto z = std::make_shared<const Weights>();
+        return z;
+    }
+
+    static void compute_indices_rel(uint64_t P, uint64_t O, uint16_t out_idx[kNumPatterns]) noexcept {
+        const auto& tbl = tables();
+        uint8_t trit[64];
+        for (int sq = 0; sq < 64; ++sq) {
+            const uint64_t bit = 1ULL << sq;
+            trit[sq] = (O & bit) ? 2u : ((P & bit) ? 0u : 1u);
+        }
+        for (int p = 0; p < kNumPatterns; ++p) {
+            const auto& ps = tbl.pats[p];
+            uint32_t idx = 0;
+            uint32_t mul = 1;
+            for (int i = 0; i < ps.num_cells; ++i) {
+                idx += static_cast<uint32_t>(trit[ps.cells[i]]) * mul;
+                mul *= 3u;
+            }
+            out_idx[p] = static_cast<uint16_t>(idx);
+        }
+    }
+
+    EvalOutput evaluate_with_indices_neon(uint64_t P, uint64_t O, int ply,
+                                          const uint16_t pat_idx[kNumPatterns],
+                                          uint8_t stm) const noexcept {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const auto& tbl = tables();
+        const int ply_c    = std::clamp(ply, 0, kNumPlies - 1);
+        const int eo16_blk = (ply_c / 8) * 2 + (ply_c & 1);
+        const int sub      = (ply_c / 2) & 3;
+
+        const FusedEntry16* fused_blk = weights_->fused.data()
+                                      + static_cast<size_t>(eo16_blk) * kFusedStates;
+        const int16_t* rest_ply       = weights_->rest.data()
+                                      + static_cast<size_t>(ply_c) * kRest40States;
+
+        int32_t lin_sum = weights_->head.linear_bias[ply_c];
+        int16x8_t g0 = vdupq_n_s16(0); // 4 edges (0..3)
+        int16x8_t g1 = vdupq_n_s16(0); // 2 diags (8..9)
+        int16x8_t g2 = vdupq_n_s16(0); // Global Key-14 (0..13)
+        int16x8_t g3 = vdupq_n_s16(0); // Global Center-10 (14..23)
+
+        // 1. Key-14 + Center-10 unified lookup (1 cache touch yields w[sub] + h[8])
+        for (int p = 0; p < kNumFused; ++p) {
+            const auto& ps   = tbl.pats[p];
+            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
+            const FusedEntry16& e = fused_blk[ps.table_offset + i];
+            lin_sum += static_cast<int32_t>(e.w[sub]);
+            if (use_nonlinear_) {
+                const int8x8_t vh = vld1_s8(e.h);
+                if (p < kNumKey14) {
+                    g2 = vaddw_s8(g2, vh);
+                    if (p < 4) {
+                        g0 = vaddw_s8(g0, vh);
+                    } else if (p == 8 || p == 9) {
+                        g1 = vaddw_s8(g1, vh);
+                    }
+                } else {
+                    g3 = vaddw_s8(g3, vh);
+                }
+            }
+        }
+
+        // 2. Rest-40 linear lookup
+        for (int p = kNumFused; p < kNumPatterns; ++p) {
+            const auto& ps   = tbl.pats[p];
+            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
+            lin_sum += static_cast<int32_t>(rest_ply[ps.table_offset + i]);
+        }
+
+        if (!use_nonlinear_) {
+            const int32_t sc = std::clamp<int32_t>(asr32<4>(lin_sum), -SCORE_MAX, SCORE_MAX);
+            return EvalOutput{static_cast<int16_t>(sc), 0};
+        }
+
+        // 3. Geometric SCReLU + Pairwise + Center-Outer 48-term crosses
+        const int16x8_t zero16 = vdupq_n_s16(0);
+        const int16x8_t c127   = vdupq_n_s16(127);
+        const int16x8_t a0 = vminq_s16(vmaxq_s16(vshrq_n_s16(g0, 2), zero16), c127);
+        const int16x8_t a1 = vminq_s16(vmaxq_s16(vshrq_n_s16(g1, 1), zero16), c127);
+        const int16x8_t a2 = vminq_s16(vmaxq_s16(vshrq_n_s16(g2, 4), zero16), c127);
+        const int16x8_t a3 = vminq_s16(vmaxq_s16(vshrq_n_s16(g3, 3), zero16), c127);
+
+        const int16x8_t r0 = vshrq_n_s16(vmulq_s16(a0, a0), 7); // 0..7
+        const int16x8_t r1 = vshrq_n_s16(vmulq_s16(a1, a1), 7); // 8..15
+        const int16x8_t r2 = vshrq_n_s16(vmulq_s16(a2, a2), 7); // 16..23
+        const int16x8_t r3 = vshrq_n_s16(vmulq_s16(a3, a3), 7); // 24..31
+        const int16x8_t r4 = vshrq_n_s16(vmulq_s16(a0, a1), 7); // 32..39 (Pairwise Edge x Diag)
+        const int16x8_t r5 = vshrq_n_s16(vmulq_s16(a2, a3), 7); // 40..47 (Center-Outer Key14 x Center10)
+
+        const int16_t* bp = weights_->head.beta[ply_c];
+        int32x4_t cacc0 = vdupq_n_s32(0);
+        int32x4_t cacc1 = vdupq_n_s32(0);
+        auto mac8 = [&](int16x8_t r, int offset) noexcept {
+            const int16x8_t b = vld1q_s16(bp + offset);
+            cacc0 = vmlal_s16(cacc0, vget_low_s16(r), vget_low_s16(b));
+            cacc1 = vmlal_high_s16(cacc1, r, b);
+        };
+        mac8(r0, 0);
+        mac8(r1, 8);
+        mac8(r2, 16);
+        mac8(r3, 24);
+        mac8(r4, 32);
+        mac8(r5, 40);
+        const int32_t cross_sum = vaddvq_s32(vaddq_s32(cacc0, cacc1));
+
+        // 4. Build 32-dim SDOT MLP input: [Mobility 16] ++ [Pooled SCReLU 16]
+        alignas(16) int8_t mlp_in[32];
+        extract_mobility_features_16_neon(P, O, mlp_in);
+
+        const int16x8_t p01 = vshrq_n_s16(vaddq_s16(r0, r1), 1);
+        const int16x8_t p23 = vshrq_n_s16(vaddq_s16(r2, r3), 1);
+        const int8x8_t  p01_8 = vmovn_s16(p01);
+        const int8x8_t  p23_8 = vmovn_s16(p23);
+        vst1q_s8(mlp_in + 16, vcombine_s8(p01_8, p23_8));
+
+        // 5. SDOT 32 -> 16 -> 2(4) MLP (60 plies, L1D resident)
+        alignas(16) int32_t h1_out[16];
+        sdot_linear_neon<32, 16>(mlp_in, weights_->head.w1[ply_c], weights_->head.b1[ply_c], h1_out);
+
+        alignas(16) int8_t h1_act[16];
+        {
+            auto screlu8 = [&](const int32_t* p) -> int8x8_t {
+                const int16x8_t q = vcombine_s16(
+                    vqmovn_s32(vshrq_n_s32(vld1q_s32(p + 0), 7)),
+                    vqmovn_s32(vshrq_n_s32(vld1q_s32(p + 4), 7))
+                );
+                const int16x8_t u = vminq_s16(vmaxq_s16(q, zero16), c127);
+                return vmovn_s16(vshrq_n_s16(vmulq_s16(u, u), 7));
+            };
+            vst1q_s8(h1_act, vcombine_s8(screlu8(h1_out + 0), screlu8(h1_out + 8)));
+        }
+
+        alignas(16) int32_t h2_out[4];
+        sdot_linear_neon<16, 4>(h1_act, weights_->head.w2[ply_c], weights_->head.b2[ply_c], h2_out);
+
+        const int32_t total = asr32<4>(lin_sum) + asr32<7>(cross_sum) + asr32<6>(h2_out[0]);
+        const int16_t score = static_cast<int16_t>(std::clamp<int32_t>(total, -SCORE_MAX, SCORE_MAX));
+        const uint16_t sig  = logit_to_sigma(h2_out[1]);
+        return EvalOutput{score, sig};
+#else
+        return evaluate_with_indices_scalar(P, O, ply, pat_idx, stm);
+#endif
+    }
+
+    EvalOutput evaluate_with_indices_scalar(uint64_t P, uint64_t O, int ply,
+                                            const uint16_t pat_idx[kNumPatterns],
+                                            uint8_t stm) const noexcept {
+        const auto& tbl = tables();
+        const int ply_c    = std::clamp(ply, 0, kNumPlies - 1);
+        const int eo16_blk = (ply_c / 8) * 2 + (ply_c & 1);
+        const int sub      = (ply_c / 2) & 3;
+
+        const FusedEntry16* fused_blk = weights_->fused.data()
+                                      + static_cast<size_t>(eo16_blk) * kFusedStates;
+        const int16_t* rest_ply       = weights_->rest.data()
+                                      + static_cast<size_t>(ply_c) * kRest40States;
+
+        int32_t lin_sum = weights_->head.linear_bias[ply_c];
+        int16_t g0[8]{}, g1[8]{}, g2[8]{}, g3[8]{};
+
+        for (int p = 0; p < kNumFused; ++p) {
+            const auto& ps   = tbl.pats[p];
+            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
+            const FusedEntry16& e = fused_blk[ps.table_offset + i];
+            lin_sum += static_cast<int32_t>(e.w[sub]);
+            if (use_nonlinear_) {
+                if (p < kNumKey14) {
+                    for (int k = 0; k < 8; ++k) g2[k] = static_cast<int16_t>(g2[k] + e.h[k]);
+                    if (p < 4) {
+                        for (int k = 0; k < 8; ++k) g0[k] = static_cast<int16_t>(g0[k] + e.h[k]);
+                    } else if (p == 8 || p == 9) {
+                        for (int k = 0; k < 8; ++k) g1[k] = static_cast<int16_t>(g1[k] + e.h[k]);
+                    }
+                } else {
+                    for (int k = 0; k < 8; ++k) g3[k] = static_cast<int16_t>(g3[k] + e.h[k]);
+                }
+            }
+        }
+
+        for (int p = kNumFused; p < kNumPatterns; ++p) {
+            const auto& ps   = tbl.pats[p];
+            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
+            lin_sum += static_cast<int32_t>(rest_ply[ps.table_offset + i]);
+        }
+
+        if (!use_nonlinear_) {
+            const int32_t sc = std::clamp<int32_t>(asr32<4>(lin_sum), -SCORE_MAX, SCORE_MAX);
+            return EvalOutput{static_cast<int16_t>(sc), 0};
+        }
+
+        int16_t a0[8], a1[8], a2[8], a3[8];
+        for (int k = 0; k < 8; ++k) {
+            a0[k] = clamp_u7(asr16<2>(g0[k]));
+            a1[k] = clamp_u7(asr16<1>(g1[k]));
+            a2[k] = clamp_u7(asr16<4>(g2[k]));
+            a3[k] = clamp_u7(asr16<3>(g3[k]));
+        }
+
+        int16_t terms[48];
+        for (int k = 0; k < 8; ++k) {
+            terms[0 + k]  = static_cast<int16_t>((a0[k] * a0[k]) >> 7);
+            terms[8 + k]  = static_cast<int16_t>((a1[k] * a1[k]) >> 7);
+            terms[16 + k] = static_cast<int16_t>((a2[k] * a2[k]) >> 7);
+            terms[24 + k] = static_cast<int16_t>((a3[k] * a3[k]) >> 7);
+            terms[32 + k] = static_cast<int16_t>((a0[k] * a1[k]) >> 7);
+            terms[40 + k] = static_cast<int16_t>((a2[k] * a3[k]) >> 7);
+        }
+
+        int32_t cross_sum = 0;
+        const int16_t* bp = weights_->head.beta[ply_c];
+        for (int i = 0; i < 48; ++i) {
+            cross_sum += static_cast<int32_t>(terms[i]) * static_cast<int32_t>(bp[i]);
+        }
+
+        int8_t mlp_in[32];
+        extract_mobility_features_16_scalar(P, O, mlp_in);
+        for (int k = 0; k < 8; ++k) {
+            mlp_in[16 + k] = static_cast<int8_t>((terms[0 + k] + terms[8 + k]) >> 1);
+            mlp_in[24 + k] = static_cast<int8_t>((terms[16 + k] + terms[24 + k]) >> 1);
+        }
+
+        int32_t h1_out[16];
+        sdot_linear_scalar<32, 16>(mlp_in, weights_->head.w1[ply_c], weights_->head.b1[ply_c], h1_out);
+
+        int8_t h1_act[16];
+        for (int i = 0; i < 16; ++i) {
+            const int32_t u = clamp_u7(asr32<7>(h1_out[i]));
+            h1_act[i] = static_cast<int8_t>((u * u) >> 7);
+        }
+
+        int32_t h2_out[4];
+        sdot_linear_scalar<16, 4>(h1_act, weights_->head.w2[ply_c], weights_->head.b2[ply_c], h2_out);
+
+        const int32_t total = asr32<4>(lin_sum) + asr32<7>(cross_sum) + asr32<6>(h2_out[0]);
+        const int16_t score = static_cast<int16_t>(std::clamp<int32_t>(total, -SCORE_MAX, SCORE_MAX));
+        const uint16_t sig  = logit_to_sigma(h2_out[1]);
+        return EvalOutput{score, sig};
+    }
+
+    static PatternTables build_tables() {
+        struct BaseDef {
+            uint8_t num_cells;
+            uint8_t group;
+            uint8_t cells[10];
+        };
+        auto c = [](int r, int col) constexpr -> uint8_t {
+            return static_cast<uint8_t>(r * 8 + col);
+        };
+        const std::array<BaseDef, kNumTypes> bases = {{
+            // Key-14 (4 types, 14 instances, 91,854 states)
+            {10, 0, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(0,5),c(0,6),c(0,7),c(1,1),c(1,6)}},
+            { 9, 0, {c(0,0),c(0,1),c(0,2),c(1,0),c(1,1),c(1,2),c(2,0),c(2,1),c(2,2),0}},
+            { 8, 0, {c(0,0),c(1,1),c(2,2),c(3,3),c(4,4),c(5,5),c(6,6),c(7,7),0,0}},
+            { 8, 0, {c(1,0),c(1,1),c(1,2),c(1,3),c(1,4),c(1,5),c(1,6),c(1,7),0,0}},
+            // Center-10 (3 types, 10 instances, 19,683 states)
+            { 8, 1, {c(2,0),c(2,1),c(2,2),c(2,3),c(2,4),c(2,5),c(2,6),c(2,7),0,0}},
+            { 8, 1, {c(3,0),c(3,1),c(3,2),c(3,3),c(3,4),c(3,5),c(3,6),c(3,7),0,0}},
+            { 8, 1, {c(3,2),c(3,3),c(3,4),c(3,5),c(4,2),c(4,3),c(4,4),c(4,5),0,0}},
+            // Rest-40 (9 types, 40 instances, 298,485 states)
+            {10, 2, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(1,0),c(1,1),c(1,2),c(1,3),c(1,4)}},
+            {10, 2, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(0,5),c(0,6),c(0,7),c(1,2),c(1,5)}},
+            {10, 2, {c(0,0),c(0,1),c(0,2),c(0,3),c(1,0),c(1,1),c(1,2),c(2,0),c(2,1),c(3,0)}},
+            {10, 2, {c(0,0),c(0,1),c(0,2),c(1,0),c(1,1),c(1,2),c(2,0),c(2,1),c(2,2),c(3,3)}},
+            {10, 2, {c(0,1),c(0,2),c(0,3),c(0,4),c(0,5),c(0,6),c(1,2),c(1,3),c(1,4),c(1,5)}},
+            { 7, 2, {c(0,1),c(1,2),c(2,3),c(3,4),c(4,5),c(5,6),c(6,7),0,0,0}},
+            { 6, 2, {c(0,2),c(1,3),c(2,4),c(3,5),c(4,6),c(5,7),0,0,0,0}},
+            { 5, 2, {c(0,3),c(1,4),c(2,5),c(3,6),c(4,7),0,0,0,0,0}},
+            { 4, 2, {c(0,4),c(1,5),c(2,6),c(3,7),0,0,0,0,0,0}}
+        }};
+
+        uint32_t pow3_arr[11];
+        pow3_arr[0] = 1;
+        for (int i = 1; i <= 10; ++i) pow3_arr[i] = pow3_arr[i - 1] * 3u;
+
+        PatternTables tbl{};
+        int pat_idx      = 0;
+        uint32_t off_f   = 0;
+        uint32_t off_r   = 0;
+
+        for (int tid = 0; tid < kNumTypes; ++tid) {
+            const auto& bd   = bases[tid];
+            const int k      = bd.num_cells;
+            const uint32_t sc = pow3_arr[k];
+            const uint32_t toff = (bd.group < 2) ? off_f : off_r;
+
+            auto& tinfo = tbl.types[tid];
+            tinfo.num_cells    = bd.num_cells;
+            tinfo.group        = bd.group;
+            tinfo.state_count  = sc;
+            tinfo.table_offset = toff;
+
+            uint64_t base_mask = 0ULL;
+            for (int i = 0; i < k; ++i) base_mask |= (1ULL << bd.cells[i]);
+
+            // Record stabilizer permutations + distinct D4 orbit instances
+            std::vector<uint64_t> seen_masks;
+            for (int sym = 0; sym < 8; ++sym) {
+                uint64_t m = 0ULL;
+                uint8_t transformed[10]{};
+                for (int i = 0; i < k; ++i) {
+                    transformed[i] = static_cast<uint8_t>(d4_sq(bd.cells[i], sym));
+                    m |= (1ULL << transformed[i]);
+                }
+                if (m == base_mask) {
+                    const uint8_t si = tinfo.num_stab++;
+                    for (int i = 0; i < k; ++i) {
+                        for (int j = 0; j < k; ++j) {
+                            if (transformed[i] == bd.cells[j]) {
+                                tinfo.stab_perms[si][i] = static_cast<uint8_t>(j);
+                                break;
+                            }
+                        }
+                    }
+                }
+                bool dup = false;
+                for (uint64_t sm : seen_masks) {
+                    if (sm == m) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    seen_masks.push_back(m);
+                    auto& ps        = tbl.pats[pat_idx];
+                    ps.type_id      = static_cast<uint8_t>(tid);
+                    ps.num_cells    = bd.num_cells;
+                    ps.group        = bd.group;
+                    ps.state_count  = sc;
+                    ps.max_idx      = sc - 1u;
+                    ps.empty_idx    = (sc - 1u) / 2u;
+                    ps.table_offset = toff;
+                    for (int i = 0; i < k; ++i) {
+                        ps.cells[i] = transformed[i];
+                        const uint8_t sq = transformed[i];
+                        const uint8_t cidx = tbl.sq_count[sq]++;
+                        tbl.sq_updates[sq][cidx] = SqPatUpdate{
+                            static_cast<uint16_t>(pow3_arr[i]),
+                            static_cast<uint8_t>(pat_idx)
+                        };
+                    }
+                    ++pat_idx;
+                }
+            }
+
+            if (bd.group < 2) off_f += sc;
+            else off_r += sc;
+        }
+        return tbl;
+    }
+
+    std::shared_ptr<const Weights> weights_;
+    uint16_t idx_[kNumPatterns]{};
+    uint8_t  stm_           = 0;
+    bool     use_nonlinear_ = true;
+};
+
+} // namespace p2c::eval

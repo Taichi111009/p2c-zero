@@ -1,11 +1,15 @@
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <string>
 
 #include "core/bitboard_simd.hpp"
 #include "core/board.hpp"
 #include "core/types.hpp"
 #include "search/endgame.hpp"
+#include "search/mpc.hpp"
 #include "search/stability.hpp"
 
 using namespace p2c;
@@ -305,11 +309,39 @@ static void test_stability_soundness() {
                 non_zero_stable);
 }
 
+static void test_mpc_safety() {
+    const std::string tmp_csv = "/tmp/p2c_test_mpc_safety.csv";
+    {
+        std::ofstream ofs(tmp_csv);
+        ofs << "ply_bucket,depth,d_shallow,a,b,sigma\n";
+        ofs << "1,4,2,0.10,0.0,300.0\n";   // must be rejected (a <= 0.1)
+        ofs << "1,6,2,-0.50,0.0,300.0\n";  // must be rejected (a <= 0.1)
+        ofs << "1,8,4,1.05,4.0,320.0\n";   // accepted
+    }
+    search::MpcTable mpc;
+    mpc.set_mean_leaf_sigma(1, 500.0f);
+    assert(mpc.load_csv(tmp_csv));
+    std::remove(tmp_csv.c_str());
+
+    search::MpcEntry me{};
+    assert(!mpc.get_entry(12, 4, me));
+    assert(!mpc.get_entry(12, 6, me));
+    assert(mpc.get_entry(12, 8, me));
+
+    // mean_leaf_sigma_ must stay independent of load_csv (still 500.0f, not overwritten by 320.0f)
+    assert(std::abs(mpc.mean_leaf_sigma(1) - 500.0f) < 1e-4f);
+    assert(std::abs(mpc.neural_scale(750, 12) - 1.5f) < 1e-4f);
+    assert(std::abs(mpc.neural_scale(100, 12) - 0.6f) < 1e-4f);
+    assert(std::abs(mpc.neural_scale(1500, 12) - 1.8f) < 1e-4f);
+    std::printf("[PASS] MPC slope guard (a > 0.1) & independent mean_leaf_sigma\n");
+}
+
 int main() {
     test_div128();
     test_final_disc_diff();
     test_pass_and_terminal_signs();
     test_stability_soundness();
+    test_mpc_safety();
     std::printf("All test_core checks PASSED!\n");
     return 0;
 }

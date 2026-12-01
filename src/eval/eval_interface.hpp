@@ -35,6 +35,9 @@ struct EvaluatorConcept {
         (void)flipped;
     }
 
+    void make_pass() noexcept {}
+    void unmake_pass() noexcept {}
+
     EvalOutput evaluate(uint64_t P, uint64_t O, int ply) const noexcept {
         (void)P;
         (void)O;

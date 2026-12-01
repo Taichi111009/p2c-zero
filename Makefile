@@ -20,10 +20,12 @@ TEST_BINS := \
 	$(BUILD_DIR)/test_layer1 \
 	$(BUILD_DIR)/test_layer2 \
 	$(BUILD_DIR)/test_layer3_ffo \
-	$(BUILD_DIR)/test_layer4_fuzz
+	$(BUILD_DIR)/test_layer4_fuzz \
+	$(BUILD_DIR)/test_eval
 
 BENCH_BINS := \
-	$(BUILD_DIR)/bench_bitboard
+	$(BUILD_DIR)/bench_bitboard \
+	$(BUILD_DIR)/bench_eval
 
 CORE_HDRS := \
 	src/core/types.hpp \
@@ -33,7 +35,10 @@ CORE_HDRS := \
 
 EVAL_HDRS := \
 	src/eval/eval_interface.hpp \
-	src/eval/eval_baseline.hpp
+	src/eval/eval_baseline.hpp \
+	src/eval/eval_common.hpp \
+	src/eval/eval_ntuple.hpp \
+	src/eval/eval_l2_hybrid.hpp
 
 SEARCH_HDRS := \
 	src/search/tt.hpp \
@@ -42,7 +47,7 @@ SEARCH_HDRS := \
 	src/search/endgame.hpp \
 	src/search/search.hpp
 
-.PHONY: all test test-ffo20 bench-bb check-arm64 clean
+.PHONY: all test test-ffo20 bench-bb bench-eval check-arm64 clean
 
 all: $(TEST_BINS) $(BENCH_BINS)
 
@@ -67,7 +72,13 @@ $(BUILD_DIR)/test_layer3_ffo: tests/test_layer3_ffo.cpp $(CORE_HDRS) $(SEARCH_HD
 $(BUILD_DIR)/test_layer4_fuzz: tests/test_layer4_fuzz.cpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
+$(BUILD_DIR)/test_eval: tests/test_eval.cpp $(CORE_HDRS) $(EVAL_HDRS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
+
 $(BUILD_DIR)/bench_bitboard: tests/bench_bitboard.cpp $(CORE_HDRS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
+
+$(BUILD_DIR)/bench_eval: tests/bench_eval.cpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 test: $(TEST_BINS)
@@ -77,6 +88,7 @@ test: $(TEST_BINS)
 	./$(BUILD_DIR)/test_layer2
 	./$(BUILD_DIR)/test_layer3_ffo --limit 8
 	./$(BUILD_DIR)/test_layer4_fuzz
+	./$(BUILD_DIR)/test_eval
 
 test-ffo20: $(BUILD_DIR)/test_layer3_ffo
 	./$(BUILD_DIR)/test_layer3_ffo --all
@@ -84,10 +96,14 @@ test-ffo20: $(BUILD_DIR)/test_layer3_ffo
 bench-bb: $(BUILD_DIR)/bench_bitboard
 	./$(BUILD_DIR)/bench_bitboard
 
+bench-eval: $(BUILD_DIR)/bench_eval
+	./$(BUILD_DIR)/bench_eval
+
 check-arm64:
 	aarch64-linux-gnu-g++ -fsyntax-only -std=c++17 -O3 -mcpu=neoverse-n1 -Wall -Wextra -Wpedantic -Isrc \
 		tests/test_core.cpp tests/test_tt.cpp tests/test_layer1.cpp tests/test_layer2.cpp \
-		tests/test_layer3_ffo.cpp tests/test_layer4_fuzz.cpp tests/bench_bitboard.cpp
+		tests/test_layer3_ffo.cpp tests/test_layer4_fuzz.cpp tests/test_eval.cpp \
+		tests/bench_bitboard.cpp tests/bench_eval.cpp
 
 clean:
 	rm -rf $(BUILD_DIR)

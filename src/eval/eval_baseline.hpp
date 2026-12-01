@@ -18,6 +18,8 @@ struct NullEval {
     void reset(uint64_t, uint64_t) noexcept {}
     void make_move(uint64_t, uint64_t, int, uint64_t) noexcept {}
     void unmake_move(uint64_t, uint64_t, int, uint64_t) noexcept {}
+    void make_pass() noexcept {}
+    void unmake_pass() noexcept {}
 
     EvalOutput evaluate(uint64_t, uint64_t, int) const noexcept {
         return EvalOutput{0, 0};
@@ -37,6 +39,8 @@ struct MobilityEval {
     void reset(uint64_t, uint64_t) noexcept {}
     void make_move(uint64_t, uint64_t, int, uint64_t) noexcept {}
     void unmake_move(uint64_t, uint64_t, int, uint64_t) noexcept {}
+    void make_pass() noexcept {}
+    void unmake_pass() noexcept {}
 
     EvalOutput evaluate(uint64_t P, uint64_t O, int ply) const noexcept {
         const uint64_t occ = P | O;
