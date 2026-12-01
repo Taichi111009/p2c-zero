@@ -1,0 +1,683 @@
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/bitboard_simd.hpp"
+#include "core/board.hpp"
+#include "core/types.hpp"
+#include "eval/eval_baseline.hpp"
+#include "eval/eval_l2_hybrid.hpp"
+#include "eval/eval_ntuple.hpp"
+#include "train/quantize.hpp"
+#include "train/ring_buffer.hpp"
+#include "train/selfplay.hpp"
+#include "train/trainer.hpp"
+
+using namespace p2c;
+using namespace p2c::train;
+
+namespace {
+
+struct Rng64 {
+    uint64_t state;
+    explicit Rng64(uint64_t seed) : state(seed) {}
+    uint64_t next() noexcept {
+        uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+};
+
+static std::vector<TrainBatchItem> generate_synthetic_batch(size_t count, uint64_t seed) {
+    std::vector<TrainBatchItem> out;
+    out.reserve(count);
+    Rng64 rng(seed);
+    while (out.size() < count) {
+        Board b = Board::initial();
+        int ply = 0;
+        int consec_pass = 0;
+        bool stm_is_black = true;
+        bool after_pass = false;
+        std::vector<TrainingSample> game;
+        std::vector<bool> game_stm;
+
+        while (ply < 58 && consec_pass < 2) {
+            uint64_t m = bb::get_moves(b.P, b.O);
+            if (m == 0ULL) {
+                if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                b = apply_pass(b);
+                stm_is_black = !stm_is_black;
+                after_pass = true;
+                ++consec_pass;
+                continue;
+            }
+            consec_pass = 0;
+            if (ply >= 8) {
+                TrainingSample s{};
+                s.P = b.P;
+                s.O = b.O;
+                const int mob_diff = bb::popcount(m) - bb::popcount(bb::get_moves(b.O, b.P));
+                s.search_score = static_cast<int16_t>(std::clamp(mob_diff * SCORE_UNIT, -SCORE_MAX, SCORE_MAX));
+                s.final_diff   = 0;
+                s.ply          = static_cast<uint8_t>(ply);
+                s.flags        = after_pass ? FLAG_AFTER_PASS : 0u;
+                s.search_depth = 4;
+                s.gen_id       = 1;
+                game.push_back(s);
+                game_stm.push_back(stm_is_black);
+            }
+            after_pass = false;
+            const int cnt = bb::popcount(m);
+            int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+            for (int k = 0; k < pick; ++k) m &= (m - 1);
+            int sq = bb::ctz(m);
+            b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            stm_is_black = !stm_is_black;
+            ++ply;
+        }
+        if (game.empty()) continue;
+        const int bdiff = stm_is_black ? final_disc_diff(b.P, b.O) : final_disc_diff(b.O, b.P);
+        for (size_t i = 0; i < game.size() && out.size() < count; ++i) {
+            game[i].final_diff = static_cast<int8_t>(game_stm[i] ? bdiff : -bdiff);
+            if (i + 1 == game.size()) game[i].flags |= FLAG_GAME_END;
+            TrainBatchItem it{};
+            it.sample = game[i];
+            if (i + 1 < game.size()) {
+                it.has_next = true;
+                it.next_sample = game[i + 1];
+            }
+            out.push_back(it);
+        }
+    }
+    return out;
+}
+
+static void test_ring_buffer() {
+    const std::string path = "/tmp/p2c_test_ring_m3a.bin";
+    std::remove(path.c_str());
+
+    constexpr uint64_t kCap = 64;
+    {
+        MmapRingBuffer rb;
+        assert(rb.open(path, kCap, true));
+        rb.set_current_gen(3u);
+
+        // Write 5 games of 20 samples = 100 samples (> kCap = 64 -> wraps around!)
+        uint64_t seq = 1;
+        for (int g = 0; g < 5; ++g) {
+            std::vector<TrainingSample> game(20);
+            for (int i = 0; i < 20; ++i) {
+                game[i].P = seq;
+                game[i].O = seq * 3ULL;
+                game[i].search_score = static_cast<int16_t>(i * 64);
+                game[i].final_diff   = static_cast<int8_t>((g & 1) ? 10 : -10);
+                game[i].ply          = static_cast<uint8_t>(10 + i);
+                game[i].flags        = (i == 5) ? FLAG_AFTER_PASS : 0u;
+                game[i].search_depth = 4;
+                game[i].gen_id       = 3;
+                ++seq;
+            }
+            rb.append_game(game, (g == 4) ? 7 : -1);
+        }
+        assert(rb.total_written() == 100ULL);
+        assert(rb.size() == kCap);
+        assert(rb.write_pos() == 36ULL);
+        // Verify last game's off-policy truncation & game end flags
+        assert((rb.at(23).flags & FLAG_OFFPOLICY_TRUNCATE) != 0u); // index 7 of game 4 (pos 16+7=23)
+        assert((rb.at(24).flags & FLAG_OFFPOLICY_TRUNCATE) == 0u);
+        assert((rb.at(35).flags & FLAG_GAME_END) != 0u);
+        assert(!rb.has_next_in_game(35));
+        assert(rb.has_next_in_game(34));
+        assert(!rb.has_next_in_game(15)); // boundary of game 3 (ended at 15)
+        rb.sync();
+    }
+
+    // Reopen existing file and verify full persistence
+    {
+        MmapRingBuffer rb2;
+        assert(rb2.open(path, kCap, false));
+        assert(rb2.total_written() == 100ULL);
+        assert(rb2.write_pos() == 36ULL);
+        assert(rb2.current_gen() == 3u);
+        assert(rb2.at(35).P == 100ULL);
+        assert((rb2.at(35).flags & FLAG_GAME_END) != 0u);
+    }
+
+    std::remove(path.c_str());
+    std::printf("[PASS] MmapRingBuffer 24B wrap-around, flags & restart persistence\n");
+}
+
+static void check_rel_err(const char* label, double ana, double num, double& max_rel) {
+    const double denom = std::max({std::abs(ana), std::abs(num), 1e-4});
+    const double rel = std::abs(ana - num) / denom;
+    if (rel > max_rel) max_rel = rel;
+    if (rel >= 1e-3) {
+        std::fprintf(stderr, "FAIL grad check [%s]: ana=%.9g num=%.9g rel=%.9g\n", label, ana, num, rel);
+        std::abort();
+    }
+}
+
+template <typename LossFn>
+static double finite_diff(float& param, LossFn&& loss_fn, double eps = 1e-2) {
+    const float orig = param;
+    param = static_cast<float>(static_cast<double>(orig) + eps);
+    const double lp = loss_fn();
+    param = static_cast<float>(static_cast<double>(orig) - eps);
+    const double lm = loss_fn();
+    param = orig;
+    return (lp - lm) / (2.0 * eps);
+}
+
+static void test_numerical_gradients() {
+    auto batch = generate_synthetic_batch(6, 0x6AAD2026ULL);
+    // Ensure one pair explicitly has FLAG_AFTER_PASS = 1 to verify Bellman sign rule
+    batch[1].next_sample.flags |= FLAG_AFTER_PASS;
+    batch[1].has_next = true;
+
+    TrainConfig cfg{};
+    cfg.huber_delta = 4.0f;
+    cfg.sigma_loss_weight = 0.0f; // Value + Bellman finite difference (free of Stop-Grad bias)
+    cfg.sigma_trunk_grad_scale = 0.0f;
+    cfg.bellman_weight = 0.25f;
+    cfg.qat_enabled = false;
+
+    double max_rel_a_lin = 0.0;
+    {
+        FusedNTupleTrainer tr(false);
+        tr.randomize_all_for_grad_check(0xA01ULL);
+        auto g = tr.compute_analytical_gradients(batch, cfg);
+        auto loss_fn = [&]() {
+            double s = 0.0;
+            for (const auto& it : batch) s += tr.eval_sample_loss(it, cfg);
+            return s / static_cast<double>(batch.size());
+        };
+        auto check_nz = [&](const char* nm, std::vector<float>& vec, const std::vector<double>& gv) {
+            int checked = 0;
+            for (size_t i = 0; i < vec.size() && checked < 6; ++i) {
+                if (std::abs(gv[i]) > 1e-6) {
+                    const double num = finite_diff(vec[i], loss_fn, 1e-2);
+                    check_rel_err(nm, gv[i], num, max_rel_a_lin);
+                    ++checked;
+                }
+            }
+            assert(checked > 0);
+        };
+        check_nz("CandA-Lin/fused_w", tr.mut_fused_w(), g.fused_w);
+        check_nz("CandA-Lin/rest_w",  tr.mut_rest_w(),  g.rest_w);
+        check_nz("CandA-Lin/bias",    tr.mut_dense(),   g.dense);
+    }
+
+    double max_rel_a_full = 0.0;
+    {
+        FusedNTupleTrainer tr(true);
+        tr.randomize_all_for_grad_check(0xA02ULL);
+        auto g = tr.compute_analytical_gradients(batch, cfg);
+        auto loss_fn = [&]() {
+            double s = 0.0;
+            for (const auto& it : batch) s += tr.eval_sample_loss(it, cfg);
+            return s / static_cast<double>(batch.size());
+        };
+        auto check_range = [&](const char* nm, std::vector<float>& vec, const std::vector<double>& gv,
+                               size_t beg, size_t end) {
+            int checked = 0;
+            for (size_t i = beg; i < end && checked < 5; ++i) {
+                if (std::abs(gv[i]) > 1e-6) {
+                    const double num = finite_diff(vec[i], loss_fn, 1e-2);
+                    check_rel_err(nm, gv[i], num, max_rel_a_full);
+                    ++checked;
+                }
+            }
+            assert(checked > 0);
+        };
+        check_range("CandA/fused_w", tr.mut_fused_w(), g.fused_w, 0, tr.fused_w().size());
+        check_range("CandA/fused_h", tr.mut_fused_h(), g.fused_h, 0, tr.fused_h().size());
+        check_range("CandA/rest_w",  tr.mut_rest_w(),  g.rest_w,  0, tr.rest_w().size());
+        check_range("CandA/linbias", tr.mut_dense(), g.dense, FusedNTupleTrainer::kOffLinearBias, FusedNTupleTrainer::kOffBeta);
+        check_range("CandA/beta",    tr.mut_dense(), g.dense, FusedNTupleTrainer::kOffBeta,       FusedNTupleTrainer::kOffW1);
+        check_range("CandA/w1",      tr.mut_dense(), g.dense, FusedNTupleTrainer::kOffW1,         FusedNTupleTrainer::kOffB1);
+        check_range("CandA/b1",      tr.mut_dense(), g.dense, FusedNTupleTrainer::kOffB1,         FusedNTupleTrainer::kOffW2);
+        check_range("CandA/w2_v",    tr.mut_dense(), g.dense, FusedNTupleTrainer::kOffW2,         FusedNTupleTrainer::kOffB2);
+        check_range("CandA/b2_v",    tr.mut_dense(), g.dense, FusedNTupleTrainer::kOffB2,         FusedNTupleTrainer::kDenseParams);
+
+        // Verify sigma-head finite difference (u_sigma does not affect sg(pred_discs))
+        TrainConfig sig_cfg = cfg;
+        sig_cfg.bellman_weight = 0.0f;
+        sig_cfg.sigma_loss_weight = 1.0f;
+        auto g_sig = tr.compute_analytical_gradients(batch, sig_cfg);
+        auto loss_sig = [&]() {
+            double s = 0.0;
+            for (const auto& it : batch) s += tr.eval_sample_loss(it, sig_cfg);
+            return s / static_cast<double>(batch.size());
+        };
+        for (int p = 0; p < FusedNTupleTrainer::kNumPlies; ++p) {
+            const size_t w2_1 = FusedNTupleTrainer::kOffW2 + static_cast<size_t>(p) * 64u + eval::sdot_weight_offset(16, 1, 0);
+            if (std::abs(g_sig.dense[w2_1]) > 1e-6) {
+                check_rel_err("CandA/w2_sig", g_sig.dense[w2_1], finite_diff(tr.mut_dense()[w2_1], loss_sig, 1e-2), max_rel_a_full);
+                break;
+            }
+        }
+        for (int p = 0; p < FusedNTupleTrainer::kNumPlies; ++p) {
+            const size_t b2_1 = FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p) * 4u + 1u;
+            if (std::abs(g_sig.dense[b2_1]) > 1e-6) {
+                check_rel_err("CandA/b2_sig", g_sig.dense[b2_1], finite_diff(tr.mut_dense()[b2_1], loss_sig, 1e-2), max_rel_a_full);
+                break;
+            }
+        }
+
+        // Verify Stop-Gradient beta-NLL: changing sigma_loss_weight from 0.0 to 4.0
+        // does NOT alter value head or trunk gradients.
+        std::vector<TrainBatchItem> sg_batch(1, batch[0]);
+        sg_batch[0].has_next = false;
+        TrainConfig c0 = sig_cfg; c0.sigma_loss_weight = 0.0f;
+        TrainConfig c1 = sig_cfg; c1.sigma_loss_weight = 4.0f;
+        auto g_nosig = tr.compute_analytical_gradients(sg_batch, c0);
+        auto g_hisig = tr.compute_analytical_gradients(sg_batch, c1);
+        for (size_t i = 0; i < FusedNTupleTrainer::kOffW2; ++i) {
+            assert(std::abs(g_hisig.dense[i] - g_nosig.dense[i]) < 1e-12);
+        }
+        const int p0 = std::clamp<int>(sg_batch[0].sample.ply, 0, FusedNTupleTrainer::kNumPlies - 1);
+        assert(std::abs(g_hisig.dense[FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p0) * 4u + 0u]
+                      - g_nosig.dense[FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p0) * 4u + 0u]) < 1e-12);
+        assert(std::abs(g_hisig.dense[FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p0) * 4u + 1u]) > 1e-6);
+    }
+
+    auto test_cand_b_grad = [&](auto tag, double& max_rel_out) {
+        constexpr int D = decltype(tag)::value;
+        L2HybridTrainer<D> tr;
+        tr.randomize_all_for_grad_check(0xB000ULL + D);
+        auto g = tr.compute_analytical_gradients(batch, cfg);
+        auto loss_fn = [&]() {
+            double s = 0.0;
+            for (const auto& it : batch) s += tr.eval_sample_loss(it, cfg);
+            return s / static_cast<double>(batch.size());
+        };
+        auto check_range = [&](const char* nm, size_t beg, size_t end) {
+            int checked = 0;
+            for (size_t i = beg; i < end && checked < 4; ++i) {
+                if (std::abs(g[i]) > 1e-6) {
+                    const double num = finite_diff(tr.mut_params()[i], loss_fn, 1e-2);
+                    check_rel_err(nm, g[i], num, max_rel_out);
+                    ++checked;
+                }
+            }
+            assert(checked > 0);
+        };
+        using Tr = L2HybridTrainer<D>;
+        check_range("CandB/corner6",     Tr::kOffCorner6,    Tr::kOffEdgeOut6);
+        check_range("CandB/edge_out6",   Tr::kOffEdgeOut6,   Tr::kOffEdgeMid6);
+        check_range("CandB/edge_mid6",   Tr::kOffEdgeMid6,   Tr::kOffDiag5);
+        check_range("CandB/diag5",       Tr::kOffDiag5,      Tr::kOffSubDiag6);
+        check_range("CandB/subdiag6",    Tr::kOffSubDiag6,   Tr::kOffCenter5);
+        check_range("CandB/center5",     Tr::kOffCenter5,    Tr::kOffFilmGamma);
+        check_range("CandB/film_gamma",  Tr::kOffFilmGamma,  Tr::kOffFilmBeta);
+        check_range("CandB/film_beta",   Tr::kOffFilmBeta,   Tr::kOffPatchLut);
+        check_range("CandB/patch_lut",   Tr::kOffPatchLut,   Tr::kOffPatchBiasC);
+        check_range("CandB/patch_biasC", Tr::kOffPatchBiasC, Tr::kOffPatchBiasE);
+        check_range("CandB/patch_biasE", Tr::kOffPatchBiasE, Tr::kOffWCornerP);
+        check_range("CandB/w_corner_p",  Tr::kOffWCornerP,   Tr::kOffBCornerP);
+        check_range("CandB/b_corner_p",  Tr::kOffBCornerP,   Tr::kOffWEdgeP);
+        check_range("CandB/w_edge_p",    Tr::kOffWEdgeP,     Tr::kOffBEdgeP);
+        check_range("CandB/b_edge_p",    Tr::kOffBEdgeP,     Tr::kOffWH1);
+        check_range("CandB/w_h1",        Tr::kOffWH1,        Tr::kOffBH1);
+        check_range("CandB/b_h1",        Tr::kOffBH1,        Tr::kOffWH2);
+        check_range("CandB/w_h2",        Tr::kOffWH2,        Tr::kOffBH2);
+        check_range("CandB/b_h2",        Tr::kOffBH2,        Tr::kOffWH3);
+        check_range("CandB/w_h3_v",      Tr::kOffWH3,        Tr::kOffBH3);
+        check_range("CandB/b_h3_v",      Tr::kOffBH3,        Tr::kTotalParams);
+
+        // Verify sigma head finite diff on lane 1
+        TrainConfig sig_cfg = cfg;
+        sig_cfg.bellman_weight = 0.0f;
+        sig_cfg.sigma_loss_weight = 1.0f;
+        auto g_sig = tr.compute_analytical_gradients(batch, sig_cfg);
+        auto loss_sig = [&]() {
+            double s = 0.0;
+            for (const auto& it : batch) s += tr.eval_sample_loss(it, sig_cfg);
+            return s / static_cast<double>(batch.size());
+        };
+        for (int p = 0; p < Tr::kNumPlies; ++p) {
+            const size_t wh3_1 = Tr::kOffWH3 + static_cast<size_t>(p) * 64u + eval::sdot_weight_offset(16, 1, 0);
+            if (std::abs(g_sig[wh3_1]) > 1e-6) {
+                check_rel_err("CandB/w_h3_sig", g_sig[wh3_1], finite_diff(tr.mut_params()[wh3_1], loss_sig, 1e-2), max_rel_out);
+                break;
+            }
+        }
+        for (int p = 0; p < Tr::kNumPlies; ++p) {
+            const size_t bh3_1 = Tr::kOffBH3 + static_cast<size_t>(p) * 4u + 1u;
+            if (std::abs(g_sig[bh3_1]) > 1e-6) {
+                check_rel_err("CandB/b_h3_sig", g_sig[bh3_1], finite_diff(tr.mut_params()[bh3_1], loss_sig, 1e-2), max_rel_out);
+                break;
+            }
+        }
+
+        // Stop-Gradient sigma check: changing sigma_loss_weight 0 -> 4 must NOT alter trunk or v_hat grads
+        std::vector<TrainBatchItem> sg_batch(1, batch[0]);
+        sg_batch[0].has_next = false;
+        TrainConfig c0 = cfg; c0.bellman_weight = 0.0f; c0.sigma_loss_weight = 0.0f;
+        TrainConfig c1 = cfg; c1.bellman_weight = 0.0f; c1.sigma_loss_weight = 4.0f;
+        auto g0 = tr.compute_analytical_gradients(sg_batch, c0);
+        auto g1 = tr.compute_analytical_gradients(sg_batch, c1);
+        for (size_t i = 0; i < Tr::kOffWH3; ++i) {
+            assert(std::abs(g1[i] - g0[i]) < 1e-12);
+        }
+        const int p = std::clamp<int>(sg_batch[0].sample.ply, 0, Tr::kNumPlies - 1);
+        assert(std::abs(g1[Tr::kOffBH3 + static_cast<size_t>(p) * 4u + 0u]
+                      - g0[Tr::kOffBH3 + static_cast<size_t>(p) * 4u + 0u]) < 1e-12);
+        assert(std::abs(g1[Tr::kOffBH3 + static_cast<size_t>(p) * 4u + 1u]) > 1e-6);
+    };
+
+    double max_rel_b8 = 0.0, max_rel_b16 = 0.0;
+    test_cand_b_grad(std::integral_constant<int, 8>{},  max_rel_b8);
+    test_cand_b_grad(std::integral_constant<int, 16>{}, max_rel_b16);
+
+    std::printf("[PASS] Finite-difference gradient check (< 1e-3, + Stop-Grad sigma == 0): "
+                "CandA-Lin=%.2e, CandA-Full=%.2e, CandB-8=%.2e, CandB-16=%.2e\n",
+                max_rel_a_lin, max_rel_a_full, max_rel_b8, max_rel_b16);
+}
+
+static void test_dead_zero_and_overfit() {
+    auto batch = generate_synthetic_batch(64, 0x0FE2F17ULL);
+    TrainConfig cfg{};
+    cfg.num_threads = 4;
+    cfg.lr = 1.5f;
+    cfg.weight_decay = 0.0f;
+    cfg.lambda = 0.0f;
+    cfg.huber_delta = 4.0f;
+    cfg.sigma_loss_weight = 0.25f;
+    cfg.bellman_weight = 0.0f;
+
+    auto run_overfit_a = [&](bool nonlin, const char* name) {
+        FusedNTupleTrainer tr(nonlin);
+        if (nonlin) tr.init_phase2_nonlinear(0x1111ULL, true);
+        else        tr.init_phase0_zero();
+
+        // Check step-0 exact zero output
+        const auto s0 = tr.forward_fp32(batch[0].sample.P, batch[0].sample.O, batch[0].sample.ply, false);
+        assert(s0.pred_discs == 0.0f && s0.u_sigma == 0.0f);
+
+        BatchMetrics first{}, last{};
+        for (int step = 0; step < 120; ++step) {
+            auto m = tr.train_step(batch, cfg);
+            if (step == 0) first = m;
+            last = m;
+        }
+        assert(last.rmse_discs < 0.5);
+        assert(last.total_loss < first.total_loss);
+        std::printf("[PASS] %-16s overfit (64 pos): RMSE %.2f -> %.3f discs (loss %.2f -> %.3f)\n",
+                    name, first.rmse_discs, last.rmse_discs, first.total_loss, last.total_loss);
+    };
+
+    run_overfit_a(false, "CandA-Linear");
+    run_overfit_a(true,  "CandA-FullSDOT");
+
+    auto run_overfit_b = [&](auto tag, const char* name) {
+        constexpr int D = decltype(tag)::value;
+        L2HybridTrainer<D> tr(0x2222ULL + D);
+        const auto s0 = tr.forward_fp32(batch[0].sample.P, batch[0].sample.O, batch[0].sample.ply, false);
+        assert(s0.pred_discs == 0.0f && s0.u_sigma == 0.0f);
+
+        BatchMetrics first{}, last{};
+        for (int step = 0; step < 160; ++step) {
+            auto m = tr.train_step(batch, cfg);
+            if (step == 0) first = m;
+            last = m;
+        }
+        assert(last.rmse_discs < 0.5);
+        assert(last.total_loss < first.total_loss);
+        std::printf("[PASS] %-16s overfit (64 pos): RMSE %.2f -> %.3f discs (loss %.2f -> %.3f)\n",
+                    name, first.rmse_discs, last.rmse_discs, first.total_loss, last.total_loss);
+    };
+
+    run_overfit_b(std::integral_constant<int, 8>{},  "CandB-32to8");
+    run_overfit_b(std::integral_constant<int, 16>{}, "CandB-32to16");
+}
+
+static void test_4t_determinism() {
+    auto batch = generate_synthetic_batch(1024, 0xDE7E4311ULL);
+    TrainConfig cfg1{};
+    cfg1.num_threads = 1;
+    cfg1.lr = 1.0f;
+    TrainConfig cfg4 = cfg1;
+    cfg4.num_threads = 4;
+
+    // Candidate A Full
+    {
+        FusedNTupleTrainer tr1(true), tr4(true);
+        tr1.init_phase2_nonlinear(0x3333ULL, true);
+        tr4.init_phase2_nonlinear(0x3333ULL, true);
+        for (int s = 0; s < 4; ++s) {
+            tr1.train_step(batch, cfg1);
+            tr4.train_step(batch, cfg4);
+        }
+        double max_diff = 0.0;
+        for (size_t i = 0; i < tr1.dense().size(); ++i)
+            max_diff = std::max<double>(max_diff, std::abs(tr1.dense()[i] - tr4.dense()[i]));
+        for (size_t i = 0; i < tr1.fused_w().size(); ++i)
+            max_diff = std::max<double>(max_diff, std::abs(tr1.fused_w()[i] - tr4.fused_w()[i]));
+        for (size_t i = 0; i < tr1.fused_h().size(); ++i)
+            max_diff = std::max<double>(max_diff, std::abs(tr1.fused_h()[i] - tr4.fused_h()[i]));
+        for (size_t i = 0; i < tr1.rest_w().size(); ++i)
+            max_diff = std::max<double>(max_diff, std::abs(tr1.rest_w()[i] - tr4.rest_w()[i]));
+        assert(max_diff < 1e-6);
+        std::printf("[PASS] CandA-Full 1T vs 4T deterministic gradient merge: max_diff=%.2e\n", max_diff);
+    }
+
+    auto check_b_det = [&](auto tag, const char* name) {
+        constexpr int D = decltype(tag)::value;
+        L2HybridTrainer<D> tr1(0x4444ULL + D), tr4a(0x4444ULL + D), tr4b(0x4444ULL + D);
+        for (int s = 0; s < 5; ++s) {
+            tr1.train_step(batch, cfg1);
+            tr4a.train_step(batch, cfg4);
+            tr4b.train_step(batch, cfg4);
+        }
+        double max_1_4 = 0.0, max_4_4 = 0.0;
+        for (size_t i = 0; i < tr1.params().size(); ++i) {
+            max_1_4 = std::max<double>(max_1_4, std::abs(tr1.params()[i] - tr4a.params()[i]));
+            max_4_4 = std::max<double>(max_4_4, std::abs(tr4a.params()[i] - tr4b.params()[i]));
+        }
+        assert(max_1_4 < 1e-6);
+        assert(max_4_4 == 0.0);
+        std::printf("[PASS] %-12s 1T vs 4T max_diff=%.2e | 4T repeatability=%.2e\n",
+                    name, max_1_4, max_4_4);
+    };
+    check_b_det(std::integral_constant<int, 8>{},  "CandB-8");
+    check_b_det(std::integral_constant<int, 16>{}, "CandB-16");
+}
+
+static void test_checkpoints_and_quant_gate() {
+    auto train_b = generate_synthetic_batch(1024, 0x9AA71111ULL);
+    auto val_b   = generate_synthetic_batch(10000, 0x9AA72222ULL);
+    std::vector<TrainingSample> val_samples;
+    val_samples.reserve(val_b.size());
+    for (const auto& it : val_b) val_samples.push_back(it.sample);
+
+    TrainConfig cfg{};
+    cfg.num_threads = 4;
+    cfg.lr = 1.0f;
+    cfg.qat_enabled = true;
+
+    // Candidate A Full
+    {
+        FusedNTupleTrainer tr(true);
+        tr.init_phase2_nonlinear(0x5555ULL, true);
+        for (int s = 0; s < 16; ++s) tr.train_step(train_b, cfg);
+
+        const std::string ck_path  = "/tmp/p2c_test_ca.p2zfp";
+        const std::string p2z_path = "/tmp/p2c_test_ca_gate.p2z";
+        assert(save_checkpoint_cand_a(tr, ck_path));
+        FusedNTupleTrainer tr2(false);
+        assert(load_checkpoint_cand_a(tr2, ck_path));
+        assert(tr2.step_count() == 16 && tr2.use_nonlinear() == true);
+        assert(tr2.dense() == tr.dense());
+
+        auto rep = verify_quantization_gate_cand_a(tr2, val_samples, p2z_path, 0.25, 1.50);
+        std::remove(ck_path.c_str());
+        std::remove(p2z_path.c_str());
+        std::printf("[%s] CandA-Full .p2zfp + 10k Quant Gate: FP32_RMS=%.4f (Max=%.4f) | QAT_RMS=%.4f (Max=%.4f)\n",
+                    rep.passed ? "PASS" : "FAIL", rep.rms_err_discs, rep.max_err_discs,
+                    rep.qat_rms_discs, rep.qat_max_discs);
+        assert(rep.passed);
+    }
+
+    auto test_b_gate = [&](auto tag, const char* name) {
+        constexpr int D = decltype(tag)::value;
+        L2HybridTrainer<D> tr(0x6666ULL + D);
+        for (int s = 0; s < 16; ++s) tr.train_step(train_b, cfg);
+
+        const std::string ck_path  = "/tmp/p2c_test_cb.p2zfp";
+        const std::string p2z_path = "/tmp/p2c_test_cb_gate.p2z";
+        assert(save_checkpoint_cand_b(tr, ck_path));
+        L2HybridTrainer<D> tr2(1);
+        assert(load_checkpoint_cand_b(tr2, ck_path));
+        assert(tr2.step_count() == 16 && tr2.params() == tr.params());
+
+        auto rep = verify_quantization_gate_cand_b(tr2, val_samples, p2z_path, 0.75, 2.50);
+        std::remove(ck_path.c_str());
+        std::remove(p2z_path.c_str());
+        std::printf("[%s] %-10s .p2zfp + 10k Quant Gate: FP32_RMS=%.4f (Max=%.4f) | QAT_RMS=%.4f (Max=%.4f)\n",
+                    rep.passed ? "PASS" : "FAIL", name, rep.rms_err_discs, rep.max_err_discs,
+                    rep.qat_rms_discs, rep.qat_max_discs);
+        assert(rep.passed);
+    };
+    test_b_gate(std::integral_constant<int, 8>{},  "CandB-8");
+    test_b_gate(std::integral_constant<int, 16>{}, "CandB-16");
+}
+
+static void test_selfplay_and_throughput() {
+    const std::string ring_path = "/tmp/p2c_test_sp_m3a.bin";
+    std::remove(ring_path.c_str());
+
+    MmapRingBuffer ring;
+    assert(ring.open(ring_path, 200000, true));
+
+    // 1. 4-Core Gen 0 Bootstrap Self-Play Smoke (200 games, empties=12)
+    SelfPlayConfig sp_gen0{};
+    sp_gen0.num_threads     = 4;
+    sp_gen0.num_games       = 200;
+    sp_gen0.tt_mb_per_thread = 16;
+    sp_gen0.gen0_bootstrap  = true;
+    sp_gen0.endgame_empties = 12;
+    sp_gen0.gen_id          = 0;
+
+    eval::NullEval null_eval;
+    const auto st0 = run_selfplay(null_eval, nullptr, ring, sp_gen0);
+    assert(st0.games_completed == 200);
+    assert(st0.samples_written > 10000);
+    assert(st0.exact_samples > 0);
+
+    uint64_t end_cnt = 0;
+    for (uint64_t i = 0; i < ring.size(); ++i) {
+        const auto& s = ring.at(i);
+        // Never record 0-mobility forced pass positions
+        assert(bb::get_moves(s.P, s.O) != 0ULL);
+        if (s.flags & FLAG_GAME_END) ++end_cnt;
+        if (s.flags & FLAG_AFTER_PASS) {
+            assert(i > 0);
+            const auto& prev = ring.at(i - 1);
+            if (!(prev.flags & FLAG_GAME_END)) {
+                assert(s.final_diff == prev.final_diff); // Same side -> same final_diff sign!
+            }
+        }
+    }
+    assert(end_cnt == 200);
+    std::printf("[PASS] Gen0 4-core selfplay (200 games, %llu samples, passes=%llu): %.1f games/s, %.0f samples/s\n",
+                static_cast<unsigned long long>(st0.samples_written),
+                static_cast<unsigned long long>(st0.pass_samples),
+                st0.games_per_sec(), st0.samples_per_sec());
+
+    // 2. Experimental epsilon-greedy off-policy truncation check
+    {
+        SelfPlayConfig sp_off{};
+        sp_off.num_threads         = 4;
+        sp_off.num_games           = 16;
+        sp_off.tt_mb_per_thread    = 16;
+        sp_off.gen0_bootstrap      = false;
+        sp_off.search_depth        = 3;
+        sp_off.endgame_empties     = 10;
+        sp_off.epsilon_greedy_prob = 0.30f;
+        sp_off.gen_id              = 1;
+
+        const uint64_t before = ring.total_written();
+        eval::MobilityEval mob_ev;
+        const auto st_off = run_selfplay(mob_ev, nullptr, ring, sp_off);
+        assert(st_off.games_completed == 16);
+        assert(st_off.offpolicy_samples > 0);
+        // Check target formula for FLAG_OFFPOLICY_TRUNCATE uses pure search_score (lambda=1.0)
+        bool checked_off = false;
+        for (uint64_t i = before; i < ring.total_written(); ++i) {
+            const auto& s = ring.at(i);
+            if ((s.flags & FLAG_OFFPOLICY_TRUNCATE) && !(s.flags & FLAG_ENDGAME_EXACT)) {
+                const float t0 = train::detail::compute_target_discs(s, 0.0f);
+                const float t1 = train::detail::compute_target_discs(s, 0.5f);
+                assert(std::abs(t0 - t1) < 1e-6f);
+                checked_off = true;
+                break;
+            }
+        }
+        assert(checked_off);
+        std::printf("[PASS] Off-policy truncation (FLAG_OFFPOLICY_TRUNCATE forces lambda=1.0, count=%llu)\n",
+                    static_cast<unsigned long long>(st_off.offpolicy_samples));
+    }
+
+    // 3. 4-Core Training Throughput Benchmark (16 batches x 1024 = 16,384 samples)
+    TrainConfig tcfg{};
+    tcfg.batch_size  = 1024;
+    tcfg.num_threads = 4;
+    tcfg.lr          = 0.5f;
+
+    std::vector<std::vector<TrainBatchItem>> batches(16);
+    for (int b = 0; b < 16; ++b) {
+        batches[b] = train::detail::sample_batch_from_ring(ring, 1024, 0x7000ULL + static_cast<uint64_t>(b));
+    }
+
+    auto bench_train_a = [&](bool nonlin, const char* name) {
+        FusedNTupleTrainer tr(nonlin);
+        if (nonlin) tr.init_phase2_nonlinear(0x7100ULL, true);
+        tr.train_step(batches[0], tcfg); // warmup
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int b = 0; b < 16; ++b) tr.train_step(batches[b], tcfg);
+        const auto t1 = std::chrono::steady_clock::now();
+        const double sec = std::chrono::duration<double>(t1 - t0).count();
+        std::printf("[BENCH] %-14s 4T training throughput: %.0f samples/s (%.2f ms/batch B=1024)\n",
+                    name, (16.0 * 1024.0) / sec, (sec * 1000.0) / 16.0);
+    };
+    bench_train_a(false, "CandA-Linear");
+    bench_train_a(true,  "CandA-FullSDOT");
+
+    auto bench_train_b = [&](auto tag, const char* name) {
+        constexpr int D = decltype(tag)::value;
+        L2HybridTrainer<D> tr(0x7200ULL + D);
+        tr.train_step(batches[0], tcfg); // warmup
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int b = 0; b < 16; ++b) tr.train_step(batches[b], tcfg);
+        const auto t1 = std::chrono::steady_clock::now();
+        const double sec = std::chrono::duration<double>(t1 - t0).count();
+        std::printf("[BENCH] %-14s 4T training throughput: %.0f samples/s (%.2f ms/batch B=1024)\n",
+                    name, (16.0 * 1024.0) / sec, (sec * 1000.0) / 16.0);
+    };
+    bench_train_b(std::integral_constant<int, 8>{},  "CandB-32to8");
+    bench_train_b(std::integral_constant<int, 16>{}, "CandB-32to16");
+
+    ring.close();
+    std::remove(ring_path.c_str());
+}
+
+} // namespace
+
+int main() {
+    test_ring_buffer();
+    test_numerical_gradients();
+    test_dead_zero_and_overfit();
+    test_4t_determinism();
+    test_checkpoints_and_quant_gate();
+    test_selfplay_and_throughput();
+    std::printf("All test_train CI checks PASSED!\n");
+    return 0;
+}

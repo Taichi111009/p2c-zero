@@ -21,7 +21,8 @@ TEST_BINS := \
 	$(BUILD_DIR)/test_layer2 \
 	$(BUILD_DIR)/test_layer3_ffo \
 	$(BUILD_DIR)/test_layer4_fuzz \
-	$(BUILD_DIR)/test_eval
+	$(BUILD_DIR)/test_eval \
+	$(BUILD_DIR)/test_train
 
 BENCH_BINS := \
 	$(BUILD_DIR)/bench_bitboard \
@@ -46,6 +47,12 @@ SEARCH_HDRS := \
 	src/search/mpc.hpp \
 	src/search/endgame.hpp \
 	src/search/search.hpp
+
+TRAIN_HDRS := \
+	src/train/ring_buffer.hpp \
+	src/train/selfplay.hpp \
+	src/train/trainer.hpp \
+	src/train/quantize.hpp
 
 .PHONY: all test test-ffo20 bench-bb bench-eval check-arm64 clean
 
@@ -75,6 +82,9 @@ $(BUILD_DIR)/test_layer4_fuzz: tests/test_layer4_fuzz.cpp $(CORE_HDRS) $(EVAL_HD
 $(BUILD_DIR)/test_eval: tests/test_eval.cpp $(CORE_HDRS) $(EVAL_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
+$(BUILD_DIR)/test_train: tests/test_train.cpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH_HDRS) $(TRAIN_HDRS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
+
 $(BUILD_DIR)/bench_bitboard: tests/bench_bitboard.cpp $(CORE_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
@@ -89,6 +99,7 @@ test: $(TEST_BINS)
 	./$(BUILD_DIR)/test_layer3_ffo --limit 8
 	./$(BUILD_DIR)/test_layer4_fuzz
 	./$(BUILD_DIR)/test_eval
+	./$(BUILD_DIR)/test_train
 
 test-ffo20: $(BUILD_DIR)/test_layer3_ffo
 	./$(BUILD_DIR)/test_layer3_ffo --all
@@ -103,7 +114,7 @@ check-arm64:
 	aarch64-linux-gnu-g++ -fsyntax-only -std=c++17 -O3 -mcpu=neoverse-n1 -Wall -Wextra -Wpedantic -Isrc \
 		tests/test_core.cpp tests/test_tt.cpp tests/test_layer1.cpp tests/test_layer2.cpp \
 		tests/test_layer3_ffo.cpp tests/test_layer4_fuzz.cpp tests/test_eval.cpp \
-		tests/bench_bitboard.cpp tests/bench_eval.cpp
+		tests/test_train.cpp tests/bench_bitboard.cpp tests/bench_eval.cpp
 
 clean:
 	rm -rf $(BUILD_DIR)
