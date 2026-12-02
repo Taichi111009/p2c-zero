@@ -469,11 +469,72 @@ static void test_continuous_and_init_fp_cli_smoke() {
     std::printf("[PASS] --init-fp + --gate-mode continuous + --treestrap CLI E2E smoke\n");
 }
 
+static void test_mpc_calib_excludes_treestrap(const std::vector<XotOpening>& openings) {
+    namespace fs = std::filesystem;
+    const std::string ring_path = "/tmp/p2c_test_mpc_ts.ring";
+    const std::string csv_path  = "/tmp/p2c_test_mpc_ts.csv";
+    fs::remove(ring_path);
+    fs::remove(csv_path);
+
+    MmapRingBuffer ring;
+    CHECK(ring.open(ring_path, 4096ULL, true));
+
+    // Populate 100 playable root midgame boards + 500 TreeStrap internal-node entries
+    std::vector<TrainingSample> root_vec;
+    std::vector<TrainingSample> ts_vec;
+    for (size_t i = 0; i < 100; ++i) {
+        Board b = openings[i % openings.size()].board;
+        int ply = openings[i % openings.size()].ply;
+        uint64_t m = bb::get_moves(b.P, b.O);
+        for (int k = 0; k < 6 && m != 0ULL; ++k) {
+            int sq = bb::ctz(m);
+            b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            ++ply;
+            m = bb::get_moves(b.P, b.O);
+        }
+        TrainingSample rs{};
+        rs.P = b.P;
+        rs.O = b.O;
+        rs.ply = static_cast<uint8_t>(ply);
+        rs.flags = 0u;
+        root_vec.push_back(rs);
+
+        for (int j = 0; j < 5; ++j) {
+            TrainingSample ts = rs;
+            ts.flags = static_cast<uint8_t>(FLAG_TREESTRAP_NODE | FLAG_BOUND_LOWER);
+            ts_vec.push_back(ts);
+        }
+    }
+    ring.append_game(root_vec, -1);
+    ring.append_treestrap_samples(ts_vec);
+
+    auto pool = collect_calib_pool(ring, 200, 0xCAFE1234ULL);
+    CHECK(pool.size() == 200);
+    for (const auto& s : pool) {
+        CHECK((s.flags & FLAG_TREESTRAP_NODE) == 0u);
+    }
+
+    // Also verify calibrate_mpc directly skips FLAG_TREESTRAP_NODE
+    MpcCalibConfig mcfg{};
+    mcfg.max_depth = 6;
+    mcfg.samples_per_bucket = 16;
+    mcfg.num_threads = 2;
+    const auto cr = calibrate_mpc(MobilityEval{}, ts_vec, csv_path, mcfg, nullptr);
+    CHECK(!cr.saved);
+    CHECK(cr.pairs_fitted == 0);
+
+    ring.close();
+    fs::remove(ring_path);
+    fs::remove(csv_path);
+    std::printf("[PASS] MPC Calibrator excludes FLAG_TREESTRAP_NODE from collect_calib_pool & calibrate_mpc\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
     test_continuous_and_init_fp_cli_smoke();
     const auto openings = test_xot_openings();
+    test_mpc_calib_excludes_treestrap(openings);
     test_mpc_calibrator(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);

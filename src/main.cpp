@@ -198,8 +198,8 @@ inline int cmd_selfplay(const ArgParser& ap) {
     cfg.opening_random_plies     = cfg.opening_random_min_plies;
     cfg.epsilon_greedy_prob      = static_cast<float>(ap.get_double("--eps", 0.0));
     cfg.treestrap_enabled        = ap.has_flag("--treestrap");
-    cfg.treestrap_min_depth      = ap.get_int("--treestrap-min-depth", 2);
-    cfg.treestrap_max_per_game   = ap.get_int("--treestrap-max-game", 250);
+    cfg.treestrap_min_depth      = ap.get_int("--treestrap-min-depth", 4);
+    cfg.treestrap_max_per_game   = ap.get_int("--treestrap-max-game", 50);
     cfg.gen_id                   = static_cast<uint16_t>(ap.get_int("--gen", 0));
     cfg.seed                     = ap.get_u64("--seed", 0x5E1F91A7ULL);
 
@@ -247,7 +247,7 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
     tcfg.lambda            = static_cast<float>(ap.get_double("--lambda", 0.5));
     tcfg.bellman_weight    = static_cast<float>(ap.get_double("--bellman", 0.05));
     tcfg.ply_smooth_lambda = static_cast<float>(ap.get_double("--smooth", 0.0));
-    tcfg.treestrap_weight  = static_cast<float>(ap.get_double("--treestrap-weight", 0.75));
+    tcfg.treestrap_weight  = static_cast<float>(ap.get_double("--treestrap-weight", 0.25));
     const int steps        = ap.get_int("--steps", 200);
     const double qat_frac  = ap.get_double("--qat-frac", 0.25);
     const uint64_t seed    = ap.get_u64("--seed", 0x7A411123ULL);
@@ -704,9 +704,9 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
     const int         open_min       = ap.get_int("--opening-min", 8);
     const int         open_max       = ap.get_int("--opening-max", 8);
     const bool        ts_enabled     = ap.has_flag("--treestrap");
-    const int         ts_min_d       = ap.get_int("--treestrap-min-depth", 2);
-    const int         ts_max_game    = ap.get_int("--treestrap-max-game", 250);
-    const float       ts_weight      = static_cast<float>(ap.get_double("--treestrap-weight", 0.75));
+    const int         ts_min_d       = ap.get_int("--treestrap-min-depth", 4);
+    const int         ts_max_game    = ap.get_int("--treestrap-max-game", 50);
+    const float       ts_weight      = static_cast<float>(ap.get_double("--treestrap-weight", 0.25));
     const std::string xot_p          = ap.get_str("--xot", "data/xot_openings.txt");
     const std::string edax_bin       = ap.get_str("--edax-bin", "");
     const int         edax_pairs     = ap.get_int("--edax-pairs", 100);
@@ -1035,6 +1035,7 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
             st_ofs << (gen + 1) << ' ' << champ_gen << ' ' << edax_lvl << ' ' << (cur_nonlin ? 1 : 0)
                    << ' ' << best_edax_lvl << ' ' << best_edax_wr << '\n';
         }
+        const double rep_rmse = (last_m.root_count > 0) ? last_m.root_rmse_discs : last_m.rmse_discs;
         {
             bool need_hdr = !fs::exists(evo_csv);
             std::ofstream lofs(evo_csv, std::ios::app);
@@ -1042,23 +1043,30 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
                 lofs << "gen,phase,depth,samples_total,rmse_discs,qat_rms,sprt,sprt_elo,promoted,champ_gen,edax_lvl,edax_wr,elapsed_sec,fp32_rms,val_final_mae\n";
             }
             lofs << gen << ',' << phase << ',' << sp_depth << ',' << ring.size() << ','
-                 << last_m.rmse_discs << ',' << qrep.qat_rms_discs << ','
+                 << rep_rmse << ',' << qrep.qat_rms_discs << ','
                  << sprt_str << ',' << sprt_elo << ',' << (promoted ? 1 : 0) << ','
                  << champ_gen << ',' << tested_edax_lvl << ',' << edax_wr << ','
                  << elapsed_wall << ',' << qrep.rms_err_discs << ',' << val_final_mae << '\n';
         }
 
+        char gate_disp[128];
+        if (sprt_str == "CONTINUOUS_UPDATE") {
+            std::snprintf(gate_disp, sizeof(gate_disp), "CONTINUOUS_UPDATE (no-SPRT)");
+        } else {
+            std::snprintf(gate_disp, sizeof(gate_disp), "%s (Elo=%.1f)", sprt_str.c_str(), sprt_elo);
+        }
+
         if (edax_wr >= 0.0) {
-            std::printf("[Gen %d | %s | Phase %d d=%d lr=%.3f %s] selfplay=%llu games (%.0f samp/s) | RMSE=%.3f ValMAE=%.2f | %s (Elo=%.1f) | champ=%d | Edax[Lv.%d WR=%.1f%%] (%.0fs)\n",
+            std::printf("[Gen %d | %s | Phase %d d=%d lr=%.3f %s] selfplay=%llu games (%.0f samp/s) | RootRMSE=%.3f TsViol=%.1f%% ValMAE=%.2f | %s | champ=%d | Edax[Lv.%d WR=%.1f%%] (%.0fs)\n",
                         gen, model_name.c_str(), phase, sp_depth, phase_lr, p2c::arena::gate_mode_name(gate_mode),
                         static_cast<unsigned long long>(sp_st.games_completed), sp_st.samples_per_sec(),
-                        last_m.rmse_discs, val_final_mae, sprt_str.c_str(), sprt_elo, champ_gen,
+                        rep_rmse, last_m.ts_viol_rate * 100.0, val_final_mae, gate_disp, champ_gen,
                         tested_edax_lvl, edax_wr * 100.0, elapsed_wall);
         } else {
-            std::printf("[Gen %d | %s | Phase %d d=%d lr=%.3f %s] selfplay=%llu games (%.0f samp/s) | RMSE=%.3f ValMAE=%.2f | %s (Elo=%.1f) | champ=%d (%.0fs)\n",
+            std::printf("[Gen %d | %s | Phase %d d=%d lr=%.3f %s] selfplay=%llu games (%.0f samp/s) | RootRMSE=%.3f TsViol=%.1f%% ValMAE=%.2f | %s | champ=%d (%.0fs)\n",
                         gen, model_name.c_str(), phase, sp_depth, phase_lr, p2c::arena::gate_mode_name(gate_mode),
                         static_cast<unsigned long long>(sp_st.games_completed), sp_st.samples_per_sec(),
-                        last_m.rmse_discs, val_final_mae, sprt_str.c_str(), sprt_elo, champ_gen, elapsed_wall);
+                        rep_rmse, last_m.ts_viol_rate * 100.0, val_final_mae, gate_disp, champ_gen, elapsed_wall);
         }
         std::fflush(stdout);
 

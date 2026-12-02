@@ -1178,12 +1178,78 @@ static void test_treestrap_selfplay_smoke() {
                 min_start_ply, max_start_ply);
 }
 
+static void test_root_rmse_and_ts_viol_metrics() {
+    SelfPlayConfig sp_def{};
+    assert(sp_def.treestrap_min_depth == 4);
+    assert(sp_def.treestrap_max_per_game == 50);
+    TrainConfig tr_def{};
+    assert(std::abs(tr_def.treestrap_weight - 0.25f) < 1e-6f);
+
+    auto batch = generate_synthetic_batch(8, 0xA11CE555ULL);
+    TrainConfig cfg{};
+    cfg.num_threads       = 4;
+    cfg.lr                = 0.0f;
+    cfg.weight_decay      = 0.0f;
+    cfg.bellman_weight    = 0.0f;
+    cfg.sigma_loss_weight = 0.0f;
+    cfg.treestrap_weight  = 0.25f;
+    cfg.qat_enabled       = false;
+
+    auto verify_trainer = [&](auto& tr) {
+        double sq_sum = 0.0;
+        for (size_t i = 0; i < 4; ++i) {
+            batch[i].has_next = false;
+            batch[i].sample.flags &= static_cast<uint8_t>(~FLAG_TREESTRAP_NODE);
+            const double pred = tr.forward_fp32(batch[i].sample.P, batch[i].sample.O, batch[i].sample.ply, false).pred_discs;
+            const auto sp = detail::eval_value_loss_and_grad(batch[i].sample, pred, cfg);
+            sq_sum += sp.err * sp.err;
+        }
+        const double expected_root_rmse = std::sqrt(sq_sum / 4.0);
+
+        for (size_t i = 4; i < 8; ++i) {
+            batch[i].has_next = false;
+            const double pred = tr.forward_fp32(batch[i].sample.P, batch[i].sample.O, batch[i].sample.ply, false).pred_discs;
+            if (i == 4) { // Lower violated (pred < target)
+                batch[i].sample.flags = static_cast<uint8_t>(FLAG_TREESTRAP_NODE | FLAG_BOUND_LOWER | FLAG_GAME_END);
+                batch[i].sample.search_score = static_cast<int16_t>(std::clamp<long>(std::lround((pred + 4.0) * SCORE_UNIT), -SCORE_MAX, SCORE_MAX));
+            } else if (i == 5) { // Lower satisfied (pred >= target)
+                batch[i].sample.flags = static_cast<uint8_t>(FLAG_TREESTRAP_NODE | FLAG_BOUND_LOWER | FLAG_GAME_END);
+                batch[i].sample.search_score = static_cast<int16_t>(std::clamp<long>(std::lround((pred - 4.0) * SCORE_UNIT), -SCORE_MAX, SCORE_MAX));
+            } else if (i == 6) { // Upper violated (pred > target)
+                batch[i].sample.flags = static_cast<uint8_t>(FLAG_TREESTRAP_NODE | FLAG_BOUND_UPPER | FLAG_GAME_END);
+                batch[i].sample.search_score = static_cast<int16_t>(std::clamp<long>(std::lround((pred - 4.0) * SCORE_UNIT), -SCORE_MAX, SCORE_MAX));
+            } else { // Upper satisfied (pred <= target)
+                batch[i].sample.flags = static_cast<uint8_t>(FLAG_TREESTRAP_NODE | FLAG_BOUND_UPPER | FLAG_GAME_END);
+                batch[i].sample.search_score = static_cast<int16_t>(std::clamp<long>(std::lround((pred + 4.0) * SCORE_UNIT), -SCORE_MAX, SCORE_MAX));
+            }
+        }
+
+        const auto m = tr.train_step(batch, cfg);
+        assert(m.root_count == 4);
+        assert(m.ts_count == 4);
+        assert(m.ts_viol_count == 2);
+        assert(std::abs(m.ts_viol_rate - 0.5) < 1e-9);
+        assert(std::abs(m.root_rmse_discs - expected_root_rmse) < 1e-6);
+    };
+
+    FusedNTupleTrainer tr_a(true);
+    tr_a.randomize_all_for_grad_check(0xA11CE01ULL);
+    verify_trainer(tr_a);
+
+    L2HybridTrainer<8> tr_b(0xA11CE02ULL);
+    tr_b.randomize_all_for_grad_check(0xA11CE02ULL);
+    verify_trainer(tr_b);
+
+    std::printf("[PASS] Mixed RootRMSE + TsViol metrics & defaults (min_depth=4, max_game=50, weight=0.25)\n");
+}
+
 } // namespace
 
 int main() {
     test_ring_buffer();
     test_numerical_gradients();
     test_treestrap_gradients();
+    test_root_rmse_and_ts_viol_metrics();
     test_dead_zero_and_overfit();
     test_4t_determinism();
     test_checkpoints_and_quant_gate();

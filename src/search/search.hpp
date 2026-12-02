@@ -52,7 +52,7 @@ struct TreeStrapNode {
 
 struct TreeStrapCollector {
     static constexpr size_t kDedupSlots = 4096u;
-    int      min_depth    = 2;
+    int      min_depth    = 4;
     size_t   max_per_move = 64;
     uint64_t seen_in_move = 0;
     uint64_t rng_state    = 0x72EE572A9ULL;
@@ -115,9 +115,20 @@ struct TreeStrapCollector {
         if (samples.size() < max_per_move) {
             samples.push_back(node);
         } else {
-            const uint64_t j = next_rng() % seen_in_move;
-            if (j < max_per_move) {
-                samples[static_cast<size_t>(j)] = node;
+            // Prioritize deeper internal nodes so shallow min_depth leaves don't crowd the reservoir
+            size_t min_idx = 0;
+            for (size_t i = 1; i < samples.size(); ++i) {
+                if (samples[i].search_depth < samples[min_idx].search_depth) {
+                    min_idx = i;
+                }
+            }
+            if (node.search_depth > samples[min_idx].search_depth) {
+                samples[min_idx] = node;
+            } else {
+                const uint64_t j = next_rng() % seen_in_move;
+                if (j < max_per_move && samples[static_cast<size_t>(j)].search_depth <= node.search_depth) {
+                    samples[static_cast<size_t>(j)] = node;
+                }
             }
         }
     }
@@ -933,7 +944,7 @@ private:
         if (aborted) return SCORE_ABORT;
 
         if (ts.ts_collector != nullptr && depth >= ts.ts_collector->min_depth &&
-            std::abs(best) < SCORE_INF) {
+            std::abs(best) < SCORE_MAX) {
             ts.ts_collector->record(key, P, O, best, a0, b0, ply, depth);
         }
 

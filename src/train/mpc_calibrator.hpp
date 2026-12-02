@@ -44,8 +44,11 @@ inline std::vector<TrainingSample> collect_calib_pool(const MmapRingBuffer& ring
     std::vector<TrainingSample> out;
     const uint64_t sz = ring.size();
     if (sz == 0) return out;
-    const size_t n = static_cast<size_t>(std::min<uint64_t>(sz, max_scan));
-    out.reserve(n);
+    const size_t target_n = static_cast<size_t>(std::min<uint64_t>(sz, max_scan));
+    const size_t scan_budget = static_cast<size_t>(
+        std::min<uint64_t>(sz * 8ULL, static_cast<uint64_t>(max_scan) * 12ULL)
+    );
+    out.reserve(target_n);
 
     uint64_t st = seed ^ 0x9E3779B97F4A7C15ULL;
     auto rng = [&]() -> uint64_t {
@@ -55,8 +58,10 @@ inline std::vector<TrainingSample> collect_calib_pool(const MmapRingBuffer& ring
         return z ^ (z >> 31);
     };
 
-    for (size_t i = 0; i < n; ++i) {
-        out.push_back(ring.at(rng() % sz));
+    for (size_t i = 0; i < scan_budget && out.size() < target_n; ++i) {
+        const TrainingSample& s = ring.at(rng() % sz);
+        if ((s.flags & FLAG_TREESTRAP_NODE) != 0u) continue;
+        out.push_back(s);
     }
     return out;
 }
@@ -85,6 +90,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
     items.reserve(static_cast<size_t>(kBuckets * cfg.samples_per_bucket));
 
     for (const auto& s : pool) {
+        if ((s.flags & FLAG_TREESTRAP_NODE) != 0u) continue;
         const int pb = std::clamp(static_cast<int>(s.ply) / 10, 0, kBuckets - 1);
         if (bucket_cnt[pb] >= cfg.samples_per_bucket) continue;
         const int empties = 64 - bb::popcount(s.P | s.O);

@@ -36,8 +36,8 @@ struct SelfPlayConfig {
     int      midgame_tie_margin       = 64;   // 64 = 0.5 disc allowed tie-break window for ply >= open_plies
     float    epsilon_greedy_prob      = 0.0f; // Experimental off-policy exploration (marks prior turns FLAG_OFFPOLICY_TRUNCATE)
     bool     treestrap_enabled        = false;
-    int      treestrap_min_depth      = 2;
-    int      treestrap_max_per_game   = 250;
+    int      treestrap_min_depth      = 4;
+    int      treestrap_max_per_game   = 50;
     uint16_t gen_id                   = 0;
     uint64_t seed                     = 0x5E1F91A7ULL;
 };
@@ -253,9 +253,19 @@ struct GameTreeStrapSink {
             if (out.size() < max_per_game) {
                 out.push_back(ts);
             } else {
-                const uint64_t j = rng.next() % seen;
-                if (j < max_per_game) {
-                    out[static_cast<size_t>(j)] = ts;
+                size_t min_idx = 0;
+                for (size_t i = 1; i < out.size(); ++i) {
+                    if (out[i].search_depth < out[min_idx].search_depth) {
+                        min_idx = i;
+                    }
+                }
+                if (ts.search_depth > out[min_idx].search_depth) {
+                    out[min_idx] = ts;
+                } else {
+                    const uint64_t j = rng.next() % seen;
+                    if (j < max_per_game && out[static_cast<size_t>(j)].search_depth <= ts.search_depth) {
+                        out[static_cast<size_t>(j)] = ts;
+                    }
                 }
             }
         }
@@ -465,7 +475,7 @@ inline SelfPlayStats run_selfplay(const Eval& base_eval, const search::MpcTable*
             if (cfg.treestrap_enabled && !cfg.gen0_bootstrap && cfg.treestrap_max_per_game > 0) {
                 ts_col = std::make_unique<search::TreeStrapCollector>();
                 ts_col->min_depth    = std::max(1, cfg.treestrap_min_depth);
-                ts_col->max_per_move = std::max<size_t>(32u, static_cast<size_t>(cfg.treestrap_max_per_game) / 4u);
+                ts_col->max_per_move = std::max<size_t>(16u, static_cast<size_t>(cfg.treestrap_max_per_game) / 2u);
                 ts_col->rng_state    = cfg.seed ^ (0x72EE572A9ULL * static_cast<uint64_t>(tid + 1));
                 ts_sink = std::make_unique<detail::GameTreeStrapSink>();
                 ts_samples.reserve(static_cast<size_t>(cfg.treestrap_max_per_game));

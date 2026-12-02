@@ -33,7 +33,7 @@ struct TrainConfig {
     float sigma_loss_weight      = 0.25f;  // Stop-Gradient beta-NLL weight
     float sigma_trunk_grad_scale = 0.0f;   // 0.0 = strictly isolate value trunk from sigma head
     float ply_smooth_lambda      = 0.0f;   // Same-parity adjacent ply smoothing (Cand A)
-    float treestrap_weight       = 0.75f;  // TreeStrap internal-node boundary Huber loss weight
+    float treestrap_weight       = 0.25f;  // TreeStrap internal-node boundary Huber loss weight
     bool  qat_enabled            = false;  // STE rounding to quantized INT8/INT16 levels
 };
 
@@ -44,12 +44,17 @@ struct TrainBatchItem {
 };
 
 struct BatchMetrics {
-    double total_loss   = 0.0;
-    double value_loss   = 0.0;
-    double sigma_loss   = 0.0;
-    double bellman_loss = 0.0;
-    double rmse_discs   = 0.0;
-    double mae_discs    = 0.0;
+    double   total_loss      = 0.0;
+    double   value_loss      = 0.0;
+    double   sigma_loss      = 0.0;
+    double   bellman_loss    = 0.0;
+    double   rmse_discs      = 0.0;
+    double   mae_discs       = 0.0;
+    double   root_rmse_discs = 0.0;
+    double   ts_viol_rate    = 0.0;
+    uint64_t root_count      = 0;
+    uint64_t ts_count        = 0;
+    uint64_t ts_viol_count   = 0;
 };
 
 namespace detail {
@@ -466,15 +471,25 @@ public:
 
         for (int tid = 0; tid < active_threads; ++tid) {
             const auto& m = work_[static_cast<size_t>(tid)].metrics;
-            metrics.total_loss   += m.total_loss;
-            metrics.value_loss   += m.value_loss;
-            metrics.sigma_loss   += m.sigma_loss;
-            metrics.bellman_loss += m.bellman_loss;
-            metrics.rmse_discs   += m.rmse_discs;
-            metrics.mae_discs    += m.mae_discs;
+            metrics.total_loss      += m.total_loss;
+            metrics.value_loss      += m.value_loss;
+            metrics.sigma_loss      += m.sigma_loss;
+            metrics.bellman_loss    += m.bellman_loss;
+            metrics.rmse_discs      += m.rmse_discs;
+            metrics.mae_discs       += m.mae_discs;
+            metrics.root_rmse_discs += m.root_rmse_discs;
+            metrics.root_count      += m.root_count;
+            metrics.ts_count        += m.ts_count;
+            metrics.ts_viol_count   += m.ts_viol_count;
         }
         metrics.rmse_discs = std::sqrt(metrics.rmse_discs / static_cast<double>(B));
         metrics.mae_discs /= static_cast<double>(B);
+        metrics.root_rmse_discs = (metrics.root_count > 0)
+            ? std::sqrt(metrics.root_rmse_discs / static_cast<double>(metrics.root_count))
+            : 0.0;
+        metrics.ts_viol_rate = (metrics.ts_count > 0)
+            ? (static_cast<double>(metrics.ts_viol_count) / static_cast<double>(metrics.ts_count))
+            : 0.0;
 
         // 2. Deterministic Barrier + 4-way Sharded Gradient Merge & AdamW Update (NO Hogwild!)
         ++step_count_;
@@ -1129,6 +1144,13 @@ private:
         tw.metrics.total_loss   += (spec.l_val + l_sig + l_bell) * inv_b;
         tw.metrics.rmse_discs   += spec.err * spec.err;
         tw.metrics.mae_discs    += std::abs(spec.err);
+        if ((item.sample.flags & FLAG_TREESTRAP_NODE) == 0u) {
+            tw.metrics.root_rmse_discs += spec.err * spec.err;
+            ++tw.metrics.root_count;
+        } else {
+            ++tw.metrics.ts_count;
+            if (spec.d_pred != 0.0) ++tw.metrics.ts_viol_count;
+        }
 
         const double total_d_pred = spec.d_pred + d_bell_cur;
         if (total_d_pred != 0.0 || d_u != 0.0) {
@@ -1463,15 +1485,25 @@ public:
 
         for (int tid = 0; tid < active_threads; ++tid) {
             const auto& m = work_[static_cast<size_t>(tid)].metrics;
-            metrics.total_loss   += m.total_loss;
-            metrics.value_loss   += m.value_loss;
-            metrics.sigma_loss   += m.sigma_loss;
-            metrics.bellman_loss += m.bellman_loss;
-            metrics.rmse_discs   += m.rmse_discs;
-            metrics.mae_discs    += m.mae_discs;
+            metrics.total_loss      += m.total_loss;
+            metrics.value_loss      += m.value_loss;
+            metrics.sigma_loss      += m.sigma_loss;
+            metrics.bellman_loss    += m.bellman_loss;
+            metrics.rmse_discs      += m.rmse_discs;
+            metrics.mae_discs       += m.mae_discs;
+            metrics.root_rmse_discs += m.root_rmse_discs;
+            metrics.root_count      += m.root_count;
+            metrics.ts_count        += m.ts_count;
+            metrics.ts_viol_count   += m.ts_viol_count;
         }
         metrics.rmse_discs = std::sqrt(metrics.rmse_discs / static_cast<double>(B));
         metrics.mae_discs /= static_cast<double>(B);
+        metrics.root_rmse_discs = (metrics.root_count > 0)
+            ? std::sqrt(metrics.root_rmse_discs / static_cast<double>(metrics.root_count))
+            : 0.0;
+        metrics.ts_viol_rate = (metrics.ts_count > 0)
+            ? (static_cast<double>(metrics.ts_viol_count) / static_cast<double>(metrics.ts_count))
+            : 0.0;
 
         // Deterministic Barrier + 4-way Parameter Partitioned AdamW (NO Hogwild!)
         ++step_count_;
@@ -2111,6 +2143,13 @@ private:
         tw.metrics.total_loss   += (spec.l_val + l_sig + l_bell) * inv_b;
         tw.metrics.rmse_discs   += spec.err * spec.err;
         tw.metrics.mae_discs    += std::abs(spec.err);
+        if ((item.sample.flags & FLAG_TREESTRAP_NODE) == 0u) {
+            tw.metrics.root_rmse_discs += spec.err * spec.err;
+            ++tw.metrics.root_count;
+        } else {
+            ++tw.metrics.ts_count;
+            if (spec.d_pred != 0.0) ++tw.metrics.ts_viol_count;
+        }
 
         const double total_d_pred = spec.d_pred + d_bell_cur;
         if (total_d_pred != 0.0 || d_u != 0.0) {
