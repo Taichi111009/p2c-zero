@@ -331,8 +331,8 @@ static void test_mpc_safety() {
     // mean_leaf_sigma_ must stay independent of load_csv (still 500.0f, not overwritten by 320.0f)
     assert(std::abs(mpc.mean_leaf_sigma(1) - 500.0f) < 1e-4f);
     assert(std::abs(mpc.neural_scale(750, 12) - 1.5f) < 1e-4f);
-    assert(std::abs(mpc.neural_scale(100, 12) - 0.6f) < 1e-4f);
-    assert(std::abs(mpc.neural_scale(1500, 12) - 1.8f) < 1e-4f);
+    assert(std::abs(mpc.neural_scale(100, 12) - 0.85f) < 1e-4f);
+    assert(std::abs(mpc.neural_scale(1500, 12) - 1.60f) < 1e-4f);
     std::printf("[PASS] MPC slope guard (a > 0.1) & independent mean_leaf_sigma\n");
 }
 

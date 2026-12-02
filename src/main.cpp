@@ -192,6 +192,7 @@ inline int cmd_selfplay(const ArgParser& ap) {
     cfg.search_depth        = ap.get_int("--depth", 4);
     cfg.endgame_empties     = ap.get_int("--endgame", 12);
     cfg.mpc_enabled         = (mpc_ptr != nullptr);
+    cfg.mpc_t_base          = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
     cfg.epsilon_greedy_prob = static_cast<float>(ap.get_double("--eps", 0.0));
     cfg.gen_id              = static_cast<uint16_t>(ap.get_int("--gen", 0));
     cfg.seed                = ap.get_u64("--seed", 0x5E1F91A7ULL);
@@ -244,6 +245,7 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
     const uint64_t seed    = ap.get_u64("--seed", 0x7A411123ULL);
     const int val_n        = ap.get_int("--val-samples", 10000);
     const uint64_t win_sz  = ap.get_u64("--train-window", 0ULL);
+    const double recent_ratio = std::clamp(ap.get_double("--recent-ratio", 0.50), 0.0, 1.0);
 
     const double base_lr   = static_cast<double>(tcfg.lr);
     const int qat_start    = static_cast<int>(static_cast<double>(steps) * (1.0 - std::clamp(qat_frac, 0.0, 1.0)));
@@ -255,7 +257,7 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
         tcfg.lr          = static_cast<float>(tcfg.qat_enabled ? (base_lr * 0.5) : base_lr);
         auto batch = p2c::train::detail::sample_batch_from_ring(ring, static_cast<size_t>(tcfg.batch_size),
                                                                 seed + static_cast<uint64_t>(s) * 977ULL,
-                                                                win_sz);
+                                                                win_sz, recent_ratio);
         last_m = tr.train_step(batch, tcfg);
     }
     const auto t1 = std::chrono::steady_clock::now();
@@ -266,7 +268,7 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
         return 1;
     }
 
-    auto val_items = p2c::train::detail::sample_batch_from_ring(ring, static_cast<size_t>(val_n), seed ^ 0xBEEFULL, win_sz);
+    auto val_items = p2c::train::detail::sample_batch_from_ring(ring, static_cast<size_t>(val_n), seed ^ 0xBEEFULL, win_sz, recent_ratio);
     std::vector<p2c::train::TrainingSample> vals;
     vals.reserve(val_items.size());
     for (const auto& it : val_items) vals.push_back(it.sample);
@@ -438,6 +440,7 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.tt_mb           = static_cast<size_t>(ap.get_int("--tt-mb", 32));
     cfg.smp             = ap.has_flag("--smp");
     cfg.mpc_enabled     = (cand_mpc_ptr != nullptr || base_mpc_ptr != nullptr);
+    cfg.mpc_t_base      = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
     cfg.sprt.elo0       = ap.get_double("--elo0", 0.0);
     cfg.sprt.elo1       = ap.get_double("--elo1", 15.0);
     cfg.sprt.max_games  = ap.get_int("--max-games", 600);
@@ -481,6 +484,7 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.num_threads     = ap.get_int("--threads", 4);
     cfg.tt_mb           = static_cast<size_t>(ap.get_int("--tt-mb", 32));
     cfg.mpc_enabled     = (mpc_ptr != nullptr);
+    cfg.mpc_t_base      = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
     cfg.log_csv         = ap.get_str("--log", "");
     cfg.gen_id          = static_cast<uint32_t>(ap.get_int("--gen", 0));
     cfg.model_name      = model_kind_name(mk);
@@ -510,6 +514,7 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     const int threads         = std::max(1, ap.get_int("--threads", 4));
     const size_t tt_mb        = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 256)));
     const bool run_exact      = ap.has_flag("--exact");
+    const float mpc_t_base    = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
 
     struct FfoItem {
         int id;
@@ -571,6 +576,7 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             sc.endgame_exact_empties = 0; // force eval-based search up to eval_depth
             sc.num_threads           = threads;
             sc.mpc_enabled           = (mpc_ptr != nullptr);
+            sc.mpc_t_base            = mpc_t_base;
             const auto t0 = std::chrono::steady_clock::now();
             const auto er = engine.search(b.P, b.O, ply, sc);
             const auto t1 = std::chrono::steady_clock::now();
@@ -668,7 +674,9 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
     const int         sprt_games   = ap.get_int("--sprt-games", 600);
     const int         nthreads     = ap.get_int("--threads", 4);
     const uint64_t    ring_cap     = ap.get_u64("--ring-cap", 2000000ULL);
-    const uint64_t    train_window = ap.get_u64("--train-window", 600000ULL);
+    const uint64_t    train_window = ap.get_u64("--train-window", 0ULL);
+    const double      recent_ratio = std::clamp(ap.get_double("--recent-ratio", 0.50), 0.0, 1.0);
+    const float       mpc_t_base   = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
     const int         p3_endgame   = ap.get_int("--p3-endgame", 14);
     const int         p4_gen       = ap.get_int("--p4-gen", 40);
     const int         p4_depth     = ap.get_int("--p4-depth", 10);
@@ -782,6 +790,7 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         sp_cfg.search_depth    = sp_depth;
         sp_cfg.endgame_empties = eg_empties;
         sp_cfg.mpc_enabled         = (phase >= 1 && has_mpc);
+        sp_cfg.mpc_t_base          = mpc_t_base;
         sp_cfg.epsilon_greedy_prob = sp_eps;
         sp_cfg.gen_id              = static_cast<uint16_t>(gen);
         sp_cfg.seed            = 0x5E1F0000ULL + static_cast<uint64_t>(gen) * 1337ULL;
@@ -836,13 +845,15 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
             tcfg.lr          = static_cast<float>(tcfg.qat_enabled ? (phase_lr * 0.5) : phase_lr);
             auto batch = p2c::train::detail::sample_batch_from_ring(
                 ring, static_cast<size_t>(batch_sz), 0xA1B200ULL + static_cast<uint64_t>(gen * 10000 + s),
-                train_window
+                train_window, recent_ratio
             );
             last_m = tr.train_step(batch, tcfg);
         }
 
         (void)save_fp(tr, cand_fp);
-        auto val_items = p2c::train::detail::sample_batch_from_ring(ring, 5000, 0x9999ULL + gen, train_window);
+        auto val_items = p2c::train::detail::sample_batch_from_ring(
+            ring, 5000, 0x9999ULL + gen, train_window, recent_ratio
+        );
         std::vector<p2c::train::TrainingSample> vals;
         vals.reserve(val_items.size());
         for (const auto& it : val_items) vals.push_back(it.sample);
@@ -883,6 +894,7 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
                 acfg.num_threads     = nthreads;
                 acfg.tt_mb           = 32;
                 acfg.mpc_enabled     = (phase >= 1 && has_mpc);
+                acfg.mpc_t_base      = mpc_t_base;
                 acfg.sprt            = p2c::arena::sprt_config_for_evolve(gate_mode, phase, sprt_games);
                 const auto ar = p2c::arena::run_xot_arena(
                     cand_ev, acfg.mpc_enabled ? &mpc_tbl : nullptr,
@@ -932,6 +944,7 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
                 ec.endgame_empties = eg_empties;
                 ec.num_threads     = nthreads;
                 ec.mpc_enabled     = (phase >= 1 && has_mpc);
+                ec.mpc_t_base      = mpc_t_base;
                 ec.gen_id          = static_cast<uint32_t>(gen + 1);
                 ec.model_name      = model_name;
                 const auto er = p2c::arena::run_edax_benchmark(cur_champ, ec.mpc_enabled ? &mpc_tbl : nullptr, openings, ec);

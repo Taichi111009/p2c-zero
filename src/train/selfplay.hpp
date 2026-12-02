@@ -29,7 +29,7 @@ struct SelfPlayConfig {
     int      search_depth         = 4;
     bool     mpc_enabled          = false;
     bool     mpc_dyn_t            = true;
-    float    mpc_t_base           = 1.28f;
+    float    mpc_t_base           = 1.55f;
     int      opening_random_plies = 8;    // Random diversity limited to ply 0..opening_random_plies-1
     int      midgame_tie_margin   = 64;   // 64 = 0.5 disc allowed tie-break window for ply >= opening_random_plies
     float    epsilon_greedy_prob  = 0.0f; // Experimental off-policy exploration (marks prior turns FLAG_OFFPOLICY_TRUNCATE)

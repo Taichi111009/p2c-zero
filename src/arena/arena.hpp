@@ -28,7 +28,7 @@ struct ArenaConfig {
     bool       smp             = false; // false: num_threads parallel pair workers; true: num_threads Lazy SMP per move
     bool       mpc_enabled     = false;
     bool       mpc_dyn_t       = true;
-    float      mpc_t_base      = 1.28f;
+    float      mpc_t_base      = 1.55f;
     SprtConfig sprt{};
 };
 

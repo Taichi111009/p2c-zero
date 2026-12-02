@@ -93,10 +93,10 @@ static void test_mpc_eg_d2_and_csv() {
     assert(t16 > t24);
     assert(mpc.effective_t(1.28f, 10, false) == 1.28f);
 
-    // Neural-MPC scale clamp [0.6, 1.8] and fallback 1.0 when sigma == 0
+    // Neural-MPC scale clamp [0.85, 1.60] and fallback 1.0 when sigma == 0
     assert(mpc.neural_scale(0, 20) == 1.0f);
-    assert(mpc.neural_scale(1, 20) == 0.6f);
-    assert(mpc.neural_scale(10000, 20) == 1.8f);
+    assert(mpc.neural_scale(1, 20) == 0.85f);
+    assert(mpc.neural_scale(10000, 20) == 1.60f);
 
     std::printf("[PASS] eg_d2 8 pairs, CSV load, dyn-t & Neural-MPC scale tests\n");
 }
@@ -328,8 +328,67 @@ static void test_smp_ffo_40_47() {
                 total_mnps4, total_sp);
 }
 
+static Board find_position_at_empties(int target_empties, uint64_t seed) {
+    SplitMix64 rng(seed);
+    while (true) {
+        Board b = Board::initial();
+        while (true) {
+            uint64_t moves = bb::get_moves(b.P, b.O);
+            if (moves == 0ULL) {
+                if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                b = apply_pass(b);
+                continue;
+            }
+            if (b.empties() == target_empties) return b;
+            if (b.empties() < target_empties) break;
+            int cnt = bb::popcount(moves);
+            int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+            uint64_t m = moves;
+            for (int k = 0; k < pick; ++k) m &= m - 1;
+            const int sq = bb::ctz(m);
+            b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+        }
+    }
+}
+
+static void test_exact_endgame_trigger() {
+    TranspositionTable tt(4);
+    SearchEngine<eval::MobilityEval> eng(tt, nullptr);
+
+    auto verify_case = [&](int target_empties, int max_depth, int endgame_exact, int threads) {
+        const Board b = find_position_at_empties(target_empties,
+                                                 0xE6A1E600ULL + static_cast<uint64_t>(target_empties * 17 + threads));
+        int ab_bm = MOVE_NONE;
+        const int exact_disc = solve_endgame_ab_root(b.P, b.O, ab_bm);
+
+        tt.clear();
+        SearchConfig cfg{};
+        cfg.max_depth             = max_depth;
+        cfg.endgame_exact_empties = endgame_exact;
+        cfg.num_threads           = threads;
+        cfg.mpc_enabled           = false;
+
+        const SearchResult res = eng.search(b.P, b.O, 60 - target_empties, cfg);
+        const uint64_t legal = bb::get_moves(b.P, b.O);
+        assert(res.exact_endgame);
+        assert(res.completed_depth == target_empties);
+        assert(res.score == exact_disc * SCORE_UNIT);
+        assert(res.best_move >= 0 && res.best_move < 64 && (((legal >> res.best_move) & 1ULL) != 0ULL));
+    };
+
+    // empties <= 12: direct jump without midgame warmup even when max_depth < empties
+    verify_case(10, 5, 12, 1);
+    verify_case(10, 5, 12, 4);
+    // empties > 12: shallow warmup up to min(6, empties - 2) then direct jump to exact empties
+    verify_case(14, 5, 14, 1);
+    verify_case(14, 5, 14, 4);
+
+    std::printf("[PASS] Exact endgame trigger regression (max_depth < empties <= endgame_exact_empties, 1T & 4T)\n");
+}
+
 int main() {
     test_mpc_eg_d2_and_csv();
+    test_exact_endgame_trigger();
     test_abort_non_pollution();
     test_4thread_fuzz_10000();
     test_smp_ffo_40_47();

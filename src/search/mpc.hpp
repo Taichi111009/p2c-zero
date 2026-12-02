@@ -101,7 +101,7 @@ public:
         if (leaf_sigma == 0) return 1.0f;
         const int pb = std::clamp(ply / 10, 0, kNumBuckets - 1);
         const float mean_s = (mean_leaf_sigma_[pb] > 1.0f) ? mean_leaf_sigma_[pb] : 640.0f;
-        return std::clamp(static_cast<float>(leaf_sigma) / mean_s, 0.6f, 1.8f);
+        return std::clamp(static_cast<float>(leaf_sigma) / mean_s, 0.85f, 1.60f);
     }
 
     int calc_margin(const MpcEntry& e, float t_base, int ply, int empties,

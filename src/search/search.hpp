@@ -29,7 +29,7 @@ struct SearchConfig {
     int     num_threads           = 1;     // 1 = self-play; 4 = Lazy SMP
     bool    mpc_enabled           = false;
     bool    mpc_dyn_t             = true;
-    float   mpc_t_base            = 1.28f;
+    float   mpc_t_base            = 1.55f;
     uint8_t mpc_level             = 1;
 };
 
@@ -226,7 +226,11 @@ public:
         best_res.completed_depth = 0;
         best_res.exact_endgame = false;
 
-        const int target_depth = std::min(cfg.max_depth, empties);
+        const bool exact_eg = (empties <= cfg.endgame_exact_empties);
+        const int warmup_depth = exact_eg
+            ? ((empties <= 12) ? 0 : std::min(6, empties - 2))
+            : std::min(cfg.max_depth, empties);
+        const int target_depth = exact_eg ? empties : warmup_depth;
         const int num_workers = num_threads - 1;
         if (num_workers > 0) {
             ensure_workers(num_workers);
@@ -254,7 +258,7 @@ public:
 
         const uint8_t mpc_lvl = (cfg.mpc_enabled && mpc_ != nullptr) ? cfg.mpc_level : 0;
 
-        for (int d = 1; d <= target_depth; ++d) {
+        for (int d = 1; d <= warmup_depth; ++d) {
             if (has_deadline && std::chrono::steady_clock::now() >= deadline) {
                 stop_flag_.store(true, std::memory_order_relaxed);
                 break;
@@ -268,9 +272,26 @@ public:
             best_res.best_move = iter_move;
             best_res.score = std::clamp(sc, -SCORE_MAX, SCORE_MAX);
             best_res.completed_depth = d;
-            if (empties <= cfg.endgame_exact_empties && d >= empties) {
+            if (exact_eg && d >= empties) {
                 best_res.exact_endgame = true;
                 break;
+            }
+        }
+
+        if (exact_eg && !best_res.exact_endgame && !stop_flag_.load(std::memory_order_relaxed)) {
+            if (has_deadline && std::chrono::steady_clock::now() >= deadline) {
+                stop_flag_.store(true, std::memory_order_relaxed);
+            } else {
+                int iter_move = best_res.best_move;
+                int sc = search_root(P, O, empties, ply, mpc_lvl, cfg, main_eval, main_ts, iter_move);
+                if (std::abs(sc) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
+                    stop_flag_.store(true, std::memory_order_relaxed);
+                } else {
+                    best_res.best_move = iter_move;
+                    best_res.score = std::clamp(sc, -SCORE_MAX, SCORE_MAX);
+                    best_res.completed_depth = empties;
+                    best_res.exact_endgame = true;
+                }
             }
         }
 
@@ -350,14 +371,23 @@ private:
             ts.clear_heuristics();
 
             const uint8_t mpc_lvl = (cfg.mpc_enabled && mpc_ != nullptr) ? cfg.mpc_level : 0;
+            const int empties = 64 - bb::popcount(P | O);
+            const bool exact_eg = (empties <= cfg.endgame_exact_empties);
+            const int warmup_depth = exact_eg
+                ? ((empties <= 12) ? 0 : std::min(6, empties - 2))
+                : target_depth;
             const int start_d = 1 + (tid & 1);
-            for (int d = start_d; d <= target_depth; ++d) {
+            for (int d = start_d; d <= warmup_depth; ++d) {
                 if (stop_flag_.load(std::memory_order_relaxed)) break;
                 int dummy_move = MOVE_NONE;
                 int sc = search_root(P, O, d, ply, mpc_lvl, cfg, local_eval, ts, dummy_move);
                 if (std::abs(sc) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
                     break;
                 }
+            }
+            if (exact_eg && !stop_flag_.load(std::memory_order_relaxed)) {
+                int dummy_move = MOVE_NONE;
+                (void)search_root(P, O, empties, ply, mpc_lvl, cfg, local_eval, ts, dummy_move);
             }
 
             {

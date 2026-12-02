@@ -232,6 +232,7 @@ struct EdaxBenchConfig {
     int         num_threads     = 4;
     size_t      tt_mb           = 32;
     bool        mpc_enabled     = false;
+    float       mpc_t_base      = 1.55f;
     std::string log_csv;
     uint32_t    gen_id          = 0;
     std::string model_name      = "model";
@@ -353,6 +354,7 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
             scfg.endgame_exact_empties = cfg.endgame_empties;
             scfg.num_threads           = 1;
             scfg.mpc_enabled           = cfg.mpc_enabled && (mpc != nullptr);
+            scfg.mpc_t_base            = cfg.mpc_t_base;
 
             while (true) {
                 const int pid = next_pair.fetch_add(1, std::memory_order_relaxed);
