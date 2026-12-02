@@ -33,6 +33,7 @@ struct TrainConfig {
     float sigma_loss_weight      = 0.25f;  // Stop-Gradient beta-NLL weight
     float sigma_trunk_grad_scale = 0.0f;   // 0.0 = strictly isolate value trunk from sigma head
     float ply_smooth_lambda      = 0.0f;   // Same-parity adjacent ply smoothing (Cand A)
+    float treestrap_weight       = 0.75f;  // TreeStrap internal-node boundary Huber loss weight
     bool  qat_enabled            = false;  // STE rounding to quantized INT8/INT16 levels
 };
 
@@ -88,6 +89,53 @@ inline double huber_loss_and_grad(double pred, double target, double delta, doub
     }
     d_pred = (err > 0.0) ? delta : -delta;
     return delta * (abs_e - 0.5 * delta);
+}
+
+struct SampleLossSpec {
+    double l_val       = 0.0;
+    double d_pred      = 0.0;
+    double target      = 0.0;
+    double err         = 0.0;
+    bool   use_sigma   = true;
+    bool   use_bellman = true;
+};
+
+inline SampleLossSpec eval_value_loss_and_grad(const TrainingSample& s, double pred_discs,
+                                               const TrainConfig& cfg) noexcept {
+    SampleLossSpec sp{};
+    if ((s.flags & FLAG_TREESTRAP_NODE) != 0u) {
+        const double search_d = static_cast<double>(s.search_score) / static_cast<double>(SCORE_UNIT);
+        sp.target      = search_d;
+        sp.use_bellman = false;
+        const bool has_lo = (s.flags & FLAG_BOUND_LOWER) != 0u;
+        const bool has_hi = (s.flags & FLAG_BOUND_UPPER) != 0u;
+        const double w = static_cast<double>(cfg.treestrap_weight);
+        sp.use_sigma = (has_lo && has_hi && w > 0.0);
+        if (w <= 0.0) return sp;
+
+        double dp = 0.0;
+        if (has_lo && has_hi) {
+            sp.l_val  = w * huber_loss_and_grad(pred_discs, search_d, cfg.huber_delta, dp);
+            sp.d_pred = w * dp;
+            sp.err    = pred_discs - search_d;
+        } else if (has_lo && pred_discs < search_d) {
+            sp.l_val  = w * huber_loss_and_grad(pred_discs, search_d, cfg.huber_delta, dp);
+            sp.d_pred = w * dp;
+            sp.err    = pred_discs - search_d;
+        } else if (has_hi && pred_discs > search_d) {
+            sp.l_val  = w * huber_loss_and_grad(pred_discs, search_d, cfg.huber_delta, dp);
+            sp.d_pred = w * dp;
+            sp.err    = pred_discs - search_d;
+        }
+        return sp;
+    }
+
+    sp.target      = static_cast<double>(compute_target_discs(s, cfg.lambda));
+    sp.l_val       = huber_loss_and_grad(pred_discs, sp.target, cfg.huber_delta, sp.d_pred);
+    sp.err         = pred_discs - sp.target;
+    sp.use_sigma   = true;
+    sp.use_bellman = true;
+    return sp;
 }
 
 // Disc-unit log-variance matching SIGMA_LUT:
@@ -356,15 +404,13 @@ public:
 
     double eval_sample_loss(const TrainBatchItem& item, const TrainConfig& cfg) const noexcept {
         const auto fo = forward_fp32(item.sample.P, item.sample.O, item.sample.ply, cfg.qat_enabled);
-        const double target = static_cast<double>(detail::compute_target_discs(item.sample, cfg.lambda));
-        double d_pred = 0.0;
-        const double l_val = detail::huber_loss_and_grad(fo.pred_discs, target, cfg.huber_delta, d_pred);
+        const auto spec = detail::eval_value_loss_and_grad(item.sample, fo.pred_discs, cfg);
         double d_u = 0.0;
-        const double l_sig = detail::sigma_nll_loss_and_grad(
-            fo.u_sigma, fo.pred_discs, target, cfg.sigma_loss_weight, d_u
-        );
+        const double l_sig = spec.use_sigma
+            ? detail::sigma_nll_loss_and_grad(fo.u_sigma, fo.pred_discs, spec.target, cfg.sigma_loss_weight, d_u)
+            : 0.0;
         double l_bell = 0.0;
-        if (cfg.bellman_weight > 0.0f && item.has_next) {
+        if (spec.use_bellman && cfg.bellman_weight > 0.0f && item.has_next) {
             const auto fo_nxt = forward_fp32(item.next_sample.P, item.next_sample.O,
                                              item.next_sample.ply, cfg.qat_enabled);
             const double sign = ((item.next_sample.flags & FLAG_AFTER_PASS) != 0u) ? 1.0 : -1.0;
@@ -373,7 +419,7 @@ public:
                      detail::huber_loss_and_grad(fo.pred_discs, sign * fo_nxt.pred_discs,
                                                  cfg.huber_delta, d_dummy);
         }
-        return l_val + l_sig + l_bell;
+        return spec.l_val + l_sig + l_bell;
     }
 
     BatchMetrics train_step(const std::vector<TrainBatchItem>& batch, const TrainConfig& cfg) {
@@ -1052,14 +1098,11 @@ private:
         const auto fo = forward_with_cache(item.sample.P, item.sample.O, item.sample.ply,
                                            cfg.qat_enabled, fc);
 
-        const double target = static_cast<double>(detail::compute_target_discs(item.sample, cfg.lambda));
-        double d_pred = 0.0;
-        const double l_val = detail::huber_loss_and_grad(fo.pred_discs, target, cfg.huber_delta, d_pred);
-
+        const auto spec = detail::eval_value_loss_and_grad(item.sample, fo.pred_discs, cfg);
         double d_u = 0.0;
-        const double l_sig = detail::sigma_nll_loss_and_grad(
-            fo.u_sigma, fo.pred_discs, target, cfg.sigma_loss_weight, d_u
-        );
+        const double l_sig = spec.use_sigma
+            ? detail::sigma_nll_loss_and_grad(fo.u_sigma, fo.pred_discs, spec.target, cfg.sigma_loss_weight, d_u)
+            : 0.0;
 
         double l_bell = 0.0;
         double d_bell_cur = 0.0;
@@ -1067,7 +1110,7 @@ private:
         double d_bell_nxt = 0.0;
         bool backprop_nxt = false;
 
-        if (cfg.bellman_weight > 0.0f && item.has_next) {
+        if (spec.use_bellman && cfg.bellman_weight > 0.0f && item.has_next) {
             const auto fo_nxt = forward_with_cache(item.next_sample.P, item.next_sample.O,
                                                    item.next_sample.ply, cfg.qat_enabled, fc_nxt);
             const double sign = ((item.next_sample.flags & FLAG_AFTER_PASS) != 0u) ? 1.0 : -1.0;
@@ -1080,15 +1123,17 @@ private:
             backprop_nxt = true;
         }
 
-        const double err = static_cast<double>(fo.pred_discs) - target;
-        tw.metrics.value_loss   += l_val * inv_b;
+        tw.metrics.value_loss   += spec.l_val * inv_b;
         tw.metrics.sigma_loss   += l_sig * inv_b;
         tw.metrics.bellman_loss += l_bell * inv_b;
-        tw.metrics.total_loss   += (l_val + l_sig + l_bell) * inv_b;
-        tw.metrics.rmse_discs   += err * err;
-        tw.metrics.mae_discs    += std::abs(err);
+        tw.metrics.total_loss   += (spec.l_val + l_sig + l_bell) * inv_b;
+        tw.metrics.rmse_discs   += spec.err * spec.err;
+        tw.metrics.mae_discs    += std::abs(spec.err);
 
-        backward_from_cache(fc, (d_pred + d_bell_cur) * inv_b, d_u * inv_b, cfg, tw);
+        const double total_d_pred = spec.d_pred + d_bell_cur;
+        if (total_d_pred != 0.0 || d_u != 0.0) {
+            backward_from_cache(fc, total_d_pred * inv_b, d_u * inv_b, cfg, tw);
+        }
         if (backprop_nxt && d_bell_nxt != 0.0) {
             backward_from_cache(fc_nxt, d_bell_nxt * inv_b, 0.0, cfg, tw);
         }
@@ -1364,15 +1409,13 @@ public:
 
     double eval_sample_loss(const TrainBatchItem& item, const TrainConfig& cfg) const noexcept {
         const auto fo = forward_fp32(item.sample.P, item.sample.O, item.sample.ply, cfg.qat_enabled);
-        const double target = static_cast<double>(detail::compute_target_discs(item.sample, cfg.lambda));
-        double d_pred = 0.0;
-        const double l_val = detail::huber_loss_and_grad(fo.pred_discs, target, cfg.huber_delta, d_pred);
+        const auto spec = detail::eval_value_loss_and_grad(item.sample, fo.pred_discs, cfg);
         double d_u = 0.0;
-        const double l_sig = detail::sigma_nll_loss_and_grad(
-            fo.u_sigma, fo.pred_discs, target, cfg.sigma_loss_weight, d_u
-        );
+        const double l_sig = spec.use_sigma
+            ? detail::sigma_nll_loss_and_grad(fo.u_sigma, fo.pred_discs, spec.target, cfg.sigma_loss_weight, d_u)
+            : 0.0;
         double l_bell = 0.0;
-        if (cfg.bellman_weight > 0.0f && item.has_next) {
+        if (spec.use_bellman && cfg.bellman_weight > 0.0f && item.has_next) {
             const auto fo_nxt = forward_fp32(item.next_sample.P, item.next_sample.O,
                                              item.next_sample.ply, cfg.qat_enabled);
             const double sign = ((item.next_sample.flags & FLAG_AFTER_PASS) != 0u) ? 1.0 : -1.0;
@@ -1381,7 +1424,7 @@ public:
                      detail::huber_loss_and_grad(fo.pred_discs, sign * fo_nxt.pred_discs,
                                                  cfg.huber_delta, d_dummy);
         }
-        return l_val + l_sig + l_bell;
+        return spec.l_val + l_sig + l_bell;
     }
 
     BatchMetrics train_step(const std::vector<TrainBatchItem>& batch, const TrainConfig& cfg) {
@@ -2037,14 +2080,11 @@ private:
         const auto fo = forward_with_cache(item.sample.P, item.sample.O, item.sample.ply,
                                            cfg.qat_enabled, fc);
 
-        const double target = static_cast<double>(detail::compute_target_discs(item.sample, cfg.lambda));
-        double d_pred = 0.0;
-        const double l_val = detail::huber_loss_and_grad(fo.pred_discs, target, cfg.huber_delta, d_pred);
-
+        const auto spec = detail::eval_value_loss_and_grad(item.sample, fo.pred_discs, cfg);
         double d_u = 0.0;
-        const double l_sig = detail::sigma_nll_loss_and_grad(
-            fo.u_sigma, fo.pred_discs, target, cfg.sigma_loss_weight, d_u
-        );
+        const double l_sig = spec.use_sigma
+            ? detail::sigma_nll_loss_and_grad(fo.u_sigma, fo.pred_discs, spec.target, cfg.sigma_loss_weight, d_u)
+            : 0.0;
 
         double l_bell = 0.0;
         double d_bell_cur = 0.0;
@@ -2052,7 +2092,7 @@ private:
         double d_bell_nxt = 0.0;
         bool backprop_nxt = false;
 
-        if (cfg.bellman_weight > 0.0f && item.has_next) {
+        if (spec.use_bellman && cfg.bellman_weight > 0.0f && item.has_next) {
             const auto fo_nxt = forward_with_cache(item.next_sample.P, item.next_sample.O,
                                                    item.next_sample.ply, cfg.qat_enabled, fc_nxt);
             const double sign = ((item.next_sample.flags & FLAG_AFTER_PASS) != 0u) ? 1.0 : -1.0;
@@ -2065,15 +2105,17 @@ private:
             backprop_nxt = true;
         }
 
-        const double err = static_cast<double>(fo.pred_discs) - target;
-        tw.metrics.value_loss   += l_val * inv_b;
+        tw.metrics.value_loss   += spec.l_val * inv_b;
         tw.metrics.sigma_loss   += l_sig * inv_b;
         tw.metrics.bellman_loss += l_bell * inv_b;
-        tw.metrics.total_loss   += (l_val + l_sig + l_bell) * inv_b;
-        tw.metrics.rmse_discs   += err * err;
-        tw.metrics.mae_discs    += std::abs(err);
+        tw.metrics.total_loss   += (spec.l_val + l_sig + l_bell) * inv_b;
+        tw.metrics.rmse_discs   += spec.err * spec.err;
+        tw.metrics.mae_discs    += std::abs(spec.err);
 
-        backward_from_cache(fc, (d_pred + d_bell_cur) * inv_b, d_u * inv_b, cfg, tw);
+        const double total_d_pred = spec.d_pred + d_bell_cur;
+        if (total_d_pred != 0.0 || d_u != 0.0) {
+            backward_from_cache(fc, total_d_pred * inv_b, d_u * inv_b, cfg, tw);
+        }
         if (backprop_nxt && d_bell_nxt != 0.0) {
             backward_from_cache(fc_nxt, d_bell_nxt * inv_b, 0.0, cfg, tw);
         }

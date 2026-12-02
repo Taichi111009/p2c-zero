@@ -182,6 +182,28 @@ public:
         hdr_->total_written += static_cast<uint64_t>(n);
     }
 
+    // Thread-safe atomic append for TreeStrap internal-node samples.
+    // Marks every sample with FLAG_TREESTRAP_NODE | FLAG_GAME_END so Bellman
+    // consistency never links unrelated adjacent TreeStrap nodes.
+    void append_treestrap_samples(std::vector<TrainingSample>& samples) {
+        if (!is_open() || samples.empty()) return;
+        for (auto& s : samples) {
+            s.flags |= static_cast<uint8_t>(FLAG_TREESTRAP_NODE | FLAG_GAME_END);
+        }
+
+        std::lock_guard<std::mutex> lk(mtx_);
+        const uint64_t cap = hdr_->capacity;
+        uint64_t wp = hdr_->write_pos;
+        const size_t n = samples.size();
+        for (size_t i = 0; i < n; ++i) {
+            data_[wp] = samples[i];
+            ++wp;
+            if (wp >= cap) wp = 0ULL;
+        }
+        hdr_->write_pos = wp;
+        hdr_->total_written += static_cast<uint64_t>(n);
+    }
+
     const TrainingSample& at(uint64_t idx) const noexcept {
         return data_[idx % hdr_->capacity];
     }

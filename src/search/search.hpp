@@ -41,6 +41,88 @@ struct SearchResult {
     bool     exact_endgame   = false;
 };
 
+struct TreeStrapNode {
+    uint64_t P            = 0;
+    uint64_t O            = 0;
+    int16_t  search_score = 0;
+    uint8_t  ply          = 0;
+    uint8_t  search_depth = 0;
+    uint8_t  flags        = 0;
+};
+
+struct TreeStrapCollector {
+    static constexpr size_t kDedupSlots = 4096u;
+    int      min_depth    = 2;
+    size_t   max_per_move = 64;
+    uint64_t seen_in_move = 0;
+    uint64_t rng_state    = 0x72EE572A9ULL;
+    uint64_t root_key     = 0;
+    uint32_t dedup_epoch  = 1;
+    std::vector<TreeStrapNode> samples;
+    std::array<uint64_t, kDedupSlots> dedup_keys{};
+    std::array<uint32_t, kDedupSlots> dedup_stamps{};
+
+    void clear_move() noexcept {
+        samples.clear();
+        seen_in_move = 0;
+        root_key = 0;
+    }
+
+    void reset_move(uint64_t rkey) noexcept {
+        samples.clear();
+        seen_in_move = 0;
+        root_key = rkey;
+        if (++dedup_epoch == 0u) {
+            dedup_stamps.fill(0u);
+            dedup_epoch = 1u;
+        }
+    }
+
+    uint64_t next_rng() noexcept {
+        uint64_t z = (rng_state += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+
+    void record(uint64_t key, uint64_t P, uint64_t O, int best, int a0, int b0,
+                int ply, int depth) noexcept {
+        if (max_per_move == 0 || key == root_key) return;
+        const size_t slot = static_cast<size_t>(key) & (kDedupSlots - 1u);
+        if (dedup_stamps[slot] == dedup_epoch && dedup_keys[slot] == key) return;
+        dedup_stamps[slot] = dedup_epoch;
+        dedup_keys[slot]   = key;
+
+        uint8_t flags = FLAG_TREESTRAP_NODE;
+        if (best > a0 && best < b0) {
+            flags |= static_cast<uint8_t>(FLAG_BOUND_LOWER | FLAG_BOUND_UPPER);
+        } else if (best >= b0) {
+            flags |= FLAG_BOUND_LOWER;
+        } else {
+            flags |= FLAG_BOUND_UPPER;
+        }
+
+        const TreeStrapNode node{
+            P,
+            O,
+            static_cast<int16_t>(std::clamp(best, -SCORE_MAX, SCORE_MAX)),
+            static_cast<uint8_t>(std::clamp(ply, 0, 60)),
+            static_cast<uint8_t>(std::clamp(depth, 0, 63)),
+            flags
+        };
+
+        ++seen_in_move;
+        if (samples.size() < max_per_move) {
+            samples.push_back(node);
+        } else {
+            const uint64_t j = next_rng() % seen_in_move;
+            if (j < max_per_move) {
+                samples[static_cast<size_t>(j)] = node;
+            }
+        }
+    }
+};
+
 namespace detail {
 
 // Static square priority table for B4_HYBRID move ordering (higher = better)
@@ -59,6 +141,7 @@ struct ThreadState {
     int tid = 0;
     uint64_t nodes = 0;
     AbortGuard abort{};
+    TreeStrapCollector* ts_collector = nullptr;
     std::array<std::array<uint8_t, 2>, 64> killers{};
     std::array<std::array<int, 64>, 2> history{};
 
@@ -189,9 +272,11 @@ public:
         out_nodes += ts.nodes;
     }
 
-    SearchResult search(uint64_t P, uint64_t O, int ply, const SearchConfig& cfg) {
+    SearchResult search(uint64_t P, uint64_t O, int ply, const SearchConfig& cfg,
+                        TreeStrapCollector* ts_collector = nullptr) {
         bump_generation();
         stop_flag_.store(false, std::memory_order_relaxed);
+        if (ts_collector != nullptr) ts_collector->clear_move();
 
         const int num_threads = std::max(1, cfg.num_threads);
         const auto start_tp = std::chrono::steady_clock::now();
@@ -211,7 +296,7 @@ public:
                 return SearchResult{MOVE_NONE, sc, 0, 1, true};
             }
             // Forced pass: search opponent and negate result
-            SearchResult opp = search(O, P, ply, cfg);
+            SearchResult opp = search(O, P, ply, cfg, ts_collector);
             opp.best_move = MOVE_PASS;
             opp.score = -opp.score;
             return opp;
@@ -264,9 +349,18 @@ public:
                 break;
             }
             int iter_move = best_res.best_move;
+            const bool collect_here = (!exact_eg && ts_collector != nullptr && d == target_depth);
+            if (collect_here) {
+                ts_collector->reset_move(hash_board(P, O));
+                main_ts.ts_collector = ts_collector;
+            }
             int sc = search_root(P, O, d, ply, mpc_lvl, cfg, main_eval, main_ts, iter_move);
+            if (collect_here) {
+                main_ts.ts_collector = nullptr;
+            }
             if (std::abs(sc) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
                 stop_flag_.store(true, std::memory_order_relaxed);
+                if (ts_collector != nullptr) ts_collector->clear_move();
                 break;
             }
             best_res.best_move = iter_move;
@@ -648,13 +742,19 @@ private:
                 const uint16_t leaf_sig = Eval::kHasSigma ? static_eo.sigma : 0;
                 const int margin = mpc_->calc_margin(me, cfg.mpc_t_base, ply, empties, leaf_sig, cfg.mpc_dyn_t);
 
-                // Beta cutoff probe
+                // Beta cutoff probe (disable TreeStrap collector during shallow MPC probes)
+                TreeStrapCollector* const saved_ts = ts.ts_collector;
+                ts.ts_collector = nullptr;
                 const int bound_b = beta + margin;
                 if (bound_b <= SCORE_MAX) {
                     const int t_b = static_cast<int>(std::ceil((static_cast<float>(bound_b) - me.b) / me.a));
                     int sc = pvs(P, O, ds, t_b - 1, t_b, ply, false, 0, cfg, eval, ts);
-                    if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
+                    if (std::abs(sc) >= SCORE_ABORT) {
+                        ts.ts_collector = saved_ts;
+                        return SCORE_ABORT;
+                    }
                     if (MpcTable::predict_score(me, sc) >= bound_b) {
+                        ts.ts_collector = saved_ts;
                         return beta;
                     }
                 }
@@ -664,11 +764,16 @@ private:
                 if (bound_a >= -SCORE_MAX) {
                     const int t_a = static_cast<int>(std::floor((static_cast<float>(bound_a) - me.b) / me.a));
                     int sc = pvs(P, O, ds, t_a, t_a + 1, ply, false, 0, cfg, eval, ts);
-                    if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
+                    if (std::abs(sc) >= SCORE_ABORT) {
+                        ts.ts_collector = saved_ts;
+                        return SCORE_ABORT;
+                    }
                     if (MpcTable::predict_score(me, sc) <= bound_a) {
+                        ts.ts_collector = saved_ts;
                         return alpha;
                     }
                 }
+                ts.ts_collector = saved_ts;
             }
         }
 
@@ -826,6 +931,11 @@ private:
         }
 
         if (aborted) return SCORE_ABORT;
+
+        if (ts.ts_collector != nullptr && depth >= ts.ts_collector->min_depth &&
+            std::abs(best) < SCORE_INF) {
+            ts.ts_collector->record(key, P, O, best, a0, b0, ply, depth);
+        }
 
         int16_t store_lo = (best > a0)
                                ? static_cast<int16_t>(std::clamp(best, -SCORE_MAX, SCORE_MAX))

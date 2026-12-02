@@ -1,6 +1,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -388,7 +390,10 @@ static void test_nonreg_gate_and_phase4_schedule() {
     GateMode gm = GateMode::Strict;
     CHECK(parse_gate_mode("strict", gm) && gm == GateMode::Strict);
     CHECK(parse_gate_mode("nonreg", gm) && gm == GateMode::NonReg);
+    CHECK(parse_gate_mode("continuous", gm) && gm == GateMode::Continuous);
+    CHECK(std::string(gate_mode_name(GateMode::Continuous)) == "continuous");
     CHECK(!parse_gate_mode("unknown", gm));
+    CHECK(should_promote(GateMode::Continuous, 4, SprtState::REJECT, -50.0));
 
     const auto sc_s3 = sprt_config_for_evolve(GateMode::Strict, 3, 600);
     CHECK(sc_s3.elo0 == 0.0 && sc_s3.elo1 == 15.0 && sc_s3.max_games == 1000);
@@ -423,12 +428,51 @@ static void test_nonreg_gate_and_phase4_schedule() {
     for (int d = 3; d <= 10; ++d) {
         CHECK(eg_d2_shallow_depth(d) == expected_ds[d - 3]);
     }
-    std::printf("[PASS] NonReg promotion gate & Phase 4 (d=3..10 eg_d2) verification\n");
+    std::printf("[PASS] NonReg/Continuous gate & Phase 4 (d=3..10 eg_d2) verification\n");
+}
+
+static void test_continuous_and_init_fp_cli_smoke() {
+    namespace fs = std::filesystem;
+    const std::string src_fp  = "/tmp/p2c_test_init_src.p2zfp";
+    const std::string workdir = "/tmp/p2c_test_init_wd";
+    fs::remove(src_fp);
+    fs::remove_all(workdir);
+
+    CHECK(fs::exists("./build/p2c_zero"));
+
+    // Save an untrained/tiny CandB-8 FP32 checkpoint and launch evolve with --init-fp & continuous mode
+    {
+        L2HybridTrainer<8> tr(0x114514ULL);
+        CHECK(save_checkpoint_cand_b(tr, src_fp));
+    }
+
+    const std::string cmd =
+        "./build/p2c_zero evolve --model cand_b8 --workdir " + workdir +
+        " --init-fp " + src_fp +
+        " --gate-mode continuous --treestrap --treestrap-min-depth 2 --treestrap-max-game 80"
+        " --opening-min 4 --opening-max 14 --p4-gen 0 --p4-depth 3 --p4-endgame 8"
+        " --games-per-gen 12 --train-steps 4 --batch 64 --ring-cap 20000 --max-gens 2 --threads 4"
+        " > /dev/null";
+    const int rc = std::system(cmd.c_str());
+    CHECK(rc == 0);
+    CHECK(fs::exists(workdir + "/champion.p2z"));
+    CHECK(fs::exists(workdir + "/champion.p2zfp"));
+    CHECK(fs::exists(workdir + "/state.txt"));
+    CHECK(fs::exists(workdir + "/evolution_log.csv"));
+
+    std::ifstream ifs(workdir + "/evolution_log.csv");
+    std::string all_log((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    CHECK(all_log.find("CONTINUOUS_UPDATE") != std::string::npos);
+
+    fs::remove(src_fp);
+    fs::remove_all(workdir);
+    std::printf("[PASS] --init-fp + --gate-mode continuous + --treestrap CLI E2E smoke\n");
 }
 
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
+    test_continuous_and_init_fp_cli_smoke();
     const auto openings = test_xot_openings();
     test_mpc_calibrator(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);

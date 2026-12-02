@@ -107,7 +107,7 @@ $(BUILD_DIR)/bench_bitboard: tests/bench_bitboard.cpp $(CORE_HDRS) | $(BUILD_DIR
 $(BUILD_DIR)/bench_eval: tests/bench_eval.cpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
-test: $(TEST_BINS)
+test: $(TEST_BINS) $(CLI_BIN)
 	./$(BUILD_DIR)/test_core
 	./$(BUILD_DIR)/test_tt
 	./$(BUILD_DIR)/test_layer1

@@ -21,6 +21,9 @@ constexpr uint8_t FLAG_ENDGAME_EXACT     = 1u << 0;
 constexpr uint8_t FLAG_OFFPOLICY_TRUNCATE = 1u << 1;
 constexpr uint8_t FLAG_GAME_END          = 1u << 2;
 constexpr uint8_t FLAG_AFTER_PASS        = 1u << 3;
+constexpr uint8_t FLAG_TREESTRAP_NODE    = 1u << 4;
+constexpr uint8_t FLAG_BOUND_LOWER       = 1u << 5;
+constexpr uint8_t FLAG_BOUND_UPPER       = 1u << 6;
 
 // C++17 safe floor/ceil division by 128 avoiding negative right-shift UB/impl-def.
 inline constexpr int floor_div128(int x) noexcept {

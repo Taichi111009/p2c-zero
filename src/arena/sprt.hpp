@@ -217,18 +217,25 @@ private:
 };
 
 enum class GateMode {
-    Strict = 0,
-    NonReg = 1
+    Strict     = 0,
+    NonReg     = 1,
+    Continuous = 2
 };
 
 inline bool parse_gate_mode(const std::string& s, GateMode& out) noexcept {
-    if (s == "strict") { out = GateMode::Strict; return true; }
-    if (s == "nonreg") { out = GateMode::NonReg; return true; }
+    if (s == "strict")     { out = GateMode::Strict; return true; }
+    if (s == "nonreg")     { out = GateMode::NonReg; return true; }
+    if (s == "continuous") { out = GateMode::Continuous; return true; }
     return false;
 }
 
 inline const char* gate_mode_name(GateMode m) noexcept {
-    return (m == GateMode::Strict) ? "strict" : "nonreg";
+    switch (m) {
+        case GateMode::Strict:     return "strict";
+        case GateMode::NonReg:     return "nonreg";
+        case GateMode::Continuous: return "continuous";
+    }
+    return "unknown";
 }
 
 inline SprtConfig sprt_config_for_evolve(GateMode mode, int phase, int base_max_games) noexcept {
@@ -250,6 +257,9 @@ inline SprtConfig sprt_config_for_evolve(GateMode mode, int phase, int base_max_
 inline bool should_promote(GateMode mode, int phase, SprtState state, double sprt_elo,
                            double nonreg_min_elo = 5.0) noexcept {
     (void)phase;
+    if (mode == GateMode::Continuous) {
+        return true;
+    }
     if (mode == GateMode::Strict) {
         return state == SprtState::ACCEPT;
     }

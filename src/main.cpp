@@ -191,16 +191,22 @@ inline int cmd_selfplay(const ArgParser& ap) {
     cfg.gen0_bootstrap      = ap.has_flag("--gen0");
     cfg.search_depth        = ap.get_int("--depth", 4);
     cfg.endgame_empties     = ap.get_int("--endgame", 12);
-    cfg.mpc_enabled         = (mpc_ptr != nullptr);
-    cfg.mpc_t_base          = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
-    cfg.epsilon_greedy_prob = static_cast<float>(ap.get_double("--eps", 0.0));
-    cfg.gen_id              = static_cast<uint16_t>(ap.get_int("--gen", 0));
-    cfg.seed                = ap.get_u64("--seed", 0x5E1F91A7ULL);
+    cfg.mpc_enabled              = (mpc_ptr != nullptr);
+    cfg.mpc_t_base               = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
+    cfg.opening_random_min_plies = ap.get_int("--opening-min", 8);
+    cfg.opening_random_max_plies = ap.get_int("--opening-max", 8);
+    cfg.opening_random_plies     = cfg.opening_random_min_plies;
+    cfg.epsilon_greedy_prob      = static_cast<float>(ap.get_double("--eps", 0.0));
+    cfg.treestrap_enabled        = ap.has_flag("--treestrap");
+    cfg.treestrap_min_depth      = ap.get_int("--treestrap-min-depth", 2);
+    cfg.treestrap_max_per_game   = ap.get_int("--treestrap-max-game", 250);
+    cfg.gen_id                   = static_cast<uint16_t>(ap.get_int("--gen", 0));
+    cfg.seed                     = ap.get_u64("--seed", 0x5E1F91A7ULL);
 
     bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
         const auto st = p2c::train::run_selfplay(ev, mpc_ptr, ring, cfg);
         ring.sync();
-        std::printf("SelfPlay[%s%s]: games=%llu samples=%llu (exact=%llu pass=%llu offpolicy=%llu) | "
+        std::printf("SelfPlay[%s%s]: games=%llu samples=%llu (exact=%llu pass=%llu offpolicy=%llu treestrap=%llu) | "
                     "%.1f games/s, %.0f samples/s (%.2fs)\n",
                     model_kind_name(mk), cfg.gen0_bootstrap ? "/Gen0" : "",
                     static_cast<unsigned long long>(st.games_completed),
@@ -208,6 +214,7 @@ inline int cmd_selfplay(const ArgParser& ap) {
                     static_cast<unsigned long long>(st.exact_samples),
                     static_cast<unsigned long long>(st.pass_samples),
                     static_cast<unsigned long long>(st.offpolicy_samples),
+                    static_cast<unsigned long long>(st.treestrap_samples),
                     st.games_per_sec(), st.samples_per_sec(), st.elapsed_sec);
     });
     return ok ? 0 : 1;
@@ -240,6 +247,7 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
     tcfg.lambda            = static_cast<float>(ap.get_double("--lambda", 0.5));
     tcfg.bellman_weight    = static_cast<float>(ap.get_double("--bellman", 0.05));
     tcfg.ply_smooth_lambda = static_cast<float>(ap.get_double("--smooth", 0.0));
+    tcfg.treestrap_weight  = static_cast<float>(ap.get_double("--treestrap-weight", 0.75));
     const int steps        = ap.get_int("--steps", 200);
     const double qat_frac  = ap.get_double("--qat-frac", 0.25);
     const uint64_t seed    = ap.get_u64("--seed", 0x7A411123ULL);
@@ -660,43 +668,57 @@ inline EvalT load_evolve_eval(const std::string& p2z_path, bool default_nonlin,
     return make_evolve_eval<EvalT>(w, use_nl);
 }
 
-template <typename TrainerT, typename EvalT, typename SaveFpFn, typename LoadFpFn, typename GateFn>
+template <typename TrainerT, typename EvalT, typename SaveFpFn, typename LoadFpFn, typename GateFn, typename ExportP2zFn>
 inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
-                           SaveFpFn&& save_fp, LoadFpFn&& load_fp, GateFn&& gate_fn,
+                           SaveFpFn&& save_fp, LoadFpFn&& load_fp, GateFn&& gate_fn, ExportP2zFn&& export_p2z,
                            const std::string& model_name, bool eval_nonlin = true,
                            bool auto_phase2_nonlin = false, uint64_t init_seed = 0xE7017E00ULL) {
-    const std::string workdir      = ap.get_str("--workdir", "runs/evolve");
-    const int         max_gens     = ap.get_int("--max-gens", 5);
-    const double      max_seconds  = ap.get_double("--max-seconds", 0.0);
-    const int         games_gen    = ap.get_int("--games-per-gen", 1000);
-    const int         train_st     = ap.get_int("--train-steps", 400);
-    const int         batch_sz     = ap.get_int("--batch", 1024);
-    const int         sprt_games   = ap.get_int("--sprt-games", 600);
-    const int         nthreads     = ap.get_int("--threads", 4);
-    const uint64_t    ring_cap     = ap.get_u64("--ring-cap", 2000000ULL);
-    const uint64_t    train_window = ap.get_u64("--train-window", 0ULL);
-    const double      recent_ratio = std::clamp(ap.get_double("--recent-ratio", 0.50), 0.0, 1.0);
-    const float       mpc_t_base   = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
-    const int         p3_endgame   = ap.get_int("--p3-endgame", 14);
-    const int         p4_gen       = ap.get_int("--p4-gen", 40);
-    const int         p4_depth     = ap.get_int("--p4-depth", 10);
-    const int         p4_endgame   = ap.get_int("--p4-endgame", 16);
-    const float       p3_lambda    = static_cast<float>(ap.get_double("--p3-lambda", 0.45));
-    const float       p4_lambda    = static_cast<float>(ap.get_double("--p4-lambda", 0.50));
-    const int         edax_int     = std::max(1, ap.get_int("--edax-interval", 1));
-    const int         mpc_int      = std::max(1, ap.get_int("--mpc-interval", 1));
-    const std::string gate_str     = ap.get_str("--gate-mode", "nonreg");
-    const double      nonreg_elo   = ap.get_double("--nonreg-min-elo", 5.0);
-    const float       sp_eps       = static_cast<float>(ap.get_double("--eps", ap.get_double("--midgame-eps", 0.0)));
-    const std::string xot_p        = ap.get_str("--xot", "data/xot_openings.txt");
-    const std::string edax_bin     = ap.get_str("--edax-bin", "");
-    const int         edax_pairs   = ap.get_int("--edax-pairs", 100);
-    const double      base_lr      = ap.get_double("--lr", 0.5);
-    const float       ply_smooth   = static_cast<float>(ap.get_double("--smooth", 0.0));
+    const std::string workdir        = ap.get_str("--workdir", "runs/evolve");
+    const int         max_gens       = ap.get_int("--max-gens", 5);
+    const double      max_seconds    = ap.get_double("--max-seconds", 0.0);
+    const int         games_gen      = ap.get_int("--games-per-gen", 1000);
+    const int         train_st       = ap.get_int("--train-steps", 400);
+    const int         batch_sz       = ap.get_int("--batch", 1024);
+    const int         sprt_games     = ap.get_int("--sprt-games", 600);
+    const int         nthreads       = ap.get_int("--threads", 4);
+    const uint64_t    ring_cap       = ap.get_u64("--ring-cap", 2000000ULL);
+    const uint64_t    train_window   = ap.get_u64("--train-window", 0ULL);
+    const double      recent_ratio   = std::clamp(ap.get_double("--recent-ratio", 0.50), 0.0, 1.0);
+    const float       mpc_t_base     = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
+    const int         p3_endgame     = ap.get_int("--p3-endgame", 14);
+    const int         p4_gen         = ap.get_int("--p4-gen", 40);
+    const int         p4_depth       = ap.get_int("--p4-depth", 10);
+    const int         p4_endgame     = ap.get_int("--p4-endgame", 16);
+    const float       p3_lambda      = static_cast<float>(ap.get_double("--p3-lambda", 0.45));
+    const float       p4_lambda      = static_cast<float>(ap.get_double("--p4-lambda", 0.50));
+    const double      p4_lr_mult     = ap.get_double("--p4-lr-mult", 0.10);
+    const int         start_phase    = ap.get_int("--start-phase", -1);
+    const int         init_gen       = std::max(0, ap.get_int("--init-gen", 0));
+    const std::string init_fp        = ap.get_str("--init-fp", "");
+    const std::string init_mpc       = ap.get_str("--init-mpc", "");
+    const int         edax_int       = std::max(1, ap.get_int("--edax-interval", 1));
+    const int         mpc_int        = std::max(1, ap.get_int("--mpc-interval", 1));
+    const std::string gate_str       = ap.get_str("--gate-mode", "nonreg");
+    const double      nonreg_elo     = ap.get_double("--nonreg-min-elo", 5.0);
+    const float       sp_eps         = static_cast<float>(ap.get_double("--eps", ap.get_double("--midgame-eps", 0.0)));
+    const int         open_min       = ap.get_int("--opening-min", 8);
+    const int         open_max       = ap.get_int("--opening-max", 8);
+    const bool        ts_enabled     = ap.has_flag("--treestrap");
+    const int         ts_min_d       = ap.get_int("--treestrap-min-depth", 2);
+    const int         ts_max_game    = ap.get_int("--treestrap-max-game", 250);
+    const float       ts_weight      = static_cast<float>(ap.get_double("--treestrap-weight", 0.75));
+    const std::string xot_p          = ap.get_str("--xot", "data/xot_openings.txt");
+    const std::string edax_bin       = ap.get_str("--edax-bin", "");
+    const int         edax_pairs     = ap.get_int("--edax-pairs", 100);
+    const int         edax_start_lvl = std::max(1, ap.get_int("--edax-start-level", 1));
+    const int         edax_depth     = ap.get_int("--edax-depth", 0);
+    const int         edax_endgame   = ap.get_int("--edax-endgame", 0);
+    const double      base_lr        = ap.get_double("--lr", 0.5);
+    const float       ply_smooth     = static_cast<float>(ap.get_double("--smooth", 0.0));
 
     p2c::arena::GateMode gate_mode = p2c::arena::GateMode::NonReg;
     if (!p2c::arena::parse_gate_mode(gate_str, gate_mode)) {
-        std::fprintf(stderr, "Error: unknown --gate-mode '%s' (expected 'strict' or 'nonreg')\n",
+        std::fprintf(stderr, "Error: unknown --gate-mode '%s' (expected 'strict', 'nonreg', or 'continuous')\n",
                      gate_str.c_str());
         return 1;
     }
@@ -712,6 +734,8 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
     const std::string cand_p2z    = workdir + "/candidate.p2z";
     const std::string champ_fp    = workdir + "/champion.p2zfp";
     const std::string cand_fp     = workdir + "/candidate.p2zfp";
+    const std::string best_p2z    = workdir + "/best_edax.p2z";
+    const std::string best_fp     = workdir + "/best_edax.p2zfp";
     const std::string evo_csv     = workdir + "/evolution_log.csv";
 
     p2c::train::MmapRingBuffer ring;
@@ -720,15 +744,23 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         return 1;
     }
 
-    int start_gen = 0;
-    int champ_gen = 0;
-    int edax_lvl  = 1;
+    int start_gen = init_gen;
+    int champ_gen = init_gen;
+    int edax_lvl  = edax_start_lvl;
+    int best_edax_lvl = 0;
+    double best_edax_wr = -1.0;
     bool cur_nonlin = eval_nonlin;
-    {
+    if (fs::exists(state_path)) {
         std::ifstream ifs(state_path);
         int nl_flag = cur_nonlin ? 1 : 0;
         if (ifs && (ifs >> start_gen >> champ_gen >> edax_lvl)) {
             if (ifs >> nl_flag) cur_nonlin = (nl_flag != 0);
+            int blvl = 0;
+            double bwr = -1.0;
+            if (ifs >> blvl >> bwr) {
+                best_edax_lvl = blvl;
+                best_edax_wr  = bwr;
+            }
             if (fs::exists(champ_fp)) {
                 (void)load_fp(tr, champ_fp);
             }
@@ -739,6 +771,23 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
                         workdir.c_str(), start_gen, champ_gen, edax_lvl, cur_nonlin ? 1 : 0,
                         static_cast<unsigned long long>(ring.size()));
         }
+    } else if (!init_fp.empty()) {
+        if (!fs::exists(init_fp) || !load_fp(tr, init_fp)) {
+            std::fprintf(stderr, "Error: failed to load --init-fp checkpoint '%s'\n", init_fp.c_str());
+            return 1;
+        }
+        if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
+            cur_nonlin = tr.use_nonlinear();
+        }
+        if (!save_fp(tr, champ_fp) || !export_p2z(tr, champ_p2z)) {
+            std::fprintf(stderr, "Error: failed to initialize champion files in '%s'\n", workdir.c_str());
+            return 1;
+        }
+        if (!init_mpc.empty() && fs::exists(init_mpc)) {
+            fs::copy_file(init_mpc, mpc_path, fs::copy_options::overwrite_existing);
+        }
+        std::printf("Initialized '%s' from --init-fp '%s' (gen=%d edax_lvl=%d nonlin=%d)\n",
+                    workdir.c_str(), init_fp.c_str(), start_gen, edax_lvl, cur_nonlin ? 1 : 0);
     }
 
     p2c::search::MpcTable mpc_tbl;
@@ -747,19 +796,19 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
     const auto evolve_t0 = std::chrono::steady_clock::now();
 
     auto compute_phase = [&](int g, int& sp_depth, int& eg_empties, float& lambda, double& lr_mult) -> int {
-        if (g >= p4_gen) {
-            sp_depth = p4_depth; eg_empties = p4_endgame; lambda = p4_lambda; lr_mult = 0.10;
+        if (start_phase == 4 || g >= p4_gen) {
+            sp_depth = p4_depth; eg_empties = p4_endgame; lambda = p4_lambda; lr_mult = p4_lr_mult;
             return 4;
         }
-        if (g >= 12) {
+        if (start_phase == 3 || g >= 12) {
             sp_depth = 8; eg_empties = p3_endgame; lambda = p3_lambda; lr_mult = 0.20;
             return 3;
         }
-        if (g >= 6) {
+        if (start_phase == 2 || g >= 6) {
             sp_depth = 6; eg_empties = 14; lambda = 0.35f; lr_mult = 0.40;
             return 2;
         }
-        if (g >= 2) {
+        if (start_phase == 1 || g >= 2) {
             sp_depth = 6; eg_empties = 14; lambda = 0.25f; lr_mult = 0.70;
             return 1;
         }
@@ -783,17 +832,23 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         EvalT champ_ev = load_evolve_eval<EvalT>(champ_p2z, cur_nonlin, auto_phase2_nonlin, champ_exists);
 
         p2c::train::SelfPlayConfig sp_cfg{};
-        sp_cfg.num_threads     = nthreads;
-        sp_cfg.num_games       = games_gen;
-        sp_cfg.tt_mb_per_thread = 64;
-        sp_cfg.gen0_bootstrap  = (gen == 0 && ring.size() == 0);
-        sp_cfg.search_depth    = sp_depth;
-        sp_cfg.endgame_empties = eg_empties;
-        sp_cfg.mpc_enabled         = (phase >= 1 && has_mpc);
-        sp_cfg.mpc_t_base          = mpc_t_base;
-        sp_cfg.epsilon_greedy_prob = sp_eps;
-        sp_cfg.gen_id              = static_cast<uint16_t>(gen);
-        sp_cfg.seed            = 0x5E1F0000ULL + static_cast<uint64_t>(gen) * 1337ULL;
+        sp_cfg.num_threads              = nthreads;
+        sp_cfg.num_games                = games_gen;
+        sp_cfg.tt_mb_per_thread         = 64;
+        sp_cfg.gen0_bootstrap           = (gen == 0 && ring.size() == 0 && !champ_exists);
+        sp_cfg.search_depth             = sp_depth;
+        sp_cfg.endgame_empties          = eg_empties;
+        sp_cfg.mpc_enabled              = (phase >= 1 && has_mpc);
+        sp_cfg.mpc_t_base               = mpc_t_base;
+        sp_cfg.opening_random_plies     = open_min;
+        sp_cfg.opening_random_min_plies = open_min;
+        sp_cfg.opening_random_max_plies = open_max;
+        sp_cfg.epsilon_greedy_prob      = sp_eps;
+        sp_cfg.treestrap_enabled        = ts_enabled;
+        sp_cfg.treestrap_min_depth      = ts_min_d;
+        sp_cfg.treestrap_max_per_game   = ts_max_game;
+        sp_cfg.gen_id                   = static_cast<uint16_t>(gen);
+        sp_cfg.seed                     = 0x5E1F0000ULL + static_cast<uint64_t>(gen) * 1337ULL;
 
         const auto sp_st = p2c::train::run_selfplay(champ_ev, sp_cfg.mpc_enabled ? &mpc_tbl : nullptr, ring, sp_cfg);
         ring.set_current_gen(static_cast<uint32_t>(gen));
@@ -805,8 +860,8 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         if (need_mpc_cal) {
             auto pool = p2c::train::collect_calib_pool(ring, 40000, 0xC4100ULL + gen);
             p2c::train::MpcCalibConfig mc{};
-            mc.max_depth          = std::min(sp_depth, 10);
-            mc.samples_per_bucket = (sp_depth >= 9) ? 32 : 64;
+            mc.max_depth          = std::min(std::max(sp_depth, edax_depth), 10);
+            mc.samples_per_bucket = (mc.max_depth >= 9) ? 32 : 64;
             mc.num_threads        = nthreads;
             const auto cr = p2c::train::calibrate_mpc(champ_ev, pool, mpc_path, mc, &mpc_tbl);
             has_mpc = cr.saved;
@@ -835,8 +890,9 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         tcfg.num_threads       = nthreads;
         tcfg.lr                = static_cast<float>(phase_lr);
         tcfg.lambda            = lambda;
-        tcfg.bellman_weight    = (gen >= 1) ? 0.05f : 0.0f;
+        tcfg.bellman_weight    = (gen >= 1 || champ_exists) ? 0.05f : 0.0f;
         tcfg.ply_smooth_lambda = ply_smooth;
+        tcfg.treestrap_weight  = ts_weight;
 
         p2c::train::BatchMetrics last_m{};
         const int qat_start = (gen_train_st * 3) / 4;
@@ -862,18 +918,21 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         double val_final_mae = 0.0;
         {
             const uint64_t recent_win = std::max<uint64_t>(1ULL, std::min<uint64_t>(ring.size(), sp_st.samples_written));
-            const size_t n_hold = std::min<size_t>(2000u, static_cast<size_t>(recent_win));
+            const size_t n_hold = std::min<size_t>(sp_cfg.treestrap_enabled ? 12000u : 2000u, static_cast<size_t>(recent_win));
             auto hold_items = p2c::train::detail::sample_batch_from_ring(
                 ring, n_hold, 0xF1A1ULL + static_cast<uint64_t>(gen), recent_win, 1.0
             );
             double mae_sum = 0.0;
+            size_t root_cnt = 0;
             for (const auto& it : hold_items) {
+                if ((it.sample.flags & p2c::FLAG_TREESTRAP_NODE) != 0u) continue;
                 const auto fo = tr.forward_fp32(it.sample.P, it.sample.O, it.sample.ply, true);
                 const double pred = std::clamp(fo.pred_discs, -64.0, 64.0);
                 mae_sum += std::abs(pred - static_cast<double>(it.sample.final_diff));
+                if (++root_cnt >= 2000u) break;
             }
-            if (!hold_items.empty()) {
-                val_final_mae = mae_sum / static_cast<double>(hold_items.size());
+            if (root_cnt > 0) {
+                val_final_mae = mae_sum / static_cast<double>(root_cnt);
             }
         }
 
@@ -884,6 +943,10 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
             if (!champ_exists) {
                 promoted = true;
                 sprt_str = "BOOT_PROMOTE";
+            } else if (gate_mode == p2c::arena::GateMode::Continuous) {
+                promoted = true;
+                sprt_elo = 0.0;
+                sprt_str = "CONTINUOUS_UPDATE";
             } else {
                 bool cand_ok = false;
                 EvalT cand_ev = load_evolve_eval<EvalT>(cand_p2z, cur_nonlin, auto_phase2_nonlin, cand_ok);
@@ -940,8 +1003,8 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
                 ec.edax_bin        = edax_bin;
                 ec.edax_level      = tested_edax_lvl;
                 ec.num_pairs       = edax_pairs;
-                ec.engine_depth    = sp_depth;
-                ec.endgame_empties = eg_empties;
+                ec.engine_depth    = (edax_depth > 0) ? edax_depth : sp_depth;
+                ec.endgame_empties = (edax_endgame > 0) ? edax_endgame : eg_empties;
                 ec.num_threads     = nthreads;
                 ec.mpc_enabled     = (phase >= 1 && has_mpc);
                 ec.mpc_t_base      = mpc_t_base;
@@ -950,6 +1013,13 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
                 const auto er = p2c::arena::run_edax_benchmark(cur_champ, ec.mpc_enabled ? &mpc_tbl : nullptr, openings, ec);
                 if (er.available) {
                     edax_wr = er.win_rate;
+                    if (tested_edax_lvl > best_edax_lvl ||
+                        (tested_edax_lvl == best_edax_lvl && edax_wr > best_edax_wr)) {
+                        best_edax_lvl = tested_edax_lvl;
+                        best_edax_wr  = edax_wr;
+                        if (fs::exists(champ_p2z)) fs::copy_file(champ_p2z, best_p2z, fs::copy_options::overwrite_existing);
+                        if (fs::exists(champ_fp))  fs::copy_file(champ_fp,  best_fp,  fs::copy_options::overwrite_existing);
+                    }
                     if (edax_wr >= 0.70) {
                         if (edax_lvl == 1) edax_lvl = 5;
                         else if (edax_lvl == 5) edax_lvl = 10;
@@ -962,7 +1032,8 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         const double elapsed_wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - evolve_t0).count();
         {
             std::ofstream st_ofs(state_path);
-            st_ofs << (gen + 1) << ' ' << champ_gen << ' ' << edax_lvl << ' ' << (cur_nonlin ? 1 : 0) << '\n';
+            st_ofs << (gen + 1) << ' ' << champ_gen << ' ' << edax_lvl << ' ' << (cur_nonlin ? 1 : 0)
+                   << ' ' << best_edax_lvl << ' ' << best_edax_wr << '\n';
         }
         {
             bool need_hdr = !fs::exists(evo_csv);
@@ -1016,6 +1087,9 @@ inline int cmd_evolve(const ArgParser& ap) {
             [](const auto& t, const auto& v, const std::string& p) {
                 return p2c::train::verify_quantization_gate_cand_b(t, v, p, 3.0, 12.0);
             },
+            [](const auto& t, const std::string& p) {
+                return p2c::train::export_weights_cand_b(t)->save_p2z(p);
+            },
             model_str, true, false, seed
         );
     }
@@ -1027,6 +1101,9 @@ inline int cmd_evolve(const ArgParser& ap) {
             [](auto& t, const std::string& p) { return p2c::train::load_checkpoint_cand_b(t, p); },
             [](const auto& t, const auto& v, const std::string& p) {
                 return p2c::train::verify_quantization_gate_cand_b(t, v, p, 3.0, 12.0);
+            },
+            [](const auto& t, const std::string& p) {
+                return p2c::train::export_weights_cand_b(t)->save_p2z(p);
             },
             model_str, true, false, seed
         );
@@ -1044,6 +1121,9 @@ inline int cmd_evolve(const ArgParser& ap) {
             [](const auto& t, const auto& v, const std::string& p) {
                 return p2c::train::verify_quantization_gate_cand_a(t, v, p, 3.0, 12.0);
             },
+            [](const auto& t, const std::string& p) {
+                return p2c::train::export_weights_cand_a(t)->save_p2z(p, t.use_nonlinear());
+            },
             model_str, nonlin, is_auto, seed
         );
     }
@@ -1056,13 +1136,13 @@ inline void print_usage() {
         "P2C-Zero (C++17 x ARM64 NEON/SDOT Othello Engine)\n"
         "Usage: p2c_zero <subcommand> [options]\n\n"
         "Subcommands:\n"
-        "  selfplay       Run 4-core independent self-play into mmap ring buffer\n"
-        "  train          Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate (--train-window)\n"
+        "  selfplay       Run 4-core independent self-play into mmap ring buffer (--treestrap, --opening-min/max)\n"
+        "  train          Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate (--train-window, --treestrap-weight)\n"
         "  calibrate-mpc  Calibrate eg_d2 MPC linear regression table to CSV\n"
         "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv)\n"
         "  bench-edax     Play fixed-depth XOT benchmark against Edax 4.6/4.7 (-book-usage off)\n"
         "  bench-ffo      Evaluate trained model (and optional --exact solve) on FFO #40-59\n"
-        "  evolve         Run 5-stage curriculum (--gate-mode nonreg|strict, --nonreg-min-elo, --p3/p4-lambda, --eps, --edax/mpc-interval)\n"
+        "  evolve         Run 5-stage curriculum (--gate-mode nonreg|strict|continuous, --init-fp, --treestrap, --opening-min/max)\n"
     );
 }
 

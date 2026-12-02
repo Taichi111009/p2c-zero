@@ -21,20 +21,25 @@
 namespace p2c::train {
 
 struct SelfPlayConfig {
-    int      num_threads          = 4;
-    int      num_games            = 200;
-    size_t   tt_mb_per_thread     = 64;
-    bool     gen0_bootstrap       = false;
-    int      endgame_empties      = 12;
-    int      search_depth         = 4;
-    bool     mpc_enabled          = false;
-    bool     mpc_dyn_t            = true;
-    float    mpc_t_base           = 1.55f;
-    int      opening_random_plies = 8;    // Random diversity limited to ply 0..opening_random_plies-1
-    int      midgame_tie_margin   = 64;   // 64 = 0.5 disc allowed tie-break window for ply >= opening_random_plies
-    float    epsilon_greedy_prob  = 0.0f; // Experimental off-policy exploration (marks prior turns FLAG_OFFPOLICY_TRUNCATE)
-    uint16_t gen_id               = 0;
-    uint64_t seed                 = 0x5E1F91A7ULL;
+    int      num_threads              = 4;
+    int      num_games                = 200;
+    size_t   tt_mb_per_thread         = 64;
+    bool     gen0_bootstrap           = false;
+    int      endgame_empties          = 12;
+    int      search_depth             = 4;
+    bool     mpc_enabled              = false;
+    bool     mpc_dyn_t                = true;
+    float    mpc_t_base               = 1.55f;
+    int      opening_random_plies     = 8;    // Backward-compat fixed random opening length
+    int      opening_random_min_plies = 8;    // Variable random opening minimum plies
+    int      opening_random_max_plies = 8;    // Variable random opening maximum plies
+    int      midgame_tie_margin       = 64;   // 64 = 0.5 disc allowed tie-break window for ply >= open_plies
+    float    epsilon_greedy_prob      = 0.0f; // Experimental off-policy exploration (marks prior turns FLAG_OFFPOLICY_TRUNCATE)
+    bool     treestrap_enabled        = false;
+    int      treestrap_min_depth      = 2;
+    int      treestrap_max_per_game   = 250;
+    uint16_t gen_id                   = 0;
+    uint64_t seed                     = 0x5E1F91A7ULL;
 };
 
 struct SelfPlayStats {
@@ -44,6 +49,7 @@ struct SelfPlayStats {
     uint64_t pass_samples      = 0;
     uint64_t offpolicy_samples = 0;
     uint64_t exact_samples     = 0;
+    uint64_t treestrap_samples = 0;
     double   elapsed_sec       = 0.0;
 
     double games_per_sec() const noexcept {
@@ -208,6 +214,54 @@ inline void play_gen0_game(search::TranspositionTable& tt, uint8_t& tt_gen,
     MmapRingBuffer::finalize_game_flags(samples, -1);
 }
 
+struct GameTreeStrapSink {
+    static constexpr size_t kDedupSlots = 4096u;
+    std::array<uint64_t, kDedupSlots> keys{};
+    std::array<uint32_t, kDedupSlots> stamps{};
+    uint32_t epoch = 1u;
+    uint64_t seen  = 0ULL;
+
+    void reset_game() noexcept {
+        seen = 0ULL;
+        if (++epoch == 0u) {
+            stamps.fill(0u);
+            epoch = 1u;
+        }
+    }
+
+    void absorb_move(const search::TreeStrapCollector& col, size_t max_per_game, uint16_t gen_id,
+                     Rng64& rng, std::vector<TrainingSample>& out) {
+        if (max_per_game == 0) return;
+        for (const auto& node : col.samples) {
+            const uint64_t key = p2c::hash_board(node.P, node.O);
+            const size_t slot  = static_cast<size_t>(key) & (kDedupSlots - 1u);
+            if (stamps[slot] == epoch && keys[slot] == key) continue;
+            stamps[slot] = epoch;
+            keys[slot]   = key;
+
+            TrainingSample ts{};
+            ts.P            = node.P;
+            ts.O            = node.O;
+            ts.search_score = node.search_score;
+            ts.final_diff   = 0;
+            ts.ply          = node.ply;
+            ts.flags        = static_cast<uint8_t>(node.flags | FLAG_GAME_END);
+            ts.search_depth = node.search_depth;
+            ts.gen_id       = gen_id;
+
+            ++seen;
+            if (out.size() < max_per_game) {
+                out.push_back(ts);
+            } else {
+                const uint64_t j = rng.next() % seen;
+                if (j < max_per_game) {
+                    out[static_cast<size_t>(j)] = ts;
+                }
+            }
+        }
+    }
+};
+
 template <typename Eval>
 inline int play_search_game(search::SearchEngine<Eval>& engine,
                             search::TranspositionTable& tt,
@@ -216,12 +270,30 @@ inline int play_search_game(search::SearchEngine<Eval>& engine,
                             Rng64& rng,
                             std::vector<TrainingSample>& samples,
                             int& out_last_offpolicy_idx,
-                            SelfPlayStats& worker_stats) {
+                            SelfPlayStats& worker_stats,
+                            search::TreeStrapCollector* ts_collector = nullptr,
+                            GameTreeStrapSink* ts_sink = nullptr,
+                            std::vector<TrainingSample>* ts_samples = nullptr) {
     samples.clear();
     samples.reserve(64);
+    if (ts_samples != nullptr) ts_samples->clear();
+    if (ts_sink != nullptr) ts_sink->reset_game();
     std::vector<bool> sample_stm_is_black;
     sample_stm_is_black.reserve(64);
     out_last_offpolicy_idx = -1;
+
+    int open_min = cfg.opening_random_min_plies;
+    int open_max = cfg.opening_random_max_plies;
+    if (open_min == 8 && open_max == 8 && cfg.opening_random_plies != 8) {
+        open_min = cfg.opening_random_plies;
+        open_max = cfg.opening_random_plies;
+    }
+    open_min = std::max(0, open_min);
+    open_max = std::max(open_min, open_max);
+    const int open_plies = (open_max > open_min)
+        ? (open_min + static_cast<int>(rng.next() % static_cast<uint64_t>(open_max - open_min + 1)))
+        : open_min;
+    const size_t ts_cap = static_cast<size_t>(std::max(0, cfg.treestrap_max_per_game));
 
     Board b = Board::initial();
     int ply = 0;
@@ -258,8 +330,8 @@ inline int play_search_game(search::SearchEngine<Eval>& engine,
         }
         consec_pass = 0;
 
-        // Opening diversity strictly confined to ply < opening_random_plies
-        if (ply < cfg.opening_random_plies && empties > cfg.endgame_empties) {
+        // Opening diversity strictly confined to ply < open_plies
+        if (ply < open_plies && empties > cfg.endgame_empties) {
             const int sq = pick_random_legal_sq(moves, rng);
             const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
             b = apply_move(b, sq, fl);
@@ -299,8 +371,11 @@ inline int play_search_game(search::SearchEngine<Eval>& engine,
             continue;
         }
 
-        const auto res = engine.search(b.P, b.O, ply, scfg);
+        const auto res = engine.search(b.P, b.O, ply, scfg, ts_collector);
         worker_stats.total_nodes += res.nodes;
+        if (ts_collector != nullptr && ts_sink != nullptr && ts_samples != nullptr && !ts_collector->samples.empty()) {
+            ts_sink->absorb_move(*ts_collector, ts_cap, cfg.gen_id, rng, *ts_samples);
+        }
 
         TrainingSample s{};
         s.P            = b.P;
@@ -384,6 +459,17 @@ inline SelfPlayStats run_selfplay(const Eval& base_eval, const search::MpcTable*
             uint8_t tt_gen = 1u;
             detail::Rng64 rng(cfg.seed ^ (0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(tid + 1)));
             std::vector<TrainingSample> samples;
+            std::vector<TrainingSample> ts_samples;
+            std::unique_ptr<search::TreeStrapCollector> ts_col;
+            std::unique_ptr<detail::GameTreeStrapSink> ts_sink;
+            if (cfg.treestrap_enabled && !cfg.gen0_bootstrap && cfg.treestrap_max_per_game > 0) {
+                ts_col = std::make_unique<search::TreeStrapCollector>();
+                ts_col->min_depth    = std::max(1, cfg.treestrap_min_depth);
+                ts_col->max_per_move = std::max<size_t>(32u, static_cast<size_t>(cfg.treestrap_max_per_game) / 4u);
+                ts_col->rng_state    = cfg.seed ^ (0x72EE572A9ULL * static_cast<uint64_t>(tid + 1));
+                ts_sink = std::make_unique<detail::GameTreeStrapSink>();
+                ts_samples.reserve(static_cast<size_t>(cfg.treestrap_max_per_game));
+            }
             SelfPlayStats st{};
 
             while (true) {
@@ -391,15 +477,24 @@ inline SelfPlayStats run_selfplay(const Eval& base_eval, const search::MpcTable*
                 if (gid >= total_games) break;
 
                 int last_off = -1;
+                ts_samples.clear();
                 if (cfg.gen0_bootstrap) {
                     detail::play_gen0_game(tt, tt_gen, cfg, rng, samples, st);
                 } else {
-                    detail::play_search_game<Eval>(engine, tt, tt_gen, cfg, rng, samples, last_off, st);
+                    detail::play_search_game<Eval>(
+                        engine, tt, tt_gen, cfg, rng, samples, last_off, st,
+                        ts_col.get(), ts_sink.get(), &ts_samples
+                    );
                 }
 
                 if (!samples.empty()) {
                     detail::accumulate_stats<Eval>(samples, st);
                     ring_buf.append_game(samples, last_off);
+                }
+                if (!ts_samples.empty()) {
+                    ring_buf.append_treestrap_samples(ts_samples);
+                    st.samples_written   += ts_samples.size();
+                    st.treestrap_samples += ts_samples.size();
                 }
                 ++st.games_completed;
             }
@@ -419,6 +514,7 @@ inline SelfPlayStats run_selfplay(const Eval& base_eval, const search::MpcTable*
         total.pass_samples      += s.pass_samples;
         total.offpolicy_samples += s.offpolicy_samples;
         total.exact_samples     += s.exact_samples;
+        total.treestrap_samples += s.treestrap_samples;
     }
     return total;
 }

@@ -982,15 +982,213 @@ static void test_adamw_rollback_step_bound() {
     }
 }
 
+static void test_treestrap_gradients() {
+    auto batch = generate_synthetic_batch(2, 0x72EE64ADULL);
+    TrainBatchItem base_item = batch[0];
+    base_item.has_next = true;
+    base_item.next_sample = batch[1].sample;
+
+    TrainConfig cfg{};
+    cfg.huber_delta       = 4.0f;
+    cfg.treestrap_weight  = 0.75f;
+    cfg.sigma_loss_weight = 1.0f;
+    cfg.bellman_weight    = 0.25f;
+    cfg.qat_enabled       = false;
+
+    auto verify_cand_a = [&]() {
+        FusedNTupleTrainer tr(true);
+        tr.randomize_all_for_grad_check(0x72EA01ULL);
+        const double pred = tr.forward_fp32(base_item.sample.P, base_item.sample.O, base_item.sample.ply, false).pred_discs;
+        const int p0 = std::clamp<int>(base_item.sample.ply, 0, FusedNTupleTrainer::kNumPlies - 1);
+        const size_t w2_0 = FusedNTupleTrainer::kOffW2 + static_cast<size_t>(p0) * 64u + eval::sdot_weight_offset(16, 0, 0);
+        const size_t b2_0 = FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p0) * 4u + 0u;
+        const size_t b2_1 = FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p0) * 4u + 1u;
+
+        struct Pat { const char* name; uint8_t flags; double target_off; bool expect_active; bool expect_sigma; };
+        const std::array<Pat, 5> pats = {{
+            {"Exact",           static_cast<uint8_t>(FLAG_TREESTRAP_NODE | FLAG_BOUND_LOWER | FLAG_BOUND_UPPER), -3.0, true,  true},
+            {"Lower-Violated",  static_cast<uint8_t>(FLAG_TREESTRAP_NODE | FLAG_BOUND_LOWER), +3.0, true,  false},
+            {"Lower-Satisfied", static_cast<uint8_t>(FLAG_TREESTRAP_NODE | FLAG_BOUND_LOWER), -3.0, false, false},
+            {"Upper-Violated",  static_cast<uint8_t>(FLAG_TREESTRAP_NODE | FLAG_BOUND_UPPER), -3.0, true,  false},
+            {"Upper-Satisfied", static_cast<uint8_t>(FLAG_TREESTRAP_NODE | FLAG_BOUND_UPPER), +3.0, false, false}
+        }};
+
+        double max_rel = 0.0;
+        for (const auto& pt : pats) {
+            TrainBatchItem it = base_item;
+            it.sample.flags = pt.flags;
+            it.sample.search_score = static_cast<int16_t>(std::clamp<long>(std::lround((pred + pt.target_off) * SCORE_UNIT), -SCORE_MAX, SCORE_MAX));
+            std::vector<TrainBatchItem> one(1, it);
+
+            auto g = tr.compute_analytical_gradients(one, cfg);
+            if (!pt.expect_active) {
+                assert(tr.eval_sample_loss(it, cfg) == 0.0);
+                for (double v : g.fused_w) assert(v == 0.0);
+                for (double v : g.fused_h) assert(v == 0.0);
+                for (double v : g.rest_w)  assert(v == 0.0);
+                for (double v : g.dense)   assert(v == 0.0);
+                continue;
+            }
+            assert(tr.eval_sample_loss(it, cfg) > 0.0);
+
+            TrainConfig val_cfg = cfg;
+            val_cfg.sigma_loss_weight = 0.0f;
+            auto g_val = tr.compute_analytical_gradients(one, val_cfg);
+            auto loss_val = [&]() { return tr.eval_sample_loss(it, val_cfg); };
+            check_rel_err(pt.name, g_val.dense[w2_0], finite_diff(tr.mut_dense()[w2_0], loss_val, 1e-2), max_rel);
+            check_rel_err(pt.name, g_val.dense[b2_0], finite_diff(tr.mut_dense()[b2_0], loss_val, 1e-2), max_rel);
+
+            int checked_fw = 0;
+            for (size_t i = 0; i < tr.fused_w().size() && checked_fw < 4; ++i) {
+                if (std::abs(g_val.fused_w[i]) > 1e-6) {
+                    check_rel_err(pt.name, g_val.fused_w[i], finite_diff(tr.mut_fused_w()[i], loss_val, 1e-2), max_rel);
+                    ++checked_fw;
+                }
+            }
+            assert(checked_fw > 0);
+
+            if (pt.expect_sigma) {
+                auto loss_full = [&]() { return tr.eval_sample_loss(it, cfg); };
+                check_rel_err("Exact/CandA-b2_sig", g.dense[b2_1], finite_diff(tr.mut_dense()[b2_1], loss_full, 1e-2), max_rel);
+            } else {
+                assert(g.dense[b2_1] == 0.0);
+            }
+        }
+        return max_rel;
+    };
+
+    auto verify_cand_b = [&]() {
+        L2HybridTrainer<8> tr(0x72EB01ULL);
+        tr.randomize_all_for_grad_check(0x72EB01ULL);
+        const double pred = tr.forward_fp32(base_item.sample.P, base_item.sample.O, base_item.sample.ply, false).pred_discs;
+        const int p0 = std::clamp<int>(base_item.sample.ply, 0, L2HybridTrainer<8>::kNumPlies - 1);
+        const size_t wh3_0 = L2HybridTrainer<8>::kOffWH3 + static_cast<size_t>(p0) * 64u + eval::sdot_weight_offset(16, 0, 0);
+        const size_t bh3_0 = L2HybridTrainer<8>::kOffBH3 + static_cast<size_t>(p0) * 4u + 0u;
+        const size_t bh3_1 = L2HybridTrainer<8>::kOffBH3 + static_cast<size_t>(p0) * 4u + 1u;
+
+        struct Pat { const char* name; uint8_t flags; double target_off; bool expect_active; bool expect_sigma; };
+        const std::array<Pat, 5> pats = {{
+            {"Exact",           static_cast<uint8_t>(FLAG_TREESTRAP_NODE | FLAG_BOUND_LOWER | FLAG_BOUND_UPPER), -3.0, true,  true},
+            {"Lower-Violated",  static_cast<uint8_t>(FLAG_TREESTRAP_NODE | FLAG_BOUND_LOWER), +3.0, true,  false},
+            {"Lower-Satisfied", static_cast<uint8_t>(FLAG_TREESTRAP_NODE | FLAG_BOUND_LOWER), -3.0, false, false},
+            {"Upper-Violated",  static_cast<uint8_t>(FLAG_TREESTRAP_NODE | FLAG_BOUND_UPPER), -3.0, true,  false},
+            {"Upper-Satisfied", static_cast<uint8_t>(FLAG_TREESTRAP_NODE | FLAG_BOUND_UPPER), +3.0, false, false}
+        }};
+
+        double max_rel = 0.0;
+        for (const auto& pt : pats) {
+            TrainBatchItem it = base_item;
+            it.sample.flags = pt.flags;
+            it.sample.search_score = static_cast<int16_t>(std::clamp<long>(std::lround((pred + pt.target_off) * SCORE_UNIT), -SCORE_MAX, SCORE_MAX));
+            std::vector<TrainBatchItem> one(1, it);
+
+            auto g = tr.compute_analytical_gradients(one, cfg);
+            if (!pt.expect_active) {
+                assert(tr.eval_sample_loss(it, cfg) == 0.0);
+                for (double v : g) assert(v == 0.0);
+                continue;
+            }
+            assert(tr.eval_sample_loss(it, cfg) > 0.0);
+
+            TrainConfig val_cfg = cfg;
+            val_cfg.sigma_loss_weight = 0.0f;
+            auto g_val = tr.compute_analytical_gradients(one, val_cfg);
+            auto loss_val = [&]() { return tr.eval_sample_loss(it, val_cfg); };
+            check_rel_err(pt.name, g_val[wh3_0], finite_diff(tr.mut_params()[wh3_0], loss_val, 1e-2), max_rel);
+            check_rel_err(pt.name, g_val[bh3_0], finite_diff(tr.mut_params()[bh3_0], loss_val, 1e-2), max_rel);
+
+            if (pt.expect_sigma) {
+                auto loss_full = [&]() { return tr.eval_sample_loss(it, cfg); };
+                check_rel_err("Exact/CandB-bh3_sig", g[bh3_1], finite_diff(tr.mut_params()[bh3_1], loss_full, 1e-2), max_rel);
+            } else {
+                assert(g[bh3_1] == 0.0);
+            }
+        }
+        return max_rel;
+    };
+
+    const double err_a = verify_cand_a();
+    const double err_b = verify_cand_b();
+    std::printf("[PASS] TreeStrap 5-case one-sided Huber + zero-sigma grad check (< 1e-3): CandA=%.2e, CandB-8=%.2e\n",
+                err_a, err_b);
+}
+
+static void test_treestrap_selfplay_smoke() {
+    static_assert(sizeof(TrainingSample) == 24, "TrainingSample must remain 24 bytes");
+    const std::string path = "/tmp/p2c_test_treestrap_sp.ring";
+    std::remove(path.c_str());
+
+    MmapRingBuffer ring;
+    assert(ring.open(path, 65536ULL, true));
+
+    SelfPlayConfig sp{};
+    sp.num_threads              = 4;
+    sp.num_games                = 40;
+    sp.tt_mb_per_thread         = 8;
+    sp.gen0_bootstrap           = false;
+    sp.search_depth             = 4;
+    sp.endgame_empties          = 10;
+    sp.opening_random_min_plies = 4;
+    sp.opening_random_max_plies = 18;
+    sp.treestrap_enabled        = true;
+    sp.treestrap_min_depth      = 2;
+    sp.treestrap_max_per_game   = 250;
+    sp.gen_id                   = 7;
+    sp.seed                     = 0x72EE5940ULL;
+
+    const auto st = run_selfplay(eval::MobilityEval{}, nullptr, ring, sp);
+    assert(st.games_completed == 40);
+    assert(st.samples_written == ring.size());
+    const uint64_t root_samples = st.samples_written - st.treestrap_samples;
+    assert(root_samples > 0);
+    assert(st.treestrap_samples > root_samples * 2);
+
+    uint64_t cnt_ts = 0;
+    int min_start_ply = 999;
+    int max_start_ply = -1;
+    bool at_game_start = true;
+    for (uint64_t i = 0; i < ring.size(); ++i) {
+        const TrainingSample& s = ring.at(i);
+        if ((s.flags & FLAG_TREESTRAP_NODE) != 0u) {
+            ++cnt_ts;
+            assert((s.flags & FLAG_GAME_END) != 0u);
+            assert(!ring.has_next_in_game(i));
+            assert(s.final_diff == 0);
+            assert(s.search_depth >= 2);
+            assert((s.flags & (FLAG_BOUND_LOWER | FLAG_BOUND_UPPER)) != 0u);
+            at_game_start = true;
+        } else {
+            if (at_game_start) {
+                min_start_ply = std::min<int>(min_start_ply, s.ply);
+                max_start_ply = std::max<int>(max_start_ply, s.ply);
+            }
+            at_game_start = ((s.flags & FLAG_GAME_END) != 0u);
+        }
+    }
+    assert(cnt_ts == st.treestrap_samples);
+    assert(min_start_ply >= 4 && max_start_ply <= 18 && min_start_ply < max_start_ply);
+
+    ring.close();
+    std::remove(path.c_str());
+    std::printf("[PASS] TreeStrap 4T self-play smoke: games=%llu root=%llu treestrap=%llu (%.2fx) open_ply=[%d..%d]\n",
+                static_cast<unsigned long long>(st.games_completed),
+                static_cast<unsigned long long>(root_samples),
+                static_cast<unsigned long long>(st.treestrap_samples),
+                static_cast<double>(st.treestrap_samples) / static_cast<double>(root_samples),
+                min_start_ply, max_start_ply);
+}
+
 } // namespace
 
 int main() {
     test_ring_buffer();
     test_numerical_gradients();
+    test_treestrap_gradients();
     test_dead_zero_and_overfit();
     test_4t_determinism();
     test_checkpoints_and_quant_gate();
     test_selfplay_and_throughput();
+    test_treestrap_selfplay_smoke();
     test_sliding_window_sampling();
     test_cand_a_phase2_merge_quant_gate();
     test_adamw_rollback_step_bound();
