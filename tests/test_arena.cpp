@@ -407,13 +407,16 @@ static void test_nonreg_gate_and_phase4_schedule() {
     CHECK(!should_promote(GateMode::Strict, 2, SprtState::INCONCLUSIVE, +10.0));
     CHECK(!should_promote(GateMode::Strict, 2, SprtState::REJECT, -15.0));
 
-    // Non-regression promotion rules
+    // Non-regression promotion rules (default nonreg_min_elo = 5.0; ACCEPT unconditional)
     CHECK(should_promote(GateMode::NonReg, 2, SprtState::ACCEPT, +10.0));
+    CHECK(should_promote(GateMode::NonReg, 2, SprtState::ACCEPT, -0.5));
     CHECK(should_promote(GateMode::NonReg, 2, SprtState::INCONCLUSIVE, +10.0));
-    CHECK(should_promote(GateMode::NonReg, 4, SprtState::INCONCLUSIVE, 0.0));
+    CHECK(should_promote(GateMode::NonReg, 4, SprtState::INCONCLUSIVE, +5.0));
+    CHECK(!should_promote(GateMode::NonReg, 4, SprtState::INCONCLUSIVE, +4.9));
+    CHECK(!should_promote(GateMode::NonReg, 2, SprtState::INCONCLUSIVE, 0.0));
     CHECK(!should_promote(GateMode::NonReg, 2, SprtState::INCONCLUSIVE, -0.5));
-    CHECK(!should_promote(GateMode::NonReg, 2, SprtState::ACCEPT, -0.5));
     CHECK(!should_promote(GateMode::NonReg, 2, SprtState::REJECT, -15.0));
+    CHECK(should_promote(GateMode::NonReg, 2, SprtState::INCONCLUSIVE, +2.5, 2.0));
 
     // Verify all 8 Phase 4 (d=3..10) eg_d2 shallow pairs: (1,3),(2,4),(1,5),(2,6),(3,7),(4,8),(3,9),(4,10)
     constexpr int expected_ds[8] = {1, 2, 1, 2, 3, 4, 3, 4};

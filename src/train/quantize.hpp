@@ -137,13 +137,11 @@ inline bool load_checkpoint_cand_a(FusedNTupleTrainer& tr, const std::string& pa
     if (ck != hdr.checksum_fnv1a64) return false;
 
     tr.set_use_nonlinear(hdr.sub_config != 0u);
-    tr.set_step_count(hdr.step_count);
     tr.mut_fused_w() = std::move(fw);
     tr.mut_fused_h() = std::move(fh);
     tr.mut_rest_w()  = std::move(rw);
     tr.mut_dense()   = std::move(dn);
     tr.reset_optimizer();
-    tr.set_step_count(hdr.step_count);
     return true;
 }
 
@@ -303,7 +301,6 @@ inline bool load_checkpoint_cand_b(L2HybridTrainer<PatchProjDim>& tr, const std:
 
     tr.mut_params() = std::move(tmp);
     tr.reset_optimizer();
-    tr.set_step_count(hdr.step_count);
     return true;
 }
 

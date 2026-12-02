@@ -673,9 +673,13 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
     const int         p4_gen       = ap.get_int("--p4-gen", 40);
     const int         p4_depth     = ap.get_int("--p4-depth", 10);
     const int         p4_endgame   = ap.get_int("--p4-endgame", 16);
+    const float       p3_lambda    = static_cast<float>(ap.get_double("--p3-lambda", 0.45));
+    const float       p4_lambda    = static_cast<float>(ap.get_double("--p4-lambda", 0.50));
     const int         edax_int     = std::max(1, ap.get_int("--edax-interval", 1));
     const int         mpc_int      = std::max(1, ap.get_int("--mpc-interval", 1));
     const std::string gate_str     = ap.get_str("--gate-mode", "nonreg");
+    const double      nonreg_elo   = ap.get_double("--nonreg-min-elo", 5.0);
+    const float       sp_eps       = static_cast<float>(ap.get_double("--eps", ap.get_double("--midgame-eps", 0.0)));
     const std::string xot_p        = ap.get_str("--xot", "data/xot_openings.txt");
     const std::string edax_bin     = ap.get_str("--edax-bin", "");
     const int         edax_pairs   = ap.get_int("--edax-pairs", 100);
@@ -736,19 +740,19 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
 
     auto compute_phase = [&](int g, int& sp_depth, int& eg_empties, float& lambda, double& lr_mult) -> int {
         if (g >= p4_gen) {
-            sp_depth = p4_depth; eg_empties = p4_endgame; lambda = 0.75f; lr_mult = 0.10;
+            sp_depth = p4_depth; eg_empties = p4_endgame; lambda = p4_lambda; lr_mult = 0.10;
             return 4;
         }
         if (g >= 12) {
-            sp_depth = 8; eg_empties = p3_endgame; lambda = 0.70f; lr_mult = 0.20;
+            sp_depth = 8; eg_empties = p3_endgame; lambda = p3_lambda; lr_mult = 0.20;
             return 3;
         }
         if (g >= 6) {
-            sp_depth = 6; eg_empties = 14; lambda = 0.55f; lr_mult = 0.40;
+            sp_depth = 6; eg_empties = 14; lambda = 0.35f; lr_mult = 0.40;
             return 2;
         }
         if (g >= 2) {
-            sp_depth = 6; eg_empties = 14; lambda = 0.35f; lr_mult = 0.70;
+            sp_depth = 6; eg_empties = 14; lambda = 0.25f; lr_mult = 0.70;
             return 1;
         }
         sp_depth = 4; eg_empties = 12; lambda = 0.0f; lr_mult = 1.00;
@@ -777,8 +781,9 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         sp_cfg.gen0_bootstrap  = (gen == 0 && ring.size() == 0);
         sp_cfg.search_depth    = sp_depth;
         sp_cfg.endgame_empties = eg_empties;
-        sp_cfg.mpc_enabled     = (phase >= 1 && has_mpc);
-        sp_cfg.gen_id          = static_cast<uint16_t>(gen);
+        sp_cfg.mpc_enabled         = (phase >= 1 && has_mpc);
+        sp_cfg.epsilon_greedy_prob = sp_eps;
+        sp_cfg.gen_id              = static_cast<uint16_t>(gen);
         sp_cfg.seed            = 0x5E1F0000ULL + static_cast<uint64_t>(gen) * 1337ULL;
 
         const auto sp_st = p2c::train::run_selfplay(champ_ev, sp_cfg.mpc_enabled ? &mpc_tbl : nullptr, ring, sp_cfg);
@@ -843,6 +848,24 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         for (const auto& it : val_items) vals.push_back(it.sample);
         const auto qrep = gate_fn(tr, vals, cand_p2z);
 
+        double val_final_mae = 0.0;
+        {
+            const uint64_t recent_win = std::max<uint64_t>(1ULL, std::min<uint64_t>(ring.size(), sp_st.samples_written));
+            const size_t n_hold = std::min<size_t>(2000u, static_cast<size_t>(recent_win));
+            auto hold_items = p2c::train::detail::sample_batch_from_ring(
+                ring, n_hold, 0xF1A1ULL + static_cast<uint64_t>(gen), recent_win, 1.0
+            );
+            double mae_sum = 0.0;
+            for (const auto& it : hold_items) {
+                const auto fo = tr.forward_fp32(it.sample.P, it.sample.O, it.sample.ply, true);
+                const double pred = std::clamp(fo.pred_discs, -64.0, 64.0);
+                mae_sum += std::abs(pred - static_cast<double>(it.sample.final_diff));
+            }
+            if (!hold_items.empty()) {
+                val_final_mae = mae_sum / static_cast<double>(hold_items.size());
+            }
+        }
+
         bool promoted = false;
         double sprt_elo = 0.0;
         std::string sprt_str = "INIT";
@@ -868,7 +891,7 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
                 );
                 sprt_elo = ar.sprt.elo();
                 sprt_str = p2c::arena::PentanomialSprt::state_str(ar.final_state);
-                promoted = p2c::arena::should_promote(gate_mode, phase, ar.final_state, sprt_elo);
+                promoted = p2c::arena::should_promote(gate_mode, phase, ar.final_state, sprt_elo, nonreg_elo);
                 if (promoted && ar.final_state == p2c::arena::SprtState::INCONCLUSIVE) {
                     sprt_str = "NONREG_PROMOTE";
                 }
@@ -896,7 +919,7 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         const int tested_edax_lvl = edax_lvl;
         double edax_wr = -1.0;
         const bool run_edax = p2c::arena::EdaxProcess::is_available(edax_bin)
-                           && ((gen == 0) || (((gen + 1) % edax_int) == 0) || promoted);
+                           && ((gen == 0) || (((gen + 1) % edax_int) == 0));
         if (run_edax) {
             bool cw_ok = false;
             EvalT cur_champ = load_evolve_eval<EvalT>(champ_p2z, cur_nonlin, auto_phase2_nonlin, cw_ok);
@@ -932,26 +955,26 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
             bool need_hdr = !fs::exists(evo_csv);
             std::ofstream lofs(evo_csv, std::ios::app);
             if (need_hdr) {
-                lofs << "gen,phase,depth,samples_total,rmse_discs,qat_rms,sprt,sprt_elo,promoted,champ_gen,edax_lvl,edax_wr,elapsed_sec,fp32_rms\n";
+                lofs << "gen,phase,depth,samples_total,rmse_discs,qat_rms,sprt,sprt_elo,promoted,champ_gen,edax_lvl,edax_wr,elapsed_sec,fp32_rms,val_final_mae\n";
             }
             lofs << gen << ',' << phase << ',' << sp_depth << ',' << ring.size() << ','
                  << last_m.rmse_discs << ',' << qrep.qat_rms_discs << ','
                  << sprt_str << ',' << sprt_elo << ',' << (promoted ? 1 : 0) << ','
                  << champ_gen << ',' << tested_edax_lvl << ',' << edax_wr << ','
-                 << elapsed_wall << ',' << qrep.rms_err_discs << '\n';
+                 << elapsed_wall << ',' << qrep.rms_err_discs << ',' << val_final_mae << '\n';
         }
 
         if (edax_wr >= 0.0) {
-            std::printf("[Gen %d | %s | Phase %d d=%d lr=%.3f %s] selfplay=%llu games (%.0f samp/s) | RMSE=%.3f | %s (Elo=%.1f) | champ=%d | Edax[Lv.%d WR=%.1f%%] (%.0fs)\n",
+            std::printf("[Gen %d | %s | Phase %d d=%d lr=%.3f %s] selfplay=%llu games (%.0f samp/s) | RMSE=%.3f ValMAE=%.2f | %s (Elo=%.1f) | champ=%d | Edax[Lv.%d WR=%.1f%%] (%.0fs)\n",
                         gen, model_name.c_str(), phase, sp_depth, phase_lr, p2c::arena::gate_mode_name(gate_mode),
                         static_cast<unsigned long long>(sp_st.games_completed), sp_st.samples_per_sec(),
-                        last_m.rmse_discs, sprt_str.c_str(), sprt_elo, champ_gen,
+                        last_m.rmse_discs, val_final_mae, sprt_str.c_str(), sprt_elo, champ_gen,
                         tested_edax_lvl, edax_wr * 100.0, elapsed_wall);
         } else {
-            std::printf("[Gen %d | %s | Phase %d d=%d lr=%.3f %s] selfplay=%llu games (%.0f samp/s) | RMSE=%.3f | %s (Elo=%.1f) | champ=%d (%.0fs)\n",
+            std::printf("[Gen %d | %s | Phase %d d=%d lr=%.3f %s] selfplay=%llu games (%.0f samp/s) | RMSE=%.3f ValMAE=%.2f | %s (Elo=%.1f) | champ=%d (%.0fs)\n",
                         gen, model_name.c_str(), phase, sp_depth, phase_lr, p2c::arena::gate_mode_name(gate_mode),
                         static_cast<unsigned long long>(sp_st.games_completed), sp_st.samples_per_sec(),
-                        last_m.rmse_discs, sprt_str.c_str(), sprt_elo, champ_gen, elapsed_wall);
+                        last_m.rmse_discs, val_final_mae, sprt_str.c_str(), sprt_elo, champ_gen, elapsed_wall);
         }
         std::fflush(stdout);
 
@@ -1026,7 +1049,7 @@ inline void print_usage() {
         "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv)\n"
         "  bench-edax     Play fixed-depth XOT benchmark against Edax 4.6/4.7 (-book-usage off)\n"
         "  bench-ffo      Evaluate trained model (and optional --exact solve) on FFO #40-59\n"
-        "  evolve         Run 5-stage curriculum (--gate-mode nonreg|strict, --p4-gen/depth/endgame, --edax-interval, --mpc-interval)\n"
+        "  evolve         Run 5-stage curriculum (--gate-mode nonreg|strict, --nonreg-min-elo, --p3/p4-lambda, --eps, --edax/mpc-interval)\n"
     );
 }
 

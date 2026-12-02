@@ -247,12 +247,15 @@ inline SprtConfig sprt_config_for_evolve(GateMode mode, int phase, int base_max_
     return sc;
 }
 
-inline bool should_promote(GateMode mode, int phase, SprtState state, double sprt_elo) noexcept {
+inline bool should_promote(GateMode mode, int phase, SprtState state, double sprt_elo,
+                           double nonreg_min_elo = 5.0) noexcept {
     (void)phase;
     if (mode == GateMode::Strict) {
         return state == SprtState::ACCEPT;
     }
-    return (state == SprtState::ACCEPT || state == SprtState::INCONCLUSIVE) && (sprt_elo >= 0.0);
+    if (state == SprtState::ACCEPT) return true;
+    if (state == SprtState::INCONCLUSIVE) return sprt_elo >= nonreg_min_elo;
+    return false;
 }
 
 } // namespace p2c::arena

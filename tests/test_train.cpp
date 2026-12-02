@@ -538,7 +538,7 @@ static void test_checkpoints_and_quant_gate() {
         assert(save_checkpoint_cand_a(tr, ck_path));
         FusedNTupleTrainer tr2(false);
         assert(load_checkpoint_cand_a(tr2, ck_path));
-        assert(tr2.step_count() == 16 && tr2.use_nonlinear() == true);
+        assert(tr2.step_count() == 0 && tr2.use_nonlinear() == true);
         assert(tr2.dense() == tr.dense());
 
         auto rep = verify_quantization_gate_cand_a(tr2, val_samples, p2z_path, 0.25, 1.50);
@@ -560,7 +560,7 @@ static void test_checkpoints_and_quant_gate() {
         assert(save_checkpoint_cand_b(tr, ck_path));
         L2HybridTrainer<D> tr2(1);
         assert(load_checkpoint_cand_b(tr2, ck_path));
-        assert(tr2.step_count() == 16 && tr2.params() == tr.params());
+        assert(tr2.step_count() == 0 && tr2.params() == tr.params());
 
         auto rep = verify_quantization_gate_cand_b(tr2, val_samples, p2z_path, 0.75, 2.50);
         std::remove(ck_path.c_str());
@@ -874,6 +874,114 @@ static void test_cand_a_phase2_merge_quant_gate() {
                 rep1.qat_rms_discs, rep2.rms_err_discs, rep2.qat_rms_discs);
 }
 
+static void test_adamw_rollback_step_bound() {
+    auto b1 = generate_synthetic_batch(256, 0xAD0B1111ULL);
+    auto b2 = generate_synthetic_batch(256, 0xAD0B2222ULL);
+
+    TrainConfig cfg{};
+    cfg.num_threads       = 4;
+    cfg.lr                = 0.25f;
+    cfg.weight_decay      = 0.0f;
+    cfg.ply_smooth_lambda = 0.0f;
+
+    // 1. Cand A rollback & late-touch sparse step bound test (anti-6.53x explosion)
+    {
+        FusedNTupleTrainer tr(true);
+        tr.init_phase2_nonlinear(0x7777ULL, false);
+        for (int s = 0; s < 5; ++s) tr.train_step(b1, cfg);
+        tr.set_step_count(10000); // Simulate high global step count prior to rollback save
+
+        const std::string ck = "/tmp/p2c_test_rollback_a.p2zfp";
+        std::remove(ck.c_str());
+        assert(save_checkpoint_cand_a(tr, ck));
+
+        FusedNTupleTrainer tr2(false);
+        assert(load_checkpoint_cand_a(tr2, ck));
+        std::remove(ck.c_str());
+        assert(tr2.step_count() == 0);
+
+        const auto fw_before = tr2.fused_w();
+        const auto fh_before = tr2.fused_h();
+        const auto rw_before = tr2.rest_w();
+        const auto dn_before = tr2.dense();
+
+        // Simulate high global step_count to verify sparse per-param t_ guards untouched slots!
+        tr2.set_step_count(10000);
+        tr2.train_step(b2, cfg);
+
+        const double tol = 1.05;
+        double max_fw = 0.0, max_fh = 0.0, max_rw = 0.0, max_dn = 0.0;
+        for (size_t i = 0; i < fw_before.size(); ++i) {
+            max_fw = std::max<double>(max_fw, std::abs(tr2.fused_w()[i] - fw_before[i]));
+        }
+        for (size_t i = 0; i < fh_before.size(); ++i) {
+            max_fh = std::max<double>(max_fh, std::abs(tr2.fused_h()[i] - fh_before[i]));
+        }
+        for (size_t i = 0; i < rw_before.size(); ++i) {
+            max_rw = std::max<double>(max_rw, std::abs(tr2.rest_w()[i] - rw_before[i]));
+        }
+        for (size_t i = 0; i < dn_before.size(); ++i) {
+            float sc = 8.0f;
+            if (i < FusedNTupleTrainer::kOffBeta) sc = 16.0f;
+            else if (i < FusedNTupleTrainer::kOffW1) sc = 4.0f;
+            else if (i < FusedNTupleTrainer::kOffB1) sc = 1.0f;
+            else if (i < FusedNTupleTrainer::kOffW2) sc = 8.0f;
+            else if (i < FusedNTupleTrainer::kOffB2) sc = 1.0f;
+            const double d = std::abs(tr2.dense()[i] - dn_before[i]);
+            assert(d <= cfg.lr * sc * tol + 1e-4);
+            max_dn = std::max(max_dn, d / (cfg.lr * sc));
+        }
+        assert(max_fw <= cfg.lr * 16.0 * tol + 1e-4);
+        assert(max_fh <= cfg.lr *  1.0 * tol + 1e-4);
+        assert(max_rw <= cfg.lr * 16.0 * tol + 1e-4);
+        assert(max_dn <= tol + 1e-4);
+
+        std::printf("[PASS] CandA AdamW rollback & per-param sparse bound: fw=%.3f (<=%.2f) fh=%.3f (<=%.2f) rw=%.3f dense_norm=%.3fx\n",
+                    max_fw, cfg.lr * 16.0 * tol, max_fh, cfg.lr * tol, max_rw, max_dn);
+    }
+
+    // 2. Cand B rollback step bound test
+    {
+        L2HybridTrainer<8> tr(0x8888ULL);
+        for (int s = 0; s < 5; ++s) tr.train_step(b1, cfg);
+        tr.set_step_count(10000);
+
+        const std::string ck = "/tmp/p2c_test_rollback_b.p2zfp";
+        std::remove(ck.c_str());
+        assert(save_checkpoint_cand_b(tr, ck));
+
+        L2HybridTrainer<8> tr2(1);
+        assert(load_checkpoint_cand_b(tr2, ck));
+        std::remove(ck.c_str());
+        assert(tr2.step_count() == 0);
+
+        const auto p_before = tr2.params();
+        tr2.train_step(b2, cfg);
+
+        double max_ratio = 0.0;
+        for (size_t i = 0; i < p_before.size(); ++i) {
+            float sc = 1.0f;
+            if (i < L2HybridTrainer<8>::kOffPatchBiasC) sc = 1.0f;
+            else if (i < L2HybridTrainer<8>::kOffWCornerP) sc = 4.0f;
+            else if (i < L2HybridTrainer<8>::kOffBCornerP) sc = 1.0f;
+            else if (i < L2HybridTrainer<8>::kOffWEdgeP) sc = 16.0f;
+            else if (i < L2HybridTrainer<8>::kOffBEdgeP) sc = 1.0f;
+            else if (i < L2HybridTrainer<8>::kOffWH1) sc = 16.0f;
+            else if (i < L2HybridTrainer<8>::kOffBH1) sc = 1.0f;
+            else if (i < L2HybridTrainer<8>::kOffWH2) sc = 16.0f;
+            else if (i < L2HybridTrainer<8>::kOffBH2) sc = 1.0f;
+            else if (i < L2HybridTrainer<8>::kOffWH3) sc = 16.0f;
+            else if (i < L2HybridTrainer<8>::kOffBH3) sc = 1.0f;
+            else sc = 16.0f;
+            const double d = std::abs(tr2.params()[i] - p_before[i]);
+            const double ratio = d / (cfg.lr * sc);
+            assert(ratio <= 1.05 + 1e-4);
+            max_ratio = std::max(max_ratio, ratio);
+        }
+        std::printf("[PASS] CandB-8 AdamW rollback bound: max_step_ratio=%.3fx (<= 1.05x)\n", max_ratio);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -885,6 +993,7 @@ int main() {
     test_selfplay_and_throughput();
     test_sliding_window_sampling();
     test_cand_a_phase2_merge_quant_gate();
+    test_adamw_rollback_step_bound();
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }

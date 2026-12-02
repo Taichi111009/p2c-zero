@@ -324,7 +324,7 @@ inline int play_search_game(search::SearchEngine<Eval>& engine,
         // Midgame move selection: either experimental epsilon-greedy blunder (flags prior turns!)
         // or bounded tie-break among moves within midgame_tie_margin (0.5 disc).
         const int num_moves = bb::popcount(moves);
-        if (num_moves > 1 && cfg.epsilon_greedy_prob > 0.0f &&
+        if (num_moves > 1 && cfg.epsilon_greedy_prob > 0.0f && !res.exact_endgame &&
             rng.next_unit() < static_cast<double>(cfg.epsilon_greedy_prob)) {
             const int alt = pick_random_legal_sq(moves, rng);
             if (alt != chosen_sq) {

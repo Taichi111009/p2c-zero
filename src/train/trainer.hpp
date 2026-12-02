@@ -331,12 +331,16 @@ public:
     void reset_optimizer() {
         std::fill(m_fw_.begin(), m_fw_.end(), 0.0f);
         std::fill(v_fw_.begin(), v_fw_.end(), 0.0f);
+        std::fill(t_fw_.begin(), t_fw_.end(), static_cast<uint16_t>(0));
         std::fill(m_fh_.begin(), m_fh_.end(), 0.0f);
         std::fill(v_fh_.begin(), v_fh_.end(), 0.0f);
+        std::fill(t_fh_.begin(), t_fh_.end(), static_cast<uint16_t>(0));
         std::fill(m_rw_.begin(), m_rw_.end(), 0.0f);
         std::fill(v_rw_.begin(), v_rw_.end(), 0.0f);
+        std::fill(t_rw_.begin(), t_rw_.end(), static_cast<uint16_t>(0));
         std::fill(m_d_.begin(),  m_d_.end(),  0.0f);
         std::fill(v_d_.begin(),  v_d_.end(),  0.0f);
+        std::fill(t_d_.begin(),  t_d_.end(),  static_cast<uint16_t>(0));
         step_count_ = 0;
     }
 
@@ -428,8 +432,7 @@ public:
 
         // 2. Deterministic Barrier + 4-way Sharded Gradient Merge & AdamW Update (NO Hogwild!)
         ++step_count_;
-        const double bc1 = 1.0 - std::pow(static_cast<double>(cfg.beta1), static_cast<double>(step_count_));
-        const double bc2 = 1.0 - std::pow(static_cast<double>(cfg.beta2), static_cast<double>(step_count_));
+        ensure_bc_cache(cfg.beta1, cfg.beta2);
         const int reduce_shards = 4;
 
         auto update_shard = [&](int shard) {
@@ -442,13 +445,14 @@ public:
                     g += work_[static_cast<size_t>(t)].dense_g[idx];
                 }
                 if (g == 0.0 && cfg.weight_decay == 0.0f) continue;
-                apply_dense_adamw(idx, static_cast<float>(g), cfg, bc1, bc2);
+                apply_dense_adamw(idx, static_cast<float>(g), cfg);
             }
 
             // Stamp-cleared sparse shard reduction in deterministic thread order t = 0..active_threads-1
             auto& sw = shard_work_[static_cast<size_t>(shard)];
             auto reduce_sparse = [&](const auto& get_vec, std::vector<float>& weights,
                                      std::vector<float>& m_vec, std::vector<float>& v_vec,
+                                     std::vector<uint16_t>& t_vec,
                                      float lr_scale, float clip_mag) {
                 sw.touched.clear();
                 const uint32_t stamp = ++sw.stamp_gen;
@@ -472,12 +476,22 @@ public:
                 const double lr_eff = static_cast<double>(cfg.lr) * static_cast<double>(lr_scale);
                 for (uint32_t idx : sw.touched) {
                     const double g = sw.acc[idx >> 2];
+                    if (g == 0.0 && t_vec[idx] == 0u) {
+                        if (cfg.weight_decay != 0.0f) {
+                            double w = static_cast<double>(weights[idx]);
+                            w -= lr_eff * cfg.weight_decay * w;
+                            weights[idx] = std::clamp(static_cast<float>(w), -clip_mag, clip_mag);
+                        }
+                        continue;
+                    }
+                    if (t_vec[idx] < 65535u) ++t_vec[idx];
+                    const uint16_t tc = t_vec[idx];
                     const double m = static_cast<double>(cfg.beta1) * m_vec[idx] + (1.0 - cfg.beta1) * g;
                     const double v = static_cast<double>(cfg.beta2) * v_vec[idx] + (1.0 - cfg.beta2) * g * g;
                     m_vec[idx] = static_cast<float>(m);
                     v_vec[idx] = static_cast<float>(v);
-                    const double mhat = m / bc1;
-                    const double vhat = v / bc2;
+                    const double mhat = m * inv_bc1_at(tc);
+                    const double vhat = v * inv_bc2_at(tc);
                     double w = static_cast<double>(weights[idx]);
                     w -= lr_eff * (mhat / (std::sqrt(vhat) + cfg.eps) + cfg.weight_decay * w);
                     weights[idx] = std::clamp(static_cast<float>(w), -clip_mag, clip_mag);
@@ -485,14 +499,14 @@ public:
             };
 
             reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.fw_g[shard]; },
-                          fused_w_, m_fw_, v_fw_, 16.0f, 2047.0f);
+                          fused_w_, m_fw_, v_fw_, t_fw_, 16.0f, 2047.0f);
             sw.fw_touched = sw.touched;
             if (use_nonlinear_) {
                 reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.fh_g[shard]; },
-                              fused_h_, m_fh_, v_fh_, 1.0f, 127.0f);
+                              fused_h_, m_fh_, v_fh_, t_fh_, 1.0f, 127.0f);
             }
             reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.rw_g[shard]; },
-                          rest_w_, m_rw_, v_rw_, 16.0f, 2047.0f);
+                          rest_w_, m_rw_, v_rw_, t_rw_, 16.0f, 2047.0f);
             sw.rw_touched = sw.touched;
         };
 
@@ -652,6 +666,33 @@ private:
         double u_sigma    = 0.0;
     };
 
+    static constexpr size_t kBcCacheSize = 16384u;
+
+    void ensure_bc_cache(float beta1, float beta2) {
+        if (!inv_bc1_.empty() && cached_beta1_ == beta1 && cached_beta2_ == beta2) return;
+        inv_bc1_.resize(kBcCacheSize, 1.0);
+        inv_bc2_.resize(kBcCacheSize, 1.0);
+        double p1 = 1.0, p2 = 1.0;
+        for (size_t t = 1; t < kBcCacheSize; ++t) {
+            p1 *= static_cast<double>(beta1);
+            p2 *= static_cast<double>(beta2);
+            inv_bc1_[t] = 1.0 / std::max(1e-12, 1.0 - p1);
+            inv_bc2_[t] = 1.0 / std::max(1e-12, 1.0 - p2);
+        }
+        cached_beta1_ = beta1;
+        cached_beta2_ = beta2;
+    }
+
+    double inv_bc1_at(uint16_t tc) const noexcept {
+        const size_t idx = std::min<size_t>(tc, kBcCacheSize - 1u);
+        return inv_bc1_[idx];
+    }
+
+    double inv_bc2_at(uint16_t tc) const noexcept {
+        const size_t idx = std::min<size_t>(tc, kBcCacheSize - 1u);
+        return inv_bc2_[idx];
+    }
+
     void allocate() {
         const size_t n_fw = static_cast<size_t>(kNumEo16Blocks) * kFusedStates * 4u;
         const size_t n_fh = static_cast<size_t>(kNumEo16Blocks) * kFusedStates * 8u;
@@ -660,18 +701,22 @@ private:
         fused_w_.resize(n_fw);
         m_fw_.resize(n_fw);
         v_fw_.resize(n_fw);
+        t_fw_.assign(n_fw, static_cast<uint16_t>(0));
 
         fused_h_.resize(n_fh);
         m_fh_.resize(n_fh);
         v_fh_.resize(n_fh);
+        t_fh_.assign(n_fh, static_cast<uint16_t>(0));
 
         rest_w_.resize(n_rw);
         m_rw_.resize(n_rw);
         v_rw_.resize(n_rw);
+        t_rw_.assign(n_rw, static_cast<uint16_t>(0));
 
         dense_.resize(kDenseParams);
         m_d_.resize(kDenseParams);
         v_d_.resize(kDenseParams);
+        t_d_.assign(kDenseParams, static_cast<uint16_t>(0));
 
         const size_t max_sparse = std::max({n_fw, n_fh, n_rw});
         const size_t shard_cap  = (max_sparse + 3u) / 4u;
@@ -690,12 +735,7 @@ private:
         }
     }
 
-    void apply_dense_adamw(size_t idx, float g, const TrainConfig& cfg, double bc1, double bc2) noexcept {
-        const double m = static_cast<double>(cfg.beta1) * m_d_[idx] + (1.0 - cfg.beta1) * g;
-        const double v = static_cast<double>(cfg.beta2) * v_d_[idx] + (1.0 - cfg.beta2) * g * g;
-        m_d_[idx] = static_cast<float>(m);
-        v_d_[idx] = static_cast<float>(v);
-
+    void apply_dense_adamw(size_t idx, float g, const TrainConfig& cfg) noexcept {
         float lr_scale = 1.0f;
         float clip_mag = 127.0f;
         if (idx < kOffBeta) {
@@ -720,7 +760,22 @@ private:
 
         const double lr_eff = static_cast<double>(cfg.lr) * static_cast<double>(lr_scale);
         double w = static_cast<double>(dense_[idx]);
-        w -= lr_eff * ((m / bc1) / (std::sqrt(v / bc2) + cfg.eps) + cfg.weight_decay * w);
+        if (g == 0.0f && t_d_[idx] == 0u) {
+            w -= lr_eff * cfg.weight_decay * w;
+            dense_[idx] = std::clamp(static_cast<float>(w), -clip_mag, clip_mag);
+            return;
+        }
+
+        if (t_d_[idx] < 65535u) ++t_d_[idx];
+        const uint16_t tc = t_d_[idx];
+        const double m = static_cast<double>(cfg.beta1) * m_d_[idx] + (1.0 - cfg.beta1) * g;
+        const double v = static_cast<double>(cfg.beta2) * v_d_[idx] + (1.0 - cfg.beta2) * g * g;
+        m_d_[idx] = static_cast<float>(m);
+        v_d_[idx] = static_cast<float>(v);
+
+        const double mhat = m * inv_bc1_at(tc);
+        const double vhat = v * inv_bc2_at(tc);
+        w -= lr_eff * (mhat / (std::sqrt(vhat) + cfg.eps) + cfg.weight_decay * w);
         dense_[idx] = std::clamp(static_cast<float>(w), -clip_mag, clip_mag);
     }
 
@@ -1080,9 +1135,16 @@ private:
     uint64_t step_count_ = 0;
 
     std::vector<float> fused_w_, m_fw_, v_fw_;
+    std::vector<uint16_t> t_fw_;
     std::vector<float> fused_h_, m_fh_, v_fh_;
+    std::vector<uint16_t> t_fh_;
     std::vector<float> rest_w_,  m_rw_, v_rw_;
+    std::vector<uint16_t> t_rw_;
     std::vector<float> dense_,   m_d_,  v_d_;
+    std::vector<uint16_t> t_d_;
+    std::vector<double> inv_bc1_, inv_bc2_;
+    float cached_beta1_ = -1.0f;
+    float cached_beta2_ = -1.0f;
 
     std::vector<ThreadWork> work_;
     std::array<ShardReduceWork, 4> shard_work_;
@@ -1167,6 +1229,7 @@ public:
         params_.resize(kTotalParams);
         m_.resize(kTotalParams);
         v_.resize(kTotalParams);
+        t_.assign(kTotalParams, static_cast<uint16_t>(0));
         init_deterministic(seed);
     }
 
@@ -1285,6 +1348,7 @@ public:
     void reset_optimizer() {
         std::fill(m_.begin(), m_.end(), 0.0f);
         std::fill(v_.begin(), v_.end(), 0.0f);
+        std::fill(t_.begin(), t_.end(), static_cast<uint16_t>(0));
         step_count_ = 0;
     }
 
@@ -1368,8 +1432,7 @@ public:
 
         // Deterministic Barrier + 4-way Parameter Partitioned AdamW (NO Hogwild!)
         ++step_count_;
-        const double bc1 = 1.0 - std::pow(static_cast<double>(cfg.beta1), static_cast<double>(step_count_));
-        const double bc2 = 1.0 - std::pow(static_cast<double>(cfg.beta2), static_cast<double>(step_count_));
+        ensure_bc_cache(cfg.beta1, cfg.beta2);
 
         auto reduce_shard = [&](int shard) {
             const size_t beg = (kTotalParams * static_cast<size_t>(shard)) / 4u;
@@ -1380,7 +1443,7 @@ public:
                     g += work_[static_cast<size_t>(t)].grad[idx];
                 }
                 if (g == 0.0 && cfg.weight_decay == 0.0f) continue;
-                apply_param_adamw(idx, static_cast<float>(g), cfg, bc1, bc2);
+                apply_param_adamw(idx, static_cast<float>(g), cfg);
             }
         };
 
@@ -1506,18 +1569,55 @@ private:
         }
     }
 
-    void apply_param_adamw(size_t idx, float g, const TrainConfig& cfg, double bc1, double bc2) noexcept {
-        const double m = static_cast<double>(cfg.beta1) * m_[idx] + (1.0 - cfg.beta1) * g;
-        const double v = static_cast<double>(cfg.beta2) * v_[idx] + (1.0 - cfg.beta2) * g * g;
-        m_[idx] = static_cast<float>(m);
-        v_[idx] = static_cast<float>(v);
+    static constexpr size_t kBcCacheSize = 16384u;
 
+    void ensure_bc_cache(float beta1, float beta2) {
+        if (!inv_bc1_.empty() && cached_beta1_ == beta1 && cached_beta2_ == beta2) return;
+        inv_bc1_.resize(kBcCacheSize, 1.0);
+        inv_bc2_.resize(kBcCacheSize, 1.0);
+        double p1 = 1.0, p2 = 1.0;
+        for (size_t t = 1; t < kBcCacheSize; ++t) {
+            p1 *= static_cast<double>(beta1);
+            p2 *= static_cast<double>(beta2);
+            inv_bc1_[t] = 1.0 / std::max(1e-12, 1.0 - p1);
+            inv_bc2_[t] = 1.0 / std::max(1e-12, 1.0 - p2);
+        }
+        cached_beta1_ = beta1;
+        cached_beta2_ = beta2;
+    }
+
+    double inv_bc1_at(uint16_t tc) const noexcept {
+        const size_t idx = std::min<size_t>(tc, kBcCacheSize - 1u);
+        return inv_bc1_[idx];
+    }
+
+    double inv_bc2_at(uint16_t tc) const noexcept {
+        const size_t idx = std::min<size_t>(tc, kBcCacheSize - 1u);
+        return inv_bc2_[idx];
+    }
+
+    void apply_param_adamw(size_t idx, float g, const TrainConfig& cfg) noexcept {
         float lr_scale = 1.0f, clip_mag = 127.0f;
         param_tier(idx, lr_scale, clip_mag);
 
         const double lr_eff = static_cast<double>(cfg.lr) * static_cast<double>(lr_scale);
         double w = static_cast<double>(params_[idx]);
-        w -= lr_eff * ((m / bc1) / (std::sqrt(v / bc2) + cfg.eps) + cfg.weight_decay * w);
+        if (g == 0.0f && t_[idx] == 0u) {
+            w -= lr_eff * cfg.weight_decay * w;
+            params_[idx] = std::clamp(static_cast<float>(w), -clip_mag, clip_mag);
+            return;
+        }
+
+        if (t_[idx] < 65535u) ++t_[idx];
+        const uint16_t tc = t_[idx];
+        const double m = static_cast<double>(cfg.beta1) * m_[idx] + (1.0 - cfg.beta1) * g;
+        const double v = static_cast<double>(cfg.beta2) * v_[idx] + (1.0 - cfg.beta2) * g * g;
+        m_[idx] = static_cast<float>(m);
+        v_[idx] = static_cast<float>(v);
+
+        const double mhat = m * inv_bc1_at(tc);
+        const double vhat = v * inv_bc2_at(tc);
+        w -= lr_eff * (mhat / (std::sqrt(vhat) + cfg.eps) + cfg.weight_decay * w);
         params_[idx] = std::clamp(static_cast<float>(w), -clip_mag, clip_mag);
     }
 
@@ -1998,6 +2098,10 @@ private:
 
     uint64_t step_count_ = 0;
     std::vector<float> params_, m_, v_;
+    std::vector<uint16_t> t_;
+    std::vector<double> inv_bc1_, inv_bc2_;
+    float cached_beta1_ = -1.0f;
+    float cached_beta2_ = -1.0f;
     std::vector<ThreadWork> work_;
 };
 
