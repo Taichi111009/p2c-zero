@@ -384,8 +384,48 @@ static void test_edax_protocol_smoke(const std::vector<XotOpening>& openings) {
                 res.win_rate * 100.0, res.avg_disc_diff, res.pass_syncs, res.elapsed_sec);
 }
 
+static void test_nonreg_gate_and_phase4_schedule() {
+    GateMode gm = GateMode::Strict;
+    CHECK(parse_gate_mode("strict", gm) && gm == GateMode::Strict);
+    CHECK(parse_gate_mode("nonreg", gm) && gm == GateMode::NonReg);
+    CHECK(!parse_gate_mode("unknown", gm));
+
+    const auto sc_s3 = sprt_config_for_evolve(GateMode::Strict, 3, 600);
+    CHECK(sc_s3.elo0 == 0.0 && sc_s3.elo1 == 15.0 && sc_s3.max_games == 1000);
+
+    const auto sc_n1 = sprt_config_for_evolve(GateMode::NonReg, 1, 600);
+    CHECK(sc_n1.elo0 == 0.0 && sc_n1.elo1 == 15.0 && sc_n1.max_games == 600);
+
+    const auto sc_n2 = sprt_config_for_evolve(GateMode::NonReg, 2, 600);
+    CHECK(sc_n2.elo0 == -10.0 && sc_n2.elo1 == 5.0 && sc_n2.max_games == 400);
+
+    const auto sc_n4 = sprt_config_for_evolve(GateMode::NonReg, 4, 600);
+    CHECK(sc_n4.elo0 == -10.0 && sc_n4.elo1 == 5.0 && sc_n4.max_games == 400);
+
+    // Strict promotion rules
+    CHECK(should_promote(GateMode::Strict, 2, SprtState::ACCEPT, +10.0));
+    CHECK(!should_promote(GateMode::Strict, 2, SprtState::INCONCLUSIVE, +10.0));
+    CHECK(!should_promote(GateMode::Strict, 2, SprtState::REJECT, -15.0));
+
+    // Non-regression promotion rules
+    CHECK(should_promote(GateMode::NonReg, 2, SprtState::ACCEPT, +10.0));
+    CHECK(should_promote(GateMode::NonReg, 2, SprtState::INCONCLUSIVE, +10.0));
+    CHECK(should_promote(GateMode::NonReg, 4, SprtState::INCONCLUSIVE, 0.0));
+    CHECK(!should_promote(GateMode::NonReg, 2, SprtState::INCONCLUSIVE, -0.5));
+    CHECK(!should_promote(GateMode::NonReg, 2, SprtState::ACCEPT, -0.5));
+    CHECK(!should_promote(GateMode::NonReg, 2, SprtState::REJECT, -15.0));
+
+    // Verify all 8 Phase 4 (d=3..10) eg_d2 shallow pairs: (1,3),(2,4),(1,5),(2,6),(3,7),(4,8),(3,9),(4,10)
+    constexpr int expected_ds[8] = {1, 2, 1, 2, 3, 4, 3, 4};
+    for (int d = 3; d <= 10; ++d) {
+        CHECK(eg_d2_shallow_depth(d) == expected_ds[d - 3]);
+    }
+    std::printf("[PASS] NonReg promotion gate & Phase 4 (d=3..10 eg_d2) verification\n");
+}
+
 int main() {
     test_pentanomial_sprt();
+    test_nonreg_gate_and_phase4_schedule();
     const auto openings = test_xot_openings();
     test_mpc_calibrator(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);

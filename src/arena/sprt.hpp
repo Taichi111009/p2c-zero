@@ -216,4 +216,43 @@ private:
     double disc_diff_sum_ = 0.0;
 };
 
+enum class GateMode {
+    Strict = 0,
+    NonReg = 1
+};
+
+inline bool parse_gate_mode(const std::string& s, GateMode& out) noexcept {
+    if (s == "strict") { out = GateMode::Strict; return true; }
+    if (s == "nonreg") { out = GateMode::NonReg; return true; }
+    return false;
+}
+
+inline const char* gate_mode_name(GateMode m) noexcept {
+    return (m == GateMode::Strict) ? "strict" : "nonreg";
+}
+
+inline SprtConfig sprt_config_for_evolve(GateMode mode, int phase, int base_max_games) noexcept {
+    SprtConfig sc{};
+    sc.alpha = 0.05;
+    sc.beta  = 0.05;
+    if (mode == GateMode::NonReg && phase >= 2) {
+        sc.elo0      = -10.0;
+        sc.elo1      = 5.0;
+        sc.max_games = std::min(base_max_games, 400);
+    } else {
+        sc.elo0      = 0.0;
+        sc.elo1      = 15.0;
+        sc.max_games = (phase >= 3) ? std::max(base_max_games, 1000) : base_max_games;
+    }
+    return sc;
+}
+
+inline bool should_promote(GateMode mode, int phase, SprtState state, double sprt_elo) noexcept {
+    (void)phase;
+    if (mode == GateMode::Strict) {
+        return state == SprtState::ACCEPT;
+    }
+    return (state == SprtState::ACCEPT || state == SprtState::INCONCLUSIVE) && (sprt_elo >= 0.0);
+}
+
 } // namespace p2c::arena
