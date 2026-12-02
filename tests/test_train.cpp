@@ -1200,8 +1200,8 @@ static void test_root_rmse_and_ts_viol_metrics() {
         for (size_t i = 0; i < 4; ++i) {
             batch[i].has_next = false;
             batch[i].sample.flags &= static_cast<uint8_t>(~FLAG_TREESTRAP_NODE);
-            const double pred = tr.forward_fp32(batch[i].sample.P, batch[i].sample.O, batch[i].sample.ply, false).pred_discs;
-            const auto sp = detail::eval_value_loss_and_grad(batch[i].sample, pred, cfg);
+            const auto fo = tr.forward_fp32(batch[i].sample.P, batch[i].sample.O, batch[i].sample.ply, false);
+            const auto sp = detail::eval_value_loss_and_grad(batch[i].sample, fo.pred_discs, fo.u_sigma, cfg);
             sq_sum += sp.err * sp.err;
         }
         const double expected_root_rmse = std::sqrt(sq_sum / 4.0);
@@ -1243,6 +1243,303 @@ static void test_root_rmse_and_ts_viol_metrics() {
     std::printf("[PASS] Mixed RootRMSE + TsViol metrics & defaults (min_depth=4, max_game=50, weight=0.25)\n");
 }
 
+static void test_p2_hpf_lossless_and_4t_determinism() {
+    const std::string v1_path  = "/tmp/p2c_test_p2hpf_v1.p2zfp";
+    const std::string v2_path  = "/tmp/p2c_test_p2hpf_v2.p2zfp";
+    const std::string p2z_path = "/tmp/p2c_test_p2hpf.p2z";
+    std::remove(v1_path.c_str());
+    std::remove(v2_path.c_str());
+    std::remove(p2z_path.c_str());
+
+    auto synth = generate_synthetic_batch(1024, 0x924DF101ULL);
+    TrainConfig tcfg{};
+    tcfg.num_threads       = 4;
+    tcfg.lr                = 0.10f;
+    tcfg.ply_smooth_lambda = 0.0f;
+
+    FusedNTupleTrainer tr_v1(true);
+    tr_v1.init_phase2_nonlinear(0x11112222ULL, true);
+    for (int s = 0; s < 10; ++s) {
+        std::vector<TrainBatchItem> sub(synth.begin() + (s * 64), synth.begin() + ((s + 1) * 64));
+        tr_v1.train_step(sub, tcfg);
+    }
+    assert(save_checkpoint_cand_a(tr_v1, v1_path));
+    auto w_base = export_weights_cand_a(tr_v1);
+    eval::FusedNTupleEval ev_base(w_base, true);
+
+    FusedNTupleTrainer tr_hpf(false);
+    tr_hpf.set_p2_hpf_enabled(true);
+    assert(load_checkpoint_cand_a(tr_hpf, v1_path));
+    assert(tr_hpf.p2_hpf_enabled() && tr_hpf.use_nonlinear());
+
+    double max_fp_diff = 0.0;
+    double max_q_diff  = 0.0;
+    std::vector<TrainingSample> vals;
+    vals.reserve(1000);
+    auto w_hpf = export_weights_cand_a(tr_hpf);
+    eval::FusedNTupleEval ev_hpf(w_hpf, true);
+    for (size_t i = 0; i < 1000; ++i) {
+        const auto& s = synth[i].sample;
+        vals.push_back(s);
+        const double d1 = tr_v1.forward_fp32(s.P, s.O, s.ply, false).pred_discs;
+        const double d2 = tr_hpf.forward_fp32(s.P, s.O, s.ply, false).pred_discs;
+        max_fp_diff = std::max(max_fp_diff, std::abs(d1 - d2));
+        const int s1 = ev_base.evaluate_stateless(s.P, s.O, s.ply).score;
+        const int s2 = ev_hpf.evaluate_stateless(s.P, s.O, s.ply).score;
+        max_q_diff = std::max(max_q_diff, static_cast<double>(std::abs(s1 - s2)) / SCORE_UNIT);
+    }
+    const auto qrep = verify_quantization_gate_cand_a(tr_hpf, vals, p2z_path);
+    assert(max_fp_diff < 1e-4);
+    assert(max_q_diff < 1e-4);
+    assert(qrep.passed && qrep.qat_rms_discs == 0.0);
+
+    // Save v2 checkpoint & reload round-trip
+    assert(save_checkpoint_cand_a(tr_hpf, v2_path));
+    FusedNTupleTrainer tr_v2_rel(false);
+    assert(load_checkpoint_cand_a(tr_v2_rel, v2_path));
+    assert(tr_v2_rel.p2_hpf_enabled());
+    assert(tr_v2_rel.fw_glob()  == tr_hpf.fw_glob());
+    assert(tr_v2_rel.fw_stage() == tr_hpf.fw_stage());
+    assert(tr_v2_rel.rw_glob()  == tr_hpf.rw_glob());
+    assert(tr_v2_rel.rw_stage() == tr_hpf.rw_stage());
+
+    // 1T vs 4T deterministic bit-exact parity with P2-HPF + CalRankWdl
+    FusedNTupleTrainer tr_1t(false), tr_4t(false);
+    tr_1t.set_p2_hpf_enabled(true);
+    tr_4t.set_p2_hpf_enabled(true);
+    assert(load_checkpoint_cand_a(tr_1t, v2_path));
+    assert(load_checkpoint_cand_a(tr_4t, v2_path));
+
+    TrainConfig pcfg{};
+    pcfg.lr                = 0.05f;
+    pcfg.loss_mode         = LossMode::CalRankWdl;
+    pcfg.ply_smooth_lambda = 0.0f;
+    for (int s = 0; s < 4; ++s) {
+        std::vector<TrainBatchItem> sub(synth.begin() + s * 64, synth.begin() + (s + 1) * 64);
+        pcfg.num_threads = 1;
+        tr_1t.train_step(sub, pcfg);
+        pcfg.num_threads = 4;
+        tr_4t.train_step(sub, pcfg);
+    }
+    auto max_vec_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+        assert(a.size() == b.size());
+        double md = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) md = std::max<double>(md, std::abs(a[i] - b[i]));
+        return md;
+    };
+    const double det_diff = std::max({
+        max_vec_diff(tr_1t.fused_w(),  tr_4t.fused_w()),
+        max_vec_diff(tr_1t.fw_glob(),  tr_4t.fw_glob()),
+        max_vec_diff(tr_1t.fw_stage(), tr_4t.fw_stage()),
+        max_vec_diff(tr_1t.fused_h(),  tr_4t.fused_h()),
+        max_vec_diff(tr_1t.rest_w(),   tr_4t.rest_w()),
+        max_vec_diff(tr_1t.rw_glob(),  tr_4t.rw_glob()),
+        max_vec_diff(tr_1t.rw_stage(), tr_4t.rw_stage()),
+        max_vec_diff(tr_1t.dense(),    tr_4t.dense())
+    });
+    assert(det_diff == 0.0);
+
+    std::remove(v1_path.c_str());
+    std::remove(v2_path.c_str());
+    std::remove(p2z_path.c_str());
+    std::printf("[PASS] P2-HPF v1->v2 lossless fold (fp_diff=%.2e q_diff=%.2e QAT=%.4f) & 1T vs 4T diff=%.2e\n",
+                max_fp_diff, max_q_diff, qrep.qat_rms_discs, det_diff);
+}
+
+static void test_lazy_exact_ema() {
+    const std::string p2z_path = "/tmp/p2c_test_ema.p2z";
+    std::remove(p2z_path.c_str());
+
+    FusedNTupleTrainer tr(true);
+    tr.set_p2_hpf_enabled(true);
+    tr.randomize_all_for_grad_check(0xE1A001ULL);
+
+    auto init_ref = [](const std::vector<float>& w) {
+        return std::vector<double>(w.begin(), w.end());
+    };
+    std::vector<double> r_fw  = init_ref(tr.fused_w());
+    std::vector<double> r_fwg = init_ref(tr.fw_glob());
+    std::vector<double> r_fws = init_ref(tr.fw_stage());
+    std::vector<double> r_fh  = init_ref(tr.fused_h());
+    std::vector<double> r_rw  = init_ref(tr.rest_w());
+    std::vector<double> r_rwg = init_ref(tr.rw_glob());
+    std::vector<double> r_rws = init_ref(tr.rw_stage());
+    std::vector<double> r_dn  = init_ref(tr.dense());
+
+    constexpr float kEma = 0.995f;
+    const double d = static_cast<double>(kEma);
+    auto update_ref = [&](std::vector<double>& ref, const std::vector<float>& cur) {
+        for (size_t i = 0; i < cur.size(); ++i) {
+            ref[i] = d * ref[i] + (1.0 - d) * static_cast<double>(cur[i]);
+        }
+    };
+
+    auto synth = generate_synthetic_batch(512, 0xE1A512ULL);
+    TrainConfig cfg{};
+    cfg.num_threads       = 4;
+    cfg.lr                = 0.05f;
+    cfg.ema_decay         = kEma;
+    cfg.ply_smooth_lambda = 0.0f;
+    cfg.loss_mode         = LossMode::CalRankWdl;
+
+    for (int s = 0; s < 12; ++s) {
+        std::vector<TrainBatchItem> sub(synth.begin() + s * 32, synth.begin() + (s + 1) * 32);
+        tr.train_step(sub, cfg);
+        update_ref(r_fw,  tr.fused_w());
+        update_ref(r_fwg, tr.fw_glob());
+        update_ref(r_fws, tr.fw_stage());
+        update_ref(r_fh,  tr.fused_h());
+        update_ref(r_rw,  tr.rest_w());
+        update_ref(r_rwg, tr.rw_glob());
+        update_ref(r_rws, tr.rw_stage());
+        update_ref(r_dn,  tr.dense());
+    }
+
+    tr.sync_ema_all(kEma);
+    auto max_ema_err = [](const std::vector<float>& got, const std::vector<double>& ref) {
+        assert(got.size() == ref.size());
+        double md = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const double scale = std::max(1.0, std::abs(ref[i]));
+            md = std::max(md, std::abs(static_cast<double>(got[i]) - ref[i]) / scale);
+        }
+        return md;
+    };
+    const double e_fw  = max_ema_err(tr.ema_fw(),       r_fw);
+    const double e_fwg = max_ema_err(tr.ema_fw_glob(),  r_fwg);
+    const double e_fws = max_ema_err(tr.ema_fw_stage(), r_fws);
+    const double e_fh  = max_ema_err(tr.ema_fh(),       r_fh);
+    const double e_rw  = max_ema_err(tr.ema_rw(),       r_rw);
+    const double e_rwg = max_ema_err(tr.ema_rw_glob(),  r_rwg);
+    const double e_rws = max_ema_err(tr.ema_rw_stage(), r_rws);
+    const double e_dn  = max_ema_err(tr.ema_dense(),    r_dn);
+    const double max_err = std::max({e_fw, e_fwg, e_fws, e_fh, e_rw, e_rwg, e_rws, e_dn});
+    if (max_err >= 1e-5) {
+        std::fprintf(stderr, "EMA err breakdown: fw=%.3e fwg=%.3e fws=%.3e fh=%.3e rw=%.3e rwg=%.3e rws=%.3e dn=%.3e\n",
+                     e_fw, e_fwg, e_fws, e_fh, e_rw, e_rwg, e_rws, e_dn);
+    }
+    assert(max_err < 1e-5);
+
+    std::vector<TrainingSample> vals;
+    for (size_t i = 0; i < 256; ++i) vals.push_back(synth[i].sample);
+    const auto qrep = verify_quantization_gate_cand_a(tr, vals, p2z_path, 3.0, 12.0, true);
+    assert(qrep.passed && qrep.qat_rms_discs == 0.0 && qrep.qat_max_discs == 0.0);
+
+    std::remove(p2z_path.c_str());
+    std::printf("[PASS] Lazy Exact EMA vs dense ref max_err=%.2e (< 1e-5) & EMA QuantGate QAT_RMS=%.4f\n",
+                max_err, qrep.qat_rms_discs);
+}
+
+static void test_calrank_wdl_gradients() {
+    auto batch = generate_synthetic_batch(4, 0xC419A2DULL);
+    batch[1].next_sample.flags |= FLAG_AFTER_PASS;
+    batch[1].has_next = true;
+
+    FusedNTupleTrainer tr(true);
+    tr.set_p2_hpf_enabled(true);
+    tr.randomize_all_for_grad_check(0xC41A01ULL);
+
+    TrainConfig cfg{};
+    cfg.huber_delta       = 4.0f;
+    cfg.sigma_loss_weight = 0.0f;
+    cfg.bellman_weight    = 0.25f;
+    cfg.loss_mode         = LossMode::CalRankWdl;
+    cfg.wdl_weight        = 0.50f;
+    cfg.huber_cal_weight  = 0.20f;
+    cfg.wdl_tau           = 8.0f;
+    cfg.use_sigma_weight  = false;
+    cfg.qat_enabled       = false;
+
+    double max_rel = 0.0;
+    {
+        auto g = tr.compute_analytical_gradients(batch, cfg);
+        auto loss_fn = [&]() {
+            double s = 0.0;
+            for (const auto& it : batch) s += tr.eval_sample_loss(it, cfg);
+            return s / static_cast<double>(batch.size());
+        };
+        auto check_range = [&](const char* nm, std::vector<float>& vec, const std::vector<double>& gv,
+                               size_t beg, size_t end) {
+            int checked = 0;
+            for (size_t i = beg; i < end && checked < 4; ++i) {
+                if (std::abs(gv[i]) > 1e-6) {
+                    check_rel_err(nm, gv[i], finite_diff(vec[i], loss_fn, 1e-2), max_rel);
+                    ++checked;
+                }
+            }
+            assert(checked > 0);
+        };
+        check_range("CalRank/fw_glob",  tr.mut_fw_glob(),  g.fw_glob,  0, tr.fw_glob().size());
+        check_range("CalRank/fw_stage", tr.mut_fw_stage(), g.fw_stage, 0, tr.fw_stage().size());
+        check_range("CalRank/fused_w",  tr.mut_fused_w(),  g.fused_w,  0, tr.fused_w().size());
+        check_range("CalRank/rw_glob",  tr.mut_rw_glob(),  g.rw_glob,  0, tr.rw_glob().size());
+        check_range("CalRank/rw_stage", tr.mut_rw_stage(), g.rw_stage, 0, tr.rw_stage().size());
+        check_range("CalRank/rest_w",   tr.mut_rest_w(),   g.rest_w,   0, tr.rest_w().size());
+        check_range("CalRank/fused_h",  tr.mut_fused_h(),  g.fused_h,  0, tr.fused_h().size());
+        check_range("CalRank/beta",     tr.mut_dense(),    g.dense,    FusedNTupleTrainer::kOffBeta, FusedNTupleTrainer::kOffW1);
+        check_range("CalRank/w1",       tr.mut_dense(),    g.dense,    FusedNTupleTrainer::kOffW1,   FusedNTupleTrainer::kOffB1);
+        check_range("CalRank/w2_v",     tr.mut_dense(),    g.dense,    FusedNTupleTrainer::kOffW2,   FusedNTupleTrainer::kOffB2);
+        check_range("CalRank/b2_v",     tr.mut_dense(),    g.dense,    FusedNTupleTrainer::kOffB2,   FusedNTupleTrainer::kDenseParams);
+    }
+
+    // Verify use_sigma_weight keeps strict Stop-Gradient on sigma head (d(b2_sig) == 0)
+    {
+        std::vector<TrainBatchItem> one(1, batch[0]);
+        one[0].has_next = false;
+        TrainConfig scfg = cfg;
+        scfg.bellman_weight    = 0.0f;
+        scfg.sigma_loss_weight = 0.0f;
+        scfg.use_sigma_weight  = true;
+        auto g_sig = tr.compute_analytical_gradients(one, scfg);
+        const int p0 = std::clamp<int>(one[0].sample.ply, 0, FusedNTupleTrainer::kNumPlies - 1);
+        const size_t b2_sig = FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p0) * 4u + 1u;
+        assert(g_sig.dense[b2_sig] == 0.0);
+
+        auto loss_sig = [&]() { return tr.eval_sample_loss(one[0], scfg); };
+        const size_t b2_val = FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p0) * 4u + 0u;
+        check_rel_err("CalRank/sigw_b2_v", g_sig.dense[b2_val], finite_diff(tr.mut_dense()[b2_val], loss_sig, 1e-2), max_rel);
+    }
+    std::printf("[PASS] CalRank-WDL + P2-HPF finite-diff & Stop-Grad sigma_weight check (max_rel=%.2e < 1e-3)\n", max_rel);
+}
+
+static void test_count_damped_sparse_adamw() {
+    auto one = generate_synthetic_batch(1, 0xC0D47001ULL);
+    one[0].has_next = false;
+
+    FusedNTupleTrainer tr(false);
+    tr.init_phase0_zero();
+
+    TrainConfig cfg{};
+    cfg.num_threads       = 1;
+    cfg.lr                = 0.1f;
+    cfg.weight_decay      = 0.0f;
+    cfg.ply_smooth_lambda = 0.0f;
+    cfg.count_damp_n0     = 8.0f;
+    cfg.sigma_loss_weight = 0.0f;
+    cfg.bellman_weight    = 0.0f;
+
+    auto max_abs_fw = [&]() {
+        double m = 0.0;
+        for (float v : tr.fused_w()) m = std::max<double>(m, std::abs(v));
+        return m;
+    };
+
+    tr.train_step(one, cfg);
+    const double mag1 = max_abs_fw();
+    const double expected_1 = 0.1 * 16.0 * std::sqrt(1.0 / 8.0); // ~0.5657
+    assert(mag1 > 0.45 && mag1 < 0.65 && std::abs(mag1 - expected_1) < 0.03);
+
+    double prev_mag = mag1;
+    for (int s = 2; s <= 8; ++s) {
+        tr.train_step(one, cfg);
+        const double cur = max_abs_fw();
+        assert(cur > prev_mag);
+        prev_mag = cur;
+    }
+    std::printf("[PASS] Scale-invariant count_damp_n0=8.0: step1=%.4f (exp=%.4f) -> step8=%.4f\n",
+                mag1, expected_1, prev_mag);
+}
+
 } // namespace
 
 int main() {
@@ -1250,6 +1547,10 @@ int main() {
     test_numerical_gradients();
     test_treestrap_gradients();
     test_root_rmse_and_ts_viol_metrics();
+    test_p2_hpf_lossless_and_4t_determinism();
+    test_lazy_exact_ema();
+    test_calrank_wdl_gradients();
+    test_count_damped_sparse_adamw();
     test_dead_zero_and_overfit();
     test_4t_determinism();
     test_checkpoints_and_quant_gate();

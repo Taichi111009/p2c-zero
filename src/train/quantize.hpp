@@ -76,7 +76,7 @@ inline bool save_checkpoint_cand_a(const FusedNTupleTrainer& tr, const std::stri
     const uint64_t fh_bytes = tr.fused_h().size() * sizeof(float);
     const uint64_t rw_bytes = tr.rest_w().size()  * sizeof(float);
     const uint64_t d_bytes  = tr.dense().size()   * sizeof(float);
-    const uint64_t payload  = fw_bytes + fh_bytes + rw_bytes + d_bytes;
+    uint64_t payload = fw_bytes + fh_bytes + rw_bytes + d_bytes;
 
     uint64_t ck = 0xCBF29CE484222325ULL;
     ck = detail::fnv_mix(ck, tr.fused_w().data(), fw_bytes);
@@ -84,9 +84,22 @@ inline bool save_checkpoint_cand_a(const FusedNTupleTrainer& tr, const std::stri
     ck = detail::fnv_mix(ck, tr.rest_w().data(),  rw_bytes);
     ck = detail::fnv_mix(ck, tr.dense().data(),   d_bytes);
 
+    const bool hpf = tr.p2_hpf_enabled();
+    const uint64_t fwg_bytes = hpf ? (tr.fw_glob().size()  * sizeof(float)) : 0ULL;
+    const uint64_t fws_bytes = hpf ? (tr.fw_stage().size() * sizeof(float)) : 0ULL;
+    const uint64_t rwg_bytes = hpf ? (tr.rw_glob().size()  * sizeof(float)) : 0ULL;
+    const uint64_t rws_bytes = hpf ? (tr.rw_stage().size() * sizeof(float)) : 0ULL;
+    if (hpf) {
+        payload += fwg_bytes + fws_bytes + rwg_bytes + rws_bytes;
+        ck = detail::fnv_mix(ck, tr.fw_glob().data(),  fwg_bytes);
+        ck = detail::fnv_mix(ck, tr.fw_stage().data(), fws_bytes);
+        ck = detail::fnv_mix(ck, tr.rw_glob().data(),  rwg_bytes);
+        ck = detail::fnv_mix(ck, tr.rw_stage().data(), rws_bytes);
+    }
+
     P2zFpHeader hdr{};
     std::memcpy(hdr.magic, "P2CFP32\0", 8);
-    hdr.version          = 1u;
+    hdr.version          = hpf ? 2u : 1u;
     hdr.model_type       = 1u;
     hdr.sub_config       = tr.use_nonlinear() ? 1u : 0u;
     hdr.step_count       = tr.step_count();
@@ -100,6 +113,12 @@ inline bool save_checkpoint_cand_a(const FusedNTupleTrainer& tr, const std::stri
     ofs.write(reinterpret_cast<const char*>(tr.fused_h().data()), static_cast<std::streamsize>(fh_bytes));
     ofs.write(reinterpret_cast<const char*>(tr.rest_w().data()),  static_cast<std::streamsize>(rw_bytes));
     ofs.write(reinterpret_cast<const char*>(tr.dense().data()),   static_cast<std::streamsize>(d_bytes));
+    if (hpf) {
+        ofs.write(reinterpret_cast<const char*>(tr.fw_glob().data()),  static_cast<std::streamsize>(fwg_bytes));
+        ofs.write(reinterpret_cast<const char*>(tr.fw_stage().data()), static_cast<std::streamsize>(fws_bytes));
+        ofs.write(reinterpret_cast<const char*>(tr.rw_glob().data()),  static_cast<std::streamsize>(rwg_bytes));
+        ofs.write(reinterpret_cast<const char*>(tr.rw_stage().data()), static_cast<std::streamsize>(rws_bytes));
+    }
     return static_cast<bool>(ofs);
 }
 
@@ -109,7 +128,8 @@ inline bool load_checkpoint_cand_a(FusedNTupleTrainer& tr, const std::string& pa
     P2zFpHeader hdr{};
     ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
     if (!ifs) return false;
-    if (std::memcmp(hdr.magic, "P2CFP32\0", 8) != 0 || hdr.version != 1u || hdr.model_type != 1u) {
+    if (std::memcmp(hdr.magic, "P2CFP32\0", 8) != 0 ||
+        (hdr.version != 1u && hdr.version != 2u) || hdr.model_type != 1u) {
         return false;
     }
 
@@ -117,44 +137,123 @@ inline bool load_checkpoint_cand_a(FusedNTupleTrainer& tr, const std::string& pa
     const uint64_t fh_bytes = tr.fused_h().size() * sizeof(float);
     const uint64_t rw_bytes = tr.rest_w().size()  * sizeof(float);
     const uint64_t d_bytes  = tr.dense().size()   * sizeof(float);
-    if (hdr.payload_bytes != fw_bytes + fh_bytes + rw_bytes + d_bytes) return false;
+
+    if (hdr.version == 1u) {
+        if (hdr.payload_bytes != fw_bytes + fh_bytes + rw_bytes + d_bytes) return false;
+        std::vector<float> fw(tr.fused_w().size());
+        std::vector<float> fh(tr.fused_h().size());
+        std::vector<float> rw(tr.rest_w().size());
+        std::vector<float> dn(tr.dense().size());
+        ifs.read(reinterpret_cast<char*>(fw.data()), static_cast<std::streamsize>(fw_bytes));
+        ifs.read(reinterpret_cast<char*>(fh.data()), static_cast<std::streamsize>(fh_bytes));
+        ifs.read(reinterpret_cast<char*>(rw.data()), static_cast<std::streamsize>(rw_bytes));
+        ifs.read(reinterpret_cast<char*>(dn.data()), static_cast<std::streamsize>(d_bytes));
+        if (!ifs) return false;
+
+        uint64_t ck = 0xCBF29CE484222325ULL;
+        ck = detail::fnv_mix(ck, fw.data(), fw_bytes);
+        ck = detail::fnv_mix(ck, fh.data(), fh_bytes);
+        ck = detail::fnv_mix(ck, rw.data(), rw_bytes);
+        ck = detail::fnv_mix(ck, dn.data(), d_bytes);
+        if (ck != hdr.checksum_fnv1a64) return false;
+
+        tr.set_use_nonlinear(hdr.sub_config != 0u);
+        tr.mut_fused_w() = std::move(fw);
+        tr.mut_fused_h() = std::move(fh);
+        tr.mut_rest_w()  = std::move(rw);
+        tr.mut_dense()   = std::move(dn);
+        if (tr.p2_hpf_enabled()) {
+            tr.decompose_to_p2hpf();
+        } else {
+            tr.reset_optimizer();
+        }
+        return true;
+    }
+
+    // hdr.version == 2u (P2-HPF)
+    tr.set_p2_hpf_enabled(true);
+    const uint64_t fwg_bytes = tr.fw_glob().size()  * sizeof(float);
+    const uint64_t fws_bytes = tr.fw_stage().size() * sizeof(float);
+    const uint64_t rwg_bytes = tr.rw_glob().size()  * sizeof(float);
+    const uint64_t rws_bytes = tr.rw_stage().size() * sizeof(float);
+    if (hdr.payload_bytes != fw_bytes + fh_bytes + rw_bytes + d_bytes + fwg_bytes + fws_bytes + rwg_bytes + rws_bytes) {
+        return false;
+    }
 
     std::vector<float> fw(tr.fused_w().size());
     std::vector<float> fh(tr.fused_h().size());
     std::vector<float> rw(tr.rest_w().size());
     std::vector<float> dn(tr.dense().size());
-    ifs.read(reinterpret_cast<char*>(fw.data()), static_cast<std::streamsize>(fw_bytes));
-    ifs.read(reinterpret_cast<char*>(fh.data()), static_cast<std::streamsize>(fh_bytes));
-    ifs.read(reinterpret_cast<char*>(rw.data()), static_cast<std::streamsize>(rw_bytes));
-    ifs.read(reinterpret_cast<char*>(dn.data()), static_cast<std::streamsize>(d_bytes));
+    std::vector<float> fwg(tr.fw_glob().size());
+    std::vector<float> fws(tr.fw_stage().size());
+    std::vector<float> rwg(tr.rw_glob().size());
+    std::vector<float> rws(tr.rw_stage().size());
+    ifs.read(reinterpret_cast<char*>(fw.data()),  static_cast<std::streamsize>(fw_bytes));
+    ifs.read(reinterpret_cast<char*>(fh.data()),  static_cast<std::streamsize>(fh_bytes));
+    ifs.read(reinterpret_cast<char*>(rw.data()),  static_cast<std::streamsize>(rw_bytes));
+    ifs.read(reinterpret_cast<char*>(dn.data()),  static_cast<std::streamsize>(d_bytes));
+    ifs.read(reinterpret_cast<char*>(fwg.data()), static_cast<std::streamsize>(fwg_bytes));
+    ifs.read(reinterpret_cast<char*>(fws.data()), static_cast<std::streamsize>(fws_bytes));
+    ifs.read(reinterpret_cast<char*>(rwg.data()), static_cast<std::streamsize>(rwg_bytes));
+    ifs.read(reinterpret_cast<char*>(rws.data()), static_cast<std::streamsize>(rws_bytes));
     if (!ifs) return false;
 
     uint64_t ck = 0xCBF29CE484222325ULL;
-    ck = detail::fnv_mix(ck, fw.data(), fw_bytes);
-    ck = detail::fnv_mix(ck, fh.data(), fh_bytes);
-    ck = detail::fnv_mix(ck, rw.data(), rw_bytes);
-    ck = detail::fnv_mix(ck, dn.data(), d_bytes);
+    ck = detail::fnv_mix(ck, fw.data(),  fw_bytes);
+    ck = detail::fnv_mix(ck, fh.data(),  fh_bytes);
+    ck = detail::fnv_mix(ck, rw.data(),  rw_bytes);
+    ck = detail::fnv_mix(ck, dn.data(),  d_bytes);
+    ck = detail::fnv_mix(ck, fwg.data(), fwg_bytes);
+    ck = detail::fnv_mix(ck, fws.data(), fws_bytes);
+    ck = detail::fnv_mix(ck, rwg.data(), rwg_bytes);
+    ck = detail::fnv_mix(ck, rws.data(), rws_bytes);
     if (ck != hdr.checksum_fnv1a64) return false;
 
     tr.set_use_nonlinear(hdr.sub_config != 0u);
-    tr.mut_fused_w() = std::move(fw);
-    tr.mut_fused_h() = std::move(fh);
-    tr.mut_rest_w()  = std::move(rw);
-    tr.mut_dense()   = std::move(dn);
+    tr.mut_fused_w()  = std::move(fw);
+    tr.mut_fused_h()  = std::move(fh);
+    tr.mut_rest_w()   = std::move(rw);
+    tr.mut_dense()    = std::move(dn);
+    tr.mut_fw_glob()  = std::move(fwg);
+    tr.mut_fw_stage() = std::move(fws);
+    tr.mut_rw_glob()  = std::move(rwg);
+    tr.mut_rw_stage() = std::move(rws);
     tr.reset_optimizer();
     return true;
 }
 
 inline std::shared_ptr<eval::FusedNTupleEval::Weights> export_weights_cand_a(
-    const FusedNTupleTrainer& tr) {
+    const FusedNTupleTrainer& tr, bool use_ema = false) {
     using EvalW = eval::FusedNTupleEval::Weights;
     auto w = std::make_shared<EvalW>();
+    const bool ema_on = use_ema && tr.ema_ready();
+    const bool hpf    = tr.p2_hpf_enabled();
+
+    const auto& fw = ema_on ? tr.ema_fw()    : tr.fused_w();
+    const auto& fh = ema_on ? tr.ema_fh()    : tr.fused_h();
+    const auto& rw = ema_on ? tr.ema_rw()    : tr.rest_w();
+    const auto& dn = ema_on ? tr.ema_dense() : tr.dense();
+    const float* fwg_p = hpf ? (ema_on ? tr.ema_fw_glob().data()  : tr.fw_glob().data())  : nullptr;
+    const float* fws_p = hpf ? (ema_on ? tr.ema_fw_stage().data() : tr.fw_stage().data()) : nullptr;
+    const float* rwg_p = hpf ? (ema_on ? tr.ema_rw_glob().data()  : tr.rw_glob().data())  : nullptr;
+    const float* rws_p = hpf ? (ema_on ? tr.ema_rw_stage().data() : tr.rw_stage().data()) : nullptr;
+
     const size_t n_fused = w->fused.size();
-    const auto& fw = tr.fused_w();
-    const auto& fh = tr.fused_h();
     for (size_t i = 0; i < n_fused; ++i) {
+        const size_t blk = i / FusedNTupleTrainer::kFusedStates;
+        const size_t rel = i % FusedNTupleTrainer::kFusedStates;
+        const size_t par = blk & 1u;
         for (int sub = 0; sub < 4; ++sub) {
-            w->fused[i].w[sub] = detail::round_clip_s16(fw[i * 4u + static_cast<size_t>(sub)], 2047.0f);
+            const float w_fine = fw[i * 4u + static_cast<size_t>(sub)];
+            float raw = w_fine;
+            if (hpf) {
+                raw = static_cast<float>(
+                    static_cast<double>(fwg_p[par * FusedNTupleTrainer::kFusedStates + rel]) +
+                    static_cast<double>(fws_p[i]) +
+                    static_cast<double>(w_fine)
+                );
+            }
+            w->fused[i].w[sub] = detail::round_clip_s16(raw, 2047.0f);
         }
         for (int k = 0; k < 8; ++k) {
             w->fused[i].h[k] = detail::round_clip_s8(fh[i * 8u + static_cast<size_t>(k)], 127.0f);
@@ -162,12 +261,23 @@ inline std::shared_ptr<eval::FusedNTupleEval::Weights> export_weights_cand_a(
     }
 
     const size_t n_rest = w->rest.size();
-    const auto& rw = tr.rest_w();
     for (size_t i = 0; i < n_rest; ++i) {
-        w->rest[i] = detail::round_clip_s16(rw[i], 2047.0f);
+        const float w_fine = rw[i];
+        float raw = w_fine;
+        if (hpf) {
+            const size_t ply = i / FusedNTupleTrainer::kRest40States;
+            const size_t rel = i % FusedNTupleTrainer::kRest40States;
+            const size_t par = ply & 1u;
+            const size_t blk = (ply / 8u) * 2u + par;
+            raw = static_cast<float>(
+                static_cast<double>(rwg_p[par * FusedNTupleTrainer::kRest40States + rel]) +
+                static_cast<double>(rws_p[blk * FusedNTupleTrainer::kRest40States + rel]) +
+                static_cast<double>(w_fine)
+            );
+        }
+        w->rest[i] = detail::round_clip_s16(raw, 2047.0f);
     }
 
-    const auto& dn = tr.dense();
     for (int p = 0; p < FusedNTupleTrainer::kNumPlies; ++p) {
         w->head.linear_bias[p] = detail::round_clip_s32(dn[FusedNTupleTrainer::kOffLinearBias + p], 8192.0f);
         for (int k = 0; k < 48; ++k) {
@@ -208,9 +318,10 @@ inline QuantGateReport verify_quantization_gate_cand_a(
     const std::vector<TrainingSample>& val_samples,
     const std::string& p2z_path,
     double max_allowed_rms_discs = 3.0,
-    double max_allowed_max_discs = 12.0) {
+    double max_allowed_max_discs = 12.0,
+    bool use_ema = false) {
     QuantGateReport rep{};
-    auto w_exp = export_weights_cand_a(tr);
+    auto w_exp = export_weights_cand_a(tr, use_ema);
     if (!w_exp->save_p2z(p2z_path, tr.use_nonlinear())) return rep;
 
     auto w_rel = std::make_shared<eval::FusedNTupleEval::Weights>();
@@ -222,8 +333,8 @@ inline QuantGateReport verify_quantization_gate_cand_a(
     double qat_sq = 0.0, qat_max = 0.0;
     bool finite_ok = true;
     for (const auto& s : val_samples) {
-        const auto fp   = tr.forward_fp32(s.P, s.O, s.ply, false);
-        const auto qfp  = tr.forward_fp32(s.P, s.O, s.ply, true);
+        const auto fp   = tr.forward_fp32(s.P, s.O, s.ply, false, use_ema);
+        const auto qfp  = tr.forward_fp32(s.P, s.O, s.ply, true, use_ema);
         if (!std::isfinite(fp.pred_discs) || !std::isfinite(qfp.pred_discs)) {
             finite_ok = false;
         }

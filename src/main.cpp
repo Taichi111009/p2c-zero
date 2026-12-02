@@ -99,6 +99,12 @@ struct ArgParser {
     }
 };
 
+inline bool parse_loss_mode(const std::string& s, p2c::train::LossMode& out) noexcept {
+    if (s == "huber")   { out = p2c::train::LossMode::Huber; return true; }
+    if (s == "calrank") { out = p2c::train::LossMode::CalRankWdl; return true; }
+    return false;
+}
+
 template <typename Fn>
 inline bool dispatch_eval(ModelKind mk, const std::string& weights_path, Fn&& fn) {
     using namespace p2c::eval;
@@ -248,6 +254,19 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
     tcfg.bellman_weight    = static_cast<float>(ap.get_double("--bellman", 0.05));
     tcfg.ply_smooth_lambda = static_cast<float>(ap.get_double("--smooth", 0.0));
     tcfg.treestrap_weight  = static_cast<float>(ap.get_double("--treestrap-weight", 0.25));
+    const std::string loss_str = ap.get_str("--loss", "huber");
+    if (!parse_loss_mode(loss_str, tcfg.loss_mode)) {
+        std::fprintf(stderr, "Error: unknown --loss '%s' (expected 'huber' or 'calrank')\n", loss_str.c_str());
+        return 1;
+    }
+    tcfg.wdl_weight        = static_cast<float>(ap.get_double("--wdl-weight", 0.50));
+    tcfg.huber_cal_weight  = static_cast<float>(ap.get_double("--huber-cal-weight", 0.20));
+    tcfg.wdl_tau           = static_cast<float>(ap.get_double("--wdl-tau", 8.0));
+    tcfg.use_sigma_weight  = ap.has_flag("--sigma-weight");
+    tcfg.count_damp_n0     = static_cast<float>(ap.get_double("--count-damp-n0", 0.0));
+    tcfg.ema_decay         = static_cast<float>(ap.get_double("--ema-decay", 0.0));
+    const bool use_cosine_lr  = ap.has_flag("--cosine-lr");
+    const double lr_min_ratio = std::clamp(ap.get_double("--lr-min-ratio", 0.10), 0.0, 1.0);
     const int steps        = ap.get_int("--steps", 200);
     const double qat_frac  = ap.get_double("--qat-frac", 0.25);
     const uint64_t seed    = ap.get_u64("--seed", 0x7A411123ULL);
@@ -262,7 +281,13 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
 
     for (int s = 0; s < steps; ++s) {
         tcfg.qat_enabled = (s >= qat_start);
-        tcfg.lr          = static_cast<float>(tcfg.qat_enabled ? (base_lr * 0.5) : base_lr);
+        if (use_cosine_lr) {
+            const double t = (steps > 1) ? (static_cast<double>(s) / static_cast<double>(steps - 1)) : 1.0;
+            const double mult = lr_min_ratio + 0.5 * (1.0 - lr_min_ratio) * (1.0 + std::cos(3.14159265358979323846 * t));
+            tcfg.lr = static_cast<float>(base_lr * mult);
+        } else {
+            tcfg.lr = static_cast<float>(tcfg.qat_enabled ? (base_lr * 0.5) : base_lr);
+        }
         auto batch = p2c::train::detail::sample_batch_from_ring(ring, static_cast<size_t>(tcfg.batch_size),
                                                                 seed + static_cast<uint64_t>(s) * 977ULL,
                                                                 win_sz, recent_ratio);
@@ -270,6 +295,12 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
     }
     const auto t1 = std::chrono::steady_clock::now();
     const double sec = std::chrono::duration<double>(t1 - t0).count();
+
+    if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
+        if (tcfg.ema_decay > 0.0f) {
+            tr.sync_ema_all(tcfg.ema_decay);
+        }
+    }
 
     if (!save_fp(tr, save_fp_p)) {
         std::fprintf(stderr, "Error: failed to save checkpoint '%s'\n", save_fp_p.c_str());
@@ -281,12 +312,57 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
     vals.reserve(val_items.size());
     for (const auto& it : val_items) vals.push_back(it.sample);
 
-    const auto rep = gate_fn(tr, vals, out_p2z);
-    std::printf("Train: steps=%d (%d samples/s) | RMSE=%.3f discs MAE=%.3f Loss=%.3f | "
+    const bool use_ema = (tcfg.ema_decay > 0.0f);
+    const auto rep = gate_fn(tr, vals, out_p2z, use_ema);
+
+    double val_mae = 0.0;
+    double mpc_slope = 1.0;
+    {
+        const uint64_t recent_win = std::min<uint64_t>(ring.size(), 500000ULL);
+        auto diag_items = p2c::train::detail::sample_batch_from_ring(
+            ring, 16000, seed ^ 0xD1A600ULL, recent_win, 1.0
+        );
+        double mae_sum = 0.0;
+        size_t root_cnt = 0;
+        double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+        size_t sl_cnt = 0;
+        for (const auto& it : diag_items) {
+            if ((it.sample.flags & p2c::FLAG_TREESTRAP_NODE) != 0u) continue;
+            double pred_d = 0.0;
+            if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
+                pred_d = std::clamp(tr.forward_fp32(it.sample.P, it.sample.O, it.sample.ply, true, use_ema).pred_discs, -64.0, 64.0);
+            } else {
+                pred_d = std::clamp(tr.forward_fp32(it.sample.P, it.sample.O, it.sample.ply, true).pred_discs, -64.0, 64.0);
+            }
+            if (root_cnt < 2000u) {
+                mae_sum += std::abs(pred_d - static_cast<double>(it.sample.final_diff));
+                ++root_cnt;
+            }
+            if ((it.sample.flags & p2c::FLAG_ENDGAME_EXACT) == 0u && it.sample.search_depth > 0 && sl_cnt < 2000u) {
+                const double y_search = static_cast<double>(it.sample.search_score) / static_cast<double>(p2c::SCORE_UNIT);
+                sx  += pred_d;
+                sy  += y_search;
+                sxx += pred_d * pred_d;
+                sxy += pred_d * y_search;
+                ++sl_cnt;
+            }
+            if (root_cnt >= 2000u && sl_cnt >= 2000u) break;
+        }
+        if (root_cnt > 0) val_mae = mae_sum / static_cast<double>(root_cnt);
+        if (sl_cnt >= 2) {
+            const double n_sl  = static_cast<double>(sl_cnt);
+            const double var_x = sxx - (sx * sx) / n_sl;
+            const double cov   = sxy - (sx * sy) / n_sl;
+            if (var_x > 1e-9) mpc_slope = cov / var_x;
+        }
+    }
+
+    const double rep_rmse = (last_m.root_count > 0) ? last_m.root_rmse_discs : last_m.rmse_discs;
+    std::printf("Train: steps=%d (%d samples/s) | RootRMSE=%.3f MAE=%.3f Loss=%.3f ValMAE=%.2f MPC_Slope=%.3f | "
                 "QuantGate[%s] FP32_RMS=%.4f FP32_Max=%.4f QAT_RMS=%.4f QAT_Max=%.4f\n",
                 steps,
                 static_cast<int>((static_cast<double>(steps) * tcfg.batch_size) / std::max(sec, 1e-6)),
-                last_m.rmse_discs, last_m.mae_discs, last_m.total_loss,
+                rep_rmse, last_m.mae_discs, last_m.total_loss, val_mae, mpc_slope,
                 rep.passed ? "PASS" : "FAIL",
                 rep.rms_err_discs, rep.max_err_discs, rep.qat_rms_discs, rep.qat_max_discs);
     return rep.passed ? 0 : 2;
@@ -301,11 +377,14 @@ inline int cmd_train(const ArgParser& ap) {
     }
 
     const uint64_t init_seed = ap.get_u64("--seed", 0xB2026001ULL);
-    if (mk == ModelKind::CandALinear || mk == ModelKind::CandAFull) {
+    if (mk == ModelKind::CandALinear || mk == ModelKind::CandAFull || mk == ModelKind::CandAAuto) {
         const bool nonlin = (mk == ModelKind::CandAFull);
         p2c::train::FusedNTupleTrainer tr(nonlin);
         if (nonlin) tr.init_phase2_nonlinear(init_seed, true);
         else        tr.init_phase0_zero();
+        if (ap.has_flag("--p2-hpf")) {
+            tr.set_p2_hpf_enabled(true);
+        }
         return run_train_impl(
             tr, ap,
             [](const p2c::train::FusedNTupleTrainer& t, const std::string& p) {
@@ -314,8 +393,8 @@ inline int cmd_train(const ArgParser& ap) {
             [](p2c::train::FusedNTupleTrainer& t, const std::string& p) {
                 return p2c::train::load_checkpoint_cand_a(t, p);
             },
-            [](const p2c::train::FusedNTupleTrainer& t, const auto& vals, const std::string& p2z) {
-                return p2c::train::verify_quantization_gate_cand_a(t, vals, p2z, 3.0, 12.0);
+            [](const p2c::train::FusedNTupleTrainer& t, const auto& vals, const std::string& p2z, bool use_ema) {
+                return p2c::train::verify_quantization_gate_cand_a(t, vals, p2z, 3.0, 12.0, use_ema);
             }
         );
     }
@@ -329,7 +408,8 @@ inline int cmd_train(const ArgParser& ap) {
             [](p2c::train::L2HybridTrainer<8>& t, const std::string& p) {
                 return p2c::train::load_checkpoint_cand_b(t, p);
             },
-            [](const p2c::train::L2HybridTrainer<8>& t, const auto& vals, const std::string& p2z) {
+            [](const p2c::train::L2HybridTrainer<8>& t, const auto& vals, const std::string& p2z, bool use_ema) {
+                (void)use_ema;
                 return p2c::train::verify_quantization_gate_cand_b(t, vals, p2z, 3.0, 12.0);
             }
         );
@@ -344,7 +424,8 @@ inline int cmd_train(const ArgParser& ap) {
             [](p2c::train::L2HybridTrainer<16>& t, const std::string& p) {
                 return p2c::train::load_checkpoint_cand_b(t, p);
             },
-            [](const p2c::train::L2HybridTrainer<16>& t, const auto& vals, const std::string& p2z) {
+            [](const p2c::train::L2HybridTrainer<16>& t, const auto& vals, const std::string& p2z, bool use_ema) {
+                (void)use_ema;
                 return p2c::train::verify_quantization_gate_cand_b(t, vals, p2z, 3.0, 12.0);
             }
         );
@@ -715,6 +796,20 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
     const int         edax_endgame   = ap.get_int("--edax-endgame", 0);
     const double      base_lr        = ap.get_double("--lr", 0.5);
     const float       ply_smooth     = static_cast<float>(ap.get_double("--smooth", 0.0));
+    const std::string loss_str       = ap.get_str("--loss", "huber");
+    p2c::train::LossMode loss_mode   = p2c::train::LossMode::Huber;
+    if (!parse_loss_mode(loss_str, loss_mode)) {
+        std::fprintf(stderr, "Error: unknown --loss '%s' (expected 'huber' or 'calrank')\n", loss_str.c_str());
+        return 1;
+    }
+    const float       wdl_weight     = static_cast<float>(ap.get_double("--wdl-weight", 0.50));
+    const float       hub_cal_w      = static_cast<float>(ap.get_double("--huber-cal-weight", 0.20));
+    const float       wdl_tau        = static_cast<float>(ap.get_double("--wdl-tau", 8.0));
+    const bool        sigma_weight   = ap.has_flag("--sigma-weight");
+    const float       count_damp_n0  = static_cast<float>(ap.get_double("--count-damp-n0", 0.0));
+    const float       ema_decay      = static_cast<float>(ap.get_double("--ema-decay", 0.0));
+    const bool        use_cosine_lr  = ap.has_flag("--cosine-lr");
+    const double      lr_min_ratio   = std::clamp(ap.get_double("--lr-min-ratio", 0.10), 0.0, 1.0);
 
     p2c::arena::GateMode gate_mode = p2c::arena::GateMode::NonReg;
     if (!p2c::arena::parse_gate_mode(gate_str, gate_mode)) {
@@ -779,7 +874,7 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
             cur_nonlin = tr.use_nonlinear();
         }
-        if (!save_fp(tr, champ_fp) || !export_p2z(tr, champ_p2z)) {
+        if (!save_fp(tr, champ_fp) || !export_p2z(tr, champ_p2z, ema_decay > 0.0f)) {
             std::fprintf(stderr, "Error: failed to initialize champion files in '%s'\n", workdir.c_str());
             return 1;
         }
@@ -893,12 +988,25 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         tcfg.bellman_weight    = (gen >= 1 || champ_exists) ? 0.05f : 0.0f;
         tcfg.ply_smooth_lambda = ply_smooth;
         tcfg.treestrap_weight  = ts_weight;
+        tcfg.loss_mode         = loss_mode;
+        tcfg.wdl_weight        = wdl_weight;
+        tcfg.huber_cal_weight  = hub_cal_w;
+        tcfg.wdl_tau           = wdl_tau;
+        tcfg.use_sigma_weight  = sigma_weight;
+        tcfg.count_damp_n0     = count_damp_n0;
+        tcfg.ema_decay         = ema_decay;
 
         p2c::train::BatchMetrics last_m{};
         const int qat_start = (gen_train_st * 3) / 4;
         for (int s = 0; s < gen_train_st; ++s) {
             tcfg.qat_enabled = (s >= qat_start);
-            tcfg.lr          = static_cast<float>(tcfg.qat_enabled ? (phase_lr * 0.5) : phase_lr);
+            if (use_cosine_lr) {
+                const double t = (gen_train_st > 1) ? (static_cast<double>(s) / static_cast<double>(gen_train_st - 1)) : 1.0;
+                const double mult = lr_min_ratio + 0.5 * (1.0 - lr_min_ratio) * (1.0 + std::cos(3.14159265358979323846 * t));
+                tcfg.lr = static_cast<float>(phase_lr * mult);
+            } else {
+                tcfg.lr = static_cast<float>(tcfg.qat_enabled ? (phase_lr * 0.5) : phase_lr);
+            }
             auto batch = p2c::train::detail::sample_batch_from_ring(
                 ring, static_cast<size_t>(batch_sz), 0xA1B200ULL + static_cast<uint64_t>(gen * 10000 + s),
                 train_window, recent_ratio
@@ -906,6 +1014,9 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
             last_m = tr.train_step(batch, tcfg);
         }
 
+        if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
+            if (ema_decay > 0.0f) tr.sync_ema_all(ema_decay);
+        }
         (void)save_fp(tr, cand_fp);
         auto val_items = p2c::train::detail::sample_batch_from_ring(
             ring, 5000, 0x9999ULL + gen, train_window, recent_ratio
@@ -913,7 +1024,8 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         std::vector<p2c::train::TrainingSample> vals;
         vals.reserve(val_items.size());
         for (const auto& it : val_items) vals.push_back(it.sample);
-        const auto qrep = gate_fn(tr, vals, cand_p2z);
+        const bool use_ema = (ema_decay > 0.0f);
+        const auto qrep = gate_fn(tr, vals, cand_p2z, use_ema);
 
         double val_final_mae = 0.0;
         {
@@ -926,8 +1038,12 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
             size_t root_cnt = 0;
             for (const auto& it : hold_items) {
                 if ((it.sample.flags & p2c::FLAG_TREESTRAP_NODE) != 0u) continue;
-                const auto fo = tr.forward_fp32(it.sample.P, it.sample.O, it.sample.ply, true);
-                const double pred = std::clamp(fo.pred_discs, -64.0, 64.0);
+                double pred = 0.0;
+                if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
+                    pred = std::clamp(tr.forward_fp32(it.sample.P, it.sample.O, it.sample.ply, true, use_ema).pred_discs, -64.0, 64.0);
+                } else {
+                    pred = std::clamp(tr.forward_fp32(it.sample.P, it.sample.O, it.sample.ply, true).pred_discs, -64.0, 64.0);
+                }
                 mae_sum += std::abs(pred - static_cast<double>(it.sample.final_diff));
                 if (++root_cnt >= 2000u) break;
             }
@@ -1092,10 +1208,12 @@ inline int cmd_evolve(const ArgParser& ap) {
             ap, tr,
             [](const auto& t, const std::string& p) { return p2c::train::save_checkpoint_cand_b(t, p); },
             [](auto& t, const std::string& p) { return p2c::train::load_checkpoint_cand_b(t, p); },
-            [](const auto& t, const auto& v, const std::string& p) {
+            [](const auto& t, const auto& v, const std::string& p, bool use_ema) {
+                (void)use_ema;
                 return p2c::train::verify_quantization_gate_cand_b(t, v, p, 3.0, 12.0);
             },
-            [](const auto& t, const std::string& p) {
+            [](const auto& t, const std::string& p, bool use_ema) {
+                (void)use_ema;
                 return p2c::train::export_weights_cand_b(t)->save_p2z(p);
             },
             model_str, true, false, seed
@@ -1107,10 +1225,12 @@ inline int cmd_evolve(const ArgParser& ap) {
             ap, tr,
             [](const auto& t, const std::string& p) { return p2c::train::save_checkpoint_cand_b(t, p); },
             [](auto& t, const std::string& p) { return p2c::train::load_checkpoint_cand_b(t, p); },
-            [](const auto& t, const auto& v, const std::string& p) {
+            [](const auto& t, const auto& v, const std::string& p, bool use_ema) {
+                (void)use_ema;
                 return p2c::train::verify_quantization_gate_cand_b(t, v, p, 3.0, 12.0);
             },
-            [](const auto& t, const std::string& p) {
+            [](const auto& t, const std::string& p, bool use_ema) {
+                (void)use_ema;
                 return p2c::train::export_weights_cand_b(t)->save_p2z(p);
             },
             model_str, true, false, seed
@@ -1122,15 +1242,18 @@ inline int cmd_evolve(const ArgParser& ap) {
         p2c::train::FusedNTupleTrainer tr(nonlin);
         if (nonlin) tr.init_phase2_nonlinear(seed, true);
         else        tr.init_phase0_zero();
+        if (ap.has_flag("--p2-hpf")) {
+            tr.set_p2_hpf_enabled(true);
+        }
         return run_evolve_loop<p2c::train::FusedNTupleTrainer, p2c::eval::FusedNTupleEval>(
             ap, tr,
             [](const auto& t, const std::string& p) { return p2c::train::save_checkpoint_cand_a(t, p); },
             [](auto& t, const std::string& p) { return p2c::train::load_checkpoint_cand_a(t, p); },
-            [](const auto& t, const auto& v, const std::string& p) {
-                return p2c::train::verify_quantization_gate_cand_a(t, v, p, 3.0, 12.0);
+            [](const auto& t, const auto& v, const std::string& p, bool use_ema) {
+                return p2c::train::verify_quantization_gate_cand_a(t, v, p, 3.0, 12.0, use_ema);
             },
-            [](const auto& t, const std::string& p) {
-                return p2c::train::export_weights_cand_a(t)->save_p2z(p, t.use_nonlinear());
+            [](const auto& t, const std::string& p, bool use_ema) {
+                return p2c::train::export_weights_cand_a(t, use_ema)->save_p2z(p, t.use_nonlinear());
             },
             model_str, nonlin, is_auto, seed
         );
