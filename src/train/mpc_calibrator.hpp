@@ -66,6 +66,41 @@ inline std::vector<TrainingSample> collect_calib_pool(const MmapRingBuffer& ring
     return out;
 }
 
+inline std::vector<TrainingSample> collect_calib_pool_v2(const MmapRingBufferV2& ring,
+                                                         size_t max_scan = 50000,
+                                                         uint64_t seed = 0xCA11B002ULL) {
+    std::vector<TrainingSample> out;
+    const uint64_t sz = ring.size();
+    if (sz == 0) return out;
+    const size_t target_n = static_cast<size_t>(std::min<uint64_t>(sz, max_scan));
+    const size_t scan_budget = static_cast<size_t>(
+        std::min<uint64_t>(sz * 8ULL, static_cast<uint64_t>(max_scan) * 12ULL)
+    );
+    out.reserve(target_n);
+
+    uint64_t st = seed ^ 0x9E3779B97F4A7C15ULL;
+    auto rng = [&]() -> uint64_t {
+        uint64_t z = (st += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+
+    for (size_t i = 0; i < scan_budget && out.size() < target_n; ++i) {
+        const Sample32& s = ring.at(rng() % sz);
+        if (s.weight_q8 == 0u) continue;
+        if ((s.flags & S32_IS_LEAF_RESEARCH) != 0u) continue;
+        TrainingSample ts{};
+        ts.P            = s.P;
+        ts.O            = s.O;
+        ts.ply          = s.ply;
+        ts.search_depth = s.depth_eff;
+        ts.gen_id       = s.gen_id;
+        out.push_back(ts);
+    }
+    return out;
+}
+
 template <typename Eval>
 inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                                     const std::vector<TrainingSample>& pool,

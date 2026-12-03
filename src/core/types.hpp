@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 
 namespace p2c {
@@ -24,6 +26,32 @@ constexpr uint8_t FLAG_AFTER_PASS        = 1u << 3;
 constexpr uint8_t FLAG_TREESTRAP_NODE    = 1u << 4;
 constexpr uint8_t FLAG_BOUND_LOWER       = 1u << 5;
 constexpr uint8_t FLAG_BOUND_UPPER       = 1u << 6;
+
+// Phase B Sample32::flags bit definitions
+enum Sample32Flags : uint8_t {
+    S32_NONE             = 0,
+    S32_ENDGAME_EXACT    = 1u << 0, // eg=18 exact oracle value (anchor == target)
+    S32_OFFPOLICY_TRUNC  = 1u << 1, // downstream off-policy / pool move (anchor truncated, use leaf_val)
+    S32_IS_LEAF_RESEARCH = 1u << 2, // d=4 MPC-OFF clean leaf re-search
+    S32_PAIR_FIRST       = 1u << 3, // even slot: PV1 leaf (next slot is PV2 leaf)
+    S32_PAIR_SECOND      = 1u << 4, // odd slot: PV2 leaf
+    S32_ROOT_SIGN_NEG    = 1u << 5, // 1 if leaf-to-root perspective conversion multiplies by -1 (pass-aware)
+    S32_IS_FORK          = 1u << 6, // originated from midgame ForkQueue
+    S32_HIGH_SIGMA       = 1u << 7  // high uncertainty frontier sample
+};
+
+// Unified Q8 conversion helpers (1 disc = 256, distinct from search SCORE_UNIT = 128)
+inline constexpr int16_t score128_to_q8(int sc128) noexcept {
+    return static_cast<int16_t>(std::clamp(sc128 * 2, -16384, 16384));
+}
+
+inline int16_t discs_to_q8(double d) noexcept {
+    return static_cast<int16_t>(std::lround(std::clamp(d, -64.0, 64.0) * 256.0));
+}
+
+inline constexpr double q8_to_discs(int16_t q8) noexcept {
+    return static_cast<double>(q8) / 256.0;
+}
 
 // C++17 safe floor/ceil division by 128 avoiding negative right-shift UB/impl-def.
 inline constexpr int floor_div128(int x) noexcept {

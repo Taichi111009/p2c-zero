@@ -1,11 +1,15 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "core/bitboard_simd.hpp"
@@ -525,6 +529,621 @@ inline SelfPlayStats run_selfplay(const Eval& base_eval, const search::MpcTable*
         total.offpolicy_samples += s.offpolicy_samples;
         total.exact_samples     += s.exact_samples;
         total.treestrap_samples += s.treestrap_samples;
+    }
+    return total;
+}
+
+// =============================================================================
+// Phase B: Asymmetric DCR Self-Play + VarOpen + ForkQueue + EG18 TD(lambda) + PV1/PV2 Leaves
+// =============================================================================
+
+struct ForkPosition {
+    uint64_t P            = 0;
+    uint64_t O            = 0;
+    uint8_t  ply          = 0;
+    bool     stm_is_black = true;
+};
+
+class ForkQueue {
+public:
+    static constexpr size_t kMaxCap = 65536u;
+
+    void push(uint64_t P, uint64_t O, int ply, bool stm_is_black) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        const ForkPosition fp{P, O, static_cast<uint8_t>(std::clamp(ply, 0, 59)), stm_is_black};
+        if (buf_.size() < kMaxCap) {
+            buf_.push_back(fp);
+        } else {
+            buf_[write_pos_] = fp;
+            write_pos_ = (write_pos_ + 1u) % kMaxCap;
+        }
+    }
+
+    template <typename Rng>
+    bool pop_random(ForkPosition& out, Rng& rng) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (buf_.empty()) return false;
+        const size_t idx = static_cast<size_t>(rng.next() % static_cast<uint64_t>(buf_.size()));
+        out = buf_[idx];
+        buf_[idx] = buf_.back();
+        buf_.pop_back();
+        if (write_pos_ > buf_.size()) write_pos_ = 0u;
+        return true;
+    }
+
+    size_t size() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return buf_.size();
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        buf_.clear();
+        write_pos_ = 0u;
+    }
+
+private:
+    mutable std::mutex mtx_;
+    std::vector<ForkPosition> buf_;
+    size_t write_pos_ = 0u;
+};
+
+struct DcrTraceEntry {
+    uint64_t P               = 0;
+    uint64_t O               = 0;
+    uint8_t  ply             = 0;
+    bool     stm_is_black    = true;
+    bool     is_deep         = false;
+    bool     offpolicy_after = false;
+    int      deep_score128   = 0;
+    uint8_t  depth_eff       = 0;
+    uint8_t  flags           = 0;
+    uint8_t  lambda_q8       = 0;
+    uint16_t weight_q8       = 256u;
+    int16_t  td_anchor_q8    = 0;
+};
+
+inline uint8_t dcr_root_lambda_q8(int ply) noexcept {
+    double lam = 0.0;
+    if (ply <= 24) {
+        lam = 0.55;
+    } else if (ply <= 41) {
+        lam = 0.55 - 0.40 * (static_cast<double>(ply - 24) / 17.0);
+    } else {
+        lam = 0.0;
+    }
+    return static_cast<uint8_t>(std::clamp<long>(std::lround(lam * 255.0), 0L, 255L));
+}
+
+// Backward pass-aware TD(lambda) return computation from the eg=18 exact anchor.
+inline void backfill_dcr_td_lambda(std::vector<DcrTraceEntry>& trace,
+                                   double eg_anchor_diff,
+                                   bool eg_stm_is_black,
+                                   double td_lambda) noexcept {
+    double G = eg_anchor_diff;
+    bool next_stm = eg_stm_is_black;
+    bool has_offpolicy_downstream = false;
+
+    for (int i = static_cast<int>(trace.size()) - 1; i >= 0; --i) {
+        auto& cur = trace[static_cast<size_t>(i)];
+        const double r = (cur.stm_is_black == next_stm) ? 1.0 : -1.0;
+        const double g_cur = r * G;
+
+        if (!cur.is_deep) {
+            G = g_cur;
+            if (cur.offpolicy_after) {
+                has_offpolicy_downstream = true;
+            }
+        } else {
+            const double v_deep = static_cast<double>(cur.deep_score128) / static_cast<double>(SCORE_UNIT);
+            if (has_offpolicy_downstream || cur.offpolicy_after) {
+                cur.flags = static_cast<uint8_t>(cur.flags | S32_OFFPOLICY_TRUNC);
+                cur.lambda_q8 = 255u;
+                cur.td_anchor_q8 = score128_to_q8(cur.deep_score128);
+                G = v_deep;
+                has_offpolicy_downstream = false;
+            } else {
+                cur.td_anchor_q8 = discs_to_q8(g_cur);
+                G = (1.0 - td_lambda) * v_deep + td_lambda * g_cur;
+            }
+        }
+        next_stm = cur.stm_is_black;
+    }
+}
+
+struct DcrSelfPlayConfig {
+    int      num_threads       = 4;
+    int      num_games         = 1000;
+    size_t   tt_mb_per_thread  = 64;
+    int      d_fast            = 5;
+    int      d_deep            = 8;
+    bool     d_deep_mpc        = false;
+    float    d_deep_mpc_t      = 2.4f;
+    float    mpc_t_base        = 1.55f;
+    bool     mpc_dyn_t         = true;
+    float    p_deep            = 0.25f;
+    int      eg_anchor_empties = 18;
+    float    td_lambda         = 0.75f;
+    float    fork_prob         = 0.25f;
+    float    pool_prob         = 0.20f;
+    bool     leaf_research     = true;
+    int      fast_tie_margin   = 19;   // ~0.15 disc tie-break on d_fast moves
+    float    sigma_p90_mult    = 1.35f;
+    float    sigma_p90_thresh  = 0.0f; // >0 overrides mpc mean_leaf_sigma * sigma_p90_mult
+    uint16_t gen_id            = 0;
+    uint64_t seed              = 0xD0C20001ULL;
+};
+
+struct DcrSelfPlayStats {
+    uint64_t games_completed   = 0;
+    uint64_t samples_written   = 0;
+    uint64_t total_nodes       = 0;
+    uint64_t deep_root_samples = 0;
+    uint64_t leaf_samples      = 0;
+    uint64_t pair_count        = 0;
+    uint64_t exact_samples     = 0;
+    uint64_t fork_starts       = 0;
+    uint64_t pool_games        = 0;
+    uint64_t pass_samples      = 0;
+    double   elapsed_sec       = 0.0;
+
+    double games_per_sec() const noexcept {
+        return (elapsed_sec > 0.0) ? (static_cast<double>(games_completed) / elapsed_sec) : 0.0;
+    }
+    double samples_per_sec() const noexcept {
+        return (elapsed_sec > 0.0) ? (static_cast<double>(samples_written) / elapsed_sec) : 0.0;
+    }
+};
+
+namespace detail {
+
+inline int sample_varopen_plies(Rng64& rng) noexcept {
+    const double u = rng.next_unit();
+    if (u < 0.60) {
+        return static_cast<int>(rng.next() % 13ULL);          // U[0, 12]
+    }
+    if (u < 0.90) {
+        return 13 + static_cast<int>(rng.next() % 12ULL);     // U[13, 24]
+    }
+    return 25 + static_cast<int>(rng.next() % 10ULL);         // U[25, 34]
+}
+
+template <typename Eval>
+inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
+                          search::TranspositionTable& tt,
+                          uint8_t& tt_gen,
+                          const Eval& champ_eval,
+                          const std::vector<std::unique_ptr<search::SearchEngine<Eval>>>& pool_engines,
+                          search::TranspositionTable* pool_tt,
+                          const search::MpcTable* mpc,
+                          ForkQueue* fork_queue,
+                          const DcrSelfPlayConfig& cfg,
+                          Rng64& rng,
+                          std::vector<Sample32>& out_singles,
+                          std::vector<std::pair<Sample32, Sample32>>& out_pairs,
+                          DcrSelfPlayStats& worker_stats) {
+    out_singles.clear();
+    out_pairs.clear();
+    out_singles.reserve(64);
+    out_pairs.reserve(16);
+
+    std::vector<DcrTraceEntry> trace;
+    trace.reserve(64);
+
+    Board b = Board::initial();
+    int ply = 0;
+    bool stm_is_black = true;
+    bool is_fork = false;
+    int n_rand = 0;
+    int consec_pass = 0;
+
+    if (fork_queue != nullptr && cfg.fork_prob > 0.0f && rng.next_unit() < static_cast<double>(cfg.fork_prob)) {
+        ForkPosition fp{};
+        if (fork_queue->pop_random(fp, rng)) {
+            b = Board{fp.P, fp.O};
+            ply = static_cast<int>(fp.ply);
+            stm_is_black = fp.stm_is_black;
+            is_fork = true;
+            ++worker_stats.fork_starts;
+        }
+    }
+
+    if (!is_fork) {
+        n_rand = sample_varopen_plies(rng);
+        for (int rstep = 0; rstep < n_rand && consec_pass < 2; ) {
+            const int empties = b.empties();
+            if (empties <= cfg.eg_anchor_empties || empties == 0) break;
+            const uint64_t moves = bb::get_moves(b.P, b.O);
+            if (moves == 0ULL) {
+                if (bb::get_moves(b.O, b.P) == 0ULL) {
+                    consec_pass = 2;
+                    break;
+                }
+                b = apply_pass(b);
+                stm_is_black = !stm_is_black;
+                ++consec_pass;
+                continue;
+            }
+            consec_pass = 0;
+            const int sq = pick_random_legal_sq(moves, rng);
+            const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+            b = apply_move(b, sq, fl);
+            stm_is_black = !stm_is_black;
+            ++ply;
+            ++rstep;
+        }
+    }
+
+    bool use_pool = false;
+    bool pool_plays_black = false;
+    search::SearchEngine<Eval>* opp_engine = nullptr;
+    if (!pool_engines.empty() && cfg.pool_prob > 0.0f && rng.next_unit() < static_cast<double>(cfg.pool_prob)) {
+        use_pool = true;
+        pool_plays_black = ((rng.next() & 1ULL) == 0ULL);
+        const size_t pidx = static_cast<size_t>(rng.next() % static_cast<uint64_t>(pool_engines.size()));
+        opp_engine = pool_engines[pidx].get();
+        if (pool_tt != nullptr) pool_tt->clear();
+        ++worker_stats.pool_games;
+    }
+
+    search::SearchConfig fast_cfg{};
+    fast_cfg.max_depth             = cfg.d_fast;
+    fast_cfg.endgame_exact_empties = cfg.eg_anchor_empties;
+    fast_cfg.time_limit_ms         = 0;
+    fast_cfg.num_threads           = 1;
+    fast_cfg.mpc_enabled           = (mpc != nullptr);
+    fast_cfg.mpc_dyn_t             = cfg.mpc_dyn_t;
+    fast_cfg.mpc_t_base            = cfg.mpc_t_base;
+    fast_cfg.mpc_level             = (mpc != nullptr) ? 1u : 0u;
+
+    search::SearchConfig deep_cfg{};
+    deep_cfg.max_depth             = cfg.d_deep;
+    deep_cfg.endgame_exact_empties = cfg.eg_anchor_empties;
+    deep_cfg.time_limit_ms         = 0;
+    deep_cfg.num_threads           = 1;
+    deep_cfg.mpc_enabled           = (cfg.d_deep_mpc && mpc != nullptr);
+    deep_cfg.mpc_dyn_t             = cfg.mpc_dyn_t;
+    deep_cfg.mpc_t_base            = cfg.d_deep_mpc_t;
+    deep_cfg.mpc_level             = deep_cfg.mpc_enabled ? 1u : 0u;
+
+    Eval local_ev = champ_eval;
+    bool has_eg_anchor = false;
+    double eg_anchor_diff = 0.0;
+    bool eg_anchor_stm = stm_is_black;
+
+    // Midgame phase (empties > cfg.eg_anchor_empties)
+    while (consec_pass < 2) {
+        const int empties = b.empties();
+        if (empties == 0 || empties <= cfg.eg_anchor_empties) break;
+
+        const uint64_t moves = bb::get_moves(b.P, b.O);
+        if (moves == 0ULL) {
+            if (bb::get_moves(b.O, b.P) == 0ULL) {
+                consec_pass = 2;
+                break;
+            }
+            b = apply_pass(b);
+            stm_is_black = !stm_is_black;
+            ++consec_pass;
+            continue;
+        }
+        consec_pass = 0;
+
+        const bool opp_turn = use_pool && (stm_is_black == pool_plays_black);
+        if (opp_turn) {
+            const auto res = opp_engine->search(b.P, b.O, std::clamp(ply, 0, 59), fast_cfg);
+            worker_stats.total_nodes += res.nodes;
+
+            DcrTraceEntry te{};
+            te.P            = b.P;
+            te.O            = b.O;
+            te.ply          = static_cast<uint8_t>(std::clamp(ply, 0, 59));
+            te.stm_is_black = stm_is_black;
+            te.is_deep      = false;
+            trace.push_back(te);
+
+            int chosen_sq = res.best_move;
+            if (chosen_sq < 0 || chosen_sq >= 64 || !((moves >> chosen_sq) & 1ULL)) {
+                chosen_sq = bb::ctz(moves);
+            }
+            const uint64_t fl = bb::calc_flip(b.P, b.O, chosen_sq);
+            b = apply_move(b, chosen_sq, fl);
+            stm_is_black = !stm_is_black;
+            ++ply;
+            continue;
+        }
+
+        const bool can_record = is_fork || (ply >= n_rand + 1);
+        bool high_sigma = false;
+        if constexpr (Eval::kHasSigma) {
+            if (can_record) {
+                const auto eo = local_ev.evaluate_stateless(b.P, b.O, std::clamp(ply, 0, 59));
+                float thresh = cfg.sigma_p90_thresh;
+                if (thresh <= 0.0f) {
+                    const float mean_s = (mpc != nullptr) ? mpc->mean_leaf_sigma(ply / 10) : 900.0f;
+                    thresh = mean_s * cfg.sigma_p90_mult;
+                }
+                high_sigma = (static_cast<float>(eo.sigma) > thresh);
+            }
+        }
+
+        const bool do_deep = can_record &&
+                             ((rng.next_unit() < static_cast<double>(cfg.p_deep)) ||
+                              (high_sigma && rng.next_unit() < 0.25));
+
+        if (do_deep) {
+            const auto dres = champ_engine.search_root_dcr_with_leaves(
+                b.P, b.O, std::clamp(ply, 0, 59), deep_cfg, cfg.leaf_research
+            );
+            worker_stats.total_nodes += dres.nodes;
+
+            if (!is_fork && fork_queue != nullptr && ply >= 16 && ply <= 34 &&
+                std::abs(dres.best_score) <= 6 * SCORE_UNIT) {
+                fork_queue->push(b.P, b.O, ply, stm_is_black);
+            }
+
+            uint8_t rflags = S32_NONE;
+            if (is_fork) rflags |= S32_IS_FORK;
+            if (high_sigma) rflags |= S32_HIGH_SIGMA;
+
+            DcrTraceEntry te{};
+            te.P             = b.P;
+            te.O             = b.O;
+            te.ply           = static_cast<uint8_t>(std::clamp(ply, 0, 59));
+            te.stm_is_black  = stm_is_black;
+            te.is_deep       = true;
+            te.deep_score128 = std::clamp(dres.best_score, -SCORE_MAX, SCORE_MAX);
+            te.depth_eff     = static_cast<uint8_t>(std::clamp(dres.completed_depth, 0, 63));
+            te.flags         = rflags;
+            te.lambda_q8     = dcr_root_lambda_q8(ply);
+            te.weight_q8     = 256u;
+            trace.push_back(te);
+
+            if (cfg.leaf_research && dres.has_pv1_leaf) {
+                auto make_leaf_s32 = [&](const search::DcrLeafInfo& lf, int root_sc128) -> Sample32 {
+                    const int l_sc = champ_engine.eval_leaf_d4_mpcoff(
+                        lf.P, lf.O, lf.ply, cfg.eg_anchor_empties, worker_stats.total_nodes
+                    );
+                    const int l_emp = 64 - bb::popcount(lf.P | lf.O);
+                    Sample32 ls{};
+                    ls.P            = lf.P;
+                    ls.O            = lf.O;
+                    ls.leaf_val_q8  = score128_to_q8(l_sc);
+                    ls.td_anchor_q8 = ls.leaf_val_q8;
+                    ls.root_q_q8    = score128_to_q8(root_sc128);
+                    ls.weight_q8    = 256u;
+                    ls.ply          = static_cast<uint8_t>(std::clamp(lf.ply, 0, 59));
+                    uint8_t lflags  = S32_IS_LEAF_RESEARCH;
+                    if (lf.root_sign < 0) lflags |= S32_ROOT_SIGN_NEG;
+                    if (is_fork) lflags |= S32_IS_FORK;
+                    if (high_sigma) lflags |= S32_HIGH_SIGMA;
+                    ls.flags        = lflags;
+                    ls.depth_eff    = (l_emp <= cfg.eg_anchor_empties) ? 64u : 4u;
+                    ls.lambda_q8    = 255u;
+                    ls.gen_id       = cfg.gen_id;
+                    ls.pair_salt    = 0u;
+                    return ls;
+                };
+
+                Sample32 s_pv1 = make_leaf_s32(dres.pv1_leaf, dres.best_score);
+                if (dres.has_pv2) {
+                    Sample32 s_pv2 = make_leaf_s32(dres.pv2_leaf, dres.pv2_score);
+                    out_pairs.emplace_back(s_pv1, s_pv2);
+                    worker_stats.leaf_samples += 2ULL;
+                    worker_stats.pair_count += 1ULL;
+                } else {
+                    out_singles.push_back(s_pv1);
+                    worker_stats.leaf_samples += 1ULL;
+                }
+            }
+
+            int chosen_sq = dres.best_move;
+            if (chosen_sq < 0 || chosen_sq >= 64 || !((moves >> chosen_sq) & 1ULL)) {
+                chosen_sq = bb::ctz(moves);
+            }
+            const uint64_t fl = bb::calc_flip(b.P, b.O, chosen_sq);
+            b = apply_move(b, chosen_sq, fl);
+            stm_is_black = !stm_is_black;
+            ++ply;
+            continue;
+        }
+
+        // Fast 75% turn (unrecorded, pass-through in TD trace)
+        const auto fres = champ_engine.search(b.P, b.O, std::clamp(ply, 0, 59), fast_cfg);
+        worker_stats.total_nodes += fres.nodes;
+
+        DcrTraceEntry te{};
+        te.P            = b.P;
+        te.O            = b.O;
+        te.ply          = static_cast<uint8_t>(std::clamp(ply, 0, 59));
+        te.stm_is_black = stm_is_black;
+        te.is_deep      = false;
+        trace.push_back(te);
+
+        int chosen_sq = fres.best_move;
+        if (chosen_sq < 0 || chosen_sq >= 64 || !((moves >> chosen_sq) & 1ULL)) {
+            chosen_sq = bb::ctz(moves);
+        }
+        const int num_moves = bb::popcount(moves);
+        if (num_moves > 1 && cfg.fast_tie_margin > 0 && !fres.exact_endgame) {
+            int candidates[32];
+            int ncand = 0;
+            candidates[ncand++] = chosen_sq;
+            const int threshold = fres.score - cfg.fast_tie_margin;
+            uint64_t rem = moves & ~(1ULL << chosen_sq);
+            while (rem) {
+                const int sq = bb::ctz(rem);
+                rem &= (rem - 1);
+                if (champ_engine.prove_move_ge(b.P, b.O, sq, fast_cfg.max_depth, std::clamp(ply, 0, 59),
+                                               threshold, fast_cfg, worker_stats.total_nodes)) {
+                    candidates[ncand++] = sq;
+                }
+            }
+            if (ncand > 1) {
+                chosen_sq = candidates[static_cast<int>(rng.next() % static_cast<uint64_t>(ncand))];
+            }
+        }
+
+        const uint64_t fl = bb::calc_flip(b.P, b.O, chosen_sq);
+        b = apply_move(b, chosen_sq, fl);
+        stm_is_black = !stm_is_black;
+        ++ply;
+    }
+
+    // Exact endgame playout (empties <= cfg.eg_anchor_empties)
+    while (consec_pass < 2) {
+        const int empties = b.empties();
+        if (empties == 0) break;
+
+        const uint64_t moves = bb::get_moves(b.P, b.O);
+        if (moves == 0ULL) {
+            if (bb::get_moves(b.O, b.P) == 0ULL) {
+                consec_pass = 2;
+                break;
+            }
+            b = apply_pass(b);
+            stm_is_black = !stm_is_black;
+            ++consec_pass;
+            continue;
+        }
+        consec_pass = 0;
+
+        int best_sq = MOVE_NONE;
+        uint64_t eg_nodes = 0;
+        tt_gen = static_cast<uint8_t>((tt_gen + 1) & 0x7F);
+        const int eg_diff = search::solve_endgame_nws(b.P, b.O, tt, tt_gen, best_sq, eg_nodes, 0);
+        worker_stats.total_nodes += eg_nodes;
+        if (best_sq < 0 || best_sq >= 64 || !((moves >> best_sq) & 1ULL)) {
+            best_sq = bb::ctz(moves);
+        }
+
+        if (!has_eg_anchor) {
+            has_eg_anchor = true;
+            eg_anchor_diff = static_cast<double>(eg_diff);
+            eg_anchor_stm = stm_is_black;
+        }
+
+        Sample32 es{};
+        es.P            = b.P;
+        es.O            = b.O;
+        es.leaf_val_q8  = discs_to_q8(static_cast<double>(eg_diff));
+        es.td_anchor_q8 = es.leaf_val_q8;
+        es.root_q_q8    = 0;
+        es.weight_q8    = 256u;
+        es.ply          = static_cast<uint8_t>(std::clamp(ply, 0, 59));
+        es.flags        = is_fork ? static_cast<uint8_t>(S32_ENDGAME_EXACT | S32_IS_FORK) : static_cast<uint8_t>(S32_ENDGAME_EXACT);
+        es.depth_eff    = 64u;
+        es.lambda_q8    = 0u;
+        es.gen_id       = cfg.gen_id;
+        es.pair_salt    = 0u;
+        out_singles.push_back(es);
+        ++worker_stats.exact_samples;
+
+        const uint64_t fl = bb::calc_flip(b.P, b.O, best_sq);
+        b = apply_move(b, best_sq, fl);
+        stm_is_black = !stm_is_black;
+        ++ply;
+    }
+
+    if (!has_eg_anchor) {
+        eg_anchor_diff = static_cast<double>(final_disc_diff(b.P, b.O));
+        eg_anchor_stm = stm_is_black;
+    }
+
+    backfill_dcr_td_lambda(trace, eg_anchor_diff, eg_anchor_stm, static_cast<double>(cfg.td_lambda));
+
+    for (const auto& te : trace) {
+        if (!te.is_deep) continue;
+        Sample32 rs{};
+        rs.P            = te.P;
+        rs.O            = te.O;
+        rs.leaf_val_q8  = score128_to_q8(te.deep_score128);
+        rs.td_anchor_q8 = te.td_anchor_q8;
+        rs.root_q_q8    = 0;
+        rs.weight_q8    = te.weight_q8;
+        rs.ply          = te.ply;
+        rs.flags        = te.flags;
+        rs.depth_eff    = te.depth_eff;
+        rs.lambda_q8    = te.lambda_q8;
+        rs.gen_id       = cfg.gen_id;
+        rs.pair_salt    = 0u;
+        out_singles.push_back(rs);
+        ++worker_stats.deep_root_samples;
+    }
+}
+
+} // namespace detail
+
+template <typename Eval>
+inline DcrSelfPlayStats run_selfplay_dcr(const Eval& base_eval,
+                                           const std::vector<Eval>& pool_evals,
+                                           const search::MpcTable* mpc,
+                                           MmapRingBufferV2& ring_v2,
+                                           ForkQueue* fork_queue,
+                                           const DcrSelfPlayConfig& cfg) {
+    const int nthreads = std::max(1, cfg.num_threads);
+    const int total_games = std::max(0, cfg.num_games);
+    std::atomic<int> next_game{0};
+    std::vector<DcrSelfPlayStats> t_stats(static_cast<size_t>(nthreads));
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(nthreads));
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int tid = 0; tid < nthreads; ++tid) {
+        workers.emplace_back([&, tid]() {
+            search::TranspositionTable tt(cfg.tt_mb_per_thread);
+            search::SearchEngine<Eval> champ_engine(tt, mpc, base_eval);
+            uint8_t tt_gen = 1u;
+
+            std::unique_ptr<search::TranspositionTable> pool_tt;
+            std::vector<std::unique_ptr<search::SearchEngine<Eval>>> pool_engines;
+            if (!pool_evals.empty()) {
+                pool_tt = std::make_unique<search::TranspositionTable>(16u);
+                pool_engines.reserve(pool_evals.size());
+                for (const auto& pe : pool_evals) {
+                    pool_engines.push_back(std::make_unique<search::SearchEngine<Eval>>(*pool_tt, mpc, pe));
+                }
+            }
+
+            detail::Rng64 rng(cfg.seed ^ (0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(tid + 1)));
+            std::vector<Sample32> singles;
+            std::vector<std::pair<Sample32, Sample32>> pairs;
+            DcrSelfPlayStats st{};
+
+            while (true) {
+                const int gid = next_game.fetch_add(1, std::memory_order_relaxed);
+                if (gid >= total_games) break;
+
+                detail::play_dcr_game<Eval>(
+                    champ_engine, tt, tt_gen, base_eval, pool_engines, pool_tt.get(),
+                    mpc, fork_queue, cfg, rng, singles, pairs, st
+                );
+                if (!singles.empty() || !pairs.empty()) {
+                    ring_v2.append_samples(singles, pairs);
+                    st.samples_written += static_cast<uint64_t>(singles.size() + pairs.size() * 2u);
+                }
+                ++st.games_completed;
+            }
+            t_stats[static_cast<size_t>(tid)] = st;
+        });
+    }
+
+    for (auto& th : workers) th.join();
+    const auto t1 = std::chrono::steady_clock::now();
+
+    DcrSelfPlayStats total{};
+    total.elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
+    for (const auto& s : t_stats) {
+        total.games_completed   += s.games_completed;
+        total.samples_written   += s.samples_written;
+        total.total_nodes       += s.total_nodes;
+        total.deep_root_samples += s.deep_root_samples;
+        total.leaf_samples      += s.leaf_samples;
+        total.pair_count        += s.pair_count;
+        total.exact_samples     += s.exact_samples;
+        total.fork_starts       += s.fork_starts;
+        total.pool_games        += s.pool_games;
+        total.pass_samples      += s.pass_samples;
     }
     return total;
 }

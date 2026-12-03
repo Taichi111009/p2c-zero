@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include "core/types.hpp"
@@ -231,6 +232,277 @@ private:
     size_t mapped_bytes_ = 0;
     RingBufferHeader* hdr_ = nullptr;
     TrainingSample* data_ = nullptr;
+    std::mutex mtx_;
+};
+
+// Phase B 32B training sample with Q8 targets, pairing metadata, and DCR provenance.
+struct alignas(32) Sample32 {
+    uint64_t P;              // +0  (8B) Side-to-move bitboard
+    uint64_t O;              // +8  (8B) Opponent bitboard
+    int16_t  leaf_val_q8;    // +16 (2B) Clean search value (1 disc = 256, [-16384, +16384], P perspective)
+    int16_t  td_anchor_q8;   // +18 (2B) eg=18 pass-aware TD(lambda) value (1 disc = 256, P perspective)
+    int16_t  root_q_q8;      // +20 (2B) Pair: root perspective branch search value (1 disc = 256)
+    uint16_t weight_q8;      // +22 (2B) Sample reliability weight (1.0 = 256, 0 = padding slot)
+    uint8_t  ply;            // +24 (1B) Ply [0..59]
+    uint8_t  flags;          // +25 (1B) Sample32Flags
+    uint8_t  depth_eff;      // +26 (1B) Teacher search depth (4, 8, 10, 64=exact)
+    uint8_t  lambda_q8;      // +27 (1B) Blend lambda (0..255 -> 0..1; EXACT=0, LEAF/OFFPOLICY=255)
+    uint16_t gen_id;         // +28 (2B) Generating generation ID
+    uint16_t pair_salt;      // +30 (2B) Pair consistency tag (must match across even/odd slots)
+};
+static_assert(sizeof(Sample32) == 32, "Sample32 must be exactly 32 bytes");
+
+struct alignas(64) RingBufferHeaderV2 {
+    char     magic[8];       // "P2CRNG2\0"
+    uint32_t version;        // 2
+    uint32_t current_gen;    // Active generation id
+    uint64_t capacity;       // Always even, >= 2
+    uint64_t write_pos;      // Next slot index [0, capacity)
+    uint64_t total_written;  // Monotonic count of slots written (including padding if any)
+    uint32_t next_pair_salt; // Monotonic 16-bit non-zero pair salt source
+    uint8_t  reserved[20];
+};
+static_assert(sizeof(RingBufferHeaderV2) == 64, "RingBufferHeaderV2 must be 64 bytes");
+
+class MmapRingBufferV2 {
+public:
+    MmapRingBufferV2() = default;
+
+    ~MmapRingBufferV2() {
+        close();
+    }
+
+    MmapRingBufferV2(const MmapRingBufferV2&) = delete;
+    MmapRingBufferV2& operator=(const MmapRingBufferV2&) = delete;
+
+    // Open or create persistent mmap v2 ring holding even capacity of Sample32 slots.
+    // When requested_capacity == 0 && !truncate_existing, infers capacity from existing file size.
+    bool open(const std::string& path, uint64_t requested_capacity, bool truncate_existing = false) {
+        close();
+
+        uint64_t cap = requested_capacity & ~1ULL;
+        if (requested_capacity == 0ULL && !truncate_existing) {
+            struct stat pre_st{};
+            if (::stat(path.c_str(), &pre_st) != 0 ||
+                static_cast<uint64_t>(pre_st.st_size) < sizeof(RingBufferHeaderV2) + 2ULL * sizeof(Sample32)) {
+                return false;
+            }
+            cap = ((static_cast<uint64_t>(pre_st.st_size) - sizeof(RingBufferHeaderV2)) / sizeof(Sample32)) & ~1ULL;
+        }
+        if (cap < 2ULL) return false;
+
+        int flags = O_RDWR | O_CREAT;
+        fd_ = ::open(path.c_str(), flags, 0644);
+        if (fd_ < 0) return false;
+
+        const uint64_t expected_bytes = sizeof(RingBufferHeaderV2) + cap * sizeof(Sample32);
+
+        struct stat st{};
+        if (::fstat(fd_, &st) != 0) {
+            close();
+            return false;
+        }
+
+        bool init_new = truncate_existing || (st.st_size == 0);
+        if (!init_new && static_cast<uint64_t>(st.st_size) != expected_bytes) {
+            init_new = true;
+        }
+
+        if (init_new) {
+            if (::ftruncate(fd_, static_cast<off_t>(expected_bytes)) != 0) {
+                close();
+                return false;
+            }
+        }
+
+        void* ptr = ::mmap(nullptr, static_cast<size_t>(expected_bytes),
+                           PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+        if (ptr == MAP_FAILED) {
+            close();
+            return false;
+        }
+
+        mapped_ = ptr;
+        mapped_bytes_ = static_cast<size_t>(expected_bytes);
+        hdr_ = reinterpret_cast<RingBufferHeaderV2*>(ptr);
+        data_ = reinterpret_cast<Sample32*>(
+            reinterpret_cast<uint8_t*>(ptr) + sizeof(RingBufferHeaderV2)
+        );
+
+        if (init_new ||
+            std::memcmp(hdr_->magic, "P2CRNG2\0", 8) != 0 ||
+            hdr_->version != 2u ||
+            hdr_->capacity != cap ||
+            hdr_->write_pos >= cap) {
+            RingBufferHeaderV2 fresh{};
+            std::memcpy(fresh.magic, "P2CRNG2\0", 8);
+            fresh.version        = 2u;
+            fresh.current_gen    = 0u;
+            fresh.capacity       = cap;
+            fresh.write_pos      = 0ULL;
+            fresh.total_written  = 0ULL;
+            fresh.next_pair_salt = 1u;
+            *hdr_ = fresh;
+            sync();
+        }
+        return true;
+    }
+
+    void close() noexcept {
+        if (mapped_ != nullptr && mapped_ != MAP_FAILED) {
+            ::msync(mapped_, mapped_bytes_, MS_SYNC);
+            ::munmap(mapped_, mapped_bytes_);
+        }
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+        fd_ = -1;
+        mapped_ = nullptr;
+        mapped_bytes_ = 0;
+        hdr_ = nullptr;
+        data_ = nullptr;
+    }
+
+    void sync() noexcept {
+        if (mapped_ != nullptr) {
+            ::msync(mapped_, mapped_bytes_, MS_SYNC);
+        }
+    }
+
+    bool is_open() const noexcept { return mapped_ != nullptr; }
+
+    uint64_t capacity() const noexcept { return hdr_ ? hdr_->capacity : 0ULL; }
+    uint64_t write_pos() const noexcept { return hdr_ ? hdr_->write_pos : 0ULL; }
+    uint64_t total_written() const noexcept { return hdr_ ? hdr_->total_written : 0ULL; }
+    uint64_t size() const noexcept {
+        if (!hdr_) return 0ULL;
+        return std::min(hdr_->total_written, hdr_->capacity);
+    }
+
+    uint32_t current_gen() const noexcept { return hdr_ ? hdr_->current_gen : 0u; }
+    void set_current_gen(uint32_t g) noexcept {
+        if (hdr_) hdr_->current_gen = g;
+    }
+
+    // Thread-safe atomic append of singles and aligned (2k, 2k+1) PV1/PV2 pairs.
+    void append_samples(const std::vector<Sample32>& singles,
+                        const std::vector<std::pair<Sample32, Sample32>>& pairs) {
+        if (!is_open() || (singles.empty() && pairs.empty())) return;
+
+        std::lock_guard<std::mutex> lk(mtx_);
+        const uint64_t cap = hdr_->capacity;
+        uint64_t wp = hdr_->write_pos;
+        uint64_t written = 0ULL;
+        size_t single_idx = 0;
+
+        auto advance_wp = [&]() noexcept {
+            ++wp;
+            if (wp >= cap) wp = 0ULL;
+            ++written;
+        };
+
+        if (!pairs.empty()) {
+            // Align to even slot boundary so each pair sits at contiguous (2k, 2k+1)
+            if ((wp & 1ULL) != 0ULL) {
+                if (single_idx < singles.size()) {
+                    Sample32 s = singles[single_idx++];
+                    s.flags = static_cast<uint8_t>(s.flags & ~(S32_PAIR_FIRST | S32_PAIR_SECOND));
+                    s.pair_salt = 0u;
+                    data_[wp] = s;
+                } else {
+                    Sample32 pad{};
+                    pad.weight_q8 = 0u;
+                    pad.flags = S32_NONE;
+                    pad.pair_salt = 0u;
+                    data_[wp] = pad;
+                }
+                advance_wp();
+            }
+
+            for (const auto& pr : pairs) {
+                uint16_t salt = static_cast<uint16_t>(hdr_->next_pair_salt++ & 0xFFFFu);
+                if (salt == 0u) {
+                    salt = static_cast<uint16_t>(hdr_->next_pair_salt++ & 0xFFFFu);
+                    if (salt == 0u) salt = 1u;
+                }
+                Sample32 s1 = pr.first;
+                Sample32 s2 = pr.second;
+                s1.flags = static_cast<uint8_t>((s1.flags & ~S32_PAIR_SECOND) | S32_PAIR_FIRST);
+                s1.pair_salt = salt;
+                s2.flags = static_cast<uint8_t>((s2.flags & ~S32_PAIR_FIRST) | S32_PAIR_SECOND);
+                s2.pair_salt = salt;
+
+                // Because cap is even and wp is even, wp + 1 < cap always holds.
+                data_[wp] = s1;
+                data_[wp + 1ULL] = s2;
+                wp += 2ULL;
+                if (wp >= cap) wp = 0ULL;
+                written += 2ULL;
+            }
+        }
+
+        while (single_idx < singles.size()) {
+            Sample32 s = singles[single_idx++];
+            s.flags = static_cast<uint8_t>(s.flags & ~(S32_PAIR_FIRST | S32_PAIR_SECOND));
+            s.pair_salt = 0u;
+            data_[wp] = s;
+            advance_wp();
+        }
+
+        hdr_->write_pos = wp;
+        hdr_->total_written += written;
+    }
+
+    const Sample32& at(uint64_t idx) const noexcept {
+        return data_[idx % hdr_->capacity];
+    }
+
+    // Sample valid (non-padding) Sample32 entries, retrying when weight_q8 == 0 padding is drawn.
+    std::vector<Sample32> sample_batch_v2(size_t batch_size,
+                                          uint64_t seed,
+                                          uint64_t window_size = 0,
+                                          double recent_ratio = 0.80) const {
+        std::vector<Sample32> out;
+        if (!hdr_) return out;
+        const uint64_t sz  = size();
+        const uint64_t cap = hdr_->capacity;
+        const uint64_t wp  = hdr_->write_pos;
+        if (sz == 0 || cap == 0 || batch_size == 0) return out;
+        out.reserve(batch_size);
+
+        uint64_t st = seed ^ 0x9E3779B97F4A7C15ULL;
+        auto next_u64 = [&]() noexcept -> uint64_t {
+            uint64_t z = (st += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+
+        const bool use_window = (window_size > 0 && window_size < sz);
+        const uint64_t ratio_thresh = static_cast<uint64_t>(std::clamp(recent_ratio, 0.0, 1.0) * 10000.0);
+        const size_t max_attempts = batch_size * 16u + 256u;
+
+        for (size_t att = 0; att < max_attempts && out.size() < batch_size; ++att) {
+            uint64_t idx = 0;
+            if (use_window && (next_u64() % 10000ULL) < ratio_thresh) {
+                const uint64_t back = 1ULL + (next_u64() % window_size);
+                idx = (wp >= back) ? (wp - back) : (wp + cap - back);
+            } else {
+                idx = next_u64() % sz;
+            }
+            const Sample32& s = at(idx);
+            if (s.weight_q8 == 0u) continue;
+            out.push_back(s);
+        }
+        return out;
+    }
+
+private:
+    int fd_ = -1;
+    void* mapped_ = nullptr;
+    size_t mapped_bytes_ = 0;
+    RingBufferHeaderV2* hdr_ = nullptr;
+    Sample32* data_ = nullptr;
     std::mutex mtx_;
 };
 

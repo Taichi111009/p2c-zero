@@ -229,16 +229,31 @@ inline int cmd_selfplay(const ArgParser& ap) {
 template <typename TrainerT, typename SaveFn, typename LoadFn, typename GateFn>
 inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
                           SaveFn&& save_fp, LoadFn&& load_fp, GateFn&& gate_fn) {
-    const std::string ring_path = ap.get_str("--ring", "replay.ring");
-    const uint64_t    ring_cap  = ap.get_u64("--ring-cap", 1000000ULL);
-    const std::string load_fp_p = ap.get_str("--load-fp", "");
-    const std::string save_fp_p = ap.get_str("--save-fp", "weights.p2zfp");
-    const std::string out_p2z   = ap.get_str("--export-p2z", "weights.p2z");
+    const std::string ring_path   = ap.get_str("--ring", "replay.ring");
+    const std::string ring_v2_p   = ap.get_str("--ring-v2", "");
+    const uint64_t    ring_cap    = ap.get_u64("--ring-cap", 1000000ULL);
+    const std::string load_fp_p   = ap.get_str("--load-fp", "");
+    const std::string save_fp_p   = ap.get_str("--save-fp", "weights.p2zfp");
+    const std::string out_p2z     = ap.get_str("--export-p2z", "weights.p2z");
+    const bool        use_v2      = !ring_v2_p.empty();
 
     p2c::train::MmapRingBuffer ring;
-    if (!ring.open(ring_path, ring_cap, false) || ring.size() == 0) {
-        std::fprintf(stderr, "Error: ring buffer '%s' missing or empty\n", ring_path.c_str());
-        return 1;
+    p2c::train::MmapRingBufferV2 ring_v2;
+    if (use_v2) {
+        if constexpr (!std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
+            std::fprintf(stderr, "Error: --ring-v2 requires cand_a / cand_a_auto\n");
+            return 1;
+        }
+        const uint64_t v2_cap = ap.has_flag("--ring-cap") ? ring_cap : 0ULL;
+        if (!ring_v2.open(ring_v2_p, v2_cap, false) || ring_v2.size() == 0) {
+            std::fprintf(stderr, "Error: v2 ring buffer '%s' missing or empty\n", ring_v2_p.c_str());
+            return 1;
+        }
+    } else {
+        if (!ring.open(ring_path, ring_cap, false) || ring.size() == 0) {
+            std::fprintf(stderr, "Error: ring buffer '%s' missing or empty\n", ring_path.c_str());
+            return 1;
+        }
     }
 
     if (!load_fp_p.empty() && !load_fp(tr, load_fp_p)) {
@@ -247,13 +262,14 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
     }
 
     p2c::train::TrainConfig tcfg{};
-    tcfg.batch_size        = ap.get_int("--batch", 1024);
-    tcfg.num_threads       = ap.get_int("--threads", 4);
-    tcfg.lr                = static_cast<float>(ap.get_double("--lr", 0.5));
-    tcfg.lambda            = static_cast<float>(ap.get_double("--lambda", 0.5));
-    tcfg.bellman_weight    = static_cast<float>(ap.get_double("--bellman", 0.05));
-    tcfg.ply_smooth_lambda = static_cast<float>(ap.get_double("--smooth", 0.0));
-    tcfg.treestrap_weight  = static_cast<float>(ap.get_double("--treestrap-weight", 0.25));
+    tcfg.batch_size           = ap.get_int("--batch", 1024);
+    tcfg.num_threads          = ap.get_int("--threads", 4);
+    tcfg.lr                   = static_cast<float>(ap.get_double("--lr", 0.5));
+    tcfg.lambda               = static_cast<float>(ap.get_double("--lambda", 0.5));
+    tcfg.bellman_weight       = static_cast<float>(ap.get_double("--bellman", 0.05));
+    tcfg.ply_smooth_lambda    = static_cast<float>(ap.get_double("--smooth", 0.0));
+    tcfg.treestrap_weight     = static_cast<float>(ap.get_double("--treestrap-weight", 0.25));
+    tcfg.leaf_research_weight = static_cast<float>(ap.get_double("--leaf-weight", 0.75));
     const std::string loss_str = ap.get_str("--loss", "huber");
     if (!parse_loss_mode(loss_str, tcfg.loss_mode)) {
         std::fprintf(stderr, "Error: unknown --loss '%s' (expected 'huber' or 'calrank')\n", loss_str.c_str());
@@ -288,10 +304,20 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
         } else {
             tcfg.lr = static_cast<float>(tcfg.qat_enabled ? (base_lr * 0.5) : base_lr);
         }
-        auto batch = p2c::train::detail::sample_batch_from_ring(ring, static_cast<size_t>(tcfg.batch_size),
-                                                                seed + static_cast<uint64_t>(s) * 977ULL,
-                                                                win_sz, recent_ratio);
-        last_m = tr.train_step(batch, tcfg);
+        if (use_v2) {
+            if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
+                auto batch_v2 = p2c::train::detail::sample_batch_v2_from_ring(
+                    ring_v2, static_cast<size_t>(tcfg.batch_size),
+                    seed + static_cast<uint64_t>(s) * 977ULL, win_sz, recent_ratio
+                );
+                last_m = tr.train_step_v2(batch_v2, tcfg);
+            }
+        } else {
+            auto batch = p2c::train::detail::sample_batch_from_ring(ring, static_cast<size_t>(tcfg.batch_size),
+                                                                    seed + static_cast<uint64_t>(s) * 977ULL,
+                                                                    win_sz, recent_ratio);
+            last_m = tr.train_step(batch, tcfg);
+        }
     }
     const auto t1 = std::chrono::steady_clock::now();
     const double sec = std::chrono::duration<double>(t1 - t0).count();
@@ -307,10 +333,20 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
         return 1;
     }
 
-    auto val_items = p2c::train::detail::sample_batch_from_ring(ring, static_cast<size_t>(val_n), seed ^ 0xBEEFULL, win_sz, recent_ratio);
     std::vector<p2c::train::TrainingSample> vals;
-    vals.reserve(val_items.size());
-    for (const auto& it : val_items) vals.push_back(it.sample);
+    if (use_v2) {
+        const auto val_v2 = ring_v2.sample_batch_v2(static_cast<size_t>(val_n), seed ^ 0xBEEFULL, win_sz, recent_ratio);
+        vals.reserve(val_v2.size());
+        for (const auto& s : val_v2) {
+            p2c::train::TrainingSample ts{};
+            ts.P = s.P; ts.O = s.O; ts.ply = s.ply; ts.search_depth = s.depth_eff; ts.gen_id = s.gen_id;
+            vals.push_back(ts);
+        }
+    } else {
+        auto val_items = p2c::train::detail::sample_batch_from_ring(ring, static_cast<size_t>(val_n), seed ^ 0xBEEFULL, win_sz, recent_ratio);
+        vals.reserve(val_items.size());
+        for (const auto& it : val_items) vals.push_back(it.sample);
+    }
 
     const bool use_ema = (tcfg.ema_decay > 0.0f);
     const auto rep = gate_fn(tr, vals, out_p2z, use_ema);
@@ -318,35 +354,62 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
     double val_mae = 0.0;
     double mpc_slope = 1.0;
     {
-        const uint64_t recent_win = std::min<uint64_t>(ring.size(), 500000ULL);
-        auto diag_items = p2c::train::detail::sample_batch_from_ring(
-            ring, 16000, seed ^ 0xD1A600ULL, recent_win, 1.0
-        );
         double mae_sum = 0.0;
         size_t root_cnt = 0;
         double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
         size_t sl_cnt = 0;
-        for (const auto& it : diag_items) {
-            if ((it.sample.flags & p2c::FLAG_TREESTRAP_NODE) != 0u) continue;
-            double pred_d = 0.0;
+
+        if (use_v2) {
             if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
-                pred_d = std::clamp(tr.forward_fp32(it.sample.P, it.sample.O, it.sample.ply, true, use_ema).pred_discs, -64.0, 64.0);
-            } else {
-                pred_d = std::clamp(tr.forward_fp32(it.sample.P, it.sample.O, it.sample.ply, true).pred_discs, -64.0, 64.0);
+                const uint64_t recent_win = std::min<uint64_t>(ring_v2.size(), 500000ULL);
+                const auto diag_v2 = ring_v2.sample_batch_v2(16000, seed ^ 0xD1A600ULL, recent_win, 1.0);
+                for (const auto& s : diag_v2) {
+                    if ((s.flags & p2c::S32_IS_LEAF_RESEARCH) != 0u) continue;
+                    const double pred_d = std::clamp(
+                        tr.forward_fp32(s.P, s.O, s.ply, true, use_ema).pred_discs, -64.0, 64.0
+                    );
+                    if (root_cnt < 2000u) {
+                        mae_sum += std::abs(pred_d - p2c::q8_to_discs(s.td_anchor_q8));
+                        ++root_cnt;
+                    }
+                    if ((s.flags & p2c::S32_ENDGAME_EXACT) == 0u && s.depth_eff > 0 && sl_cnt < 2000u) {
+                        const double y_search = p2c::q8_to_discs(s.leaf_val_q8);
+                        sx  += pred_d;
+                        sy  += y_search;
+                        sxx += pred_d * pred_d;
+                        sxy += pred_d * y_search;
+                        ++sl_cnt;
+                    }
+                    if (root_cnt >= 2000u && sl_cnt >= 2000u) break;
+                }
             }
-            if (root_cnt < 2000u) {
-                mae_sum += std::abs(pred_d - static_cast<double>(it.sample.final_diff));
-                ++root_cnt;
+        } else {
+            const uint64_t recent_win = std::min<uint64_t>(ring.size(), 500000ULL);
+            auto diag_items = p2c::train::detail::sample_batch_from_ring(
+                ring, 16000, seed ^ 0xD1A600ULL, recent_win, 1.0
+            );
+            for (const auto& it : diag_items) {
+                if ((it.sample.flags & p2c::FLAG_TREESTRAP_NODE) != 0u) continue;
+                double pred_d = 0.0;
+                if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
+                    pred_d = std::clamp(tr.forward_fp32(it.sample.P, it.sample.O, it.sample.ply, true, use_ema).pred_discs, -64.0, 64.0);
+                } else {
+                    pred_d = std::clamp(tr.forward_fp32(it.sample.P, it.sample.O, it.sample.ply, true).pred_discs, -64.0, 64.0);
+                }
+                if (root_cnt < 2000u) {
+                    mae_sum += std::abs(pred_d - static_cast<double>(it.sample.final_diff));
+                    ++root_cnt;
+                }
+                if ((it.sample.flags & p2c::FLAG_ENDGAME_EXACT) == 0u && it.sample.search_depth > 0 && sl_cnt < 2000u) {
+                    const double y_search = static_cast<double>(it.sample.search_score) / static_cast<double>(p2c::SCORE_UNIT);
+                    sx  += pred_d;
+                    sy  += y_search;
+                    sxx += pred_d * pred_d;
+                    sxy += pred_d * y_search;
+                    ++sl_cnt;
+                }
+                if (root_cnt >= 2000u && sl_cnt >= 2000u) break;
             }
-            if ((it.sample.flags & p2c::FLAG_ENDGAME_EXACT) == 0u && it.sample.search_depth > 0 && sl_cnt < 2000u) {
-                const double y_search = static_cast<double>(it.sample.search_score) / static_cast<double>(p2c::SCORE_UNIT);
-                sx  += pred_d;
-                sy  += y_search;
-                sxx += pred_d * pred_d;
-                sxy += pred_d * y_search;
-                ++sl_cnt;
-            }
-            if (root_cnt >= 2000u && sl_cnt >= 2000u) break;
         }
         if (root_cnt > 0) val_mae = mae_sum / static_cast<double>(root_cnt);
         if (sl_cnt >= 2) {
@@ -358,13 +421,23 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
     }
 
     const double rep_rmse = (last_m.root_count > 0) ? last_m.root_rmse_discs : last_m.rmse_discs;
-    std::printf("Train: steps=%d (%d samples/s) | RootRMSE=%.3f MAE=%.3f Loss=%.3f ValMAE=%.2f MPC_Slope=%.3f | "
-                "QuantGate[%s] FP32_RMS=%.4f FP32_Max=%.4f QAT_RMS=%.4f QAT_Max=%.4f\n",
-                steps,
-                static_cast<int>((static_cast<double>(steps) * tcfg.batch_size) / std::max(sec, 1e-6)),
-                rep_rmse, last_m.mae_discs, last_m.total_loss, val_mae, mpc_slope,
-                rep.passed ? "PASS" : "FAIL",
-                rep.rms_err_discs, rep.max_err_discs, rep.qat_rms_discs, rep.qat_max_discs);
+    if (use_v2) {
+        std::printf("Train[V2]: steps=%d (%d samples/s) | RootRMSE=%.3f LeafRMSE=%.3f MAE=%.3f Loss=%.3f ValMAE=%.2f MPC_Slope=%.3f | "
+                    "QuantGate[%s] FP32_RMS=%.4f FP32_Max=%.4f QAT_RMS=%.4f QAT_Max=%.4f\n",
+                    steps,
+                    static_cast<int>((static_cast<double>(steps) * tcfg.batch_size) / std::max(sec, 1e-6)),
+                    rep_rmse, last_m.leaf_rmse_discs, last_m.mae_discs, last_m.total_loss, val_mae, mpc_slope,
+                    rep.passed ? "PASS" : "FAIL",
+                    rep.rms_err_discs, rep.max_err_discs, rep.qat_rms_discs, rep.qat_max_discs);
+    } else {
+        std::printf("Train: steps=%d (%d samples/s) | RootRMSE=%.3f MAE=%.3f Loss=%.3f ValMAE=%.2f MPC_Slope=%.3f | "
+                    "QuantGate[%s] FP32_RMS=%.4f FP32_Max=%.4f QAT_RMS=%.4f QAT_Max=%.4f\n",
+                    steps,
+                    static_cast<int>((static_cast<double>(steps) * tcfg.batch_size) / std::max(sec, 1e-6)),
+                    rep_rmse, last_m.mae_discs, last_m.total_loss, val_mae, mpc_slope,
+                    rep.passed ? "PASS" : "FAIL",
+                    rep.rms_err_discs, rep.max_err_discs, rep.qat_rms_discs, rep.qat_max_discs);
+    }
     return rep.passed ? 0 : 2;
 }
 
@@ -441,12 +514,21 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
 
     const std::string weights   = ap.get_str("--weights", "");
     const std::string ring_path = ap.get_str("--ring", "replay.ring");
+    const std::string ring_v2_p = ap.get_str("--ring-v2", "");
     const uint64_t    ring_cap  = ap.get_u64("--ring-cap", 1000000ULL);
     const std::string out_csv   = ap.get_str("--out", "mpc_cal.csv");
 
     std::vector<p2c::train::TrainingSample> pool;
     p2c::train::MmapRingBuffer ring;
-    if (ring.open(ring_path, ring_cap, false) && ring.size() > 0) {
+    p2c::train::MmapRingBufferV2 ring_v2;
+    if (!ring_v2_p.empty()) {
+        const uint64_t v2_cap = ap.has_flag("--ring-cap") ? ring_cap : 0ULL;
+        if (!ring_v2.open(ring_v2_p, v2_cap, false) || ring_v2.size() == 0) {
+            std::fprintf(stderr, "Error: v2 ring buffer '%s' missing or empty\n", ring_v2_p.c_str());
+            return 1;
+        }
+        pool = p2c::train::collect_calib_pool_v2(ring_v2, 60000);
+    } else if (ring.open(ring_path, ring_cap, false) && ring.size() > 0) {
         pool = p2c::train::collect_calib_pool(ring, 50000);
     } else {
         // Fallback: generate XOT midgame rollouts for calibration
@@ -749,6 +831,29 @@ inline EvalT load_evolve_eval(const std::string& p2z_path, bool default_nonlin,
     return make_evolve_eval<EvalT>(w, use_nl);
 }
 
+inline std::vector<std::string> scan_pool_files(const std::string& pool_dir) {
+    std::vector<std::string> files;
+    if (!fs::exists(pool_dir) || !fs::is_directory(pool_dir)) return files;
+    for (const auto& entry : fs::directory_iterator(pool_dir)) {
+        if (!entry.is_regular_file()) continue;
+        const std::string fn = entry.path().filename().string();
+        if (fn.rfind("pool_gen_", 0) == 0 && entry.path().extension() == ".p2z") {
+            files.push_back(entry.path().string());
+        }
+    }
+    std::sort(files.begin(), files.end());
+    return files;
+}
+
+inline void prune_pool_files(const std::string& pool_dir, size_t max_keep = 6) {
+    auto files = scan_pool_files(pool_dir);
+    while (files.size() > max_keep) {
+        std::error_code ec;
+        fs::remove(files.front(), ec);
+        files.erase(files.begin());
+    }
+}
+
 template <typename TrainerT, typename EvalT, typename SaveFpFn, typename LoadFpFn, typename GateFn, typename ExportP2zFn>
 inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
                            SaveFpFn&& save_fp, LoadFpFn&& load_fp, GateFn&& gate_fn, ExportP2zFn&& export_p2z,
@@ -811,6 +916,30 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
     const bool        use_cosine_lr  = ap.has_flag("--cosine-lr");
     const double      lr_min_ratio   = std::clamp(ap.get_double("--lr-min-ratio", 0.10), 0.0, 1.0);
 
+    // Phase B DCR options (--dcr)
+    const bool        dcr_mode       = ap.has_flag("--dcr");
+    const int         d_fast         = ap.get_int("--d-fast", 5);
+    const int         d_deep         = ap.get_int("--d-deep", 8);
+    const bool        d_deep_mpc     = ap.has_flag("--d-deep-mpc");
+    const float       d_deep_mpc_t   = static_cast<float>(ap.get_double("--d-deep-mpc-t", 2.4));
+    const float       p_deep         = static_cast<float>(ap.get_double("--p-deep", 0.25));
+    const int         eg_anchor      = ap.get_int("--eg-anchor", 18);
+    const float       td_lambda      = static_cast<float>(ap.get_double("--td-lambda", 0.75));
+    const float       fork_prob      = static_cast<float>(ap.get_double("--fork-prob", 0.25));
+    const float       pool_prob      = static_cast<float>(ap.get_double("--pool-prob", 0.20));
+    const int         pool_interval  = std::max(1, ap.get_int("--pool-save-interval", 20));
+    const bool        leaf_research  = ap.has_flag("--no-leaf-research") ? false : true;
+    const float       leaf_weight    = static_cast<float>(ap.get_double("--leaf-weight", 0.75));
+    const bool        has_mpc_samp   = ap.has_flag("--mpc-samples");
+    const int         mpc_samples    = std::max(8, ap.get_int("--mpc-samples", 64));
+
+    if (dcr_mode) {
+        if constexpr (!std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
+            std::fprintf(stderr, "Error: --dcr currently supports cand_a / cand_a_auto only\n");
+            return 1;
+        }
+    }
+
     p2c::arena::GateMode gate_mode = p2c::arena::GateMode::NonReg;
     if (!p2c::arena::parse_gate_mode(gate_str, gate_mode)) {
         std::fprintf(stderr, "Error: unknown --gate-mode '%s' (expected 'strict', 'nonreg', or 'continuous')\n",
@@ -819,10 +948,13 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
     }
 
     fs::create_directories(workdir);
+    const std::string pool_dir = workdir + "/pool";
+    if (dcr_mode) fs::create_directories(pool_dir);
     auto openings = p2c::arena::load_xot_openings(xot_p);
     if (openings.empty()) openings = p2c::arena::generate_xot_openings(300);
 
     const std::string ring_path   = workdir + "/replay.ring";
+    const std::string ring_v2_p   = workdir + "/replay_v2.ring";
     const std::string state_path  = workdir + "/state.txt";
     const std::string mpc_path    = workdir + "/mpc_cal.csv";
     const std::string champ_p2z   = workdir + "/champion.p2z";
@@ -834,10 +966,20 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
     const std::string evo_csv     = workdir + "/evolution_log.csv";
 
     p2c::train::MmapRingBuffer ring;
-    if (!ring.open(ring_path, ring_cap, false)) {
-        std::fprintf(stderr, "Error: cannot open ring '%s'\n", ring_path.c_str());
-        return 1;
+    p2c::train::MmapRingBufferV2 ring_v2;
+    if (dcr_mode) {
+        if (!ring_v2.open(ring_v2_p, ring_cap, false)) {
+            std::fprintf(stderr, "Error: cannot open v2 ring '%s'\n", ring_v2_p.c_str());
+            return 1;
+        }
+    } else {
+        if (!ring.open(ring_path, ring_cap, false)) {
+            std::fprintf(stderr, "Error: cannot open ring '%s'\n", ring_path.c_str());
+            return 1;
+        }
     }
+    p2c::train::ForkQueue fork_queue;
+    const uint64_t active_ring_size = dcr_mode ? ring_v2.size() : ring.size();
 
     int start_gen = init_gen;
     int champ_gen = init_gen;
@@ -864,7 +1006,7 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
             }
             std::printf("Resuming evolve in '%s' at gen=%d champ_gen=%d edax_lvl=%d nonlin=%d (ring=%llu)\n",
                         workdir.c_str(), start_gen, champ_gen, edax_lvl, cur_nonlin ? 1 : 0,
-                        static_cast<unsigned long long>(ring.size()));
+                        static_cast<unsigned long long>(active_ring_size));
         }
     } else if (!init_fp.empty()) {
         if (!fs::exists(init_fp) || !load_fp(tr, init_fp)) {
@@ -877,6 +1019,11 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         if (!save_fp(tr, champ_fp) || !export_p2z(tr, champ_p2z, ema_decay > 0.0f)) {
             std::fprintf(stderr, "Error: failed to initialize champion files in '%s'\n", workdir.c_str());
             return 1;
+        }
+        if (dcr_mode && fs::exists(champ_p2z)) {
+            char pbuf[128];
+            std::snprintf(pbuf, sizeof(pbuf), "/pool_gen_%06d.p2z", start_gen);
+            fs::copy_file(champ_p2z, pool_dir + pbuf, fs::copy_options::overwrite_existing);
         }
         if (!init_mpc.empty() && fs::exists(init_mpc)) {
             fs::copy_file(init_mpc, mpc_path, fs::copy_options::overwrite_existing);
@@ -922,41 +1069,93 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         const int prev_phase = (gen > 0) ? compute_phase(gen - 1, prev_d, prev_eg, prev_l, prev_m) : -1;
         const double phase_lr = base_lr * lr_mult;
 
+        const int eff_depth = dcr_mode ? d_deep : sp_depth;
+        const int eff_eg    = dcr_mode ? eg_anchor : eg_empties;
+
         // Load champion weights for self-play
         bool champ_exists = false;
         EvalT champ_ev = load_evolve_eval<EvalT>(champ_p2z, cur_nonlin, auto_phase2_nonlin, champ_exists);
 
-        p2c::train::SelfPlayConfig sp_cfg{};
-        sp_cfg.num_threads              = nthreads;
-        sp_cfg.num_games                = games_gen;
-        sp_cfg.tt_mb_per_thread         = 64;
-        sp_cfg.gen0_bootstrap           = (gen == 0 && ring.size() == 0 && !champ_exists);
-        sp_cfg.search_depth             = sp_depth;
-        sp_cfg.endgame_empties          = eg_empties;
-        sp_cfg.mpc_enabled              = (phase >= 1 && has_mpc);
-        sp_cfg.mpc_t_base               = mpc_t_base;
-        sp_cfg.opening_random_plies     = open_min;
-        sp_cfg.opening_random_min_plies = open_min;
-        sp_cfg.opening_random_max_plies = open_max;
-        sp_cfg.epsilon_greedy_prob      = sp_eps;
-        sp_cfg.treestrap_enabled        = ts_enabled;
-        sp_cfg.treestrap_min_depth      = ts_min_d;
-        sp_cfg.treestrap_max_per_game   = ts_max_game;
-        sp_cfg.gen_id                   = static_cast<uint16_t>(gen);
-        sp_cfg.seed                     = 0x5E1F0000ULL + static_cast<uint64_t>(gen) * 1337ULL;
+        p2c::train::SelfPlayStats sp_st{};
+        p2c::train::DcrSelfPlayStats dcr_st{};
+        if (dcr_mode) {
+            if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
+                std::vector<EvalT> pool_evals;
+                const auto pool_files = scan_pool_files(pool_dir);
+                const size_t p_beg = (pool_files.size() > 6u) ? (pool_files.size() - 6u) : 0u;
+                for (size_t pi = p_beg; pi < pool_files.size(); ++pi) {
+                    bool pok = false;
+                    EvalT pev = load_evolve_eval<EvalT>(pool_files[pi], cur_nonlin, auto_phase2_nonlin, pok);
+                    if (pok) pool_evals.push_back(std::move(pev));
+                }
 
-        const auto sp_st = p2c::train::run_selfplay(champ_ev, sp_cfg.mpc_enabled ? &mpc_tbl : nullptr, ring, sp_cfg);
-        ring.set_current_gen(static_cast<uint32_t>(gen));
-        ring.sync();
+                p2c::train::DcrSelfPlayConfig dcfg{};
+                dcfg.num_threads       = nthreads;
+                dcfg.num_games         = games_gen;
+                dcfg.tt_mb_per_thread  = 64;
+                dcfg.d_fast            = d_fast;
+                dcfg.d_deep            = d_deep;
+                dcfg.d_deep_mpc        = d_deep_mpc;
+                dcfg.d_deep_mpc_t      = d_deep_mpc_t;
+                dcfg.mpc_t_base        = mpc_t_base;
+                dcfg.p_deep            = p_deep;
+                dcfg.eg_anchor_empties = eg_anchor;
+                dcfg.td_lambda         = td_lambda;
+                dcfg.fork_prob         = fork_prob;
+                dcfg.pool_prob         = pool_prob;
+                dcfg.leaf_research     = leaf_research;
+                dcfg.gen_id            = static_cast<uint16_t>(gen);
+                dcfg.seed              = 0xD0C20000ULL + static_cast<uint64_t>(gen) * 1337ULL;
 
-        const bool need_mpc_cal = (phase >= 1 && champ_exists)
+                dcr_st = p2c::train::run_selfplay_dcr(
+                    champ_ev, pool_evals, has_mpc ? &mpc_tbl : nullptr, ring_v2, &fork_queue, dcfg
+                );
+                ring_v2.set_current_gen(static_cast<uint32_t>(gen));
+                ring_v2.sync();
+                sp_st.games_completed = dcr_st.games_completed;
+                sp_st.samples_written = dcr_st.samples_written;
+                sp_st.total_nodes     = dcr_st.total_nodes;
+                sp_st.elapsed_sec     = dcr_st.elapsed_sec;
+            }
+        } else {
+            p2c::train::SelfPlayConfig sp_cfg{};
+            sp_cfg.num_threads              = nthreads;
+            sp_cfg.num_games                = games_gen;
+            sp_cfg.tt_mb_per_thread         = 64;
+            sp_cfg.gen0_bootstrap           = (gen == 0 && ring.size() == 0 && !champ_exists);
+            sp_cfg.search_depth             = sp_depth;
+            sp_cfg.endgame_empties          = eg_empties;
+            sp_cfg.mpc_enabled              = (phase >= 1 && has_mpc);
+            sp_cfg.mpc_t_base               = mpc_t_base;
+            sp_cfg.opening_random_plies     = open_min;
+            sp_cfg.opening_random_min_plies = open_min;
+            sp_cfg.opening_random_max_plies = open_max;
+            sp_cfg.epsilon_greedy_prob      = sp_eps;
+            sp_cfg.treestrap_enabled        = ts_enabled;
+            sp_cfg.treestrap_min_depth      = ts_min_d;
+            sp_cfg.treestrap_max_per_game   = ts_max_game;
+            sp_cfg.gen_id                   = static_cast<uint16_t>(gen);
+            sp_cfg.seed                     = 0x5E1F0000ULL + static_cast<uint64_t>(gen) * 1337ULL;
+
+            sp_st = p2c::train::run_selfplay(champ_ev, sp_cfg.mpc_enabled ? &mpc_tbl : nullptr, ring, sp_cfg);
+            ring.set_current_gen(static_cast<uint32_t>(gen));
+            ring.sync();
+        }
+
+        const bool need_mpc_cal = ((dcr_mode || phase >= 1) && champ_exists)
                                && (!has_mpc || force_mpc_next || (phase != prev_phase)
                                    || (((gen + 1) % mpc_int) == 0));
         if (need_mpc_cal) {
-            auto pool = p2c::train::collect_calib_pool(ring, 40000, 0xC4100ULL + gen);
+            auto pool = dcr_mode
+                ? p2c::train::collect_calib_pool_v2(ring_v2, 60000, 0xC4100ULL + gen)
+                : p2c::train::collect_calib_pool(ring, 40000, 0xC4100ULL + gen);
             p2c::train::MpcCalibConfig mc{};
-            mc.max_depth          = std::min(std::max(sp_depth, edax_depth), 10);
-            mc.samples_per_bucket = (mc.max_depth >= 9) ? 32 : 64;
+            mc.max_depth          = dcr_mode
+                ? std::min(std::max({d_fast, d_deep, edax_depth}), 10)
+                : std::min(std::max(sp_depth, edax_depth), 10);
+            mc.samples_per_bucket = dcr_mode
+                ? mpc_samples
+                : (has_mpc_samp ? mpc_samples : ((mc.max_depth >= 9) ? 32 : 64));
             mc.num_threads        = nthreads;
             const auto cr = p2c::train::calibrate_mpc(champ_ev, pool, mpc_path, mc, &mpc_tbl);
             has_mpc = cr.saved;
@@ -981,20 +1180,21 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
 
         const int gen_train_st = merged_phase2_this_gen ? (train_st * 2) : train_st;
         p2c::train::TrainConfig tcfg{};
-        tcfg.batch_size        = batch_sz;
-        tcfg.num_threads       = nthreads;
-        tcfg.lr                = static_cast<float>(phase_lr);
-        tcfg.lambda            = lambda;
-        tcfg.bellman_weight    = (gen >= 1 || champ_exists) ? 0.05f : 0.0f;
-        tcfg.ply_smooth_lambda = ply_smooth;
-        tcfg.treestrap_weight  = ts_weight;
-        tcfg.loss_mode         = loss_mode;
-        tcfg.wdl_weight        = wdl_weight;
-        tcfg.huber_cal_weight  = hub_cal_w;
-        tcfg.wdl_tau           = wdl_tau;
-        tcfg.use_sigma_weight  = sigma_weight;
-        tcfg.count_damp_n0     = count_damp_n0;
-        tcfg.ema_decay         = ema_decay;
+        tcfg.batch_size           = batch_sz;
+        tcfg.num_threads          = nthreads;
+        tcfg.lr                   = static_cast<float>(phase_lr);
+        tcfg.lambda               = lambda;
+        tcfg.bellman_weight       = (!dcr_mode && (gen >= 1 || champ_exists)) ? 0.05f : 0.0f;
+        tcfg.ply_smooth_lambda    = ply_smooth;
+        tcfg.treestrap_weight     = ts_weight;
+        tcfg.leaf_research_weight = leaf_weight;
+        tcfg.loss_mode            = loss_mode;
+        tcfg.wdl_weight           = wdl_weight;
+        tcfg.huber_cal_weight     = hub_cal_w;
+        tcfg.wdl_tau              = wdl_tau;
+        tcfg.use_sigma_weight     = sigma_weight;
+        tcfg.count_damp_n0        = count_damp_n0;
+        tcfg.ema_decay            = ema_decay;
 
         p2c::train::BatchMetrics last_m{};
         const int qat_start = (gen_train_st * 3) / 4;
@@ -1007,30 +1207,87 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
             } else {
                 tcfg.lr = static_cast<float>(tcfg.qat_enabled ? (phase_lr * 0.5) : phase_lr);
             }
-            auto batch = p2c::train::detail::sample_batch_from_ring(
-                ring, static_cast<size_t>(batch_sz), 0xA1B200ULL + static_cast<uint64_t>(gen * 10000 + s),
-                train_window, recent_ratio
-            );
-            last_m = tr.train_step(batch, tcfg);
+            if (dcr_mode) {
+                if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
+                    auto batch_v2 = p2c::train::detail::sample_batch_v2_from_ring(
+                        ring_v2, static_cast<size_t>(batch_sz), 0xA1B200ULL + static_cast<uint64_t>(gen * 10000 + s),
+                        train_window, recent_ratio
+                    );
+                    last_m = tr.train_step_v2(batch_v2, tcfg);
+                }
+            } else {
+                auto batch = p2c::train::detail::sample_batch_from_ring(
+                    ring, static_cast<size_t>(batch_sz), 0xA1B200ULL + static_cast<uint64_t>(gen * 10000 + s),
+                    train_window, recent_ratio
+                );
+                last_m = tr.train_step(batch, tcfg);
+            }
         }
 
         if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
             if (ema_decay > 0.0f) tr.sync_ema_all(ema_decay);
         }
         (void)save_fp(tr, cand_fp);
-        auto val_items = p2c::train::detail::sample_batch_from_ring(
-            ring, 5000, 0x9999ULL + gen, train_window, recent_ratio
-        );
         std::vector<p2c::train::TrainingSample> vals;
-        vals.reserve(val_items.size());
-        for (const auto& it : val_items) vals.push_back(it.sample);
+        if (dcr_mode) {
+            const auto val_v2 = ring_v2.sample_batch_v2(5000, 0x9999ULL + gen, train_window, recent_ratio);
+            vals.reserve(val_v2.size());
+            for (const auto& s : val_v2) {
+                p2c::train::TrainingSample ts{};
+                ts.P = s.P; ts.O = s.O; ts.ply = s.ply; ts.search_depth = s.depth_eff; ts.gen_id = s.gen_id;
+                vals.push_back(ts);
+            }
+        } else {
+            auto val_items = p2c::train::detail::sample_batch_from_ring(
+                ring, 5000, 0x9999ULL + gen, train_window, recent_ratio
+            );
+            vals.reserve(val_items.size());
+            for (const auto& it : val_items) vals.push_back(it.sample);
+        }
         const bool use_ema = (ema_decay > 0.0f);
         const auto qrep = gate_fn(tr, vals, cand_p2z, use_ema);
 
         double val_final_mae = 0.0;
-        {
+        double mpc_slope     = 1.0;
+        if (dcr_mode) {
+            if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
+                const uint64_t recent_win = std::max<uint64_t>(1ULL, std::min<uint64_t>(ring_v2.size(), std::max<uint64_t>(sp_st.samples_written, 8000ULL)));
+                const size_t n_hold = std::min<size_t>(12000u, static_cast<size_t>(recent_win));
+                const auto hold_v2 = ring_v2.sample_batch_v2(n_hold, 0xF1A1ULL + static_cast<uint64_t>(gen), recent_win, 1.0);
+                double mae_sum = 0.0;
+                size_t root_cnt = 0;
+                double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+                size_t sl_cnt = 0;
+                for (const auto& s : hold_v2) {
+                    if ((s.flags & p2c::S32_IS_LEAF_RESEARCH) != 0u) continue;
+                    const double pred = std::clamp(
+                        tr.forward_fp32(s.P, s.O, s.ply, true, use_ema).pred_discs, -64.0, 64.0
+                    );
+                    if (root_cnt < 2000u) {
+                        mae_sum += std::abs(pred - p2c::q8_to_discs(s.td_anchor_q8));
+                        ++root_cnt;
+                    }
+                    if ((s.flags & p2c::S32_ENDGAME_EXACT) == 0u && s.depth_eff > 0 && sl_cnt < 2000u) {
+                        const double y_search = p2c::q8_to_discs(s.leaf_val_q8);
+                        sx  += pred;
+                        sy  += y_search;
+                        sxx += pred * pred;
+                        sxy += pred * y_search;
+                        ++sl_cnt;
+                    }
+                    if (root_cnt >= 2000u && sl_cnt >= 2000u) break;
+                }
+                if (root_cnt > 0) val_final_mae = mae_sum / static_cast<double>(root_cnt);
+                if (sl_cnt >= 2) {
+                    const double n_sl  = static_cast<double>(sl_cnt);
+                    const double var_x = sxx - (sx * sx) / n_sl;
+                    const double cov   = sxy - (sx * sy) / n_sl;
+                    if (var_x > 1e-9) mpc_slope = cov / var_x;
+                }
+            }
+        } else {
             const uint64_t recent_win = std::max<uint64_t>(1ULL, std::min<uint64_t>(ring.size(), sp_st.samples_written));
-            const size_t n_hold = std::min<size_t>(sp_cfg.treestrap_enabled ? 12000u : 2000u, static_cast<size_t>(recent_win));
+            const size_t n_hold = std::min<size_t>(ts_enabled ? 12000u : 2000u, static_cast<size_t>(recent_win));
             auto hold_items = p2c::train::detail::sample_batch_from_ring(
                 ring, n_hold, 0xF1A1ULL + static_cast<uint64_t>(gen), recent_win, 1.0
             );
@@ -1068,11 +1325,11 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
                 EvalT cand_ev = load_evolve_eval<EvalT>(cand_p2z, cur_nonlin, auto_phase2_nonlin, cand_ok);
 
                 p2c::arena::ArenaConfig acfg{};
-                acfg.depth           = sp_depth;
-                acfg.endgame_empties = eg_empties;
+                acfg.depth           = eff_depth;
+                acfg.endgame_empties = eff_eg;
                 acfg.num_threads     = nthreads;
                 acfg.tt_mb           = 32;
-                acfg.mpc_enabled     = (phase >= 1 && has_mpc);
+                acfg.mpc_enabled     = ((dcr_mode || phase >= 1) && has_mpc);
                 acfg.mpc_t_base      = mpc_t_base;
                 acfg.sprt            = p2c::arena::sprt_config_for_evolve(gate_mode, phase, sprt_games);
                 const auto ar = p2c::arena::run_xot_arena(
@@ -1103,6 +1360,12 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         } else if (fs::exists(champ_fp)) {
             (void)load_fp(tr, champ_fp);
         }
+        if (dcr_mode && (((gen + 1) % pool_interval) == 0) && fs::exists(champ_p2z)) {
+            char pbuf[128];
+            std::snprintf(pbuf, sizeof(pbuf), "/pool_gen_%06d.p2z", gen + 1);
+            fs::copy_file(champ_p2z, pool_dir + pbuf, fs::copy_options::overwrite_existing);
+            prune_pool_files(pool_dir, 6u);
+        }
         if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
             cur_nonlin = tr.use_nonlinear();
         }
@@ -1119,10 +1382,10 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
                 ec.edax_bin        = edax_bin;
                 ec.edax_level      = tested_edax_lvl;
                 ec.num_pairs       = edax_pairs;
-                ec.engine_depth    = (edax_depth > 0) ? edax_depth : sp_depth;
-                ec.endgame_empties = (edax_endgame > 0) ? edax_endgame : eg_empties;
+                ec.engine_depth    = (edax_depth > 0) ? edax_depth : eff_depth;
+                ec.endgame_empties = (edax_endgame > 0) ? edax_endgame : eff_eg;
                 ec.num_threads     = nthreads;
-                ec.mpc_enabled     = (phase >= 1 && has_mpc);
+                ec.mpc_enabled     = ((dcr_mode || phase >= 1) && has_mpc);
                 ec.mpc_t_base      = mpc_t_base;
                 ec.gen_id          = static_cast<uint32_t>(gen + 1);
                 ec.model_name      = model_name;
@@ -1151,18 +1414,27 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
             st_ofs << (gen + 1) << ' ' << champ_gen << ' ' << edax_lvl << ' ' << (cur_nonlin ? 1 : 0)
                    << ' ' << best_edax_lvl << ' ' << best_edax_wr << '\n';
         }
+        const uint64_t cur_ring_sz = dcr_mode ? ring_v2.size() : ring.size();
         const double rep_rmse = (last_m.root_count > 0) ? last_m.root_rmse_discs : last_m.rmse_discs;
         {
             bool need_hdr = !fs::exists(evo_csv);
             std::ofstream lofs(evo_csv, std::ios::app);
             if (need_hdr) {
-                lofs << "gen,phase,depth,samples_total,rmse_discs,qat_rms,sprt,sprt_elo,promoted,champ_gen,edax_lvl,edax_wr,elapsed_sec,fp32_rms,val_final_mae\n";
+                if (dcr_mode) {
+                    lofs << "gen,phase,depth,samples_total,rmse_discs,qat_rms,sprt,sprt_elo,promoted,champ_gen,edax_lvl,edax_wr,elapsed_sec,fp32_rms,val_final_mae,leaf_rmse,games_per_sec,mpc_slope\n";
+                } else {
+                    lofs << "gen,phase,depth,samples_total,rmse_discs,qat_rms,sprt,sprt_elo,promoted,champ_gen,edax_lvl,edax_wr,elapsed_sec,fp32_rms,val_final_mae\n";
+                }
             }
-            lofs << gen << ',' << phase << ',' << sp_depth << ',' << ring.size() << ','
+            lofs << gen << ',' << phase << ',' << eff_depth << ',' << cur_ring_sz << ','
                  << rep_rmse << ',' << qrep.qat_rms_discs << ','
                  << sprt_str << ',' << sprt_elo << ',' << (promoted ? 1 : 0) << ','
                  << champ_gen << ',' << tested_edax_lvl << ',' << edax_wr << ','
-                 << elapsed_wall << ',' << qrep.rms_err_discs << ',' << val_final_mae << '\n';
+                 << elapsed_wall << ',' << qrep.rms_err_discs << ',' << val_final_mae;
+            if (dcr_mode) {
+                lofs << ',' << last_m.leaf_rmse_discs << ',' << sp_st.games_per_sec() << ',' << mpc_slope;
+            }
+            lofs << '\n';
         }
 
         char gate_disp[128];
@@ -1172,7 +1444,28 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
             std::snprintf(gate_disp, sizeof(gate_disp), "%s (Elo=%.1f)", sprt_str.c_str(), sprt_elo);
         }
 
-        if (edax_wr >= 0.0) {
+        if (dcr_mode) {
+            if (edax_wr >= 0.0) {
+                std::printf("[Gen %d | %s | DCR d=%d/%d eg=%d lr=%.3f %s] selfplay=%llu games (%.1f games/s, %.0f samples/s, fork=%llu pool=%llu pairs=%llu fq=%zu) | RootRMSE=%.3f LeafRMSE=%.3f ValMAE=%.2f MPC_Slope=%.3f | %s | champ=%d | Edax[Lv.%d WR=%.1f%%] (%.0fs)\n",
+                            gen, model_name.c_str(), d_fast, d_deep, eg_anchor, phase_lr, p2c::arena::gate_mode_name(gate_mode),
+                            static_cast<unsigned long long>(sp_st.games_completed), sp_st.games_per_sec(), sp_st.samples_per_sec(),
+                            static_cast<unsigned long long>(dcr_st.fork_starts),
+                            static_cast<unsigned long long>(dcr_st.pool_games),
+                            static_cast<unsigned long long>(dcr_st.pair_count),
+                            fork_queue.size(),
+                            rep_rmse, last_m.leaf_rmse_discs, val_final_mae, mpc_slope, gate_disp, champ_gen,
+                            tested_edax_lvl, edax_wr * 100.0, elapsed_wall);
+            } else {
+                std::printf("[Gen %d | %s | DCR d=%d/%d eg=%d lr=%.3f %s] selfplay=%llu games (%.1f games/s, %.0f samples/s, fork=%llu pool=%llu pairs=%llu fq=%zu) | RootRMSE=%.3f LeafRMSE=%.3f ValMAE=%.2f MPC_Slope=%.3f | %s | champ=%d (%.0fs)\n",
+                            gen, model_name.c_str(), d_fast, d_deep, eg_anchor, phase_lr, p2c::arena::gate_mode_name(gate_mode),
+                            static_cast<unsigned long long>(sp_st.games_completed), sp_st.games_per_sec(), sp_st.samples_per_sec(),
+                            static_cast<unsigned long long>(dcr_st.fork_starts),
+                            static_cast<unsigned long long>(dcr_st.pool_games),
+                            static_cast<unsigned long long>(dcr_st.pair_count),
+                            fork_queue.size(),
+                            rep_rmse, last_m.leaf_rmse_discs, val_final_mae, mpc_slope, gate_disp, champ_gen, elapsed_wall);
+            }
+        } else if (edax_wr >= 0.0) {
             std::printf("[Gen %d | %s | Phase %d d=%d lr=%.3f %s] selfplay=%llu games (%.0f samp/s) | RootRMSE=%.3f TsViol=%.1f%% ValMAE=%.2f | %s | champ=%d | Edax[Lv.%d WR=%.1f%%] (%.0fs)\n",
                         gen, model_name.c_str(), phase, sp_depth, phase_lr, p2c::arena::gate_mode_name(gate_mode),
                         static_cast<unsigned long long>(sp_st.games_completed), sp_st.samples_per_sec(),
@@ -1268,12 +1561,12 @@ inline void print_usage() {
         "Usage: p2c_zero <subcommand> [options]\n\n"
         "Subcommands:\n"
         "  selfplay       Run 4-core independent self-play into mmap ring buffer (--treestrap, --opening-min/max)\n"
-        "  train          Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate (--train-window, --treestrap-weight)\n"
-        "  calibrate-mpc  Calibrate eg_d2 MPC linear regression table to CSV\n"
+        "  train          Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate (--ring-v2, --leaf-weight)\n"
+        "  calibrate-mpc  Calibrate eg_d2 MPC linear regression table to CSV (--ring-v2, --samples-per-bucket)\n"
         "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv)\n"
         "  bench-edax     Play fixed-depth XOT benchmark against Edax 4.6/4.7 (-book-usage off)\n"
         "  bench-ffo      Evaluate trained model (and optional --exact solve) on FFO #40-59\n"
-        "  evolve         Run 5-stage curriculum (--gate-mode nonreg|strict|continuous, --init-fp, --treestrap, --opening-min/max)\n"
+        "  evolve         Run curriculum or Phase B DCR (--dcr, --d-fast/deep, --eg-anchor, --p-deep, --pool-prob)\n"
     );
 }
 

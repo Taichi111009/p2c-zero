@@ -14,6 +14,7 @@
 #include "eval/eval_baseline.hpp"
 #include "eval/eval_l2_hybrid.hpp"
 #include "eval/eval_ntuple.hpp"
+#include "train/mpc_calibrator.hpp"
 #include "train/quantize.hpp"
 #include "train/ring_buffer.hpp"
 #include "train/selfplay.hpp"
@@ -1540,6 +1541,330 @@ static void test_count_damped_sparse_adamw() {
                 mag1, expected_1, prev_mag);
 }
 
+static void test_sample32_ring_v2() {
+    static_assert(sizeof(Sample32) == 32, "Sample32 must be 32 bytes");
+    static_assert(sizeof(RingBufferHeaderV2) == 64, "RingBufferHeaderV2 must be 64 bytes");
+
+    assert(score128_to_q8(512) == 1024);
+    assert(score128_to_q8(-10000) == -16384);
+    assert(discs_to_q8(3.25) == 832);
+    assert(std::abs(q8_to_discs(832) - 3.25) < 1e-9);
+
+    const std::string path = "/tmp/p2c_test_ring_v2.ring";
+    std::remove(path.c_str());
+
+    {
+        MmapRingBufferV2 ring;
+        // Odd requested capacity rounds down to even (11 -> 10)
+        assert(ring.open(path, 11ULL, true));
+        assert(ring.capacity() == 10ULL);
+        assert(ring.write_pos() == 0ULL);
+
+        Sample32 s0{};
+        s0.P = 1ULL; s0.O = 2ULL; s0.weight_q8 = 256u; s0.ply = 12u;
+        ring.append_samples({s0}, {});
+        assert(ring.write_pos() == 1ULL);
+
+        // Next append has pairs only at odd write_pos=1 -> must insert 1 padding slot at 1
+        Sample32 p1a{}; p1a.P = 10ULL; p1a.O = 20ULL; p1a.weight_q8 = 256u; p1a.ply = 20u;
+        Sample32 p1b{}; p1b.P = 11ULL; p1b.O = 21ULL; p1b.weight_q8 = 256u; p1b.ply = 21u;
+        Sample32 p2a{}; p2a.P = 12ULL; p2a.O = 22ULL; p2a.weight_q8 = 256u; p2a.ply = 22u;
+        Sample32 p2b{}; p2b.P = 13ULL; p2b.O = 23ULL; p2b.weight_q8 = 256u; p2b.ply = 23u;
+        ring.append_samples({}, {{p1a, p1b}, {p2a, p2b}});
+        assert(ring.write_pos() == 6ULL);
+        assert(ring.at(1).weight_q8 == 0u);
+        assert((ring.at(2).flags & S32_PAIR_FIRST) != 0u);
+        assert((ring.at(3).flags & S32_PAIR_SECOND) != 0u);
+        assert(ring.at(2).pair_salt != 0u);
+        assert(ring.at(2).pair_salt == ring.at(3).pair_salt);
+        assert(ring.at(4).pair_salt != 0u);
+        assert(ring.at(4).pair_salt == ring.at(5).pair_salt);
+        assert(ring.at(2).pair_salt != ring.at(4).pair_salt);
+
+        // Wrap around capacity=10 with 1 single + 3 pairs (wp=6 is already even -> writes 3 pairs at 6,8,0 then s1 at 2)
+        Sample32 s1 = s0; s1.P = 99ULL;
+        ring.append_samples({s1}, {{p1a, p1b}, {p2a, p2b}, {p1a, p2b}});
+        assert(ring.total_written() == 13ULL);
+        assert(ring.write_pos() == 3ULL);
+        assert(ring.size() == 10ULL);
+
+        for (uint64_t idx = 0; idx < ring.size(); idx += 2ULL) {
+            const auto& a = ring.at(idx);
+            const auto& b = ring.at(idx + 1ULL);
+            if ((a.flags & S32_PAIR_FIRST) != 0u) {
+                assert((b.flags & S32_PAIR_SECOND) != 0u);
+                assert(a.pair_salt != 0u && a.pair_salt == b.pair_salt);
+            }
+        }
+
+        const auto sampled = ring.sample_batch_v2(256u, 0x12345ULL);
+        assert(sampled.size() == 256u);
+        for (const auto& it : sampled) {
+            assert(it.weight_q8 != 0u);
+        }
+        ring.sync();
+    }
+
+    // Verify persistence & capacity auto-detection when reopened with requested_capacity = 0
+    {
+        MmapRingBufferV2 ring2;
+        assert(ring2.open(path, 0ULL, false));
+        assert(ring2.capacity() == 10ULL);
+        assert(ring2.total_written() == 13ULL);
+        assert(ring2.write_pos() == 3ULL);
+    }
+    std::remove(path.c_str());
+    std::printf("[PASS] Sample32 (32B) & MmapRingBufferV2 even pair alignment / salt / padding skip\n");
+}
+
+static void test_dcr_pass_aware_td_lambda() {
+    assert(dcr_root_lambda_q8(0)  == 140);
+    assert(dcr_root_lambda_q8(24) == 140);
+    assert(dcr_root_lambda_q8(41) == 38);
+    assert(dcr_root_lambda_q8(42) == 0);
+
+    std::vector<DcrTraceEntry> trace(5);
+    // trace[0]: Black->White? Wait: set White (stm_is_black=false), truncated by trace[1] offpolicy
+    trace[0].ply = 18; trace[0].stm_is_black = false; trace[0].is_deep = true;
+    trace[0].deep_score128 = -3 * SCORE_UNIT; // -3.0 discs
+
+    // trace[1]: Black, d_fast offpolicy truncation
+    trace[1].ply = 19; trace[1].stm_is_black = true; trace[1].is_deep = false;
+    trace[1].offpolicy_after = true;
+
+    // trace[2]: White deep, followed by trace[3] ALSO White (forced pass!) -> r = +1.0
+    trace[2].ply = 20; trace[2].stm_is_black = false; trace[2].is_deep = true;
+    trace[2].deep_score128 = 2 * SCORE_UNIT; // +2.0 discs
+
+    // trace[3]: White d_fast pass-through
+    trace[3].ply = 21; trace[3].stm_is_black = false; trace[3].is_deep = false;
+
+    // trace[4]: Black deep -> eg anchor is White (+10.0) -> r = -1.0 -> g_cur = -10.0
+    trace[4].ply = 22; trace[4].stm_is_black = true; trace[4].is_deep = true;
+    trace[4].deep_score128 = 4 * SCORE_UNIT; // +4.0 discs
+
+    backfill_dcr_td_lambda(trace, 10.0, false, 0.75);
+
+    const double tol = (1.0 / 256.0) + 1e-6;
+    assert((trace[4].flags & S32_OFFPOLICY_TRUNC) == 0u);
+    assert(std::abs(q8_to_discs(trace[4].td_anchor_q8) - (-10.0)) <= tol);
+
+    // G after trace[4] = 0.25*4 + 0.75*(-10) = -6.5 (Black)
+    // trace[3] (White, r=-1) passes G = +6.5
+    // trace[2] (White, next=White -> r=+1!) gets +6.5
+    assert((trace[2].flags & S32_OFFPOLICY_TRUNC) == 0u);
+    assert(std::abs(q8_to_discs(trace[2].td_anchor_q8) - 6.5) <= tol);
+
+    // trace[0] sees offpolicy_after from trace[1] -> truncated to deep_score (-3.0)
+    assert((trace[0].flags & S32_OFFPOLICY_TRUNC) != 0u);
+    assert(trace[0].lambda_q8 == 255u);
+    assert(std::abs(q8_to_discs(trace[0].td_anchor_q8) - (-3.0)) <= tol);
+
+    std::printf("[PASS] DCR pass-aware eg=18 backward TD(lambda) & truncation sign verification\n");
+}
+
+static void test_dcr_selfplay_and_leaf_research_smoke() {
+    eval::MobilityEval base_ev{};
+    std::vector<eval::MobilityEval> pool_evs{eval::MobilityEval{}};
+
+    // Baseline check for standard SearchEngine::search() invariance
+    search::SearchResult base_sr{};
+    {
+        search::TranspositionTable tt_ref(8u);
+        search::SearchEngine<eval::MobilityEval> eng(tt_ref, nullptr, base_ev);
+        search::SearchConfig scfg{};
+        scfg.max_depth = 4;
+        scfg.endgame_exact_empties = 10;
+        base_sr = eng.search(Board::initial().P, Board::initial().O, 0, scfg);
+    }
+
+    const std::string path = "/tmp/p2c_test_dcr_sp.ring";
+    std::remove(path.c_str());
+
+    MmapRingBufferV2 ring_v2;
+    assert(ring_v2.open(path, 40000ULL, true));
+    ForkQueue fq;
+
+    DcrSelfPlayConfig dcfg{};
+    dcfg.num_threads       = 4;
+    dcfg.num_games         = 20;
+    dcfg.tt_mb_per_thread  = 8;
+    dcfg.d_fast            = 2;
+    dcfg.d_deep            = 4;
+    dcfg.p_deep            = 0.50f;
+    dcfg.eg_anchor_empties = 10;
+    dcfg.td_lambda         = 0.75f;
+    dcfg.fork_prob         = 0.25f;
+    dcfg.pool_prob         = 0.20f;
+    dcfg.leaf_research     = true;
+    dcfg.gen_id            = 7;
+    dcfg.seed              = 0xD0C27777ULL;
+
+    const auto st1 = run_selfplay_dcr(base_ev, pool_evs, nullptr, ring_v2, &fq, dcfg);
+    // Run a second wave of 20 games so ForkQueue populated in wave 1 definitely yields fork_starts > 0
+    dcfg.seed ^= 0x5555ULL;
+    const auto st2 = run_selfplay_dcr(base_ev, pool_evs, nullptr, ring_v2, &fq, dcfg);
+
+    assert(st1.games_completed == 20 && st2.games_completed == 20);
+    assert(st1.exact_samples + st2.exact_samples > 0);
+    assert(st1.deep_root_samples + st2.deep_root_samples > 0);
+    assert(st1.leaf_samples + st2.leaf_samples > 0);
+    assert(st1.pair_count + st2.pair_count > 0);
+    assert(st1.fork_starts + st2.fork_starts > 0);
+    assert(st1.pool_games + st2.pool_games > 0);
+
+    bool seen_early_ply = false, seen_mid_ply = false;
+    bool seen_leaf = false, seen_exact = false, seen_pair = false;
+    for (uint64_t i = 0; i < ring_v2.size(); ++i) {
+        const auto& s = ring_v2.at(i);
+        if (s.weight_q8 == 0u) continue;
+        if (s.ply <= 12) seen_early_ply = true;
+        if (s.ply >= 14 && s.ply < 48) seen_mid_ply = true;
+        if ((s.flags & S32_IS_LEAF_RESEARCH) != 0u) seen_leaf = true;
+        if ((s.flags & S32_ENDGAME_EXACT) != 0u) seen_exact = true;
+        if ((s.flags & S32_PAIR_FIRST) != 0u) {
+            assert((i & 1ULL) == 0ULL);
+            assert(i + 1ULL < ring_v2.size());
+            const auto& b = ring_v2.at(i + 1ULL);
+            assert((b.flags & S32_PAIR_SECOND) != 0u);
+            assert(s.pair_salt != 0u && s.pair_salt == b.pair_salt);
+            seen_pair = true;
+        }
+    }
+    assert(seen_early_ply && seen_mid_ply && seen_leaf && seen_exact && seen_pair);
+
+    const auto cpool = collect_calib_pool_v2(ring_v2, 5000, 0xC41B2ULL);
+    assert(!cpool.empty());
+
+    // Confirm standard SearchEngine::search() output remained identical
+    {
+        search::TranspositionTable tt_ref(8u);
+        search::SearchEngine<eval::MobilityEval> eng(tt_ref, nullptr, base_ev);
+        search::SearchConfig scfg{};
+        scfg.max_depth = 4;
+        scfg.endgame_exact_empties = 10;
+        const auto after_sr = eng.search(Board::initial().P, Board::initial().O, 0, scfg);
+        assert(after_sr.best_move == base_sr.best_move);
+        assert(after_sr.score == base_sr.score);
+        assert(after_sr.nodes == base_sr.nodes);
+    }
+
+    std::remove(path.c_str());
+    std::printf("[PASS] DCR 4T smoke (40 games, exact=%llu deep=%llu leaf=%llu pairs=%llu forks=%llu pool=%llu fq=%zu)\n",
+                static_cast<unsigned long long>(st1.exact_samples + st2.exact_samples),
+                static_cast<unsigned long long>(st1.deep_root_samples + st2.deep_root_samples),
+                static_cast<unsigned long long>(st1.leaf_samples + st2.leaf_samples),
+                static_cast<unsigned long long>(st1.pair_count + st2.pair_count),
+                static_cast<unsigned long long>(st1.fork_starts + st2.fork_starts),
+                static_cast<unsigned long long>(st1.pool_games + st2.pool_games),
+                fq.size());
+}
+
+static void test_train_step_v2_determinism_and_phase_a_integration() {
+    const auto v1_batch = generate_synthetic_batch(64, 0xB24751D2ULL);
+    std::vector<TrainBatchItemV2> batch;
+    batch.reserve(v1_batch.size());
+    for (size_t i = 0; i < v1_batch.size(); ++i) {
+        Sample32 s{};
+        s.P            = v1_batch[i].sample.P;
+        s.O            = v1_batch[i].sample.O;
+        s.leaf_val_q8  = score128_to_q8(v1_batch[i].sample.search_score);
+        s.td_anchor_q8 = discs_to_q8(static_cast<double>(v1_batch[i].sample.final_diff));
+        s.weight_q8    = 256u;
+        s.ply          = std::min<uint8_t>(v1_batch[i].sample.ply, 59u);
+        if ((i & 3u) == 0u) {
+            s.flags     = S32_ENDGAME_EXACT;
+            s.depth_eff = 64u;
+            s.lambda_q8 = 0u;
+        } else if ((i & 3u) == 1u) {
+            s.flags     = S32_IS_LEAF_RESEARCH;
+            s.depth_eff = 4u;
+            s.lambda_q8 = 255u;
+        } else if ((i & 3u) == 2u) {
+            s.flags     = S32_OFFPOLICY_TRUNC;
+            s.depth_eff = 8u;
+            s.lambda_q8 = 255u;
+        } else {
+            s.flags     = S32_NONE;
+            s.depth_eff = 8u;
+            s.lambda_q8 = dcr_root_lambda_q8(s.ply);
+        }
+        batch.push_back(TrainBatchItemV2{s});
+    }
+
+    FusedNTupleTrainer tr1(true), tr4(true);
+    tr1.init_phase2_nonlinear(0x314159ULL, false);
+    tr1.decompose_to_p2hpf();
+    tr4.init_phase2_nonlinear(0x314159ULL, false);
+    tr4.decompose_to_p2hpf();
+
+    TrainConfig cfg{};
+    cfg.batch_size           = static_cast<int>(batch.size());
+    cfg.lr                   = 0.05f;
+    cfg.weight_decay         = 1e-4f;
+    cfg.loss_mode            = LossMode::CalRankWdl;
+    cfg.wdl_weight           = 0.50f;
+    cfg.huber_cal_weight     = 0.20f;
+    cfg.wdl_tau              = 8.0f;
+    cfg.count_damp_n0        = 8.0f;
+    cfg.ema_decay            = 0.99f;
+    cfg.leaf_research_weight = 0.75f;
+
+    BatchMetrics m1{}, m4{};
+    for (int step = 0; step < 4; ++step) {
+        cfg.qat_enabled = (step >= 2);
+        cfg.num_threads = 1;
+        m1 = tr1.train_step_v2(batch, cfg);
+        cfg.num_threads = 4;
+        m4 = tr4.train_step_v2(batch, cfg);
+    }
+
+    assert(m1.root_count > 0 && m1.leaf_count > 0);
+    assert(m1.root_count == m4.root_count && m1.leaf_count == m4.leaf_count);
+
+    double max_diff = 0.0;
+    auto cmp = [&](const std::vector<float>& a, const std::vector<float>& b) {
+        assert(a.size() == b.size());
+        for (size_t i = 0; i < a.size(); ++i) {
+            max_diff = std::max<double>(max_diff, std::abs(a[i] - b[i]));
+        }
+    };
+    cmp(tr1.fused_w(),      tr4.fused_w());
+    cmp(tr1.fused_h(),      tr4.fused_h());
+    cmp(tr1.rest_w(),       tr4.rest_w());
+    cmp(tr1.dense(),        tr4.dense());
+    cmp(tr1.fw_glob(),      tr4.fw_glob());
+    cmp(tr1.fw_stage(),     tr4.fw_stage());
+    cmp(tr1.rw_glob(),      tr4.rw_glob());
+    cmp(tr1.rw_stage(),     tr4.rw_stage());
+    tr1.sync_ema_all(cfg.ema_decay);
+    tr4.sync_ema_all(cfg.ema_decay);
+    cmp(tr1.ema_fw(),       tr4.ema_fw());
+    cmp(tr1.ema_fh(),       tr4.ema_fh());
+    cmp(tr1.ema_rw(),       tr4.ema_rw());
+    cmp(tr1.ema_dense(),    tr4.ema_dense());
+    cmp(tr1.ema_fw_glob(),  tr4.ema_fw_glob());
+    cmp(tr1.ema_fw_stage(), tr4.ema_fw_stage());
+    cmp(tr1.ema_rw_glob(),  tr4.ema_rw_glob());
+    cmp(tr1.ema_rw_stage(), tr4.ema_rw_stage());
+    assert(max_diff == 0.0);
+
+    std::vector<TrainingSample> vals;
+    vals.reserve(batch.size());
+    for (const auto& b : batch) {
+        TrainingSample ts{};
+        ts.P = b.sample.P; ts.O = b.sample.O; ts.ply = b.sample.ply;
+        vals.push_back(ts);
+    }
+    const std::string p2z_p = "/tmp/p2c_test_v2_ema.p2z";
+    const auto qrep = verify_quantization_gate_cand_a(tr1, vals, p2z_p, 3.0, 12.0, true);
+    std::remove(p2z_p.c_str());
+    assert(qrep.passed);
+    assert(qrep.qat_rms_discs == 0.0);
+    std::printf("[PASS] train_step_v2 1T vs 4T diff=%.2e (P2-HPF+CalRank+EMA) & QAT_RMS=%.4f\n",
+                max_diff, qrep.qat_rms_discs);
+}
+
 } // namespace
 
 int main() {
@@ -1551,6 +1876,10 @@ int main() {
     test_lazy_exact_ema();
     test_calrank_wdl_gradients();
     test_count_damped_sparse_adamw();
+    test_sample32_ring_v2();
+    test_dcr_pass_aware_td_lambda();
+    test_dcr_selfplay_and_leaf_research_smoke();
+    test_train_step_v2_determinism_and_phase_a_integration();
     test_dead_zero_and_overfit();
     test_4t_determinism();
     test_checkpoints_and_quant_gate();

@@ -41,6 +41,28 @@ struct SearchResult {
     bool     exact_endgame   = false;
 };
 
+struct DcrLeafInfo {
+    uint64_t P         = 0;
+    uint64_t O         = 0;
+    int      ply       = 0;
+    int      root_sign = 1; // +1: leaf stm == root stm, -1: opposite
+    bool     valid     = false;
+};
+
+struct DcrSearchResult {
+    int         best_move       = MOVE_NONE;
+    int         best_score      = 0;
+    int         completed_depth = 0;
+    uint64_t    nodes           = 0;
+    bool        exact_endgame   = false;
+    bool        has_pv1_leaf    = false;
+    DcrLeafInfo pv1_leaf{};
+    bool        has_pv2         = false;
+    int         pv2_move        = MOVE_NONE;
+    int         pv2_score       = 0;
+    DcrLeafInfo pv2_leaf{};
+};
+
 struct TreeStrapNode {
     uint64_t P            = 0;
     uint64_t O            = 0;
@@ -411,6 +433,183 @@ public:
         }
         best_res.nodes = total_nodes;
         return best_res;
+    }
+
+    // Safely trace a principal variation line through tt_ starting from `first_move`.
+    DcrLeafInfo trace_pv_leaf(uint64_t root_P, uint64_t root_O, int root_ply,
+                              int first_move, int max_steps, int eg_exact_empties) const noexcept {
+        if (first_move < 0 || first_move >= 64) return DcrLeafInfo{};
+        const uint64_t root_moves = bb::get_moves(root_P, root_O);
+        if (((root_moves >> first_move) & 1ULL) == 0ULL) return DcrLeafInfo{};
+
+        const uint64_t fl0 = bb::calc_flip(root_P, root_O, first_move);
+        uint64_t cur_P = root_O ^ fl0;
+        uint64_t cur_O = root_P ^ fl0 ^ (1ULL << first_move);
+        int cur_ply = root_ply + 1;
+        int sign = -1;
+
+        for (int step = 1; step < max_steps; ) {
+            const int empties = 64 - bb::popcount(cur_P | cur_O);
+            if (empties <= 0 || empties <= eg_exact_empties) break;
+
+            uint64_t moves = bb::get_moves(cur_P, cur_O);
+            if (moves == 0ULL) {
+                if (bb::get_moves(cur_O, cur_P) == 0ULL) break;
+                std::swap(cur_P, cur_O);
+                sign = -sign;
+                moves = bb::get_moves(cur_P, cur_O);
+                if (moves == 0ULL) break;
+            }
+
+            TTData td{};
+            if (!tt_.probe(hash_board(cur_P, cur_O), td)) break;
+            if (td.best_move >= 64 || ((moves >> td.best_move) & 1ULL) == 0ULL) break;
+
+            const uint64_t fl = bb::calc_flip(cur_P, cur_O, td.best_move);
+            const uint64_t nP = cur_O ^ fl;
+            const uint64_t nO = cur_P ^ fl ^ (1ULL << td.best_move);
+            cur_P = nP;
+            cur_O = nO;
+            sign = -sign;
+            ++cur_ply;
+            ++step;
+        }
+
+        if (bb::get_moves(cur_P, cur_O) == 0ULL && bb::get_moves(cur_O, cur_P) != 0ULL) {
+            std::swap(cur_P, cur_O);
+            sign = -sign;
+        }
+        return DcrLeafInfo{cur_P, cur_O, cur_ply, sign, true};
+    }
+
+    // DCR deep search with optional narrow-window PV2 probe and terminal PV1/PV2 leaf tracing.
+    DcrSearchResult search_root_dcr_with_leaves(uint64_t P, uint64_t O, int ply,
+                                                const SearchConfig& cfg, bool extract_pv2) {
+        const SearchResult r = search(P, O, ply, cfg, nullptr);
+        DcrSearchResult out{};
+        out.best_move       = r.best_move;
+        out.best_score      = r.score;
+        out.completed_depth = r.completed_depth;
+        out.nodes           = r.nodes;
+        out.exact_endgame   = r.exact_endgame;
+
+        if (r.exact_endgame || r.best_move < 0 || r.best_move >= 64) {
+            return out;
+        }
+
+        const int pv_steps = std::max(1, r.completed_depth);
+        out.pv1_leaf = trace_pv_leaf(P, O, ply, r.best_move, pv_steps, cfg.endgame_exact_empties);
+        out.has_pv1_leaf = out.pv1_leaf.valid
+                        && ((64 - bb::popcount(out.pv1_leaf.P | out.pv1_leaf.O)) > 0)
+                        && (out.pv1_leaf.ply < 60);
+
+        if (extract_pv2 && out.has_pv1_leaf && std::abs(r.score) <= 20 * SCORE_UNIT) {
+            const uint64_t moves = bb::get_moves(P, O);
+            if (bb::popcount(moves) >= 2) {
+                const int lo = std::max(-SCORE_MAX, r.score - 768);
+                const int hi = std::min(SCORE_MAX, r.score + 1);
+                int alpha = lo - 1;
+                int pv2_sq = MOVE_NONE;
+                int pv2_sc = -SCORE_INF;
+                const int c_depth = std::max(0, r.completed_depth - 1);
+                const uint8_t mpc_lvl = (cfg.mpc_enabled && mpc_ != nullptr) ? cfg.mpc_level : 0;
+
+                Eval ev = base_eval_;
+                ev.reset(P, O);
+                detail::ThreadState ts{};
+                ts.tid = 0;
+                ts.nodes = 0;
+                std::atomic<bool> never_stop{false};
+                ts.abort = AbortGuard{&never_stop, false, {}, false};
+                ts.clear_heuristics();
+
+                uint64_t rem = moves & ~(1ULL << r.best_move);
+                while (rem) {
+                    const int sq = bb::ctz(rem);
+                    rem &= (rem - 1);
+                    const uint64_t fl = bb::calc_flip(P, O, sq);
+                    const uint64_t cP = O ^ fl;
+                    const uint64_t cO = P ^ fl ^ (1ULL << sq);
+                    if constexpr (Eval::kIncremental) {
+                        ev.make_move(P, O, sq, fl);
+                    }
+                    int sc = pvs(cP, cO, c_depth, -alpha - 1, -alpha, ply + 1, false, mpc_lvl, cfg, ev, ts);
+                    if (std::abs(sc) < SCORE_ABORT) {
+                        sc = -sc;
+                        if (sc > alpha && sc < hi) {
+                            int sc2 = pvs(cP, cO, c_depth, -hi, -alpha, ply + 1, true, mpc_lvl, cfg, ev, ts);
+                            if (std::abs(sc2) < SCORE_ABORT) sc = -sc2;
+                            else sc = SCORE_ABORT;
+                        }
+                    }
+                    if constexpr (Eval::kIncremental) {
+                        ev.unmake_move(P, O, sq, fl);
+                    }
+                    if (std::abs(sc) >= SCORE_ABORT) break;
+                    if (sc > pv2_sc) {
+                        pv2_sc = sc;
+                        pv2_sq = sq;
+                        if (pv2_sc > alpha) {
+                            alpha = pv2_sc;
+                        }
+                        if (alpha >= hi) break;
+                    }
+                }
+                out.nodes += ts.nodes;
+
+                if (pv2_sq != MOVE_NONE) {
+                    const int gap = r.score - pv2_sc;
+                    if (gap >= 64 && gap <= 768) {
+                        DcrLeafInfo l2 = trace_pv_leaf(P, O, ply, pv2_sq, pv_steps, cfg.endgame_exact_empties);
+                        if (l2.valid
+                            && ((64 - bb::popcount(l2.P | l2.O)) > 0)
+                            && (l2.ply < 60)
+                            && !(l2.P == out.pv1_leaf.P && l2.O == out.pv1_leaf.O)) {
+                            out.has_pv2   = true;
+                            out.pv2_move  = pv2_sq;
+                            out.pv2_score = pv2_sc;
+                            out.pv2_leaf  = l2;
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    // Clean d=4 MPC-OFF re-search (or exact endgame solve when empties <= eg_empties).
+    int eval_leaf_d4_mpcoff(uint64_t P, uint64_t O, int ply, int eg_empties, uint64_t& out_nodes) {
+        const int empties = 64 - bb::popcount(P | O);
+        if (empties == 0) {
+            out_nodes += 1ULL;
+            return final_disc_diff(P, O) * SCORE_UNIT;
+        }
+        const uint64_t moves = bb::get_moves(P, O);
+        if (moves == 0ULL) {
+            if (bb::get_moves(O, P) == 0ULL) {
+                out_nodes += 1ULL;
+                return final_disc_diff(P, O) * SCORE_UNIT;
+            }
+            return -eval_leaf_d4_mpcoff(O, P, ply, eg_empties, out_nodes);
+        }
+        if (empties <= eg_empties) {
+            bump_generation();
+            int dummy_sq = MOVE_NONE;
+            uint64_t eg_nodes = 0;
+            const int eg_diff = solve_endgame_nws(P, O, tt_, gen_, dummy_sq, eg_nodes, 0);
+            out_nodes += eg_nodes;
+            return std::clamp(eg_diff * SCORE_UNIT, -SCORE_MAX, SCORE_MAX);
+        }
+        SearchConfig lcfg{};
+        lcfg.max_depth             = 4;
+        lcfg.endgame_exact_empties = eg_empties;
+        lcfg.time_limit_ms         = 0;
+        lcfg.num_threads           = 1;
+        lcfg.mpc_enabled           = false;
+        lcfg.mpc_level             = 0;
+        const SearchResult lr = search(P, O, std::clamp(ply, 0, 59), lcfg, nullptr);
+        out_nodes += lr.nodes;
+        return std::clamp(lr.score, -SCORE_MAX, SCORE_MAX);
     }
 
 private:

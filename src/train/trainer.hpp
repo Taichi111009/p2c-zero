@@ -49,6 +49,7 @@ struct TrainConfig {
     bool     use_sigma_weight       = false;  // Stop-Gradient uncertainty sample weighting
     float    count_damp_n0          = 0.0f;   // Scale-invariant count damping (>0 enables min(1, sqrt(tc/n0)))
     float    ema_decay              = 0.0f;   // Lazy Exact EMA decay (>0 enables EMA tracking)
+    float    leaf_research_weight   = 0.75f;  // Phase B Sample32 S32_IS_LEAF_RESEARCH loss weight
     bool     qat_enabled            = false;  // STE rounding to quantized INT8/INT16 levels
 };
 
@@ -56,6 +57,10 @@ struct TrainBatchItem {
     TrainingSample sample{};
     bool           has_next = false;
     TrainingSample next_sample{};
+};
+
+struct TrainBatchItemV2 {
+    Sample32 sample{};
 };
 
 struct BatchMetrics {
@@ -66,8 +71,10 @@ struct BatchMetrics {
     double   rmse_discs      = 0.0;
     double   mae_discs       = 0.0;
     double   root_rmse_discs = 0.0;
+    double   leaf_rmse_discs = 0.0;
     double   ts_viol_rate    = 0.0;
     uint64_t root_count      = 0;
+    uint64_t leaf_count      = 0;
     uint64_t ts_count        = 0;
     uint64_t ts_viol_count   = 0;
 };
@@ -136,37 +143,8 @@ inline double stable_softplus(double x) noexcept {
     return std::log1p(std::exp(x));
 }
 
-inline SampleLossSpec eval_value_loss_and_grad(const TrainingSample& s, double pred_discs,
-                                               double u_sigma, const TrainConfig& cfg) noexcept {
-    SampleLossSpec sp{};
-    if ((s.flags & FLAG_TREESTRAP_NODE) != 0u) {
-        const double search_d = static_cast<double>(s.search_score) / static_cast<double>(SCORE_UNIT);
-        sp.target      = search_d;
-        sp.use_bellman = false;
-        const bool has_lo = (s.flags & FLAG_BOUND_LOWER) != 0u;
-        const bool has_hi = (s.flags & FLAG_BOUND_UPPER) != 0u;
-        const double w = static_cast<double>(cfg.treestrap_weight);
-        sp.use_sigma = (has_lo && has_hi && w > 0.0);
-        if (w <= 0.0) return sp;
-
-        double dp = 0.0;
-        if (has_lo && has_hi) {
-            sp.l_val  = w * huber_loss_and_grad(pred_discs, search_d, cfg.huber_delta, dp);
-            sp.d_pred = w * dp;
-            sp.err    = pred_discs - search_d;
-        } else if (has_lo && pred_discs < search_d) {
-            sp.l_val  = w * huber_loss_and_grad(pred_discs, search_d, cfg.huber_delta, dp);
-            sp.d_pred = w * dp;
-            sp.err    = pred_discs - search_d;
-        } else if (has_hi && pred_discs > search_d) {
-            sp.l_val  = w * huber_loss_and_grad(pred_discs, search_d, cfg.huber_delta, dp);
-            sp.d_pred = w * dp;
-            sp.err    = pred_discs - search_d;
-        }
-        return sp;
-    }
-
-    const double y = static_cast<double>(compute_target_discs(s, cfg.lambda));
+inline void eval_base_value_loss_and_grad(double y, double pred_discs, double u_sigma,
+                                          const TrainConfig& cfg, SampleLossSpec& sp) noexcept {
     sp.target      = y;
     sp.err         = pred_discs - y;
     sp.use_sigma   = true;
@@ -201,10 +179,72 @@ inline SampleLossSpec eval_value_loss_and_grad(const TrainingSample& s, double p
         }
         sp.l_val  = loss;
         sp.d_pred = grad;
-        return sp;
+        return;
     }
 
     sp.l_val = huber_loss_and_grad(pred_discs, y, cfg.huber_delta, sp.d_pred);
+}
+
+inline SampleLossSpec eval_value_loss_and_grad(const TrainingSample& s, double pred_discs,
+                                               double u_sigma, const TrainConfig& cfg) noexcept {
+    SampleLossSpec sp{};
+    if ((s.flags & FLAG_TREESTRAP_NODE) != 0u) {
+        const double search_d = static_cast<double>(s.search_score) / static_cast<double>(SCORE_UNIT);
+        sp.target      = search_d;
+        sp.use_bellman = false;
+        const bool has_lo = (s.flags & FLAG_BOUND_LOWER) != 0u;
+        const bool has_hi = (s.flags & FLAG_BOUND_UPPER) != 0u;
+        const double w = static_cast<double>(cfg.treestrap_weight);
+        sp.use_sigma = (has_lo && has_hi && w > 0.0);
+        if (w <= 0.0) return sp;
+
+        double dp = 0.0;
+        if (has_lo && has_hi) {
+            sp.l_val  = w * huber_loss_and_grad(pred_discs, search_d, cfg.huber_delta, dp);
+            sp.d_pred = w * dp;
+            sp.err    = pred_discs - search_d;
+        } else if (has_lo && pred_discs < search_d) {
+            sp.l_val  = w * huber_loss_and_grad(pred_discs, search_d, cfg.huber_delta, dp);
+            sp.d_pred = w * dp;
+            sp.err    = pred_discs - search_d;
+        } else if (has_hi && pred_discs > search_d) {
+            sp.l_val  = w * huber_loss_and_grad(pred_discs, search_d, cfg.huber_delta, dp);
+            sp.d_pred = w * dp;
+            sp.err    = pred_discs - search_d;
+        }
+        return sp;
+    }
+
+    const double y = static_cast<double>(compute_target_discs(s, cfg.lambda));
+    eval_base_value_loss_and_grad(y, pred_discs, u_sigma, cfg, sp);
+    return sp;
+}
+
+inline double compute_target_discs_v2(const Sample32& s) noexcept {
+    if ((s.flags & S32_ENDGAME_EXACT) != 0u) {
+        return q8_to_discs(s.td_anchor_q8);
+    }
+    const double leaf_d = q8_to_discs(s.leaf_val_q8);
+    if ((s.flags & (S32_IS_LEAF_RESEARCH | S32_OFFPOLICY_TRUNC)) != 0u) {
+        return leaf_d;
+    }
+    const double lam = static_cast<double>(s.lambda_q8) / 255.0;
+    const double td_d = q8_to_discs(s.td_anchor_q8);
+    return (1.0 - lam) * td_d + lam * leaf_d;
+}
+
+inline SampleLossSpec eval_value_loss_and_grad_v2(const Sample32& s, double pred_discs,
+                                                  double u_sigma, const TrainConfig& cfg) noexcept {
+    SampleLossSpec sp{};
+    const double y = compute_target_discs_v2(s);
+    eval_base_value_loss_and_grad(y, pred_discs, u_sigma, cfg, sp);
+    sp.use_bellman = false;
+    sp.use_sigma = (s.weight_q8 > 0u);
+    const bool is_leaf = (s.flags & S32_IS_LEAF_RESEARCH) != 0u;
+    const double w_s = (static_cast<double>(s.weight_q8) / 256.0)
+                     * (is_leaf ? static_cast<double>(cfg.leaf_research_weight) : 1.0);
+    sp.l_val  *= w_s;
+    sp.d_pred *= w_s;
     return sp;
 }
 
@@ -273,6 +313,20 @@ inline std::vector<TrainBatchItem> sample_batch_from_ring(const MmapRingBuffer& 
             it.next_sample = ring.at(ring.next_index(idx));
         }
         items.push_back(it);
+    }
+    return items;
+}
+
+inline std::vector<TrainBatchItemV2> sample_batch_v2_from_ring(const MmapRingBufferV2& ring,
+                                                                size_t batch_size,
+                                                                uint64_t seed,
+                                                                uint64_t window_size = 0,
+                                                                double recent_ratio = 0.80) {
+    const auto samples = ring.sample_batch_v2(batch_size, seed, window_size, recent_ratio);
+    std::vector<TrainBatchItemV2> items;
+    items.reserve(samples.size());
+    for (const auto& s : samples) {
+        items.push_back(TrainBatchItemV2{s});
     }
     return items;
 }
@@ -669,301 +723,28 @@ public:
         return spec.l_val + l_sig + l_bell;
     }
 
+    double eval_sample_loss_v2(const TrainBatchItemV2& item, const TrainConfig& cfg) const noexcept {
+        const auto fo = forward_fp32(item.sample.P, item.sample.O, item.sample.ply, cfg.qat_enabled);
+        const auto spec = detail::eval_value_loss_and_grad_v2(item.sample, fo.pred_discs, fo.u_sigma, cfg);
+        double d_u = 0.0;
+        const double sig_w = static_cast<double>(cfg.sigma_loss_weight)
+                           * (static_cast<double>(item.sample.weight_q8) / 256.0);
+        const double l_sig = spec.use_sigma
+            ? detail::sigma_nll_loss_and_grad(fo.u_sigma, fo.pred_discs, spec.target, sig_w, d_u)
+            : 0.0;
+        return spec.l_val + l_sig;
+    }
+
     BatchMetrics train_step(const std::vector<TrainBatchItem>& batch, const TrainConfig& cfg) {
-        BatchMetrics metrics{};
-        if (batch.empty()) return metrics;
+        return run_batch_step(batch, cfg, [&](const TrainBatchItem& it, double inv_b, ThreadWork& tw) {
+            accumulate_sample_grad(it, cfg, inv_b, tw);
+        });
+    }
 
-        const int nthreads = std::max(1, cfg.num_threads);
-        const size_t B = batch.size();
-        const int active_threads = std::min<int>(nthreads, static_cast<int>(B));
-
-        ensure_workspace(active_threads);
-
-        // 1. Parallel per-thread forward + backward into thread-local dense double[dense_size]
-        //    and sharded (idx & 3) sparse lists.
-        auto compute_chunk = [&](int tid) {
-            const size_t beg = (B * static_cast<size_t>(tid)) / static_cast<size_t>(active_threads);
-            const size_t end = (B * static_cast<size_t>(tid + 1)) / static_cast<size_t>(active_threads);
-
-            auto& tw = work_[static_cast<size_t>(tid)];
-            std::fill(tw.dense_g.begin(), tw.dense_g.end(), 0.0);
-            for (int s = 0; s < 4; ++s) {
-                tw.fw_g[s].clear();
-                tw.fh_g[s].clear();
-                tw.rw_g[s].clear();
-                if (p2_hpf_enabled_) {
-                    tw.fw_glob_g[s].clear();
-                    tw.fw_stage_g[s].clear();
-                    tw.rw_glob_g[s].clear();
-                    tw.rw_stage_g[s].clear();
-                }
-            }
-            tw.metrics = BatchMetrics{};
-            const double inv_b = 1.0 / static_cast<double>(B);
-
-            for (size_t i = beg; i < end; ++i) {
-                accumulate_sample_grad(batch[i], cfg, inv_b, tw);
-            }
-        };
-
-        if (active_threads == 1) {
-            compute_chunk(0);
-        } else {
-            std::vector<std::thread> ths;
-            ths.reserve(static_cast<size_t>(active_threads));
-            for (int tid = 0; tid < active_threads; ++tid) {
-                ths.emplace_back(compute_chunk, tid);
-            }
-            for (auto& th : ths) th.join();
-        }
-
-        for (int tid = 0; tid < active_threads; ++tid) {
-            const auto& m = work_[static_cast<size_t>(tid)].metrics;
-            metrics.total_loss      += m.total_loss;
-            metrics.value_loss      += m.value_loss;
-            metrics.sigma_loss      += m.sigma_loss;
-            metrics.bellman_loss    += m.bellman_loss;
-            metrics.rmse_discs      += m.rmse_discs;
-            metrics.mae_discs       += m.mae_discs;
-            metrics.root_rmse_discs += m.root_rmse_discs;
-            metrics.root_count      += m.root_count;
-            metrics.ts_count        += m.ts_count;
-            metrics.ts_viol_count   += m.ts_viol_count;
-        }
-        metrics.rmse_discs = std::sqrt(metrics.rmse_discs / static_cast<double>(B));
-        metrics.mae_discs /= static_cast<double>(B);
-        metrics.root_rmse_discs = (metrics.root_count > 0)
-            ? std::sqrt(metrics.root_rmse_discs / static_cast<double>(metrics.root_count))
-            : 0.0;
-        metrics.ts_viol_rate = (metrics.ts_count > 0)
-            ? (static_cast<double>(metrics.ts_viol_count) / static_cast<double>(metrics.ts_count))
-            : 0.0;
-
-        // 2. Deterministic Barrier + 4-way Sharded Gradient Merge & AdamW Update (NO Hogwild!)
-        const bool ema_on = (cfg.ema_decay > 0.0f);
-        if (ema_on) {
-            if (!ema_initialized_) init_ema_from_weights();
-        } else {
-            ema_initialized_ = false;
-        }
-        const double ema_d     = ema_on ? std::clamp(static_cast<double>(cfg.ema_decay), 1e-6, 0.999999) : 0.0;
-        const double ema_log_d = ema_on ? std::log(ema_d) : 0.0;
-
-        ++step_count_;
-        ensure_bc_cache(cfg.beta1, cfg.beta2);
-        const int reduce_shards = 4;
-
-        auto update_shard = [&](int shard) {
-            // Dense head partition across the 4 shards
-            const size_t d_beg = (kDenseParams * static_cast<size_t>(shard)) / 4u;
-            const size_t d_end = (kDenseParams * static_cast<size_t>(shard + 1)) / 4u;
-            for (size_t idx = d_beg; idx < d_end; ++idx) {
-                double g = 0.0;
-                for (int t = 0; t < active_threads; ++t) {
-                    g += work_[static_cast<size_t>(t)].dense_g[idx];
-                }
-                if (g == 0.0 && cfg.weight_decay == 0.0f) continue;
-                apply_dense_adamw(idx, static_cast<float>(g), cfg, ema_on, ema_d, ema_log_d);
-            }
-
-            // Stamp-cleared sparse shard reduction in deterministic thread order t = 0..active_threads-1
-            auto& sw = shard_work_[static_cast<size_t>(shard)];
-            auto reduce_sparse = [&](const auto& get_vec, std::vector<float>& weights,
-                                     std::vector<float>& m_vec, std::vector<float>& v_vec,
-                                     std::vector<uint16_t>& t_vec,
-                                     std::vector<float>* ema_vec, std::vector<uint32_t>* ema_st,
-                                     float lr_scale, float clip_mag, float wd_val) {
-                sw.touched.clear();
-                const uint32_t stamp = ++sw.stamp_gen;
-                if (stamp == 0) {
-                    std::fill(sw.stamps.begin(), sw.stamps.end(), 0u);
-                    sw.stamp_gen = 1u;
-                }
-                for (int t = 0; t < active_threads; ++t) {
-                    const auto& pairs = get_vec(work_[static_cast<size_t>(t)]);
-                    for (const auto& kv : pairs) {
-                        const uint32_t lidx = kv.idx >> 2;
-                        if (sw.stamps[lidx] != sw.stamp_gen) {
-                            sw.stamps[lidx] = sw.stamp_gen;
-                            sw.acc[lidx] = kv.val;
-                            sw.touched.push_back(kv.idx);
-                        } else {
-                            sw.acc[lidx] += kv.val;
-                        }
-                    }
-                }
-                const double lr_eff = static_cast<double>(cfg.lr) * static_cast<double>(lr_scale);
-                for (uint32_t idx : sw.touched) {
-                    const double g = sw.acc[idx >> 2];
-                    if (g == 0.0 && t_vec[idx] == 0u) {
-                        if (wd_val != 0.0f) {
-                            const float w_old = weights[idx];
-                            if (ema_on && ema_vec != nullptr) {
-                                lazy_ema_before_update(w_old, (*ema_st)[idx], (*ema_vec)[idx], step_count_, ema_log_d);
-                            }
-                            double w = static_cast<double>(w_old) * (1.0 - lr_eff * wd_val);
-                            const float w_new = std::clamp(static_cast<float>(w), -clip_mag, clip_mag);
-                            weights[idx] = w_new;
-                            if (ema_on && ema_vec != nullptr) {
-                                lazy_ema_after_update(w_new, (*ema_st)[idx], (*ema_vec)[idx], step_count_, ema_d);
-                            }
-                        }
-                        continue;
-                    }
-                    const float w_old = weights[idx];
-                    if (ema_on && ema_vec != nullptr) {
-                        lazy_ema_before_update(w_old, (*ema_st)[idx], (*ema_vec)[idx], step_count_, ema_log_d);
-                    }
-                    if (t_vec[idx] < 65535u) ++t_vec[idx];
-                    const uint16_t tc = t_vec[idx];
-                    const double m = static_cast<double>(cfg.beta1) * m_vec[idx] + (1.0 - cfg.beta1) * g;
-                    const double v = static_cast<double>(cfg.beta2) * v_vec[idx] + (1.0 - cfg.beta2) * g * g;
-                    m_vec[idx] = static_cast<float>(m);
-                    v_vec[idx] = static_cast<float>(v);
-                    const double mhat = m * inv_bc1_at(tc);
-                    const double vhat = v * inv_bc2_at(tc);
-                    const double damp = (cfg.count_damp_n0 > 0.0f)
-                        ? std::min(1.0, std::sqrt(static_cast<double>(tc) / static_cast<double>(cfg.count_damp_n0)))
-                        : 1.0;
-                    double w = static_cast<double>(w_old);
-                    w -= lr_eff * (damp * (mhat / (std::sqrt(vhat) + cfg.eps)) + static_cast<double>(wd_val) * w);
-                    const float w_new = std::clamp(static_cast<float>(w), -clip_mag, clip_mag);
-                    weights[idx] = w_new;
-                    if (ema_on && ema_vec != nullptr) {
-                        lazy_ema_after_update(w_new, (*ema_st)[idx], (*ema_vec)[idx], step_count_, ema_d);
-                    }
-                }
-            };
-
-            const float wd_fw = (cfg.weight_decay > 0.0f && p2_hpf_enabled_) ? cfg.wd_fine : cfg.weight_decay;
-            const float wd_rw = wd_fw;
-            reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.fw_g[shard]; },
-                          fused_w_, m_fw_, v_fw_, t_fw_,
-                          ema_on ? &ema_fw_ : nullptr, ema_on ? &ema_st_fw_ : nullptr,
-                          16.0f, 2047.0f, wd_fw);
-            sw.fw_touched = sw.touched;
-            if (use_nonlinear_) {
-                reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.fh_g[shard]; },
-                              fused_h_, m_fh_, v_fh_, t_fh_,
-                              ema_on ? &ema_fh_ : nullptr, ema_on ? &ema_st_fh_ : nullptr,
-                              1.0f, 127.0f, cfg.weight_decay);
-            }
-            reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.rw_g[shard]; },
-                          rest_w_, m_rw_, v_rw_, t_rw_,
-                          ema_on ? &ema_rw_ : nullptr, ema_on ? &ema_st_rw_ : nullptr,
-                          16.0f, 2047.0f, wd_rw);
-            sw.rw_touched = sw.touched;
-
-            if (p2_hpf_enabled_) {
-                const float wd_g = (cfg.weight_decay > 0.0f) ? cfg.wd_glob  : 0.0f;
-                const float wd_s = (cfg.weight_decay > 0.0f) ? cfg.wd_stage : 0.0f;
-                reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.fw_glob_g[shard]; },
-                              fw_glob_, m_fw_glob_, v_fw_glob_, t_fw_glob_,
-                              ema_on ? &ema_fw_glob_ : nullptr, ema_on ? &ema_st_fw_glob_ : nullptr,
-                              16.0f, 2047.0f, wd_g);
-                reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.fw_stage_g[shard]; },
-                              fw_stage_, m_fw_stage_, v_fw_stage_, t_fw_stage_,
-                              ema_on ? &ema_fw_stage_ : nullptr, ema_on ? &ema_st_fw_stage_ : nullptr,
-                              16.0f, 2047.0f, wd_s);
-                reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.rw_glob_g[shard]; },
-                              rw_glob_, m_rw_glob_, v_rw_glob_, t_rw_glob_,
-                              ema_on ? &ema_rw_glob_ : nullptr, ema_on ? &ema_st_rw_glob_ : nullptr,
-                              16.0f, 2047.0f, wd_g);
-                reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.rw_stage_g[shard]; },
-                              rw_stage_, m_rw_stage_, v_rw_stage_, t_rw_stage_,
-                              ema_on ? &ema_rw_stage_ : nullptr, ema_on ? &ema_st_rw_stage_ : nullptr,
-                              16.0f, 2047.0f, wd_s);
-            }
-        };
-
-        if (active_threads == 1) {
-            for (int s = 0; s < reduce_shards; ++s) update_shard(s);
-        } else {
-            std::vector<std::thread> ths;
-            ths.reserve(static_cast<size_t>(reduce_shards));
-            for (int s = 0; s < reduce_shards; ++s) {
-                ths.emplace_back(update_shard, s);
-            }
-            for (auto& th : ths) th.join();
-        }
-
-        // Post-join race-free same-parity adjacent-ply smoothing for both rest_w_ and fused_w_
-        if (cfg.ply_smooth_lambda > 0.0f) {
-            const double alpha_s = static_cast<double>(cfg.ply_smooth_lambda);
-            std::vector<std::pair<uint32_t, float>> rw_updates;
-            std::vector<std::pair<uint32_t, float>> fw_updates;
-
-            for (int s = 0; s < reduce_shards; ++s) {
-                const auto& sw = shard_work_[static_cast<size_t>(s)];
-                for (uint32_t idx : sw.rw_touched) {
-                    const int ply_c = static_cast<int>(idx / static_cast<uint32_t>(kRest40States));
-                    const uint32_t state = idx % static_cast<uint32_t>(kRest40States);
-                    double sum_nbr = 0.0;
-                    int cnt_nbr = 0;
-                    if (ply_c >= 2) {
-                        sum_nbr += rest_w_[static_cast<size_t>(ply_c - 2) * kRest40States + state];
-                        ++cnt_nbr;
-                    }
-                    if (ply_c + 2 < kNumPlies) {
-                        sum_nbr += rest_w_[static_cast<size_t>(ply_c + 2) * kRest40States + state];
-                        ++cnt_nbr;
-                    }
-                    if (cnt_nbr > 0) {
-                        const double avg = sum_nbr / static_cast<double>(cnt_nbr);
-                        const double cur = static_cast<double>(rest_w_[idx]);
-                        const float nv = std::clamp(static_cast<float>(cur - alpha_s * (cur - avg)), -2047.0f, 2047.0f);
-                        rw_updates.emplace_back(idx, nv);
-                    }
-                }
-                for (uint32_t idx : sw.fw_touched) {
-                    const uint32_t flat  = idx >> 2;
-                    const int      sub   = static_cast<int>(idx & 3u);
-                    const int      blk   = static_cast<int>(flat / static_cast<uint32_t>(kFusedStates));
-                    const uint32_t state = flat % static_cast<uint32_t>(kFusedStates);
-                    const int      ply_c = (blk / 2) * 8 + sub * 2 + (blk & 1);
-                    if (ply_c < 0 || ply_c >= kNumPlies) continue;
-
-                    double sum_nbr = 0.0;
-                    int cnt_nbr = 0;
-                    for (int delta : {-2, 2}) {
-                        const int np = ply_c + delta;
-                        if (np < 0 || np >= kNumPlies) continue;
-                        const int nblk = (np / 8) * 2 + (np & 1);
-                        const int nsub = (np / 2) & 3;
-                        const size_t nidx = (static_cast<size_t>(nblk) * kFusedStates + state) * 4u
-                                          + static_cast<size_t>(nsub);
-                        sum_nbr += fused_w_[nidx];
-                        ++cnt_nbr;
-                    }
-                    if (cnt_nbr > 0) {
-                        const double avg = sum_nbr / static_cast<double>(cnt_nbr);
-                        const double cur = static_cast<double>(fused_w_[idx]);
-                        const float nv = std::clamp(static_cast<float>(cur - alpha_s * (cur - avg)), -2047.0f, 2047.0f);
-                        fw_updates.emplace_back(idx, nv);
-                    }
-                }
-            }
-            for (const auto& kv : rw_updates) {
-                const float prev = rest_w_[kv.first];
-                rest_w_[kv.first] = kv.second;
-                if (ema_on) {
-                    ema_rw_[kv.first] = static_cast<float>(
-                        static_cast<double>(ema_rw_[kv.first]) + (1.0 - ema_d) * (static_cast<double>(kv.second) - static_cast<double>(prev))
-                    );
-                }
-            }
-            for (const auto& kv : fw_updates) {
-                const float prev = fused_w_[kv.first];
-                fused_w_[kv.first] = kv.second;
-                if (ema_on) {
-                    ema_fw_[kv.first] = static_cast<float>(
-                        static_cast<double>(ema_fw_[kv.first]) + (1.0 - ema_d) * (static_cast<double>(kv.second) - static_cast<double>(prev))
-                    );
-                }
-            }
-        }
-
-        return metrics;
+    BatchMetrics train_step_v2(const std::vector<TrainBatchItemV2>& batch, const TrainConfig& cfg) {
+        return run_batch_step(batch, cfg, [&](const TrainBatchItemV2& it, double inv_b, ThreadWork& tw) {
+            accumulate_sample_grad_v2(it, cfg, inv_b, tw);
+        });
     }
 
     // Analytical gradients for finite-difference verification on single/small batches.
@@ -1604,6 +1385,341 @@ private:
         }
         if (backprop_nxt && d_bell_nxt != 0.0) {
             backward_from_cache(fc_nxt, d_bell_nxt * inv_b, 0.0, cfg, tw);
+        }
+    }
+
+    void accumulate_sample_grad_v2(const TrainBatchItemV2& item, const TrainConfig& cfg,
+                                   double inv_b, ThreadWork& tw) const noexcept {
+        ForwardCache fc{};
+        const auto fo = forward_with_cache(item.sample.P, item.sample.O, item.sample.ply,
+                                           cfg.qat_enabled, fc);
+
+        const auto spec = detail::eval_value_loss_and_grad_v2(item.sample, fo.pred_discs, fo.u_sigma, cfg);
+        double d_u = 0.0;
+        const double sig_w = static_cast<double>(cfg.sigma_loss_weight)
+                           * (static_cast<double>(item.sample.weight_q8) / 256.0);
+        const double l_sig = spec.use_sigma
+            ? detail::sigma_nll_loss_and_grad(fo.u_sigma, fo.pred_discs, spec.target, sig_w, d_u)
+            : 0.0;
+
+        tw.metrics.value_loss += spec.l_val * inv_b;
+        tw.metrics.sigma_loss += l_sig * inv_b;
+        tw.metrics.total_loss += (spec.l_val + l_sig) * inv_b;
+        tw.metrics.rmse_discs += spec.err * spec.err;
+        tw.metrics.mae_discs  += std::abs(spec.err);
+        if ((item.sample.flags & S32_IS_LEAF_RESEARCH) != 0u) {
+            tw.metrics.leaf_rmse_discs += spec.err * spec.err;
+            ++tw.metrics.leaf_count;
+        } else {
+            tw.metrics.root_rmse_discs += spec.err * spec.err;
+            ++tw.metrics.root_count;
+        }
+
+        if (spec.d_pred != 0.0 || d_u != 0.0) {
+            backward_from_cache(fc, spec.d_pred * inv_b, d_u * inv_b, cfg, tw);
+        }
+    }
+
+    template <typename BatchT, typename AccumFn>
+    BatchMetrics run_batch_step(const std::vector<BatchT>& batch, const TrainConfig& cfg, AccumFn&& accum_fn) {
+        BatchMetrics metrics{};
+        if (batch.empty()) return metrics;
+
+        const int nthreads = std::max(1, cfg.num_threads);
+        const size_t B = batch.size();
+        const int active_threads = std::min<int>(nthreads, static_cast<int>(B));
+
+        ensure_workspace(active_threads);
+
+        auto compute_chunk = [&](int tid) {
+            const size_t beg = (B * static_cast<size_t>(tid)) / static_cast<size_t>(active_threads);
+            const size_t end = (B * static_cast<size_t>(tid + 1)) / static_cast<size_t>(active_threads);
+
+            auto& tw = work_[static_cast<size_t>(tid)];
+            std::fill(tw.dense_g.begin(), tw.dense_g.end(), 0.0);
+            for (int s = 0; s < 4; ++s) {
+                tw.fw_g[s].clear();
+                tw.fh_g[s].clear();
+                tw.rw_g[s].clear();
+                if (p2_hpf_enabled_) {
+                    tw.fw_glob_g[s].clear();
+                    tw.fw_stage_g[s].clear();
+                    tw.rw_glob_g[s].clear();
+                    tw.rw_stage_g[s].clear();
+                }
+            }
+            tw.metrics = BatchMetrics{};
+            const double inv_b = 1.0 / static_cast<double>(B);
+
+            for (size_t i = beg; i < end; ++i) {
+                accum_fn(batch[i], inv_b, tw);
+            }
+        };
+
+        if (active_threads == 1) {
+            compute_chunk(0);
+        } else {
+            std::vector<std::thread> ths;
+            ths.reserve(static_cast<size_t>(active_threads));
+            for (int tid = 0; tid < active_threads; ++tid) {
+                ths.emplace_back(compute_chunk, tid);
+            }
+            for (auto& th : ths) th.join();
+        }
+
+        for (int tid = 0; tid < active_threads; ++tid) {
+            const auto& m = work_[static_cast<size_t>(tid)].metrics;
+            metrics.total_loss      += m.total_loss;
+            metrics.value_loss      += m.value_loss;
+            metrics.sigma_loss      += m.sigma_loss;
+            metrics.bellman_loss    += m.bellman_loss;
+            metrics.rmse_discs      += m.rmse_discs;
+            metrics.mae_discs       += m.mae_discs;
+            metrics.root_rmse_discs += m.root_rmse_discs;
+            metrics.leaf_rmse_discs += m.leaf_rmse_discs;
+            metrics.root_count      += m.root_count;
+            metrics.leaf_count      += m.leaf_count;
+            metrics.ts_count        += m.ts_count;
+            metrics.ts_viol_count   += m.ts_viol_count;
+        }
+        metrics.rmse_discs = std::sqrt(metrics.rmse_discs / static_cast<double>(B));
+        metrics.mae_discs /= static_cast<double>(B);
+        metrics.root_rmse_discs = (metrics.root_count > 0)
+            ? std::sqrt(metrics.root_rmse_discs / static_cast<double>(metrics.root_count))
+            : 0.0;
+        metrics.leaf_rmse_discs = (metrics.leaf_count > 0)
+            ? std::sqrt(metrics.leaf_rmse_discs / static_cast<double>(metrics.leaf_count))
+            : 0.0;
+        metrics.ts_viol_rate = (metrics.ts_count > 0)
+            ? (static_cast<double>(metrics.ts_viol_count) / static_cast<double>(metrics.ts_count))
+            : 0.0;
+
+        apply_sharded_updates(active_threads, cfg);
+        return metrics;
+    }
+
+    void apply_sharded_updates(int active_threads, const TrainConfig& cfg) {
+        const bool ema_on = (cfg.ema_decay > 0.0f);
+        if (ema_on) {
+            if (!ema_initialized_) init_ema_from_weights();
+        } else {
+            ema_initialized_ = false;
+        }
+        const double ema_d     = ema_on ? std::clamp(static_cast<double>(cfg.ema_decay), 1e-6, 0.999999) : 0.0;
+        const double ema_log_d = ema_on ? std::log(ema_d) : 0.0;
+
+        ++step_count_;
+        ensure_bc_cache(cfg.beta1, cfg.beta2);
+        const int reduce_shards = 4;
+
+        auto update_shard = [&](int shard) {
+            // Dense head partition across the 4 shards
+            const size_t d_beg = (kDenseParams * static_cast<size_t>(shard)) / 4u;
+            const size_t d_end = (kDenseParams * static_cast<size_t>(shard + 1)) / 4u;
+            for (size_t idx = d_beg; idx < d_end; ++idx) {
+                double g = 0.0;
+                for (int t = 0; t < active_threads; ++t) {
+                    g += work_[static_cast<size_t>(t)].dense_g[idx];
+                }
+                if (g == 0.0 && cfg.weight_decay == 0.0f) continue;
+                apply_dense_adamw(idx, static_cast<float>(g), cfg, ema_on, ema_d, ema_log_d);
+            }
+
+            // Stamp-cleared sparse shard reduction in deterministic thread order t = 0..active_threads-1
+            auto& sw = shard_work_[static_cast<size_t>(shard)];
+            auto reduce_sparse = [&](const auto& get_vec, std::vector<float>& weights,
+                                     std::vector<float>& m_vec, std::vector<float>& v_vec,
+                                     std::vector<uint16_t>& t_vec,
+                                     std::vector<float>* ema_vec, std::vector<uint32_t>* ema_st,
+                                     float lr_scale, float clip_mag, float wd_val) {
+                sw.touched.clear();
+                const uint32_t stamp = ++sw.stamp_gen;
+                if (stamp == 0) {
+                    std::fill(sw.stamps.begin(), sw.stamps.end(), 0u);
+                    sw.stamp_gen = 1u;
+                }
+                for (int t = 0; t < active_threads; ++t) {
+                    const auto& pairs = get_vec(work_[static_cast<size_t>(t)]);
+                    for (const auto& kv : pairs) {
+                        const uint32_t lidx = kv.idx >> 2;
+                        if (sw.stamps[lidx] != sw.stamp_gen) {
+                            sw.stamps[lidx] = sw.stamp_gen;
+                            sw.acc[lidx] = kv.val;
+                            sw.touched.push_back(kv.idx);
+                        } else {
+                            sw.acc[lidx] += kv.val;
+                        }
+                    }
+                }
+                const double lr_eff = static_cast<double>(cfg.lr) * static_cast<double>(lr_scale);
+                for (uint32_t idx : sw.touched) {
+                    const double g = sw.acc[idx >> 2];
+                    if (g == 0.0 && t_vec[idx] == 0u) {
+                        if (wd_val != 0.0f) {
+                            const float w_old = weights[idx];
+                            if (ema_on && ema_vec != nullptr) {
+                                lazy_ema_before_update(w_old, (*ema_st)[idx], (*ema_vec)[idx], step_count_, ema_log_d);
+                            }
+                            double w = static_cast<double>(w_old) * (1.0 - lr_eff * wd_val);
+                            const float w_new = std::clamp(static_cast<float>(w), -clip_mag, clip_mag);
+                            weights[idx] = w_new;
+                            if (ema_on && ema_vec != nullptr) {
+                                lazy_ema_after_update(w_new, (*ema_st)[idx], (*ema_vec)[idx], step_count_, ema_d);
+                            }
+                        }
+                        continue;
+                    }
+                    const float w_old = weights[idx];
+                    if (ema_on && ema_vec != nullptr) {
+                        lazy_ema_before_update(w_old, (*ema_st)[idx], (*ema_vec)[idx], step_count_, ema_log_d);
+                    }
+                    if (t_vec[idx] < 65535u) ++t_vec[idx];
+                    const uint16_t tc = t_vec[idx];
+                    const double m = static_cast<double>(cfg.beta1) * m_vec[idx] + (1.0 - cfg.beta1) * g;
+                    const double v = static_cast<double>(cfg.beta2) * v_vec[idx] + (1.0 - cfg.beta2) * g * g;
+                    m_vec[idx] = static_cast<float>(m);
+                    v_vec[idx] = static_cast<float>(v);
+                    const double mhat = m * inv_bc1_at(tc);
+                    const double vhat = v * inv_bc2_at(tc);
+                    const double damp = (cfg.count_damp_n0 > 0.0f)
+                        ? std::min(1.0, std::sqrt(static_cast<double>(tc) / static_cast<double>(cfg.count_damp_n0)))
+                        : 1.0;
+                    double w = static_cast<double>(w_old);
+                    w -= lr_eff * (damp * (mhat / (std::sqrt(vhat) + cfg.eps)) + static_cast<double>(wd_val) * w);
+                    const float w_new = std::clamp(static_cast<float>(w), -clip_mag, clip_mag);
+                    weights[idx] = w_new;
+                    if (ema_on && ema_vec != nullptr) {
+                        lazy_ema_after_update(w_new, (*ema_st)[idx], (*ema_vec)[idx], step_count_, ema_d);
+                    }
+                }
+            };
+
+            const float wd_fw = (cfg.weight_decay > 0.0f && p2_hpf_enabled_) ? cfg.wd_fine : cfg.weight_decay;
+            const float wd_rw = wd_fw;
+            reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.fw_g[shard]; },
+                          fused_w_, m_fw_, v_fw_, t_fw_,
+                          ema_on ? &ema_fw_ : nullptr, ema_on ? &ema_st_fw_ : nullptr,
+                          16.0f, 2047.0f, wd_fw);
+            sw.fw_touched = sw.touched;
+            if (use_nonlinear_) {
+                reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.fh_g[shard]; },
+                              fused_h_, m_fh_, v_fh_, t_fh_,
+                              ema_on ? &ema_fh_ : nullptr, ema_on ? &ema_st_fh_ : nullptr,
+                              1.0f, 127.0f, cfg.weight_decay);
+            }
+            reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.rw_g[shard]; },
+                          rest_w_, m_rw_, v_rw_, t_rw_,
+                          ema_on ? &ema_rw_ : nullptr, ema_on ? &ema_st_rw_ : nullptr,
+                          16.0f, 2047.0f, wd_rw);
+            sw.rw_touched = sw.touched;
+
+            if (p2_hpf_enabled_) {
+                const float wd_g = (cfg.weight_decay > 0.0f) ? cfg.wd_glob  : 0.0f;
+                const float wd_s = (cfg.weight_decay > 0.0f) ? cfg.wd_stage : 0.0f;
+                reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.fw_glob_g[shard]; },
+                              fw_glob_, m_fw_glob_, v_fw_glob_, t_fw_glob_,
+                              ema_on ? &ema_fw_glob_ : nullptr, ema_on ? &ema_st_fw_glob_ : nullptr,
+                              16.0f, 2047.0f, wd_g);
+                reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.fw_stage_g[shard]; },
+                              fw_stage_, m_fw_stage_, v_fw_stage_, t_fw_stage_,
+                              ema_on ? &ema_fw_stage_ : nullptr, ema_on ? &ema_st_fw_stage_ : nullptr,
+                              16.0f, 2047.0f, wd_s);
+                reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.rw_glob_g[shard]; },
+                              rw_glob_, m_rw_glob_, v_rw_glob_, t_rw_glob_,
+                              ema_on ? &ema_rw_glob_ : nullptr, ema_on ? &ema_st_rw_glob_ : nullptr,
+                              16.0f, 2047.0f, wd_g);
+                reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.rw_stage_g[shard]; },
+                              rw_stage_, m_rw_stage_, v_rw_stage_, t_rw_stage_,
+                              ema_on ? &ema_rw_stage_ : nullptr, ema_on ? &ema_st_rw_stage_ : nullptr,
+                              16.0f, 2047.0f, wd_s);
+            }
+        };
+
+        if (active_threads == 1) {
+            for (int s = 0; s < reduce_shards; ++s) update_shard(s);
+        } else {
+            std::vector<std::thread> ths;
+            ths.reserve(static_cast<size_t>(reduce_shards));
+            for (int s = 0; s < reduce_shards; ++s) {
+                ths.emplace_back(update_shard, s);
+            }
+            for (auto& th : ths) th.join();
+        }
+
+        // Post-join race-free same-parity adjacent-ply smoothing for both rest_w_ and fused_w_
+        if (cfg.ply_smooth_lambda > 0.0f) {
+            const double alpha_s = static_cast<double>(cfg.ply_smooth_lambda);
+            std::vector<std::pair<uint32_t, float>> rw_updates;
+            std::vector<std::pair<uint32_t, float>> fw_updates;
+
+            for (int s = 0; s < reduce_shards; ++s) {
+                const auto& sw = shard_work_[static_cast<size_t>(s)];
+                for (uint32_t idx : sw.rw_touched) {
+                    const int ply_c = static_cast<int>(idx / static_cast<uint32_t>(kRest40States));
+                    const uint32_t state = idx % static_cast<uint32_t>(kRest40States);
+                    double sum_nbr = 0.0;
+                    int cnt_nbr = 0;
+                    if (ply_c >= 2) {
+                        sum_nbr += rest_w_[static_cast<size_t>(ply_c - 2) * kRest40States + state];
+                        ++cnt_nbr;
+                    }
+                    if (ply_c + 2 < kNumPlies) {
+                        sum_nbr += rest_w_[static_cast<size_t>(ply_c + 2) * kRest40States + state];
+                        ++cnt_nbr;
+                    }
+                    if (cnt_nbr > 0) {
+                        const double avg = sum_nbr / static_cast<double>(cnt_nbr);
+                        const double cur = static_cast<double>(rest_w_[idx]);
+                        const float nv = std::clamp(static_cast<float>(cur - alpha_s * (cur - avg)), -2047.0f, 2047.0f);
+                        rw_updates.emplace_back(idx, nv);
+                    }
+                }
+                for (uint32_t idx : sw.fw_touched) {
+                    const uint32_t flat  = idx >> 2;
+                    const int      sub   = static_cast<int>(idx & 3u);
+                    const int      blk   = static_cast<int>(flat / static_cast<uint32_t>(kFusedStates));
+                    const uint32_t state = flat % static_cast<uint32_t>(kFusedStates);
+                    const int      ply_c = (blk / 2) * 8 + sub * 2 + (blk & 1);
+                    if (ply_c < 0 || ply_c >= kNumPlies) continue;
+
+                    double sum_nbr = 0.0;
+                    int cnt_nbr = 0;
+                    for (int delta : {-2, 2}) {
+                        const int np = ply_c + delta;
+                        if (np < 0 || np >= kNumPlies) continue;
+                        const int nblk = (np / 8) * 2 + (np & 1);
+                        const int nsub = (np / 2) & 3;
+                        const size_t nidx = (static_cast<size_t>(nblk) * kFusedStates + state) * 4u
+                                          + static_cast<size_t>(nsub);
+                        sum_nbr += fused_w_[nidx];
+                        ++cnt_nbr;
+                    }
+                    if (cnt_nbr > 0) {
+                        const double avg = sum_nbr / static_cast<double>(cnt_nbr);
+                        const double cur = static_cast<double>(fused_w_[idx]);
+                        const float nv = std::clamp(static_cast<float>(cur - alpha_s * (cur - avg)), -2047.0f, 2047.0f);
+                        fw_updates.emplace_back(idx, nv);
+                    }
+                }
+            }
+            for (const auto& kv : rw_updates) {
+                const float prev = rest_w_[kv.first];
+                rest_w_[kv.first] = kv.second;
+                if (ema_on) {
+                    ema_rw_[kv.first] = static_cast<float>(
+                        static_cast<double>(ema_rw_[kv.first]) + (1.0 - ema_d) * (static_cast<double>(kv.second) - static_cast<double>(prev))
+                    );
+                }
+            }
+            for (const auto& kv : fw_updates) {
+                const float prev = fused_w_[kv.first];
+                fused_w_[kv.first] = kv.second;
+                if (ema_on) {
+                    ema_fw_[kv.first] = static_cast<float>(
+                        static_cast<double>(ema_fw_[kv.first]) + (1.0 - ema_d) * (static_cast<double>(kv.second) - static_cast<double>(prev))
+                    );
+                }
+            }
         }
     }
 
