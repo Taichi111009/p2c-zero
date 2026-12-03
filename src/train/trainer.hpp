@@ -50,6 +50,14 @@ struct TrainConfig {
     float    count_damp_n0          = 0.0f;   // Scale-invariant count damping (>0 enables min(1, sqrt(tc/n0)))
     float    ema_decay              = 0.0f;   // Lazy Exact EMA decay (>0 enables EMA tracking)
     float    leaf_research_weight   = 0.75f;  // Phase B Sample32 S32_IS_LEAF_RESEARCH loss weight
+    bool     pair_rank_enabled      = false;  // Phase C L_pair PV-leaf pairwise ranking loss
+    float    pair_loss_weight       = 1.0f;   // L_pair overall weight
+    float    pair_huber_coeff       = 0.35f;  // L_pair difference Huber coefficient
+    float    pair_rank_coeff        = 0.25f;  // L_pair softplus margin ranking coefficient
+    float    pair_margin_kappa      = 0.50f;  // L_pair margin scale kappa
+    float    pair_rank_tau          = 2.0f;   // L_pair ranking temperature tau_r (discs)
+    float    pair_min_diff          = 0.5f;   // L_pair min root disc gap (discs)
+    float    pair_max_diff          = 8.0f;   // L_pair max root disc gap (discs)
     bool     qat_enabled            = false;  // STE rounding to quantized INT8/INT16 levels
 };
 
@@ -68,6 +76,8 @@ struct BatchMetrics {
     double   value_loss      = 0.0;
     double   sigma_loss      = 0.0;
     double   bellman_loss    = 0.0;
+    double   pair_loss       = 0.0;
+    double   pair_rank_acc   = 0.0;
     double   rmse_discs      = 0.0;
     double   mae_discs       = 0.0;
     double   root_rmse_discs = 0.0;
@@ -75,6 +85,7 @@ struct BatchMetrics {
     double   ts_viol_rate    = 0.0;
     uint64_t root_count      = 0;
     uint64_t leaf_count      = 0;
+    uint64_t pair_count      = 0;
     uint64_t ts_count        = 0;
     uint64_t ts_viol_count   = 0;
 };
@@ -246,6 +257,60 @@ inline SampleLossSpec eval_value_loss_and_grad_v2(const Sample32& s, double pred
     sp.l_val  *= w_s;
     sp.d_pred *= w_s;
     return sp;
+}
+
+struct PairLossSpec {
+    double loss    = 0.0;
+    double dv1     = 0.0;
+    double dv2     = 0.0;
+    bool   valid   = false;
+    bool   correct = false;
+};
+
+inline PairLossSpec eval_pair_rank_loss_and_grad(const Sample32& first,
+                                                 const Sample32& second,
+                                                 double v1,
+                                                 double v2,
+                                                 const TrainConfig& cfg) noexcept {
+    PairLossSpec ps{};
+    const double y1 = q8_to_discs(first.root_q_q8);
+    const double y2 = q8_to_discs(second.root_q_q8);
+    const double dy = y1 - y2;
+    if (dy < static_cast<double>(cfg.pair_min_diff) ||
+        dy > static_cast<double>(cfg.pair_max_diff)) {
+        return ps;
+    }
+
+    const double s1 = ((first.flags & S32_ROOT_SIGN_NEG) != 0u) ? -1.0 : 1.0;
+    const double s2 = ((second.flags & S32_ROOT_SIGN_NEG) != 0u) ? -1.0 : 1.0;
+    const double dv_root = s1 * v1 - s2 * v2;
+
+    const double y_bar = 0.5 * (y1 + y2);
+    const double r_bar = y_bar / 14.0;
+    const double w_close = 0.20 + 0.80 / (1.0 + r_bar * r_bar);
+    const double w_s = 0.5 * static_cast<double>(
+        static_cast<uint32_t>(first.weight_q8) + static_cast<uint32_t>(second.weight_q8)
+    ) / 256.0;
+    const double W = static_cast<double>(cfg.pair_loss_weight) * w_s * w_close;
+
+    double g_hub = 0.0;
+    const double l_hub = huber_loss_and_grad(dv_root, dy, 4.0, g_hub);
+
+    const double tau_r = std::max(1e-3, static_cast<double>(cfg.pair_rank_tau));
+    const double margin = static_cast<double>(cfg.pair_margin_kappa) * std::min(dy, 4.0);
+    const double z = (margin - dv_root) / tau_r;
+    const double l_rank = tau_r * stable_softplus(z);
+    const double g_rank = -stable_sigmoid(z);
+
+    const double c_hub  = static_cast<double>(cfg.pair_huber_coeff);
+    const double c_rank = static_cast<double>(cfg.pair_rank_coeff);
+    ps.loss    = W * (c_hub * l_hub + c_rank * l_rank);
+    const double d_dv = W * (c_hub * g_hub + c_rank * g_rank);
+    ps.dv1     = s1 * d_dv;
+    ps.dv2     = -s2 * d_dv;
+    ps.valid   = true;
+    ps.correct = (dv_root > 0.0);
+    return ps;
 }
 
 // Disc-unit log-variance matching SIGMA_LUT:
@@ -741,10 +806,113 @@ public:
         });
     }
 
-    BatchMetrics train_step_v2(const std::vector<TrainBatchItemV2>& batch, const TrainConfig& cfg) {
-        return run_batch_step(batch, cfg, [&](const TrainBatchItemV2& it, double inv_b, ThreadWork& tw) {
-            accumulate_sample_grad_v2(it, cfg, inv_b, tw);
-        });
+    double eval_pair_loss(const Sample32Pair& pr, const TrainConfig& cfg) const noexcept {
+        if (!cfg.pair_rank_enabled) return 0.0;
+        const auto fo1 = forward_fp32(pr.first.P,  pr.first.O,  pr.first.ply,  cfg.qat_enabled);
+        const auto fo2 = forward_fp32(pr.second.P, pr.second.O, pr.second.ply, cfg.qat_enabled);
+        return detail::eval_pair_rank_loss_and_grad(pr.first, pr.second, fo1.pred_discs, fo2.pred_discs, cfg).loss;
+    }
+
+    BatchMetrics train_step_v2(const std::vector<TrainBatchItemV2>& batch,
+                               const TrainConfig& cfg,
+                               const std::vector<Sample32Pair>* pair_batch = nullptr) {
+        const bool has_pairs = (cfg.pair_rank_enabled && pair_batch != nullptr && !pair_batch->empty());
+        if (batch.empty() && !has_pairs) return BatchMetrics{};
+
+        const int nthreads = std::max(1, cfg.num_threads);
+        const size_t B = batch.size();
+        const size_t P = has_pairs ? pair_batch->size() : 0u;
+        const int active_threads = std::min<int>(nthreads, static_cast<int>(std::max(B, P)));
+
+        ensure_workspace(active_threads);
+        if (has_pairs) ensure_pair_workspace(active_threads);
+
+        auto clear_tw = [&](ThreadWork& tw) {
+            std::fill(tw.dense_g.begin(), tw.dense_g.end(), 0.0);
+            for (int s = 0; s < 4; ++s) {
+                tw.fw_g[s].clear();
+                tw.fh_g[s].clear();
+                tw.rw_g[s].clear();
+                if (p2_hpf_enabled_) {
+                    tw.fw_glob_g[s].clear();
+                    tw.fw_stage_g[s].clear();
+                    tw.rw_glob_g[s].clear();
+                    tw.rw_stage_g[s].clear();
+                }
+            }
+            tw.metrics = BatchMetrics{};
+        };
+
+        auto compute_chunk = [&](int tid) {
+            auto& tw = work_[static_cast<size_t>(tid)];
+            clear_tw(tw);
+            if (B > 0u) {
+                const size_t beg = (B * static_cast<size_t>(tid)) / static_cast<size_t>(active_threads);
+                const size_t end = (B * static_cast<size_t>(tid + 1)) / static_cast<size_t>(active_threads);
+                const double inv_b = 1.0 / static_cast<double>(B);
+                for (size_t i = beg; i < end; ++i) {
+                    accumulate_sample_grad_v2(batch[i], cfg, inv_b, tw);
+                }
+            }
+            if (has_pairs) {
+                auto& ptw = pair_work_[static_cast<size_t>(tid)];
+                clear_tw(ptw);
+                const size_t pbeg = (P * static_cast<size_t>(tid)) / static_cast<size_t>(active_threads);
+                const size_t pend = (P * static_cast<size_t>(tid + 1)) / static_cast<size_t>(active_threads);
+                const double inv_p = 1.0 / static_cast<double>(P);
+                for (size_t i = pbeg; i < pend; ++i) {
+                    accumulate_pair_grad((*pair_batch)[i], cfg, inv_p, ptw);
+                }
+            }
+        };
+
+        if (active_threads == 1) {
+            compute_chunk(0);
+        } else {
+            std::vector<std::thread> ths;
+            ths.reserve(static_cast<size_t>(active_threads));
+            for (int tid = 0; tid < active_threads; ++tid) {
+                ths.emplace_back(compute_chunk, tid);
+            }
+            for (auto& th : ths) th.join();
+        }
+
+        BatchMetrics metrics{};
+        for (int tid = 0; tid < active_threads; ++tid) {
+            const auto& m = work_[static_cast<size_t>(tid)].metrics;
+            metrics.total_loss      += m.total_loss;
+            metrics.value_loss      += m.value_loss;
+            metrics.sigma_loss      += m.sigma_loss;
+            metrics.rmse_discs      += m.rmse_discs;
+            metrics.mae_discs       += m.mae_discs;
+            metrics.root_rmse_discs += m.root_rmse_discs;
+            metrics.leaf_rmse_discs += m.leaf_rmse_discs;
+            metrics.root_count      += m.root_count;
+            metrics.leaf_count      += m.leaf_count;
+            if (has_pairs) {
+                const auto& pm = pair_work_[static_cast<size_t>(tid)].metrics;
+                metrics.pair_loss     += pm.pair_loss;
+                metrics.total_loss    += pm.total_loss;
+                metrics.pair_rank_acc += pm.pair_rank_acc;
+                metrics.pair_count    += pm.pair_count;
+            }
+        }
+        if (B > 0u) {
+            metrics.rmse_discs = std::sqrt(metrics.rmse_discs / static_cast<double>(B));
+            metrics.mae_discs /= static_cast<double>(B);
+        }
+        metrics.root_rmse_discs = (metrics.root_count > 0)
+            ? std::sqrt(metrics.root_rmse_discs / static_cast<double>(metrics.root_count))
+            : 0.0;
+        metrics.leaf_rmse_discs = (metrics.leaf_count > 0)
+            ? std::sqrt(metrics.leaf_rmse_discs / static_cast<double>(metrics.leaf_count))
+            : 0.0;
+        metrics.pair_rank_acc = (metrics.pair_count > 0)
+            ? (metrics.pair_rank_acc / static_cast<double>(metrics.pair_count))
+            : 0.0;
+
+        apply_sharded_updates(active_threads, cfg, has_pairs);
+        return metrics;
     }
 
     // Analytical gradients for finite-difference verification on single/small batches.
@@ -761,38 +929,28 @@ public:
 
     FullGrad compute_analytical_gradients(const std::vector<TrainBatchItem>& batch,
                                           const TrainConfig& cfg) {
-        FullGrad fg{};
-        fg.fused_w.assign(fused_w_.size(), 0.0);
-        fg.fused_h.assign(fused_h_.size(), 0.0);
-        fg.rest_w.assign(rest_w_.size(), 0.0);
-        fg.dense.assign(dense_.size(), 0.0);
-        if (p2_hpf_enabled_) {
-            fg.fw_glob.assign(fw_glob_.size(),   0.0);
-            fg.fw_stage.assign(fw_stage_.size(), 0.0);
-            fg.rw_glob.assign(rw_glob_.size(),   0.0);
-            fg.rw_stage.assign(rw_stage_.size(), 0.0);
-        }
-        if (batch.empty()) return fg;
-
         ThreadWork tw{};
         tw.dense_g.assign(kDenseParams, 0.0);
-        const double inv_b = 1.0 / static_cast<double>(batch.size());
-        for (const auto& it : batch) {
-            accumulate_sample_grad(it, cfg, inv_b, tw);
-        }
-        fg.dense = std::move(tw.dense_g);
-        for (int s = 0; s < 4; ++s) {
-            for (const auto& kv : tw.fw_g[s]) fg.fused_w[kv.idx] += kv.val;
-            for (const auto& kv : tw.fh_g[s]) fg.fused_h[kv.idx] += kv.val;
-            for (const auto& kv : tw.rw_g[s]) fg.rest_w[kv.idx]  += kv.val;
-            if (p2_hpf_enabled_) {
-                for (const auto& kv : tw.fw_glob_g[s])  fg.fw_glob[kv.idx]  += kv.val;
-                for (const auto& kv : tw.fw_stage_g[s]) fg.fw_stage[kv.idx] += kv.val;
-                for (const auto& kv : tw.rw_glob_g[s])  fg.rw_glob[kv.idx]  += kv.val;
-                for (const auto& kv : tw.rw_stage_g[s]) fg.rw_stage[kv.idx] += kv.val;
+        if (!batch.empty()) {
+            const double inv_b = 1.0 / static_cast<double>(batch.size());
+            for (const auto& it : batch) {
+                accumulate_sample_grad(it, cfg, inv_b, tw);
             }
         }
-        return fg;
+        return flatten_thread_work(tw);
+    }
+
+    FullGrad compute_analytical_gradients_pair(const std::vector<Sample32Pair>& pairs,
+                                               const TrainConfig& cfg) {
+        ThreadWork tw{};
+        tw.dense_g.assign(kDenseParams, 0.0);
+        if (!pairs.empty()) {
+            const double inv_p = 1.0 / static_cast<double>(pairs.size());
+            for (const auto& pr : pairs) {
+                accumulate_pair_grad(pr, cfg, inv_p, tw);
+            }
+        }
+        return flatten_thread_work(tw);
     }
 
     // Read/write direct accessors for quantize.hpp
@@ -966,6 +1124,41 @@ private:
         for (int t = 0; t < nthreads; ++t) {
             work_[static_cast<size_t>(t)].dense_g.resize(kDenseParams);
         }
+    }
+
+    void ensure_pair_workspace(int nthreads) {
+        if (static_cast<int>(pair_work_.size()) < nthreads) {
+            pair_work_.resize(static_cast<size_t>(nthreads));
+        }
+        for (int t = 0; t < nthreads; ++t) {
+            pair_work_[static_cast<size_t>(t)].dense_g.resize(kDenseParams);
+        }
+    }
+
+    FullGrad flatten_thread_work(ThreadWork& tw) const {
+        FullGrad fg{};
+        fg.fused_w.assign(fused_w_.size(), 0.0);
+        fg.fused_h.assign(fused_h_.size(), 0.0);
+        fg.rest_w.assign(rest_w_.size(), 0.0);
+        fg.dense = std::move(tw.dense_g);
+        if (p2_hpf_enabled_) {
+            fg.fw_glob.assign(fw_glob_.size(),   0.0);
+            fg.fw_stage.assign(fw_stage_.size(), 0.0);
+            fg.rw_glob.assign(rw_glob_.size(),   0.0);
+            fg.rw_stage.assign(rw_stage_.size(), 0.0);
+        }
+        for (int s = 0; s < 4; ++s) {
+            for (const auto& kv : tw.fw_g[s]) fg.fused_w[kv.idx] += kv.val;
+            for (const auto& kv : tw.fh_g[s]) fg.fused_h[kv.idx] += kv.val;
+            for (const auto& kv : tw.rw_g[s]) fg.rest_w[kv.idx]  += kv.val;
+            if (p2_hpf_enabled_) {
+                for (const auto& kv : tw.fw_glob_g[s])  fg.fw_glob[kv.idx]  += kv.val;
+                for (const auto& kv : tw.fw_stage_g[s]) fg.fw_stage[kv.idx] += kv.val;
+                for (const auto& kv : tw.rw_glob_g[s])  fg.rw_glob[kv.idx]  += kv.val;
+                for (const auto& kv : tw.rw_stage_g[s]) fg.rw_stage[kv.idx] += kv.val;
+            }
+        }
+        return fg;
     }
 
     void apply_dense_adamw(size_t idx, float g, const TrainConfig& cfg,
@@ -1420,6 +1613,31 @@ private:
         }
     }
 
+    void accumulate_pair_grad(const Sample32Pair& pr, const TrainConfig& cfg,
+                              double inv_p, ThreadWork& tw) const noexcept {
+        ForwardCache fc1{}, fc2{};
+        const auto fo1 = forward_with_cache(pr.first.P,  pr.first.O,  pr.first.ply,
+                                            cfg.qat_enabled, fc1);
+        const auto fo2 = forward_with_cache(pr.second.P, pr.second.O, pr.second.ply,
+                                            cfg.qat_enabled, fc2);
+        const auto ps = detail::eval_pair_rank_loss_and_grad(
+            pr.first, pr.second, fo1.pred_discs, fo2.pred_discs, cfg
+        );
+        if (!ps.valid) return;
+
+        tw.metrics.pair_loss  += ps.loss * inv_p;
+        tw.metrics.total_loss += ps.loss * inv_p;
+        ++tw.metrics.pair_count;
+        if (ps.correct) tw.metrics.pair_rank_acc += 1.0;
+
+        if (ps.dv1 != 0.0) {
+            backward_from_cache(fc1, ps.dv1 * inv_p, 0.0, cfg, tw);
+        }
+        if (ps.dv2 != 0.0) {
+            backward_from_cache(fc2, ps.dv2 * inv_p, 0.0, cfg, tw);
+        }
+    }
+
     template <typename BatchT, typename AccumFn>
     BatchMetrics run_batch_step(const std::vector<BatchT>& batch, const TrainConfig& cfg, AccumFn&& accum_fn) {
         BatchMetrics metrics{};
@@ -1498,7 +1716,7 @@ private:
         return metrics;
     }
 
-    void apply_sharded_updates(int active_threads, const TrainConfig& cfg) {
+    void apply_sharded_updates(int active_threads, const TrainConfig& cfg, bool has_pairs = false) {
         const bool ema_on = (cfg.ema_decay > 0.0f);
         if (ema_on) {
             if (!ema_initialized_) init_ema_from_weights();
@@ -1521,6 +1739,11 @@ private:
                 for (int t = 0; t < active_threads; ++t) {
                     g += work_[static_cast<size_t>(t)].dense_g[idx];
                 }
+                if (has_pairs) {
+                    for (int t = 0; t < active_threads; ++t) {
+                        g += pair_work_[static_cast<size_t>(t)].dense_g[idx];
+                    }
+                }
                 if (g == 0.0 && cfg.weight_decay == 0.0f) continue;
                 apply_dense_adamw(idx, static_cast<float>(g), cfg, ema_on, ema_d, ema_log_d);
             }
@@ -1538,8 +1761,7 @@ private:
                     std::fill(sw.stamps.begin(), sw.stamps.end(), 0u);
                     sw.stamp_gen = 1u;
                 }
-                for (int t = 0; t < active_threads; ++t) {
-                    const auto& pairs = get_vec(work_[static_cast<size_t>(t)]);
+                auto absorb_vec = [&](const std::vector<SparseKV>& pairs) {
                     for (const auto& kv : pairs) {
                         const uint32_t lidx = kv.idx >> 2;
                         if (sw.stamps[lidx] != sw.stamp_gen) {
@@ -1549,6 +1771,14 @@ private:
                         } else {
                             sw.acc[lidx] += kv.val;
                         }
+                    }
+                };
+                for (int t = 0; t < active_threads; ++t) {
+                    absorb_vec(get_vec(work_[static_cast<size_t>(t)]));
+                }
+                if (has_pairs) {
+                    for (int t = 0; t < active_threads; ++t) {
+                        absorb_vec(get_vec(pair_work_[static_cast<size_t>(t)]));
                     }
                 }
                 const double lr_eff = static_cast<double>(cfg.lr) * static_cast<double>(lr_scale);
@@ -1791,6 +2021,7 @@ private:
     float cached_beta2_ = -1.0f;
 
     std::vector<ThreadWork> work_;
+    std::vector<ThreadWork> pair_work_;
     std::array<ShardReduceWork, 4> shard_work_;
 };
 

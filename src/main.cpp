@@ -245,7 +245,7 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
             return 1;
         }
         const uint64_t v2_cap = ap.has_flag("--ring-cap") ? ring_cap : 0ULL;
-        if (!ring_v2.open(ring_v2_p, v2_cap, false) || ring_v2.size() == 0) {
+        if (!ring_v2.open(ring_v2_p, v2_cap, false, true) || ring_v2.size() == 0) {
             std::fprintf(stderr, "Error: v2 ring buffer '%s' missing or empty\n", ring_v2_p.c_str());
             return 1;
         }
@@ -281,6 +281,13 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
     tcfg.use_sigma_weight  = ap.has_flag("--sigma-weight");
     tcfg.count_damp_n0     = static_cast<float>(ap.get_double("--count-damp-n0", 0.0));
     tcfg.ema_decay         = static_cast<float>(ap.get_double("--ema-decay", 0.0));
+    tcfg.pair_rank_enabled = ap.has_flag("--pair-rank");
+    const int pair_batch_sz = std::max(0, ap.get_int("--pair-batch", 256));
+    tcfg.pair_loss_weight  = static_cast<float>(ap.get_double("--pair-weight", 1.0));
+    tcfg.pair_huber_coeff  = static_cast<float>(ap.get_double("--pair-huber", 0.35));
+    tcfg.pair_rank_coeff   = static_cast<float>(ap.get_double("--pair-rank-coeff", 0.25));
+    tcfg.pair_margin_kappa = static_cast<float>(ap.get_double("--pair-kappa", 0.50));
+    tcfg.pair_rank_tau     = static_cast<float>(ap.get_double("--pair-tau", 2.0));
     const bool use_cosine_lr  = ap.has_flag("--cosine-lr");
     const double lr_min_ratio = std::clamp(ap.get_double("--lr-min-ratio", 0.10), 0.0, 1.0);
     const int steps        = ap.get_int("--steps", 200);
@@ -293,6 +300,8 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
     const double base_lr   = static_cast<double>(tcfg.lr);
     const int qat_start    = static_cast<int>(static_cast<double>(steps) * (1.0 - std::clamp(qat_frac, 0.0, 1.0)));
     p2c::train::BatchMetrics last_m{};
+    std::vector<p2c::train::Sample32Pair> pair_batch;
+    uint64_t pair_rng = seed ^ 0x9A1B2C3D4E5F6789ULL;
     const auto t0 = std::chrono::steady_clock::now();
 
     for (int s = 0; s < steps; ++s) {
@@ -310,7 +319,16 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
                     ring_v2, static_cast<size_t>(tcfg.batch_size),
                     seed + static_cast<uint64_t>(s) * 977ULL, win_sz, recent_ratio
                 );
-                last_m = tr.train_step_v2(batch_v2, tcfg);
+                const std::vector<p2c::train::Sample32Pair>* pair_ptr = nullptr;
+                if (tcfg.pair_rank_enabled && pair_batch_sz > 0) {
+                    ring_v2.sample_pairs_v2(
+                        pair_batch, static_cast<size_t>(pair_batch_sz), win_sz, recent_ratio,
+                        static_cast<double>(tcfg.pair_min_diff), static_cast<double>(tcfg.pair_max_diff),
+                        pair_rng
+                    );
+                    if (!pair_batch.empty()) pair_ptr = &pair_batch;
+                }
+                last_m = tr.train_step_v2(batch_v2, tcfg, pair_ptr);
             }
         } else {
             auto batch = p2c::train::detail::sample_batch_from_ring(ring, static_cast<size_t>(tcfg.batch_size),
@@ -422,11 +440,17 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
 
     const double rep_rmse = (last_m.root_count > 0) ? last_m.root_rmse_discs : last_m.rmse_discs;
     if (use_v2) {
-        std::printf("Train[V2]: steps=%d (%d samples/s) | RootRMSE=%.3f LeafRMSE=%.3f MAE=%.3f Loss=%.3f ValMAE=%.2f MPC_Slope=%.3f | "
+        char pair_disp[96] = "";
+        if (tcfg.pair_rank_enabled) {
+            std::snprintf(pair_disp, sizeof(pair_disp), " PairLoss=%.3f PairAcc=%.1f%%",
+                          last_m.pair_loss, last_m.pair_rank_acc * 100.0);
+        }
+        std::printf("Train[V2]: steps=%d (%d samples/s) | RootRMSE=%.3f LeafRMSE=%.3f MAE=%.3f Loss=%.3f ValMAE=%.2f MPC_Slope=%.3f%s | "
                     "QuantGate[%s] FP32_RMS=%.4f FP32_Max=%.4f QAT_RMS=%.4f QAT_Max=%.4f\n",
                     steps,
                     static_cast<int>((static_cast<double>(steps) * tcfg.batch_size) / std::max(sec, 1e-6)),
                     rep_rmse, last_m.leaf_rmse_discs, last_m.mae_discs, last_m.total_loss, val_mae, mpc_slope,
+                    pair_disp,
                     rep.passed ? "PASS" : "FAIL",
                     rep.rms_err_discs, rep.max_err_discs, rep.qat_rms_discs, rep.qat_max_discs);
     } else {
@@ -523,7 +547,7 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
     p2c::train::MmapRingBufferV2 ring_v2;
     if (!ring_v2_p.empty()) {
         const uint64_t v2_cap = ap.has_flag("--ring-cap") ? ring_cap : 0ULL;
-        if (!ring_v2.open(ring_v2_p, v2_cap, false) || ring_v2.size() == 0) {
+        if (!ring_v2.open(ring_v2_p, v2_cap, false, true) || ring_v2.size() == 0) {
             std::fprintf(stderr, "Error: v2 ring buffer '%s' missing or empty\n", ring_v2_p.c_str());
             return 1;
         }
@@ -933,6 +957,15 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
     const bool        has_mpc_samp   = ap.has_flag("--mpc-samples");
     const int         mpc_samples    = std::max(8, ap.get_int("--mpc-samples", 64));
 
+    // Phase C L_pair options (--pair-rank)
+    const bool        pair_rank_on   = ap.has_flag("--pair-rank");
+    const int         pair_batch_sz  = std::max(0, ap.get_int("--pair-batch", 256));
+    const float       pair_weight    = static_cast<float>(ap.get_double("--pair-weight", 1.0));
+    const float       pair_huber     = static_cast<float>(ap.get_double("--pair-huber", 0.35));
+    const float       pair_rk_coeff  = static_cast<float>(ap.get_double("--pair-rank-coeff", 0.25));
+    const float       pair_kappa     = static_cast<float>(ap.get_double("--pair-kappa", 0.50));
+    const float       pair_tau       = static_cast<float>(ap.get_double("--pair-tau", 2.0));
+
     if (dcr_mode) {
         if constexpr (!std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
             std::fprintf(stderr, "Error: --dcr currently supports cand_a / cand_a_auto only\n");
@@ -1195,8 +1228,16 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         tcfg.use_sigma_weight     = sigma_weight;
         tcfg.count_damp_n0        = count_damp_n0;
         tcfg.ema_decay            = ema_decay;
+        tcfg.pair_rank_enabled    = dcr_mode && pair_rank_on;
+        tcfg.pair_loss_weight     = pair_weight;
+        tcfg.pair_huber_coeff     = pair_huber;
+        tcfg.pair_rank_coeff      = pair_rk_coeff;
+        tcfg.pair_margin_kappa    = pair_kappa;
+        tcfg.pair_rank_tau        = pair_tau;
 
         p2c::train::BatchMetrics last_m{};
+        std::vector<p2c::train::Sample32Pair> pair_batch;
+        uint64_t pair_rng = 0xD0C30000ULL ^ static_cast<uint64_t>(gen) * 65537ULL;
         const int qat_start = (gen_train_st * 3) / 4;
         for (int s = 0; s < gen_train_st; ++s) {
             tcfg.qat_enabled = (s >= qat_start);
@@ -1213,7 +1254,16 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
                         ring_v2, static_cast<size_t>(batch_sz), 0xA1B200ULL + static_cast<uint64_t>(gen * 10000 + s),
                         train_window, recent_ratio
                     );
-                    last_m = tr.train_step_v2(batch_v2, tcfg);
+                    const std::vector<p2c::train::Sample32Pair>* pair_ptr = nullptr;
+                    if (tcfg.pair_rank_enabled && pair_batch_sz > 0) {
+                        ring_v2.sample_pairs_v2(
+                            pair_batch, static_cast<size_t>(pair_batch_sz), train_window, recent_ratio,
+                            static_cast<double>(tcfg.pair_min_diff), static_cast<double>(tcfg.pair_max_diff),
+                            pair_rng
+                        );
+                        if (!pair_batch.empty()) pair_ptr = &pair_batch;
+                    }
+                    last_m = tr.train_step_v2(batch_v2, tcfg, pair_ptr);
                 }
             } else {
                 auto batch = p2c::train::detail::sample_batch_from_ring(
@@ -1445,25 +1495,30 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         }
 
         if (dcr_mode) {
+            char pair_disp[96] = "";
+            if (tcfg.pair_rank_enabled) {
+                std::snprintf(pair_disp, sizeof(pair_disp), " PairLoss=%.3f PairAcc=%.1f%%",
+                              last_m.pair_loss, last_m.pair_rank_acc * 100.0);
+            }
             if (edax_wr >= 0.0) {
-                std::printf("[Gen %d | %s | DCR d=%d/%d eg=%d lr=%.3f %s] selfplay=%llu games (%.1f games/s, %.0f samples/s, fork=%llu pool=%llu pairs=%llu fq=%zu) | RootRMSE=%.3f LeafRMSE=%.3f ValMAE=%.2f MPC_Slope=%.3f | %s | champ=%d | Edax[Lv.%d WR=%.1f%%] (%.0fs)\n",
+                std::printf("[Gen %d | %s | DCR d=%d/%d eg=%d lr=%.3f %s] selfplay=%llu games (%.1f games/s, %.0f samples/s, fork=%llu pool=%llu pairs=%llu fq=%zu) | RootRMSE=%.3f LeafRMSE=%.3f ValMAE=%.2f MPC_Slope=%.3f%s | %s | champ=%d | Edax[Lv.%d WR=%.1f%%] (%.0fs)\n",
                             gen, model_name.c_str(), d_fast, d_deep, eg_anchor, phase_lr, p2c::arena::gate_mode_name(gate_mode),
                             static_cast<unsigned long long>(sp_st.games_completed), sp_st.games_per_sec(), sp_st.samples_per_sec(),
                             static_cast<unsigned long long>(dcr_st.fork_starts),
                             static_cast<unsigned long long>(dcr_st.pool_games),
                             static_cast<unsigned long long>(dcr_st.pair_count),
                             fork_queue.size(),
-                            rep_rmse, last_m.leaf_rmse_discs, val_final_mae, mpc_slope, gate_disp, champ_gen,
+                            rep_rmse, last_m.leaf_rmse_discs, val_final_mae, mpc_slope, pair_disp, gate_disp, champ_gen,
                             tested_edax_lvl, edax_wr * 100.0, elapsed_wall);
             } else {
-                std::printf("[Gen %d | %s | DCR d=%d/%d eg=%d lr=%.3f %s] selfplay=%llu games (%.1f games/s, %.0f samples/s, fork=%llu pool=%llu pairs=%llu fq=%zu) | RootRMSE=%.3f LeafRMSE=%.3f ValMAE=%.2f MPC_Slope=%.3f | %s | champ=%d (%.0fs)\n",
+                std::printf("[Gen %d | %s | DCR d=%d/%d eg=%d lr=%.3f %s] selfplay=%llu games (%.1f games/s, %.0f samples/s, fork=%llu pool=%llu pairs=%llu fq=%zu) | RootRMSE=%.3f LeafRMSE=%.3f ValMAE=%.2f MPC_Slope=%.3f%s | %s | champ=%d (%.0fs)\n",
                             gen, model_name.c_str(), d_fast, d_deep, eg_anchor, phase_lr, p2c::arena::gate_mode_name(gate_mode),
                             static_cast<unsigned long long>(sp_st.games_completed), sp_st.games_per_sec(), sp_st.samples_per_sec(),
                             static_cast<unsigned long long>(dcr_st.fork_starts),
                             static_cast<unsigned long long>(dcr_st.pool_games),
                             static_cast<unsigned long long>(dcr_st.pair_count),
                             fork_queue.size(),
-                            rep_rmse, last_m.leaf_rmse_discs, val_final_mae, mpc_slope, gate_disp, champ_gen, elapsed_wall);
+                            rep_rmse, last_m.leaf_rmse_discs, val_final_mae, mpc_slope, pair_disp, gate_disp, champ_gen, elapsed_wall);
             }
         } else if (edax_wr >= 0.0) {
             std::printf("[Gen %d | %s | Phase %d d=%d lr=%.3f %s] selfplay=%llu games (%.0f samp/s) | RootRMSE=%.3f TsViol=%.1f%% ValMAE=%.2f | %s | champ=%d | Edax[Lv.%d WR=%.1f%%] (%.0fs)\n",
@@ -1561,12 +1616,12 @@ inline void print_usage() {
         "Usage: p2c_zero <subcommand> [options]\n\n"
         "Subcommands:\n"
         "  selfplay       Run 4-core independent self-play into mmap ring buffer (--treestrap, --opening-min/max)\n"
-        "  train          Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate (--ring-v2, --leaf-weight)\n"
+        "  train          Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate (--ring-v2, --leaf-weight, --pair-rank)\n"
         "  calibrate-mpc  Calibrate eg_d2 MPC linear regression table to CSV (--ring-v2, --samples-per-bucket)\n"
         "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv)\n"
         "  bench-edax     Play fixed-depth XOT benchmark against Edax 4.6/4.7 (-book-usage off)\n"
         "  bench-ffo      Evaluate trained model (and optional --exact solve) on FFO #40-59\n"
-        "  evolve         Run curriculum or Phase B DCR (--dcr, --d-fast/deep, --eg-anchor, --p-deep, --pool-prob)\n"
+        "  evolve         Run curriculum or Phase B/C DCR (--dcr, --pair-rank, --d-fast/deep, --eg-anchor, --p-deep, --pool-prob)\n"
     );
 }
 

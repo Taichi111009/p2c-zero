@@ -1865,6 +1865,287 @@ static void test_train_step_v2_determinism_and_phase_a_integration() {
                 max_diff, qrep.qat_rms_discs);
 }
 
+static void test_sample_pairs_v2() {
+    const std::string path = "/tmp/p2c_test_sample_pairs_v2.ring";
+    std::remove(path.c_str());
+
+    // 1. Empty / missing-pair ring must terminate finitely and return 0
+    {
+        MmapRingBufferV2 ring;
+        assert(ring.open(path, 16ULL, true));
+        std::vector<Sample32Pair> out;
+        uint64_t rng = 0x1111222233334444ULL;
+        assert(ring.sample_pairs_v2(out, 32u, 0ULL, 0.5, 0.5, 8.0, rng) == 0u);
+        assert(out.empty());
+
+        // Add only invalid pairs: dy=0.2 (<0.5), dy=9.5 (>8.0), weight=0
+        Sample32 a{}; a.P = 100ULL; a.O = 200ULL; a.ply = 20u; a.weight_q8 = 256u; a.root_q_q8 = discs_to_q8(2.0);
+        Sample32 b{}; b.P = 101ULL; b.O = 201ULL; b.ply = 21u; b.weight_q8 = 256u; b.root_q_q8 = discs_to_q8(1.8);
+        Sample32 c = a; c.root_q_q8 = discs_to_q8(12.0);
+        Sample32 d = b; d.root_q_q8 = discs_to_q8(2.5);
+        Sample32 e = a; e.weight_q8 = 0u;
+        ring.append_samples({}, {{a, b}, {c, d}, {e, b}});
+        assert(ring.sample_pairs_v2(out, 16u, 0ULL, 0.5, 0.5, 8.0, rng) == 0u);
+        assert(out.empty());
+    }
+
+    // 2. Corrupted pair_salt must be rejected, valid pairs (normal & y1 < y2 auto-swap) accepted
+    {
+        MmapRingBufferV2 ring;
+        assert(ring.open(path, 16ULL, true));
+        Sample32 p1a{}; p1a.P = 1001ULL; p1a.O = 2001ULL; p1a.ply = 22u; p1a.weight_q8 = 256u; p1a.root_q_q8 = discs_to_q8(3.0);
+        Sample32 p1b{}; p1b.P = 1002ULL; p1b.O = 2002ULL; p1b.ply = 23u; p1b.weight_q8 = 256u; p1b.root_q_q8 = discs_to_q8(1.0);
+        Sample32 p2a{}; p2a.P = 3001ULL; p2a.O = 4001ULL; p2a.ply = 24u; p2a.weight_q8 = 256u; p2a.root_q_q8 = discs_to_q8(-2.0);
+        Sample32 p2b{}; p2b.P = 3002ULL; p2b.O = 4002ULL; p2b.ply = 25u; p2b.weight_q8 = 256u; p2b.root_q_q8 = discs_to_q8(2.5);
+        // Append corrupt salt via singles marked with mismatched salts at slots 0,1 + 2 valid pairs at slots 2..5
+        Sample32 bad1 = p1a; bad1.flags = S32_PAIR_FIRST;  bad1.pair_salt = 77u;
+        Sample32 bad2 = p1b; bad2.flags = S32_PAIR_SECOND; bad2.pair_salt = 88u;
+        // Write raw corrupted pair via two singles (note append_samples clears pair flags, so write valid pairs + singles)
+        ring.append_samples({}, {{p1a, p1b}, {p2a, p2b}});
+        assert(bad1.pair_salt != bad2.pair_salt);
+        ring.sync();
+    }
+
+    // Reopen raw to inject one corrupted salt on slot 0..1 and test read_only + sample_pairs_v2
+    {
+        int fd = ::open(path.c_str(), O_RDWR);
+        assert(fd >= 0);
+        // Corrupt pair_salt of slot 0 (offset 64 + 30)
+        uint16_t bad_salt = 9999u;
+        assert(::pwrite(fd, &bad_salt, sizeof(bad_salt), static_cast<off_t>(sizeof(RingBufferHeaderV2) + 30u)) == 2);
+        ::close(fd);
+
+        MmapRingBufferV2 r_ro;
+        assert(r_ro.open(path, 0ULL, false, true));
+        std::vector<Sample32Pair> out;
+        uint64_t rng = 0x5555666677778888ULL;
+        const size_t got = r_ro.sample_pairs_v2(out, 64u, 0ULL, 0.5, 0.5, 8.0, rng);
+        assert(got == 64u);
+        for (const auto& pr : out) {
+            // Slots 0..1 had P=1001/1002 and corrupted salt -> must NEVER be sampled
+            assert(pr.first.P != 1001ULL && pr.second.P != 1001ULL);
+            assert(pr.first.pair_salt != 0u && pr.first.pair_salt == pr.second.pair_salt);
+            assert(pr.first.weight_q8 > 0u && pr.second.weight_q8 > 0u);
+            // Auto-swapped so P=3002 (y=+2.5) is first and P=3001 (y=-2.0) is second
+            assert(pr.first.P == 3002ULL && pr.second.P == 3001ULL);
+            const double dy = q8_to_discs(pr.first.root_q_q8) - q8_to_discs(pr.second.root_q_q8);
+            assert(dy >= 0.5 && dy <= 8.0);
+        }
+    }
+
+    std::remove(path.c_str());
+    std::printf("[PASS] sample_pairs_v2 (swap normalization, salt/pad/diff filtering & empty termination)\n");
+}
+
+static void test_pair_rank_numerical_gradients() {
+    auto synth = generate_synthetic_batch(8, 0x9A179A17ULL);
+    assert(synth.size() >= 8u);
+
+    std::vector<Sample32Pair> pairs(4);
+    const std::array<std::pair<int, int>, 4> sign_cases = {
+        std::make_pair(+1, +1),
+        std::make_pair(+1, -1),
+        std::make_pair(-1, +1),
+        std::make_pair(-1, -1)
+    };
+    for (size_t i = 0; i < 4u; ++i) {
+        Sample32 s1{};
+        s1.P = synth[i * 2u].sample.P;
+        s1.O = synth[i * 2u].sample.O;
+        s1.ply = std::min<uint8_t>(synth[i * 2u].sample.ply, 59u);
+        s1.root_q_q8 = discs_to_q8(3.5 - 0.5 * static_cast<double>(i));
+        s1.weight_q8 = 256u;
+        s1.flags = static_cast<uint8_t>(S32_IS_LEAF_RESEARCH | S32_PAIR_FIRST |
+                                        ((sign_cases[i].first < 0) ? S32_ROOT_SIGN_NEG : S32_NONE));
+
+        Sample32 s2{};
+        s2.P = synth[i * 2u + 1u].sample.P;
+        s2.O = synth[i * 2u + 1u].sample.O;
+        s2.ply = std::min<uint8_t>(synth[i * 2u + 1u].sample.ply, 59u);
+        s2.root_q_q8 = discs_to_q8(0.5 - 0.25 * static_cast<double>(i));
+        s2.weight_q8 = 192u;
+        s2.flags = static_cast<uint8_t>(S32_IS_LEAF_RESEARCH | S32_PAIR_SECOND |
+                                        ((sign_cases[i].second < 0) ? S32_ROOT_SIGN_NEG : S32_NONE));
+        pairs[i] = Sample32Pair{s1, s2};
+    }
+
+    FusedNTupleTrainer tr(true);
+    tr.set_p2_hpf_enabled(true);
+    tr.randomize_all_for_grad_check(0x9A17C4ECULL);
+
+    TrainConfig cfg{};
+    cfg.pair_rank_enabled = true;
+    cfg.pair_loss_weight  = 1.0f;
+    cfg.pair_huber_coeff  = 0.35f;
+    cfg.pair_rank_coeff   = 0.25f;
+    cfg.pair_margin_kappa = 0.50f;
+    cfg.pair_rank_tau     = 2.0f;
+    cfg.pair_min_diff     = 0.5f;
+    cfg.pair_max_diff     = 8.0f;
+    cfg.qat_enabled       = false;
+
+    double max_rel = 0.0;
+    const auto g = tr.compute_analytical_gradients_pair(pairs, cfg);
+    auto loss_fn = [&]() {
+        double s = 0.0;
+        for (const auto& pr : pairs) s += tr.eval_pair_loss(pr, cfg);
+        return s / static_cast<double>(pairs.size());
+    };
+    auto check_range = [&](const char* nm, std::vector<float>& vec, const std::vector<double>& gv,
+                           size_t beg, size_t end, double eps = 1e-2) {
+        int checked = 0;
+        for (size_t i = beg; i < end && checked < 4; ++i) {
+            if (std::abs(gv[i]) > 1e-6) {
+                check_rel_err(nm, gv[i], finite_diff(vec[i], loss_fn, eps), max_rel);
+                ++checked;
+            }
+        }
+        assert(checked > 0);
+    };
+    check_range("Lpair/fw_glob",  tr.mut_fw_glob(),  g.fw_glob,  0, tr.fw_glob().size(),  0.0625);
+    check_range("Lpair/fw_stage", tr.mut_fw_stage(), g.fw_stage, 0, tr.fw_stage().size(), 0.0625);
+    check_range("Lpair/fused_w",  tr.mut_fused_w(),  g.fused_w,  0, tr.fused_w().size(),  0.0625);
+    check_range("Lpair/rw_glob",  tr.mut_rw_glob(),  g.rw_glob,  0, tr.rw_glob().size(),  0.0625);
+    check_range("Lpair/rw_stage", tr.mut_rw_stage(), g.rw_stage, 0, tr.rw_stage().size(), 0.0625);
+    check_range("Lpair/rest_w",   tr.mut_rest_w(),   g.rest_w,   0, tr.rest_w().size(),   0.0625);
+    check_range("Lpair/fused_h",  tr.mut_fused_h(),  g.fused_h,  0, tr.fused_h().size(),  1e-2);
+    check_range("Lpair/beta",     tr.mut_dense(),    g.dense,    FusedNTupleTrainer::kOffBeta, FusedNTupleTrainer::kOffW1);
+    check_range("Lpair/w1",       tr.mut_dense(),    g.dense,    FusedNTupleTrainer::kOffW1,   FusedNTupleTrainer::kOffB1);
+    check_range("Lpair/w2_v",     tr.mut_dense(),    g.dense,    FusedNTupleTrainer::kOffW2,   FusedNTupleTrainer::kOffB2);
+    check_range("Lpair/b2_v",     tr.mut_dense(),    g.dense,    FusedNTupleTrainer::kOffB2,   FusedNTupleTrainer::kDenseParams);
+
+    // Strictly zero sigma head gradient across all plies
+    for (int p = 0; p < FusedNTupleTrainer::kNumPlies; ++p) {
+        const size_t b2_sig = FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p) * 4u + 1u;
+        assert(g.dense[b2_sig] == 0.0);
+        const size_t w2_off = FusedNTupleTrainer::kOffW2 + static_cast<size_t>(p) * 64u;
+        for (int j = 0; j < 16; ++j) {
+            assert(g.dense[w2_off + eval::sdot_weight_offset(16, 1, j)] == 0.0);
+        }
+    }
+
+    // Out-of-range pairs (dy = 0.2 and dy = 9.5) must produce strictly 0.0 gradients everywhere
+    std::vector<Sample32Pair> oor(2);
+    oor[0] = pairs[0]; oor[0].second.root_q_q8 = discs_to_q8(3.3);  // dy = 0.2 < 0.5
+    oor[1] = pairs[1]; oor[1].first.root_q_q8  = discs_to_q8(10.0); oor[1].second.root_q_q8 = discs_to_q8(0.5); // dy = 9.5 > 8.0
+    const auto g_oor = tr.compute_analytical_gradients_pair(oor, cfg);
+    for (double v : g_oor.dense)    assert(v == 0.0);
+    for (double v : g_oor.fused_w)  assert(v == 0.0);
+    for (double v : g_oor.fused_h)  assert(v == 0.0);
+    for (double v : g_oor.rest_w)   assert(v == 0.0);
+    for (double v : g_oor.fw_glob)  assert(v == 0.0);
+    for (double v : g_oor.fw_stage) assert(v == 0.0);
+    for (double v : g_oor.rw_glob)  assert(v == 0.0);
+    for (double v : g_oor.rw_stage) assert(v == 0.0);
+
+    std::printf("[PASS] L_pair finite-diff check (all 4 pass-sign combos, P2-HPF, zero sigma/OOR grad): max_rel=%.2e < 1e-3\n",
+                max_rel);
+}
+
+static void test_train_step_v2_pair_determinism() {
+    const auto v1_batch = generate_synthetic_batch(64, 0xCA17A101ULL);
+    std::vector<TrainBatchItemV2> batch;
+    batch.reserve(v1_batch.size());
+    for (size_t i = 0; i < v1_batch.size(); ++i) {
+        Sample32 s{};
+        s.P            = v1_batch[i].sample.P;
+        s.O            = v1_batch[i].sample.O;
+        s.leaf_val_q8  = score128_to_q8(v1_batch[i].sample.search_score);
+        s.td_anchor_q8 = discs_to_q8(static_cast<double>(v1_batch[i].sample.final_diff));
+        s.weight_q8    = 256u;
+        s.ply          = std::min<uint8_t>(v1_batch[i].sample.ply, 59u);
+        s.flags        = (i & 1u) ? S32_IS_LEAF_RESEARCH : S32_NONE;
+        s.depth_eff    = (i & 1u) ? 4u : 8u;
+        s.lambda_q8    = (i & 1u) ? 255u : dcr_root_lambda_q8(s.ply);
+        batch.push_back(TrainBatchItemV2{s});
+    }
+
+    std::vector<Sample32Pair> pairs(16);
+    for (size_t i = 0; i < 16u; ++i) {
+        Sample32 a = batch[i * 2u].sample;
+        Sample32 b = batch[i * 2u + 1u].sample;
+        a.flags = static_cast<uint8_t>(S32_IS_LEAF_RESEARCH | S32_PAIR_FIRST | ((i & 1u) ? S32_ROOT_SIGN_NEG : S32_NONE));
+        b.flags = static_cast<uint8_t>(S32_IS_LEAF_RESEARCH | S32_PAIR_SECOND | ((i & 2u) ? S32_ROOT_SIGN_NEG : S32_NONE));
+        a.root_q_q8 = discs_to_q8(4.0 - 0.1 * static_cast<double>(i));
+        b.root_q_q8 = discs_to_q8(1.0);
+        pairs[i] = Sample32Pair{a, b};
+    }
+
+    FusedNTupleTrainer tr1(true), tr4(true);
+    tr1.init_phase2_nonlinear(0x55AA1234ULL, false);
+    tr1.decompose_to_p2hpf();
+    tr4.init_phase2_nonlinear(0x55AA1234ULL, false);
+    tr4.decompose_to_p2hpf();
+
+    TrainConfig cfg{};
+    cfg.batch_size           = static_cast<int>(batch.size());
+    cfg.lr                   = 0.04f;
+    cfg.weight_decay         = 1e-4f;
+    cfg.loss_mode            = LossMode::CalRankWdl;
+    cfg.wdl_weight           = 0.45f;
+    cfg.huber_cal_weight     = 0.25f;
+    cfg.wdl_tau              = 8.0f;
+    cfg.count_damp_n0        = 8.0f;
+    cfg.ema_decay            = 0.995f;
+    cfg.leaf_research_weight = 0.75f;
+    cfg.pair_rank_enabled    = true;
+    cfg.pair_loss_weight     = 1.0f;
+
+    BatchMetrics m1{}, m4{};
+    for (int step = 0; step < 4; ++step) {
+        cfg.qat_enabled = (step >= 2);
+        cfg.num_threads = 1;
+        m1 = tr1.train_step_v2(batch, cfg, &pairs);
+        cfg.num_threads = 4;
+        m4 = tr4.train_step_v2(batch, cfg, &pairs);
+    }
+
+    assert(m1.pair_count == pairs.size() && m4.pair_count == pairs.size());
+    assert(m1.pair_loss > 0.0 && std::abs(m1.pair_loss - m4.pair_loss) < 1e-12);
+
+    double max_diff = 0.0;
+    auto cmp = [&](const std::vector<float>& a, const std::vector<float>& b) {
+        assert(a.size() == b.size());
+        for (size_t i = 0; i < a.size(); ++i) {
+            max_diff = std::max<double>(max_diff, std::abs(a[i] - b[i]));
+        }
+    };
+    cmp(tr1.fused_w(),      tr4.fused_w());
+    cmp(tr1.fused_h(),      tr4.fused_h());
+    cmp(tr1.rest_w(),       tr4.rest_w());
+    cmp(tr1.dense(),        tr4.dense());
+    cmp(tr1.fw_glob(),      tr4.fw_glob());
+    cmp(tr1.fw_stage(),     tr4.fw_stage());
+    cmp(tr1.rw_glob(),      tr4.rw_glob());
+    cmp(tr1.rw_stage(),     tr4.rw_stage());
+    tr1.sync_ema_all(cfg.ema_decay);
+    tr4.sync_ema_all(cfg.ema_decay);
+    cmp(tr1.ema_fw(),       tr4.ema_fw());
+    cmp(tr1.ema_fh(),       tr4.ema_fh());
+    cmp(tr1.ema_rw(),       tr4.ema_rw());
+    cmp(tr1.ema_dense(),    tr4.ema_dense());
+    cmp(tr1.ema_fw_glob(),  tr4.ema_fw_glob());
+    cmp(tr1.ema_fw_stage(), tr4.ema_fw_stage());
+    cmp(tr1.ema_rw_glob(),  tr4.ema_rw_glob());
+    cmp(tr1.ema_rw_stage(), tr4.ema_rw_stage());
+    assert(max_diff == 0.0);
+
+    std::vector<TrainingSample> vals;
+    vals.reserve(batch.size());
+    for (const auto& b : batch) {
+        TrainingSample ts{};
+        ts.P = b.sample.P; ts.O = b.sample.O; ts.ply = b.sample.ply;
+        vals.push_back(ts);
+    }
+    const std::string p2z_p = "/tmp/p2c_test_pair_ema.p2z";
+    const auto qrep = verify_quantization_gate_cand_a(tr1, vals, p2z_p, 3.0, 12.0, true);
+    std::remove(p2z_p.c_str());
+    assert(qrep.passed);
+    assert(qrep.qat_rms_discs == 0.0);
+    std::printf("[PASS] train_step_v2+L_pair 1T vs 4T diff=%.2e (PairLoss=%.3f Acc=%.1f%%) & QAT_RMS=%.4f\n",
+                max_diff, m1.pair_loss, m1.pair_rank_acc * 100.0, qrep.qat_rms_discs);
+}
+
 } // namespace
 
 int main() {
@@ -1880,6 +2161,9 @@ int main() {
     test_dcr_pass_aware_td_lambda();
     test_dcr_selfplay_and_leaf_research_smoke();
     test_train_step_v2_determinism_and_phase_a_integration();
+    test_sample_pairs_v2();
+    test_pair_rank_numerical_gradients();
+    test_train_step_v2_pair_determinism();
     test_dead_zero_and_overfit();
     test_4t_determinism();
     test_checkpoints_and_quant_gate();

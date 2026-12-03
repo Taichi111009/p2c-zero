@@ -252,6 +252,11 @@ struct alignas(32) Sample32 {
 };
 static_assert(sizeof(Sample32) == 32, "Sample32 must be exactly 32 bytes");
 
+struct Sample32Pair {
+    Sample32 first;
+    Sample32 second;
+};
+
 struct alignas(64) RingBufferHeaderV2 {
     char     magic[8];       // "P2CRNG2\0"
     uint32_t version;        // 2
@@ -277,11 +282,12 @@ public:
 
     // Open or create persistent mmap v2 ring holding even capacity of Sample32 slots.
     // When requested_capacity == 0 && !truncate_existing, infers capacity from existing file size.
-    bool open(const std::string& path, uint64_t requested_capacity, bool truncate_existing = false) {
+    bool open(const std::string& path, uint64_t requested_capacity,
+              bool truncate_existing = false, bool read_only = false) {
         close();
 
         uint64_t cap = requested_capacity & ~1ULL;
-        if (requested_capacity == 0ULL && !truncate_existing) {
+        if (requested_capacity == 0ULL && (!truncate_existing || read_only)) {
             struct stat pre_st{};
             if (::stat(path.c_str(), &pre_st) != 0 ||
                 static_cast<uint64_t>(pre_st.st_size) < sizeof(RingBufferHeaderV2) + 2ULL * sizeof(Sample32)) {
@@ -291,7 +297,7 @@ public:
         }
         if (cap < 2ULL) return false;
 
-        int flags = O_RDWR | O_CREAT;
+        int flags = read_only ? O_RDONLY : (O_RDWR | O_CREAT);
         fd_ = ::open(path.c_str(), flags, 0644);
         if (fd_ < 0) return false;
 
@@ -301,6 +307,34 @@ public:
         if (::fstat(fd_, &st) != 0) {
             close();
             return false;
+        }
+
+        if (read_only) {
+            if (static_cast<uint64_t>(st.st_size) != expected_bytes) {
+                close();
+                return false;
+            }
+            void* ptr = ::mmap(nullptr, static_cast<size_t>(expected_bytes),
+                               PROT_READ, MAP_PRIVATE, fd_, 0);
+            if (ptr == MAP_FAILED) {
+                close();
+                return false;
+            }
+            read_only_ = true;
+            mapped_ = ptr;
+            mapped_bytes_ = static_cast<size_t>(expected_bytes);
+            hdr_ = reinterpret_cast<RingBufferHeaderV2*>(ptr);
+            data_ = reinterpret_cast<Sample32*>(
+                reinterpret_cast<uint8_t*>(ptr) + sizeof(RingBufferHeaderV2)
+            );
+            if (std::memcmp(hdr_->magic, "P2CRNG2\0", 8) != 0 ||
+                hdr_->version != 2u ||
+                hdr_->capacity != cap ||
+                hdr_->write_pos >= cap) {
+                close();
+                return false;
+            }
+            return true;
         }
 
         bool init_new = truncate_existing || (st.st_size == 0);
@@ -322,6 +356,7 @@ public:
             return false;
         }
 
+        read_only_ = false;
         mapped_ = ptr;
         mapped_bytes_ = static_cast<size_t>(expected_bytes);
         hdr_ = reinterpret_cast<RingBufferHeaderV2*>(ptr);
@@ -350,13 +385,16 @@ public:
 
     void close() noexcept {
         if (mapped_ != nullptr && mapped_ != MAP_FAILED) {
-            ::msync(mapped_, mapped_bytes_, MS_SYNC);
+            if (!read_only_) {
+                ::msync(mapped_, mapped_bytes_, MS_SYNC);
+            }
             ::munmap(mapped_, mapped_bytes_);
         }
         if (fd_ >= 0) {
             ::close(fd_);
         }
         fd_ = -1;
+        read_only_ = false;
         mapped_ = nullptr;
         mapped_bytes_ = 0;
         hdr_ = nullptr;
@@ -364,7 +402,7 @@ public:
     }
 
     void sync() noexcept {
-        if (mapped_ != nullptr) {
+        if (mapped_ != nullptr && !read_only_) {
             ::msync(mapped_, mapped_bytes_, MS_SYNC);
         }
     }
@@ -381,13 +419,13 @@ public:
 
     uint32_t current_gen() const noexcept { return hdr_ ? hdr_->current_gen : 0u; }
     void set_current_gen(uint32_t g) noexcept {
-        if (hdr_) hdr_->current_gen = g;
+        if (hdr_ && !read_only_) hdr_->current_gen = g;
     }
 
     // Thread-safe atomic append of singles and aligned (2k, 2k+1) PV1/PV2 pairs.
     void append_samples(const std::vector<Sample32>& singles,
                         const std::vector<std::pair<Sample32, Sample32>>& pairs) {
-        if (!is_open() || (singles.empty() && pairs.empty())) return;
+        if (!is_open() || read_only_ || (singles.empty() && pairs.empty())) return;
 
         std::lock_guard<std::mutex> lk(mtx_);
         const uint64_t cap = hdr_->capacity;
@@ -497,8 +535,66 @@ public:
         return out;
     }
 
+    // Sample verified PV1/PV2 sibling leaf pairs on aligned (2k, 2k+1) slots.
+    // Normalizes each returned pair so first.root_q_q8 >= second.root_q_q8.
+    size_t sample_pairs_v2(std::vector<Sample32Pair>& out,
+                           size_t target_pairs,
+                           uint64_t recent_window,
+                           double recent_ratio,
+                           double min_diff_discs,
+                           double max_diff_discs,
+                           uint64_t& rng_state) const {
+        out.clear();
+        if (!hdr_ || target_pairs == 0) return 0u;
+        const uint64_t sz  = size();
+        const uint64_t cap = hdr_->capacity;
+        const uint64_t wp  = hdr_->write_pos;
+        if (sz < 2ULL || cap < 2ULL) return 0u;
+        out.reserve(target_pairs);
+
+        auto next_u64 = [&]() noexcept -> uint64_t {
+            uint64_t z = (rng_state += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+
+        const bool use_window = (recent_window >= 2ULL && recent_window < sz);
+        const uint64_t ratio_thresh = static_cast<uint64_t>(std::clamp(recent_ratio, 0.0, 1.0) * 10000.0);
+        const size_t max_attempts = std::max<size_t>(target_pairs * 24u, 1024u);
+
+        for (size_t att = 0; att < max_attempts && out.size() < target_pairs; ++att) {
+            uint64_t idx = 0ULL;
+            if (use_window && (next_u64() % 10000ULL) < ratio_thresh) {
+                const uint64_t back = 1ULL + (next_u64() % recent_window);
+                idx = (wp >= back) ? (wp - back) : (wp + cap - back);
+            } else {
+                idx = next_u64() % sz;
+            }
+            idx &= ~1ULL;
+            if (idx + 1ULL >= sz) continue;
+            if (hdr_->total_written >= cap && (idx == wp || idx + 1ULL == wp)) continue;
+
+            Sample32 s1 = data_[idx];
+            Sample32 s2 = data_[idx + 1ULL];
+            if ((s1.flags & S32_PAIR_FIRST) == 0u || (s2.flags & S32_PAIR_SECOND) == 0u) continue;
+            if (s1.pair_salt == 0u || s1.pair_salt != s2.pair_salt) continue;
+            if (s1.weight_q8 == 0u || s2.weight_q8 == 0u) continue;
+
+            const double y1 = q8_to_discs(s1.root_q_q8);
+            const double y2 = q8_to_discs(s2.root_q_q8);
+            const double dy = std::abs(y1 - y2);
+            if (dy < min_diff_discs || dy > max_diff_discs) continue;
+
+            if (y1 < y2) std::swap(s1, s2);
+            out.push_back(Sample32Pair{s1, s2});
+        }
+        return out.size();
+    }
+
 private:
     int fd_ = -1;
+    bool read_only_ = false;
     void* mapped_ = nullptr;
     size_t mapped_bytes_ = 0;
     RingBufferHeaderV2* hdr_ = nullptr;
