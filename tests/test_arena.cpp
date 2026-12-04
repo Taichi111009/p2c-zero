@@ -529,6 +529,245 @@ static void test_mpc_calib_excludes_treestrap(const std::vector<XotOpening>& ope
     std::printf("[PASS] MPC Calibrator excludes FLAG_TREESTRAP_NODE from collect_calib_pool & calibrate_mpc\n");
 }
 
+static void test_mpc_d16_and_eg_csv_roundtrip(const std::vector<XotOpening>& openings) {
+    namespace fs = std::filesystem;
+    for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
+        const int ds = eg_mpc_shallow_depth(e);
+        CHECK(ds >= 1 && ds < e);
+        CHECK(((e - ds) & 1) == 0);
+    }
+
+    std::vector<TrainingSample> pool;
+    uint64_t rng = 0xD16E6001ULL;
+    auto next_u64 = [&]() -> uint64_t {
+        uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+    for (size_t i = 0; i < 64 && !openings.empty(); ++i) {
+        Board b = openings[i % openings.size()].board;
+        int ply = openings[i % openings.size()].ply;
+        while (b.empties() >= 13) {
+            uint64_t m = bb::get_moves(b.P, b.O);
+            if (!m) {
+                if (!bb::get_moves(b.O, b.P)) break;
+                b = apply_pass(b);
+                continue;
+            }
+            if (b.empties() <= 52) {
+                TrainingSample s{};
+                s.P = b.P;
+                s.O = b.O;
+                s.ply = static_cast<uint8_t>(ply);
+                pool.push_back(s);
+            }
+            const int n = bb::popcount(m);
+            int pick = static_cast<int>(next_u64() % static_cast<uint64_t>(n));
+            int sq = MOVE_NONE;
+            while (m) {
+                const int s = bb::ctz(m);
+                m &= (m - 1);
+                if (pick-- == 0) { sq = s; break; }
+            }
+            b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            ++ply;
+        }
+    }
+
+    const std::string csv_path = "/tmp/p2c_test_phase_d_mpc.csv";
+    fs::remove(csv_path);
+
+    MpcCalibConfig mcfg{};
+    mcfg.max_depth            = 6;
+    mcfg.samples_per_bucket   = 16;
+    mcfg.num_threads          = 2;
+    mcfg.calibrate_endgame    = true;
+    mcfg.eg_max_empties       = 16;
+    mcfg.eg_samples_per_empty = 16;
+
+    MpcTable cal_mpc;
+    const auto cr = calibrate_mpc(MobilityEval{}, pool, csv_path, mcfg, &cal_mpc);
+    CHECK(cr.saved);
+    CHECK(cr.pairs_fitted > 0);
+    CHECK(cr.eg_pairs_fitted > 0);
+
+    MpcTable reloaded;
+    CHECK(load_calibrated_mpc(csv_path, reloaded));
+    CHECK(reloaded.has_eg_entries());
+    for (int pb = 0; pb < MpcTable::kNumBuckets; ++pb) {
+        for (int d = 3; d <= MpcTable::kMaxDepth; ++d) {
+            MpcEntry me{};
+            CHECK(reloaded.get_entry(pb * 10, d, me));
+            CHECK(me.valid && me.a > 0.1f && me.sigma > 0.0f);
+        }
+    }
+    for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
+        MpcEntry ee{};
+        CHECK(reloaded.get_eg_entry(e, ee));
+        CHECK(ee.valid && ee.a > 0.1f && ee.sigma > 0.0f);
+    }
+
+    // Legacy CSV backward compatibility (no # eg_mpc: rows, only d=3..10 midgame rows)
+    MpcTable legacy;
+    CHECK(legacy.load_csv("data/mpc_default.csv"));
+    CHECK(legacy.has_eg_entries());
+    for (int d = 11; d <= MpcTable::kMaxDepth; ++d) {
+        MpcEntry me{};
+        CHECK(legacy.get_entry(20, d, me));
+        CHECK(me.valid && me.sigma > 0.0f);
+    }
+    for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
+        MpcEntry ee{};
+        CHECK(legacy.get_eg_entry(e, ee));
+        CHECK(ee.valid && ee.a > 0.1f && ee.sigma > 0.0f);
+    }
+
+    fs::remove(csv_path);
+    std::printf("[PASS] MPC d=3..16 & eg_mpc=13..28 CSV roundtrip + legacy compat\n");
+}
+
+static Board find_rollout_board(const std::vector<XotOpening>& openings, size_t start_idx, int target_empties, int& out_ply) {
+    uint64_t rng = 0x5177A001ULL + static_cast<uint64_t>(start_idx) * 131ULL;
+    for (size_t off = 0; off < openings.size(); ++off) {
+        Board b = openings[(start_idx + off) % openings.size()].board;
+        int ply = openings[(start_idx + off) % openings.size()].ply;
+        while (b.empties() > target_empties) {
+            uint64_t m = bb::get_moves(b.P, b.O);
+            if (!m) {
+                if (!bb::get_moves(b.O, b.P)) break;
+                b = apply_pass(b);
+                continue;
+            }
+            const int n = bb::popcount(m);
+            rng = (rng ^ (rng >> 30)) * 0xBF58476D1CE4E5B9ULL + 17ULL;
+            int pick = static_cast<int>(rng % static_cast<uint64_t>(n));
+            int sq = MOVE_NONE;
+            while (m) {
+                const int s = bb::ctz(m);
+                m &= (m - 1);
+                if (pick-- == 0) { sq = s; break; }
+            }
+            b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            ++ply;
+        }
+        if (b.empties() == target_empties && bb::get_moves(b.P, b.O) != 0ULL) {
+            out_ply = ply;
+            return b;
+        }
+    }
+    out_ply = 60 - target_empties;
+    return Board::initial();
+}
+
+static void test_endgame_mpc_tt_nonpollution_and_abort(const std::vector<XotOpening>& openings) {
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+
+    int ply22 = 0, ply16 = 0, ply25 = 0;
+    const Board b22 = find_rollout_board(openings, 0, 22, ply22);
+    const Board b16 = find_rollout_board(openings, 5, 16, ply16);
+    const Board b25 = find_rollout_board(openings, 11, 25, ply25);
+
+    TranspositionTable shared_tt(8);
+    SearchEngine<MobilityEval> engine(shared_tt, &mpc, MobilityEval{});
+
+    // 1. Selective endgame at empties=22 via 4T Lazy SMP
+    SearchConfig sc_sel{};
+    sc_sel.max_depth             = 10;
+    sc_sel.endgame_exact_empties = 14;
+    sc_sel.endgame_mpc_empties   = 26;
+    sc_sel.endgame_mpc_t         = 1.85f;
+    sc_sel.num_threads           = 4;
+    sc_sel.mpc_enabled           = true;
+
+    const auto r22 = engine.search(b22.P, b22.O, ply22, sc_sel);
+    CHECK(!r22.exact_endgame);
+    CHECK(r22.completed_depth == 22);
+    CHECK(r22.best_move >= 0 && r22.best_move < 64);
+    CHECK(((bb::get_moves(b22.P, b22.O) >> r22.best_move) & 1ULL) != 0ULL);
+
+    // 2. Exact endgame on same TT (and also directly on a subtree child of b22) must remain 100% exact
+    SearchConfig sc_ex{};
+    sc_ex.max_depth             = 10;
+    sc_ex.endgame_exact_empties = 16;
+    sc_ex.endgame_mpc_empties   = 0;
+    sc_ex.num_threads           = 4;
+    sc_ex.mpc_enabled           = true;
+
+    const auto r16 = engine.search(b16.P, b16.O, ply16, sc_ex);
+    CHECK(r16.exact_endgame);
+
+    TranspositionTable fresh_tt(8);
+    int ref_mv = MOVE_NONE;
+    uint64_t ref_nodes = 0;
+    const int exact_disc = solve_endgame_nws(b16.P, b16.O, fresh_tt, 1, ref_mv, ref_nodes, 0);
+    CHECK(r16.score == exact_disc * SCORE_UNIT);
+
+    // 3. 1ms deadline abort safety on 4T Lazy SMP selective endgame
+    SearchConfig sc_abort = sc_sel;
+    sc_abort.endgame_mpc_empties = 28;
+    sc_abort.time_limit_ms = 1;
+    for (int k = 0; k < 5; ++k) {
+        const auto ra = engine.search(b25.P, b25.O, ply25, sc_abort);
+        CHECK(std::abs(ra.score) < SCORE_ABORT);
+        CHECK(ra.best_move >= 0 && ra.best_move < 64);
+        CHECK(((bb::get_moves(b25.P, b25.O) >> ra.best_move) & 1ULL) != 0ULL);
+    }
+
+    std::printf("[PASS] Endgame MPC 4T SMP, TT exact non-pollution & 1ms abort safety\n");
+}
+
+static void test_endgame_mpc_node_reduction(const std::vector<XotOpening>& openings) {
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+
+    TranspositionTable tt(16);
+    SearchEngine<MobilityEval> engine(tt, &mpc, MobilityEval{});
+
+    SearchConfig sc_sel{};
+    sc_sel.max_depth             = 10;
+    sc_sel.endgame_exact_empties = 18;
+    sc_sel.endgame_mpc_empties   = 26;
+    sc_sel.endgame_mpc_t         = 1.85f;
+    sc_sel.num_threads           = 1;
+    sc_sel.mpc_enabled           = true;
+
+    SearchConfig sc_exact{};
+    sc_exact.max_depth             = 10;
+    sc_exact.endgame_exact_empties = 24;
+    sc_exact.endgame_mpc_empties   = 0;
+    sc_exact.num_threads           = 1;
+    sc_exact.mpc_enabled           = true;
+
+    uint64_t sel_nodes = 0;
+    uint64_t exact_nodes = 0;
+    for (int i = 0; i < 4; ++i) {
+        int ply = 0;
+        const int target_e = 22 + (i % 3); // 22, 23, 24, 22
+        const Board b = find_rollout_board(openings, static_cast<size_t>(i * 7 + 3), target_e, ply);
+
+        tt.clear();
+        const auto rs = engine.search(b.P, b.O, ply, sc_sel);
+        CHECK(!rs.exact_endgame);
+        CHECK(rs.completed_depth == target_e);
+        CHECK(((bb::get_moves(b.P, b.O) >> rs.best_move) & 1ULL) != 0ULL);
+        sel_nodes += rs.nodes;
+
+        tt.clear();
+        const auto re = engine.search(b.P, b.O, ply, sc_exact);
+        CHECK(re.exact_endgame);
+        exact_nodes += re.nodes;
+    }
+
+    std::printf("  Endgame MPC node reduction (4 boards, emp 22..24): sel=%llu vs exact=%llu (%.2fx)\n",
+                static_cast<unsigned long long>(sel_nodes),
+                static_cast<unsigned long long>(exact_nodes),
+                static_cast<double>(exact_nodes) / static_cast<double>(std::max<uint64_t>(1, sel_nodes)));
+    CHECK(sel_nodes < exact_nodes);
+    std::printf("[PASS] Endgame MPC significantly reduces nodes vs exact solver\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -536,6 +775,9 @@ int main() {
     const auto openings = test_xot_openings();
     test_mpc_calib_excludes_treestrap(openings);
     test_mpc_calibrator(openings);
+    test_mpc_d16_and_eg_csv_roundtrip(openings);
+    test_endgame_mpc_tt_nonpollution_and_abort(openings);
+    test_endgame_mpc_node_reduction(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);

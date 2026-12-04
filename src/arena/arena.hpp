@@ -20,15 +20,17 @@
 namespace p2c::arena {
 
 struct ArenaConfig {
-    int        depth           = 4;
-    int        time_limit_ms   = 0;
-    int        endgame_empties = 12;
-    int        num_threads     = 4;
-    size_t     tt_mb           = 32;
-    bool       smp             = false; // false: num_threads parallel pair workers; true: num_threads Lazy SMP per move
-    bool       mpc_enabled     = false;
-    bool       mpc_dyn_t       = true;
-    float      mpc_t_base      = 1.55f;
+    int        depth               = 4;
+    int        time_limit_ms       = 0;
+    int        endgame_empties     = 12;
+    int        endgame_mpc_empties = 0;
+    float      endgame_mpc_t       = 1.85f;
+    int        num_threads         = 4;
+    size_t     tt_mb               = 32;
+    bool       smp                 = false; // false: num_threads parallel pair workers; true: num_threads Lazy SMP per move
+    bool       mpc_enabled         = false;
+    bool       mpc_dyn_t           = true;
+    float      mpc_t_base          = 1.55f;
     SprtConfig sprt{};
 };
 
@@ -107,6 +109,8 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
         scfg.max_depth             = cfg.depth;
         scfg.time_limit_ms         = cfg.time_limit_ms;
         scfg.endgame_exact_empties = cfg.endgame_empties;
+        scfg.endgame_mpc_empties   = cfg.endgame_mpc_empties;
+        scfg.endgame_mpc_t         = cfg.endgame_mpc_t;
         scfg.num_threads           = std::max(1, cfg.num_threads);
         scfg.mpc_enabled           = cfg.mpc_enabled;
         scfg.mpc_dyn_t             = cfg.mpc_dyn_t;
@@ -145,6 +149,8 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
                 scfg.max_depth             = cfg.depth;
                 scfg.time_limit_ms         = cfg.time_limit_ms;
                 scfg.endgame_exact_empties = cfg.endgame_empties;
+                scfg.endgame_mpc_empties   = cfg.endgame_mpc_empties;
+                scfg.endgame_mpc_t         = cfg.endgame_mpc_t;
                 scfg.num_threads           = 1;
                 scfg.mpc_enabled           = cfg.mpc_enabled;
                 scfg.mpc_dyn_t             = cfg.mpc_dyn_t;

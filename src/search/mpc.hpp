@@ -12,8 +12,18 @@ namespace p2c::search {
 
 // eg_d2 parity-matched shallow depth schedule:
 // Produces the exact 8 pairs: (1,3), (2,4), (1,5), (2,6), (3,7), (4,8), (3,9), (4,10)
+// and extends cleanly up to d=16: (5,11), (6,12), (5,13), (6,14), (7,15), (8,16).
 inline constexpr int eg_d2_shallow_depth(int d) noexcept {
     return (d / 2) - (((d / 2) ^ d) & 1);
+}
+
+// Parity-matched shallow depth schedule for selective endgame search (13..28 empties).
+// Preserves (empties - ds) % 2 == 0 so side-to-move at leaf matches parity.
+inline constexpr int eg_mpc_shallow_depth(int empties) noexcept {
+    if (empties <= 14) return (empties % 2 == 0) ? 2 : 1; // 13->1, 14->2
+    if (empties <= 18) return (empties % 2 == 0) ? 4 : 3; // 15->3, 16->4, 17->3, 18->4
+    if (empties <= 24) return (empties % 2 == 0) ? 4 : 5; // 19->5, 20->4, 21->5, 22->4, 23->5, 24->4
+    return (empties % 2 == 0) ? 6 : 5;                    // 25->5, 26->6, 27->5, 28->6
 }
 
 struct MpcEntry {
@@ -25,24 +35,54 @@ struct MpcEntry {
 
 class MpcTable {
 public:
-    static constexpr int kNumBuckets = 6;  // ply / 10 clamped to [0, 5]
-    static constexpr int kMaxDepth   = 16;
+    static constexpr int kNumBuckets      = 6;  // ply / 10 clamped to [0, 5]
+    static constexpr int kMaxDepth        = 16;
+    static constexpr int kEgMpcMinEmpties = 13;
+    static constexpr int kEgMpcMaxEmpties = 28;
 
     MpcTable() noexcept {
         mean_leaf_sigma_.fill(640.0f);
     }
 
     // CSV columns: ply_bucket,depth,d_shallow,a,b,sigma
+    // Optional endgame lines: # eg_mpc: empties,d_shallow,a,b,sigma
     bool load_csv(const std::string& path) {
         std::ifstream ifs(path);
         if (!ifs) return false;
 
         std::array<std::array<MpcEntry, kMaxDepth + 1>, kNumBuckets> tmp{};
+        std::array<MpcEntry, kEgMpcMaxEmpties + 1> eg_tmp{};
 
         std::string line;
         int loaded = 0;
+        int eg_loaded = 0;
         while (std::getline(ifs, line)) {
-            if (line.empty() || line[0] == '#') continue;
+            if (line.empty()) continue;
+
+            // Check for # eg_mpc: comment directive before skipping comments
+            const size_t first_ns = line.find_first_not_of(" \t");
+            if (first_ns == std::string::npos) continue;
+            if (line[first_ns] == '#') {
+                const std::string eg_prefix = "# eg_mpc:";
+                if (line.compare(first_ns, eg_prefix.size(), eg_prefix) == 0) {
+                    std::string rest = line.substr(first_ns + eg_prefix.size());
+                    for (char& ch : rest) {
+                        if (ch == ',') ch = ' ';
+                    }
+                    std::istringstream eiss(rest);
+                    int emp = -1, ds = -1;
+                    float a = 1.0f, b = 0.0f, sig = 0.0f;
+                    if (eiss >> emp >> ds >> a >> b >> sig) {
+                        if (emp >= kEgMpcMinEmpties && emp <= kEgMpcMaxEmpties &&
+                            ds == eg_mpc_shallow_depth(emp) &&
+                            a > 0.1f && sig >= 0.0f) {
+                            eg_tmp[emp] = MpcEntry{a, b, sig, true};
+                            ++eg_loaded;
+                        }
+                    }
+                }
+                continue;
+            }
             if (line.rfind("ply_bucket", 0) == 0) continue;
 
             for (char& ch : line) {
@@ -59,10 +99,135 @@ public:
             tmp[pb][d] = MpcEntry{a, b, sig, true};
             ++loaded;
         }
-        if (loaded == 0) return false;
+        if (loaded == 0 && eg_loaded == 0) return false;
 
         entries_ = tmp;
+        eg_entries_ = eg_tmp;
+        extrapolate_high_depths();
+        extrapolate_eg_entries();
         return true;
+    }
+
+    void set_entry(int ply_bucket, int depth, const MpcEntry& e) noexcept {
+        if (ply_bucket < 0 || ply_bucket >= kNumBuckets || depth < 3 || depth > kMaxDepth) return;
+        if (e.a <= 0.1f || e.sigma < 0.0f) return;
+        entries_[ply_bucket][depth] = e;
+        entries_[ply_bucket][depth].valid = true;
+    }
+
+    bool get_eg_entry(int empties, MpcEntry& out) const noexcept {
+        if (empties < kEgMpcMinEmpties || empties > kEgMpcMaxEmpties) return false;
+        if (!eg_entries_[empties].valid) return false;
+        out = eg_entries_[empties];
+        return true;
+    }
+
+    void set_eg_entry(int empties, const MpcEntry& e) noexcept {
+        if (empties < kEgMpcMinEmpties || empties > kEgMpcMaxEmpties) return;
+        if (e.a <= 0.1f || e.sigma < 0.0f) return;
+        eg_entries_[empties] = e;
+        eg_entries_[empties].valid = true;
+    }
+
+    bool has_eg_entries() const noexcept {
+        for (int e = kEgMpcMinEmpties; e <= kEgMpcMaxEmpties; ++e) {
+            if (eg_entries_[e].valid) return true;
+        }
+        return false;
+    }
+
+    void extrapolate_high_depths() noexcept {
+        for (int pb = 0; pb < kNumBuckets; ++pb) {
+            for (int d = 4; d <= kMaxDepth; ++d) {
+                if (entries_[pb][d].valid) continue;
+                int d_ref = -1;
+                for (int r = d - 1; r >= 3; --r) {
+                    if ((r & 1) == (d & 1) && entries_[pb][r].valid) {
+                        d_ref = r;
+                        break;
+                    }
+                }
+                if (d_ref < 0) continue;
+                const MpcEntry& ref = entries_[pb][d_ref];
+                const int ds = eg_d2_shallow_depth(d);
+                const int ds_ref = eg_d2_shallow_depth(d_ref);
+                const float num = static_cast<float>(std::max(1, d - ds));
+                const float den = static_cast<float>(std::max(1, d_ref - ds_ref));
+                const float scale = std::sqrt(num / den);
+                entries_[pb][d] = MpcEntry{
+                    ref.a, ref.b, std::max(ref.sigma * scale, 64.0f), true
+                };
+            }
+        }
+    }
+
+    void extrapolate_eg_entries() noexcept {
+        if (!has_eg_entries()) {
+            // Legacy CSV compatibility: synthesize conservative 13..20 entries from late-midgame (bucket 4).
+            for (int emp = kEgMpcMinEmpties; emp <= 20; ++emp) {
+                const int parity = emp & 1;
+                int best_pb = -1;
+                int best_d = -1;
+                // Prefer bucket 4 (ply 40..49 -> empties 20..11) and highest same-parity depth <= 10.
+                const std::array<int, kNumBuckets> pb_order = {4, 5, 3, 2, 1, 0};
+                for (int pb : pb_order) {
+                    for (int d = 10; d >= 3; --d) {
+                        if ((d & 1) == parity && entries_[pb][d].valid) {
+                            best_pb = pb;
+                            best_d = d;
+                            break;
+                        }
+                    }
+                    if (best_d >= 0) break;
+                }
+                if (best_d < 0) continue;
+                const MpcEntry& ref = entries_[best_pb][best_d];
+                const int ds = eg_mpc_shallow_depth(emp);
+                const int ds_ref = eg_d2_shallow_depth(best_d);
+                const float num = static_cast<float>(std::max(1, emp - ds));
+                const float den = static_cast<float>(std::max(1, best_d - ds_ref));
+                const float scale = std::sqrt(num / den);
+                eg_entries_[emp] = MpcEntry{
+                    ref.a, ref.b, std::max(ref.sigma * scale, 128.0f), true
+                };
+            }
+        }
+        // Extrapolate any missing entries across 13..28 (including 21..28) from nearest same-parity valid entry.
+        for (int emp = kEgMpcMinEmpties; emp <= kEgMpcMaxEmpties; ++emp) {
+            if (eg_entries_[emp].valid) continue;
+            int e_ref = -1;
+            int best_dist = 999;
+            for (int r = kEgMpcMinEmpties; r <= kEgMpcMaxEmpties; ++r) {
+                if (!eg_entries_[r].valid || (r & 1) != (emp & 1)) continue;
+                const int dist = std::abs(emp - r);
+                // Prefer smaller empties (calibrated) at equal distance
+                if (dist < best_dist || (dist == best_dist && r < e_ref)) {
+                    best_dist = dist;
+                    e_ref = r;
+                }
+            }
+            if (e_ref < 0) {
+                // Fallback to any parity if one parity bucket was completely empty
+                for (int r = kEgMpcMinEmpties; r <= kEgMpcMaxEmpties; ++r) {
+                    if (!eg_entries_[r].valid) continue;
+                    const int dist = std::abs(emp - r);
+                    if (dist < best_dist) {
+                        best_dist = dist;
+                        e_ref = r;
+                    }
+                }
+            }
+            if (e_ref < 0) continue;
+            const MpcEntry& ref = eg_entries_[e_ref];
+            const int ds = eg_mpc_shallow_depth(emp);
+            const int ds_ref = eg_mpc_shallow_depth(e_ref);
+            const float num = static_cast<float>(std::max(1, emp - ds));
+            const float den = static_cast<float>(std::max(1, e_ref - ds_ref));
+            const float scale = std::sqrt(num / den);
+            eg_entries_[emp] = MpcEntry{
+                ref.a, ref.b, std::max(ref.sigma * scale, 64.0f), true
+            };
+        }
     }
 
     void set_mean_leaf_sigma(int bucket, float val) noexcept {
@@ -111,12 +276,19 @@ public:
         return static_cast<int>(std::ceil(t_eff * e.sigma * scale));
     }
 
+    int calc_eg_margin(const MpcEntry& e, float eg_t, int ply,
+                       uint16_t leaf_sigma = 0) const noexcept {
+        const float scale = neural_scale(leaf_sigma, ply);
+        return static_cast<int>(std::ceil(eg_t * scale * e.sigma));
+    }
+
     static int predict_score(const MpcEntry& e, int shallow_score) noexcept {
         return static_cast<int>(std::lround(e.a * static_cast<float>(shallow_score) + e.b));
     }
 
 private:
     std::array<std::array<MpcEntry, kMaxDepth + 1>, kNumBuckets> entries_{};
+    std::array<MpcEntry, kEgMpcMaxEmpties + 1> eg_entries_{};
     std::array<float, kNumBuckets> mean_leaf_sigma_{};
 };
 

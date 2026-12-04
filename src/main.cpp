@@ -578,14 +578,17 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
     }
 
     p2c::train::MpcCalibConfig mcfg{};
-    mcfg.max_depth          = ap.get_int("--max-depth", 8);
-    mcfg.samples_per_bucket = ap.get_int("--samples-per-bucket", 128);
-    mcfg.num_threads        = ap.get_int("--threads", 4);
+    mcfg.max_depth            = ap.get_int("--max-depth", 8);
+    mcfg.samples_per_bucket   = ap.get_int("--samples-per-bucket", 128);
+    mcfg.num_threads          = ap.get_int("--threads", 4);
+    mcfg.calibrate_endgame    = !ap.has_flag("--no-eg-calib");
+    mcfg.eg_max_empties       = ap.get_int("--eg-max", 20);
+    mcfg.eg_samples_per_empty = ap.get_int("--eg-samples", 64);
 
     bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
         const auto cr = p2c::train::calibrate_mpc(ev, pool, out_csv, mcfg);
-        std::printf("CalibrateMPC[%s]: saved=%d pairs_fitted=%d nodes=%llu (%.2fs) -> %s\n",
-                    model_kind_name(mk), cr.saved ? 1 : 0, cr.pairs_fitted,
+        std::printf("CalibrateMPC[%s]: saved=%d pairs_fitted=%d eg_pairs_fitted=%d nodes=%llu (%.2fs) -> %s\n",
+                    model_kind_name(mk), cr.saved ? 1 : 0, cr.pairs_fitted, cr.eg_pairs_fitted,
                     static_cast<unsigned long long>(cr.nodes), cr.elapsed_sec, out_csv.c_str());
     });
     return ok ? 0 : 1;
@@ -628,17 +631,19 @@ inline int cmd_arena(const ArgParser& ap) {
     }
 
     p2c::arena::ArenaConfig cfg{};
-    cfg.depth           = ap.get_int("--depth", 4);
-    cfg.time_limit_ms   = ap.get_int("--time-ms", 0);
-    cfg.endgame_empties = ap.get_int("--endgame", 12);
-    cfg.num_threads     = ap.get_int("--threads", 4);
-    cfg.tt_mb           = static_cast<size_t>(ap.get_int("--tt-mb", 32));
-    cfg.smp             = ap.has_flag("--smp");
-    cfg.mpc_enabled     = (cand_mpc_ptr != nullptr || base_mpc_ptr != nullptr);
-    cfg.mpc_t_base      = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
-    cfg.sprt.elo0       = ap.get_double("--elo0", 0.0);
-    cfg.sprt.elo1       = ap.get_double("--elo1", 15.0);
-    cfg.sprt.max_games  = ap.get_int("--max-games", 600);
+    cfg.depth               = ap.get_int("--depth", 4);
+    cfg.time_limit_ms       = ap.get_int("--time-ms", 0);
+    cfg.endgame_empties     = ap.get_int("--endgame", 12);
+    cfg.endgame_mpc_empties = ap.get_int("--endgame-mpc", 0);
+    cfg.endgame_mpc_t       = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
+    cfg.num_threads         = ap.get_int("--threads", 4);
+    cfg.tt_mb               = static_cast<size_t>(ap.get_int("--tt-mb", 32));
+    cfg.smp                 = ap.has_flag("--smp");
+    cfg.mpc_enabled         = (cand_mpc_ptr != nullptr || base_mpc_ptr != nullptr);
+    cfg.mpc_t_base          = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
+    cfg.sprt.elo0           = ap.get_double("--elo0", 0.0);
+    cfg.sprt.elo1           = ap.get_double("--elo1", 15.0);
+    cfg.sprt.max_games      = ap.get_int("--max-games", 600);
 
     bool ok2 = false;
     bool ok = dispatch_eval(mk_cand, cand_w, [&](const auto& c_ev) {
@@ -669,20 +674,22 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     }
 
     p2c::arena::EdaxBenchConfig cfg{};
-    cfg.edax_bin        = ap.get_str("--edax-bin", "/home/ubuntu/edax-reversi/bin/lEdax-armv8.2-a");
-    cfg.eval_file       = ap.get_str("--edax-eval", "");
-    cfg.edax_level      = ap.get_int("--edax-level", 1);
-    cfg.num_pairs       = ap.get_int("--pairs", 100);
-    cfg.engine_depth    = ap.get_int("--depth", 4);
-    cfg.engine_time_ms  = ap.get_int("--time-ms", 0);
-    cfg.endgame_empties = ap.get_int("--endgame", 12);
-    cfg.num_threads     = ap.get_int("--threads", 4);
-    cfg.tt_mb           = static_cast<size_t>(ap.get_int("--tt-mb", 32));
-    cfg.mpc_enabled     = (mpc_ptr != nullptr);
-    cfg.mpc_t_base      = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
-    cfg.log_csv         = ap.get_str("--log", "");
-    cfg.gen_id          = static_cast<uint32_t>(ap.get_int("--gen", 0));
-    cfg.model_name      = model_kind_name(mk);
+    cfg.edax_bin            = ap.get_str("--edax-bin", "/home/ubuntu/edax-reversi/bin/lEdax-armv8.2-a");
+    cfg.eval_file           = ap.get_str("--edax-eval", "");
+    cfg.edax_level          = ap.get_int("--edax-level", 1);
+    cfg.num_pairs           = ap.get_int("--pairs", 100);
+    cfg.engine_depth        = ap.get_int("--depth", 4);
+    cfg.engine_time_ms      = ap.get_int("--time-ms", 0);
+    cfg.endgame_empties     = ap.get_int("--endgame", 12);
+    cfg.endgame_mpc_empties = ap.get_int("--endgame-mpc", 0);
+    cfg.endgame_mpc_t       = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
+    cfg.num_threads         = ap.get_int("--threads", 4);
+    cfg.tt_mb               = static_cast<size_t>(ap.get_int("--tt-mb", 32));
+    cfg.mpc_enabled         = (mpc_ptr != nullptr);
+    cfg.mpc_t_base          = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
+    cfg.log_csv             = ap.get_str("--log", "");
+    cfg.gen_id              = static_cast<uint32_t>(ap.get_int("--gen", 0));
+    cfg.model_name          = model_kind_name(mk);
 
     if (!p2c::arena::EdaxProcess::is_available(cfg.edax_bin)) {
         std::fprintf(stderr, "Error: Edax binary not executable at '%s'\n", cfg.edax_bin.c_str());
@@ -705,11 +712,14 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     const std::string ffo_p   = ap.get_str("--ffo", "data/ffo40_59.pos");
     const std::string mpc_p   = ap.get_str("--mpc-csv", "");
     const int limit           = std::clamp(ap.get_int("--limit", 20), 1, 20);
-    const int eval_depth      = ap.get_int("--eval-depth", 10);
-    const int threads         = std::max(1, ap.get_int("--threads", 4));
-    const size_t tt_mb        = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 256)));
-    const bool run_exact      = ap.has_flag("--exact");
-    const float mpc_t_base    = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
+    const int eval_depth        = ap.get_int("--eval-depth", 10);
+    const int eg_exact          = ap.get_int("--endgame", 0);
+    const int eg_mpc_empties    = ap.get_int("--endgame-mpc", 0);
+    const float eg_mpc_t        = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
+    const int threads           = std::max(1, ap.get_int("--threads", 4));
+    const size_t tt_mb          = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 256)));
+    const bool run_exact        = ap.has_flag("--exact");
+    const float mpc_t_base      = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
 
     struct FfoItem {
         int id;
@@ -768,7 +778,9 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             tt.clear();
             p2c::search::SearchConfig sc{};
             sc.max_depth             = eval_depth;
-            sc.endgame_exact_empties = 0; // force eval-based search up to eval_depth
+            sc.endgame_exact_empties = eg_exact;
+            sc.endgame_mpc_empties   = eg_mpc_empties;
+            sc.endgame_mpc_t         = eg_mpc_t;
             sc.num_threads           = threads;
             sc.mpc_enabled           = (mpc_ptr != nullptr);
             sc.mpc_t_base            = mpc_t_base;
@@ -1617,10 +1629,10 @@ inline void print_usage() {
         "Subcommands:\n"
         "  selfplay       Run 4-core independent self-play into mmap ring buffer (--treestrap, --opening-min/max)\n"
         "  train          Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate (--ring-v2, --leaf-weight, --pair-rank)\n"
-        "  calibrate-mpc  Calibrate eg_d2 MPC linear regression table to CSV (--ring-v2, --samples-per-bucket)\n"
-        "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv)\n"
-        "  bench-edax     Play fixed-depth XOT benchmark against Edax 4.6/4.7 (-book-usage off)\n"
-        "  bench-ffo      Evaluate trained model (and optional --exact solve) on FFO #40-59\n"
+        "  calibrate-mpc  Calibrate eg_d2 MPC (d=3..16) & endgame MPC (13..28) to CSV (--ring-v2, --eg-max, --eg-samples)\n"
+        "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv, --endgame-mpc)\n"
+        "  bench-edax     Play fixed-depth XOT benchmark against Edax 4.6/4.7 (--endgame-mpc, --endgame-mpc-t)\n"
+        "  bench-ffo      Evaluate trained model (and optional --exact solve) on FFO #40-59 (--endgame-mpc)\n"
         "  evolve         Run curriculum or Phase B/C DCR (--dcr, --pair-rank, --d-fast/deep, --eg-anchor, --p-deep, --pool-prob)\n"
     );
 }
