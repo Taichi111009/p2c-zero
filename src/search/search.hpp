@@ -389,7 +389,7 @@ public:
 
         const bool exact_eg = (empties <= cfg.endgame_exact_empties);
         const bool sel_eg   = (!exact_eg && cfg.mpc_enabled && mpc_ != nullptr &&
-                               cfg.endgame_mpc_empties > 0 &&
+                               cfg.endgame_mpc_empties > cfg.endgame_exact_empties &&
                                empties <= cfg.endgame_mpc_empties &&
                                mpc_->has_eg_entries());
         const int warmup_depth = exact_eg
@@ -760,7 +760,7 @@ private:
             const int empties = 64 - bb::popcount(P | O);
             const bool exact_eg = (empties <= cfg.endgame_exact_empties);
             const bool sel_eg   = (!exact_eg && cfg.mpc_enabled && mpc_ != nullptr &&
-                                   cfg.endgame_mpc_empties > 0 &&
+                                   cfg.endgame_mpc_empties > cfg.endgame_exact_empties &&
                                    empties <= cfg.endgame_mpc_empties &&
                                    mpc_->has_eg_entries());
             const int warmup_depth = exact_eg
@@ -998,6 +998,17 @@ private:
             return eg * SCORE_UNIT;
         }
 
+        // Sound O(1) stability cutoff during full-to-endgame search
+        if (depth >= empties && empties <= 26 &&
+            std::abs(alpha) < SCORE_MAX && std::abs(beta) < SCORE_MAX) {
+            const int a_eg = std::clamp(floor_div128(alpha), -64, 64);
+            const int b_eg = std::clamp(ceil_div128(beta), -64, 64);
+            int stab_sc = 0;
+            if (stability_cutoff(P, O, a_eg, b_eg, stab_sc)) {
+                return stab_sc * SCORE_UNIT;
+            }
+        }
+
         uint64_t moves = bb::get_moves(P, O);
         if (moves == 0ULL) {
             if (bb::get_moves(O, P) == 0ULL) {
@@ -1061,6 +1072,7 @@ private:
             int ds = 0;
             int margin = 0;
             bool mpc_ready = false;
+            bool is_eg_mpc = false;
 
             auto init_sigma_margin = [&](bool is_eg) {
                 if constexpr (Eval::kHasSigma) {
@@ -1078,6 +1090,7 @@ private:
                 if (mpc_->get_eg_entry(empties, me)) {
                     init_sigma_margin(true);
                     ds = eg_mpc_shallow_depth(empties);
+                    is_eg_mpc = true;
                     mpc_ready = (ds >= 1);
                 }
             } else if (depth < empties && depth >= 3 && depth <= MpcTable::kMaxDepth) {
@@ -1089,46 +1102,67 @@ private:
             }
 
             if (mpc_ready) {
-                // Disable TreeStrap collector during shallow MPC probes
+                // Disable TreeStrap collector during shallow MPC probes; allow midgame MPC inside deep (ds>=5) eg probes
                 TreeStrapCollector* const saved_ts = ts.ts_collector;
                 ts.ts_collector = nullptr;
+                const uint8_t probe_mpc_lvl = (is_eg_mpc && ds >= 5) ? mpc_lvl : 0;
+                const uint8_t tt_d = static_cast<uint8_t>(std::min(depth, 63));
+                int mpc_ret = 0;
+                bool mpc_done = false;
 
-                // Beta cutoff probe
-                const int bound_b = beta + margin;
-                if (bound_b <= SCORE_MAX) {
+                auto try_beta_probe = [&]() -> bool {
+                    const int bound_b = beta + margin;
+                    if (bound_b > SCORE_MAX) return false;
                     const int t_b = static_cast<int>(std::ceil((static_cast<float>(bound_b) - me.b) / me.a));
-                    if (t_b <= SCORE_MAX) {
-                        const int probe_b = std::max(-SCORE_MAX + 1, t_b);
-                        int sc = pvs(P, O, ds, probe_b - 1, probe_b, ply, false, 0, cfg, eval, ts);
-                        if (std::abs(sc) >= SCORE_ABORT) {
-                            ts.ts_collector = saved_ts;
-                            return SCORE_ABORT;
-                        }
-                        if (MpcTable::predict_score(me, sc) >= bound_b) {
-                            ts.ts_collector = saved_ts;
-                            return beta;
-                        }
+                    if (t_b > SCORE_MAX) return false;
+                    const int probe_b = std::max(-SCORE_MAX + 1, t_b);
+                    const int sc = pvs(P, O, ds, probe_b - 1, probe_b, ply, false, probe_mpc_lvl, cfg, eval, ts);
+                    if (std::abs(sc) >= SCORE_ABORT) {
+                        mpc_ret = SCORE_ABORT;
+                        mpc_done = true;
+                        return true;
                     }
+                    if (MpcTable::predict_score(me, sc) >= bound_b) {
+                        const int16_t cb = static_cast<int16_t>(std::clamp(beta, -SCORE_MAX, SCORE_MAX));
+                        tt_.store(key, tt_d, false, mpc_lvl, cb, static_cast<int16_t>(SCORE_INF), MOVE_NONE, gen_);
+                        mpc_ret = beta;
+                        mpc_done = true;
+                        return true;
+                    }
+                    return false;
+                };
+
+                auto try_alpha_probe = [&]() -> bool {
+                    const int bound_a = alpha - margin;
+                    if (bound_a < -SCORE_MAX) return false;
+                    const int t_a = static_cast<int>(std::floor((static_cast<float>(bound_a) - me.b) / me.a));
+                    if (t_a < -SCORE_MAX) return false;
+                    const int probe_a = std::min(SCORE_MAX - 1, t_a);
+                    const int sc = pvs(P, O, ds, probe_a, probe_a + 1, ply, false, probe_mpc_lvl, cfg, eval, ts);
+                    if (std::abs(sc) >= SCORE_ABORT) {
+                        mpc_ret = SCORE_ABORT;
+                        mpc_done = true;
+                        return true;
+                    }
+                    if (MpcTable::predict_score(me, sc) <= bound_a) {
+                        const int16_t ca = static_cast<int16_t>(std::clamp(alpha, -SCORE_MAX, SCORE_MAX));
+                        tt_.store(key, tt_d, false, mpc_lvl, static_cast<int16_t>(-SCORE_INF), ca, MOVE_NONE, gen_);
+                        mpc_ret = alpha;
+                        mpc_done = true;
+                        return true;
+                    }
+                    return false;
+                };
+
+                const bool beta_first = !has_static_eval || (static_cast<int>(static_eo.score) >= (alpha + beta) / 2);
+                if (beta_first) {
+                    if (!try_beta_probe()) (void)try_alpha_probe();
+                } else {
+                    if (!try_alpha_probe()) (void)try_beta_probe();
                 }
 
-                // Alpha cutoff probe
-                const int bound_a = alpha - margin;
-                if (bound_a >= -SCORE_MAX) {
-                    const int t_a = static_cast<int>(std::floor((static_cast<float>(bound_a) - me.b) / me.a));
-                    if (t_a >= -SCORE_MAX) {
-                        const int probe_a = std::min(SCORE_MAX - 1, t_a);
-                        int sc = pvs(P, O, ds, probe_a, probe_a + 1, ply, false, 0, cfg, eval, ts);
-                        if (std::abs(sc) >= SCORE_ABORT) {
-                            ts.ts_collector = saved_ts;
-                            return SCORE_ABORT;
-                        }
-                        if (MpcTable::predict_score(me, sc) <= bound_a) {
-                            ts.ts_collector = saved_ts;
-                            return alpha;
-                        }
-                    }
-                }
                 ts.ts_collector = saved_ts;
+                if (mpc_done) return mpc_ret;
             }
         }
 

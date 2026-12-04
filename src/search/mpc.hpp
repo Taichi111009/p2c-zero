@@ -19,11 +19,11 @@ inline constexpr int eg_d2_shallow_depth(int d) noexcept {
 
 // Parity-matched shallow depth schedule for selective endgame search (13..28 empties).
 // Preserves (empties - ds) % 2 == 0 so side-to-move at leaf matches parity.
+// Produces: 13->3, 14->2, 15->3, 16->4, 17->3, 18->4, 19->3, 20->4, 21->5, 22->4, ..., 28->6.
 inline constexpr int eg_mpc_shallow_depth(int empties) noexcept {
-    if (empties <= 14) return (empties % 2 == 0) ? 2 : 1; // 13->1, 14->2
-    if (empties <= 18) return (empties % 2 == 0) ? 4 : 3; // 15->3, 16->4, 17->3, 18->4
-    if (empties <= 24) return (empties % 2 == 0) ? 4 : 5; // 19->5, 20->4, 21->5, 22->4, 23->5, 24->4
-    return (empties % 2 == 0) ? 6 : 5;                    // 25->5, 26->6, 27->5, 28->6
+    const int q = empties / 4;
+    const int ds = q - ((q ^ empties) & 1);
+    return (ds >= 1) ? ds : ((empties & 1) ? 1 : 2);
 }
 
 struct MpcEntry {
