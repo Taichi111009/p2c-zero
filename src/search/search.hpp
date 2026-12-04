@@ -39,6 +39,7 @@ struct SearchConfig {
     uint8_t mpc_level              = 1;
     bool    multi_stage_mpc        = false; // E2-1: multi-stage selectivity (lvl 4 -> 3 -> 2)
     bool    static_mpc             = false; // E2-1: d=2 -> d_shallow=0 static ProbCut
+    bool    use_local_tt           = false; // E2-2A: opt-in 10..13-empty thread-local endgame TT
 };
 
 struct SearchResult {
@@ -487,7 +488,7 @@ public:
         main_ts.nodes = 0;
         main_ts.abort = AbortGuard{&stop_flag_, has_deadline, deadline, true};
         main_ts.clear_heuristics();
-        if (exact_eg || wld_eg || sel_eg) {
+        if (cfg.use_local_tt && (exact_eg || wld_eg || sel_eg)) {
             if (!main_local_tt_) main_local_tt_ = std::make_unique<LocalEndgameTT>();
             main_local_tt_->new_search();
             main_ts.local_tt = main_local_tt_.get();
@@ -935,7 +936,7 @@ private:
                                    cfg.endgame_mpc_empties > cfg.endgame_exact_empties &&
                                    empties <= cfg.endgame_mpc_empties &&
                                    mpc_->has_eg_entries());
-            if (exact_eg || wld_eg || sel_eg) {
+            if (cfg.use_local_tt && (exact_eg || wld_eg || sel_eg)) {
                 if (!local_tt) local_tt = std::make_unique<LocalEndgameTT>();
                 local_tt->new_search();
                 ts.local_tt = local_tt.get();

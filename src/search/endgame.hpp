@@ -1762,7 +1762,7 @@ inline int solve_endgame_nws_smp(uint64_t P, uint64_t O, TranspositionTable& tt,
                                  int num_threads, int& best_move, uint64_t& total_nodes,
                                  int initial_guess = 0,
                                  const eval::EndgameMoEval* mo_eval = nullptr,
-                                 bool use_local_tt = true) {
+                                 bool use_local_tt = false) {
     if (num_threads <= 1) {
         return solve_endgame_nws(P, O, tt, gen, best_move, total_nodes, initial_guess, mo_eval, use_local_tt);
     }

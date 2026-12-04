@@ -1281,7 +1281,7 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     const int threads           = std::max(1, ap.get_int("--threads", 4));
     const size_t tt_mb          = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 256)));
     const bool run_exact        = ap.has_flag("--exact");
-    const bool no_local_tt      = ap.has_flag("--no-local-tt");
+    const bool use_local_tt     = ap.has_flag("--use-local-tt");
     const bool multi_mpc        = ap.has_flag("--multi-mpc");
     const bool static_mpc       = ap.has_flag("--static-mpc");
     const float mpc_t_base      = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
@@ -1337,7 +1337,7 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
 
         std::printf("=== Trained-Eval FFO Benchmark (%zu problems, eval_d=%d, mpc=%s, T=%d, exact=%d, eg_mo=%s, local_tt=%d) ===\n",
                     count, eval_depth, mpc_ptr ? "ON" : "OFF", threads, run_exact ? 1 : 0,
-                    mo_eval ? "ON" : "OFF", no_local_tt ? 0 : 1);
+                    mo_eval ? "ON" : "OFF", use_local_tt ? 1 : 0);
         std::printf("  ID   Emp   Ply  Eval(d)   Exp   Move/Exp   Exact   ExactNodes\n");
 
         for (size_t i = 0; i < count; ++i) {
@@ -1359,6 +1359,7 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             sc.mpc_t_base            = mpc_t_base;
             sc.multi_stage_mpc       = multi_mpc;
             sc.static_mpc            = static_mpc;
+            sc.use_local_tt          = use_local_tt;
             const auto t0 = std::chrono::steady_clock::now();
             const auto er = engine.search(b.P, b.O, ply, sc);
             const auto t1 = std::chrono::steady_clock::now();
@@ -1381,7 +1382,7 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
                 int ex_mv = p2c::MOVE_NONE;
                 const auto e0 = std::chrono::steady_clock::now();
                 ex_sc = p2c::search::solve_endgame_nws_smp(
-                    b.P, b.O, tt, 1, threads, ex_mv, ex_n, 0, mo_eval.get(), !no_local_tt
+                    b.P, b.O, tt, 1, threads, ex_mv, ex_n, 0, mo_eval.get(), use_local_tt
                 );
                 const auto e1 = std::chrono::steady_clock::now();
                 exact_ms    += std::chrono::duration<double, std::milli>(e1 - e0).count();
