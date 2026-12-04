@@ -1171,6 +1171,7 @@ inline int cmd_arena(const ArgParser& ap) {
     p2c::arena::ArenaConfig cfg{};
     cfg.depth               = ap.get_int("--depth", 4);
     cfg.time_limit_ms       = ap.get_int("--time-ms", 0);
+    cfg.game_time_ms        = ap.get_int("--game-time-ms", 0);
     cfg.endgame_empties          = ap.get_int("--endgame", 12);
     cfg.endgame_mpc_empties      = ap.get_int("--endgame-mpc", 0);
     cfg.endgame_mpc_t            = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
@@ -1233,6 +1234,26 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.num_pairs           = ap.get_int("--pairs", 100);
     cfg.engine_depth        = ap.get_int("--depth", 4);
     cfg.engine_time_ms      = ap.get_int("--time-ms", 0);
+    cfg.engine_game_time_ms = ap.get_int("--game-time-ms", 0);
+    cfg.edax_move_time_ms   = ap.get_int("--edax-move-time-ms", 0);
+    cfg.edax_game_time_ms   = ap.get_int("--edax-game-time-ms", 0);
+    const int equal_game_ms = ap.get_int("--equal-game-time-ms", 0);
+    const int equal_move_ms = ap.get_int("--equal-move-time-ms", 0);
+    if (equal_game_ms > 0) {
+        cfg.engine_game_time_ms = equal_game_ms;
+        cfg.edax_game_time_ms   = equal_game_ms;
+        cfg.edax_level          = 60;
+        cfg.engine_depth        = 60;
+        cfg.engine_time_ms      = 0;
+        cfg.edax_move_time_ms   = 0;
+    } else if (equal_move_ms > 0) {
+        cfg.engine_time_ms      = equal_move_ms;
+        cfg.edax_move_time_ms   = equal_move_ms;
+        cfg.edax_level          = 60;
+        cfg.engine_depth        = 60;
+        cfg.engine_game_time_ms = 0;
+        cfg.edax_game_time_ms   = 0;
+    }
     cfg.endgame_empties        = ap.get_int("--endgame", 12);
     cfg.endgame_wld_empties    = ap.get_int("--endgame-wld", 0);
     cfg.endgame_mpc_empties    = ap.get_int("--endgame-mpc", 0);
@@ -1259,6 +1280,12 @@ inline int cmd_bench_edax(const ArgParser& ap) {
         std::printf("EdaxBench[-l %d, book=off]: Games=%d W=%d D=%d L=%d | WR=%.2f%% AvgDiff=%+.2f Elo=%.1f +/-%.1f (%.2fs)\n",
                     cfg.edax_level, res.games, res.wins, res.draws, res.losses,
                     res.win_rate * 100.0, res.avg_disc_diff, res.elo, res.elo_ci95, res.elapsed_sec);
+        const double p2c_spg  = (res.games > 0) ? (res.p2c_total_sec / static_cast<double>(res.games)) : 0.0;
+        const double edax_spg = (res.games > 0) ? (res.edax_total_sec / static_cast<double>(res.games)) : 0.0;
+        const double p2c_mpm  = (res.p2c_moves > 0) ? (res.p2c_total_sec * 1000.0 / static_cast<double>(res.p2c_moves)) : 0.0;
+        const double edax_mpm = (res.edax_moves > 0) ? (res.edax_total_sec * 1000.0 / static_cast<double>(res.edax_moves)) : 0.0;
+        std::printf("Time[P2C=%.2fs/g (%.0fms/m, avg_d=%.1f) vs Edax=%.2fs/g (%.0fms/m)]\n",
+                    p2c_spg, p2c_mpm, res.p2c_avg_depth, edax_spg, edax_mpm);
     }, pwl_p);
     return ok ? 0 : 1;
 }
@@ -2229,8 +2256,8 @@ inline void print_usage() {
         "  calibrate-mpc  Calibrate eg_d2 MPC (d=2..16) & endgame MPC (15..30) to CSV (--ring-v2, --pwl-csv, --high-depth-samples, --eg-max, --eg-samples)\n"
         "  calibrate-pwl  Fit odd-symmetric per-ply 2-segment PWL integer scaling (--ring-v2, --samples, --out)\n"
         "  train-eg-mo    Train L2-resident 4-pattern EndgameMoEval (.egmo) from v2 ring buffer (--ring-v2, --out, --steps)\n"
-        "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv, --pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc)\n"
-        "  bench-edax     Play fixed-depth XOT benchmark against Edax 4.6/4.7 (--pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc)\n"
+        "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv, --game-time-ms, --pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc)\n"
+        "  bench-edax     Play XOT benchmark against Edax 4.6/4.7 (--equal-game-time-ms, --equal-move-time-ms, --game-time-ms, --edax-game-time-ms, --edax-move-time-ms, --pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc)\n"
         "  bench-ffo      Evaluate trained model (and optional --exact solve) on FFO #40-59 (--pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc)\n"
         "  evolve         Run curriculum or Phase B/C DCR (--dcr, --pair-rank, --d-fast/deep, --eg-anchor, --p-deep, --pool-prob)\n"
     );

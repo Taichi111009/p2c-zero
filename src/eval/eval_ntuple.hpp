@@ -162,6 +162,7 @@ public:
     };
 
     struct PatternTables {
+        alignas(64) std::array<std::array<uint16_t, kNumPatterns>, 64> delta_pow3{};
         std::array<PatSpec, kNumPatterns>         pats{};
         std::array<TypeSymInfo, kNumTypes>        types{};
         std::array<std::array<SqPatUpdate, 20>, 64> sq_updates{};
@@ -430,6 +431,13 @@ public:
     }
 
     void make_move(uint64_t, uint64_t, int sq, uint64_t flipped) noexcept {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        if (stm_ == 0) {
+            apply_move_neon<false>(sq, flipped);
+        } else {
+            apply_move_neon<true>(sq, flipped);
+        }
+#else
         const auto& tbl = tables();
         if (stm_ == 0) {
             // stm==0 corresponds to trit=0: empty(1)->0 (-pow3), opp(2)->0 (-2*pow3)
@@ -466,11 +474,19 @@ public:
                 }
             }
         }
+#endif
         stm_ ^= 1u;
     }
 
     void unmake_move(uint64_t, uint64_t, int sq, uint64_t flipped) noexcept {
         stm_ ^= 1u;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        if (stm_ == 0) {
+            apply_move_neon<true>(sq, flipped);
+        } else {
+            apply_move_neon<false>(sq, flipped);
+        }
+#else
         const auto& tbl = tables();
         if (stm_ == 0) {
             const uint8_t sc = tbl.sq_count[sq];
@@ -505,6 +521,7 @@ public:
                 }
             }
         }
+#endif
     }
 
     void make_pass() noexcept { stm_ ^= 1u; }
@@ -533,12 +550,6 @@ public:
     const uint16_t* raw_indices() const noexcept { return idx_; }
     uint8_t stm() const noexcept { return stm_; }
 
-private:
-    static std::shared_ptr<const Weights> default_zero_weights() {
-        static auto z = std::make_shared<const Weights>();
-        return z;
-    }
-
     static void compute_indices_rel(uint64_t P, uint64_t O, uint16_t out_idx[kNumPatterns]) noexcept {
         const auto& tbl = tables();
         uint8_t trit[64];
@@ -557,6 +568,67 @@ private:
             out_idx[p] = static_cast<uint16_t>(idx);
         }
     }
+
+private:
+    static std::shared_ptr<const Weights> default_zero_weights() {
+        static auto z = std::make_shared<const Weights>();
+        return z;
+    }
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    template <bool Add>
+    void apply_move_neon(int sq, uint64_t flipped) noexcept {
+        const auto& dp3 = tables().delta_pow3;
+        uint16x8_t f0 = vdupq_n_u16(0), f1 = vdupq_n_u16(0), f2 = vdupq_n_u16(0), f3 = vdupq_n_u16(0);
+        uint16x8_t f4 = vdupq_n_u16(0), f5 = vdupq_n_u16(0), f6 = vdupq_n_u16(0), f7 = vdupq_n_u16(0);
+        uint64_t f = flipped;
+        while (f) {
+            const int fsq = bb::ctz(f);
+            f &= (f - 1);
+            const uint16_t* fp = dp3[fsq].data();
+            f0 = vaddq_u16(f0, vld1q_u16(fp + 0));
+            f1 = vaddq_u16(f1, vld1q_u16(fp + 8));
+            f2 = vaddq_u16(f2, vld1q_u16(fp + 16));
+            f3 = vaddq_u16(f3, vld1q_u16(fp + 24));
+            f4 = vaddq_u16(f4, vld1q_u16(fp + 32));
+            f5 = vaddq_u16(f5, vld1q_u16(fp + 40));
+            f6 = vaddq_u16(f6, vld1q_u16(fp + 48));
+            f7 = vaddq_u16(f7, vld1q_u16(fp + 56));
+        }
+
+        const uint16_t* sp = dp3[sq].data();
+        const uint16x8_t d0 = vaddq_u16(vld1q_u16(sp + 0),  vshlq_n_u16(f0, 1));
+        const uint16x8_t d1 = vaddq_u16(vld1q_u16(sp + 8),  vshlq_n_u16(f1, 1));
+        const uint16x8_t d2 = vaddq_u16(vld1q_u16(sp + 16), vshlq_n_u16(f2, 1));
+        const uint16x8_t d3 = vaddq_u16(vld1q_u16(sp + 24), vshlq_n_u16(f3, 1));
+        const uint16x8_t d4 = vaddq_u16(vld1q_u16(sp + 32), vshlq_n_u16(f4, 1));
+        const uint16x8_t d5 = vaddq_u16(vld1q_u16(sp + 40), vshlq_n_u16(f5, 1));
+        const uint16x8_t d6 = vaddq_u16(vld1q_u16(sp + 48), vshlq_n_u16(f6, 1));
+        const uint16x8_t d7 = vaddq_u16(vld1q_u16(sp + 56), vshlq_n_u16(f7, 1));
+
+        uint16x8_t v0 = vld1q_u16(idx_ + 0),  v1 = vld1q_u16(idx_ + 8);
+        uint16x8_t v2 = vld1q_u16(idx_ + 16), v3 = vld1q_u16(idx_ + 24);
+        uint16x8_t v4 = vld1q_u16(idx_ + 32), v5 = vld1q_u16(idx_ + 40);
+        uint16x8_t v6 = vld1q_u16(idx_ + 48), v7 = vld1q_u16(idx_ + 56);
+
+        if constexpr (Add) {
+            v0 = vaddq_u16(v0, d0); v1 = vaddq_u16(v1, d1);
+            v2 = vaddq_u16(v2, d2); v3 = vaddq_u16(v3, d3);
+            v4 = vaddq_u16(v4, d4); v5 = vaddq_u16(v5, d5);
+            v6 = vaddq_u16(v6, d6); v7 = vaddq_u16(v7, d7);
+        } else {
+            v0 = vsubq_u16(v0, d0); v1 = vsubq_u16(v1, d1);
+            v2 = vsubq_u16(v2, d2); v3 = vsubq_u16(v3, d3);
+            v4 = vsubq_u16(v4, d4); v5 = vsubq_u16(v5, d5);
+            v6 = vsubq_u16(v6, d6); v7 = vsubq_u16(v7, d7);
+        }
+
+        vst1q_u16(idx_ + 0,  v0); vst1q_u16(idx_ + 8,  v1);
+        vst1q_u16(idx_ + 16, v2); vst1q_u16(idx_ + 24, v3);
+        vst1q_u16(idx_ + 32, v4); vst1q_u16(idx_ + 40, v5);
+        vst1q_u16(idx_ + 48, v6); vst1q_u16(idx_ + 56, v7);
+    }
+#endif
 
     EvalOutput evaluate_with_indices_neon(uint64_t P, uint64_t O, int ply,
                                           const uint16_t pat_idx[kNumPatterns],
@@ -904,6 +976,7 @@ private:
                             static_cast<uint16_t>(pow3_arr[i]),
                             static_cast<uint8_t>(pat_idx)
                         };
+                        tbl.delta_pow3[sq][pat_idx] = static_cast<uint16_t>(pow3_arr[i]);
                     }
                     ++pat_idx;
                 }
@@ -916,7 +989,7 @@ private:
     }
 
     std::shared_ptr<const Weights> weights_;
-    uint16_t idx_[kNumPatterns]{};
+    alignas(16) uint16_t idx_[kNumPatterns]{};
     uint8_t  stm_           = 0;
     bool     use_nonlinear_ = true;
     PwlCalTable pwl_{};

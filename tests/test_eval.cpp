@@ -472,6 +472,90 @@ int main() {
         test_extreme_weights(cb16, positions, "CandB-32to16");
     }
 
+    // E2-3: Branchless NEON vaddq_u16 / vsubq_u16 incremental update bit-exact test (500 random games)
+    {
+        auto w_inc = std::make_shared<FusedNTupleEval::Weights>();
+        FusedNTupleEval ev(w_inc, true);
+        const auto& tbl = FusedNTupleEval::tables();
+
+        uint64_t rng = 0xE23BEEF001ULL;
+        auto next_u64 = [&]() -> uint64_t {
+            uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+
+        auto check_exact = [&](uint64_t P, uint64_t O) {
+            uint16_t exp_idx[FusedNTupleEval::kNumPatterns];
+            FusedNTupleEval::compute_indices_rel(P, O, exp_idx);
+            const uint16_t* got = ev.raw_indices();
+            const uint8_t stm = ev.stm();
+            for (int p = 0; p < FusedNTupleEval::kNumPatterns; ++p) {
+                const uint16_t ref = stm ? static_cast<uint16_t>(tbl.pats[p].max_idx - exp_idx[p])
+                                         : exp_idx[p];
+                assert(got[p] == ref);
+            }
+        };
+
+        uint64_t total_steps = 0;
+        for (int g = 0; g < 500; ++g) {
+            Board b = Board::initial();
+            ev.reset(b.P, b.O);
+            check_exact(b.P, b.O);
+            int consec_pass = 0;
+
+            while (b.empties() > 0 && consec_pass < 2) {
+                uint64_t moves = bb::get_moves(b.P, b.O);
+                if (moves == 0ULL) {
+                    if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                    ev.make_pass();
+                    Board bp = apply_pass(b);
+                    check_exact(bp.P, bp.O);
+                    // Exercise unmake_pass + re-apply make_pass periodically
+                    if ((total_steps & 7ULL) == 0ULL) {
+                        ev.unmake_pass();
+                        check_exact(b.P, b.O);
+                        ev.make_pass();
+                    }
+                    b = bp;
+                    ++consec_pass;
+                    ++total_steps;
+                    continue;
+                }
+                consec_pass = 0;
+
+                // Periodically probe an alternative move via make_move -> check -> unmake_move
+                const int n = bb::popcount(moves);
+                if (n >= 2 && (total_steps & 3ULL) == 0ULL) {
+                    const int alt_sq = bb::ctz(moves);
+                    const uint64_t alt_fl = bb::calc_flip(b.P, b.O, alt_sq);
+                    const Board alt_b = apply_move(b, alt_sq, alt_fl);
+                    ev.make_move(b.P, b.O, alt_sq, alt_fl);
+                    check_exact(alt_b.P, alt_b.O);
+                    ev.unmake_move(b.P, b.O, alt_sq, alt_fl);
+                    check_exact(b.P, b.O);
+                }
+
+                int pick = static_cast<int>(next_u64() % static_cast<uint64_t>(n));
+                int sq = MOVE_NONE;
+                uint64_t m = moves;
+                while (m) {
+                    const int s = bb::ctz(m);
+                    m &= (m - 1);
+                    if (pick-- == 0) { sq = s; break; }
+                }
+                const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+                ev.make_move(b.P, b.O, sq, fl);
+                b = apply_move(b, sq, fl);
+                check_exact(b.P, b.O);
+                ++total_steps;
+            }
+        }
+        std::printf("[PASS] E2-3 NEON vaddq_u16/vsubq_u16 incremental update (500 games, %llu steps, 64 patterns exact)\n",
+                    static_cast<unsigned long long>(total_steps));
+    }
+
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;
 }

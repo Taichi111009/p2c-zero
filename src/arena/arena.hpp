@@ -22,6 +22,7 @@ namespace p2c::arena {
 struct ArenaConfig {
     int        depth                    = 4;
     int        time_limit_ms            = 0;
+    int        game_time_ms             = 0;
     int        endgame_empties          = 12;
     int        endgame_mpc_empties      = 0;
     float      endgame_mpc_t            = 1.85f;
@@ -58,11 +59,14 @@ inline int play_single_arena_game(search::SearchEngine<EvalBlack>& eng_b,
                                   const XotOpening& op,
                                   const search::SearchConfig& cfg_b,
                                   const search::SearchConfig& cfg_w,
-                                  uint64_t& nodes_out) {
+                                  uint64_t& nodes_out,
+                                  int game_time_ms = 0) {
     Board b = op.board;
     int ply = op.ply;
     bool stm_is_black = ((ply & 1) == 0);
     int consec_pass = 0;
+    int rem_b_ms = game_time_ms;
+    int rem_w_ms = game_time_ms;
 
     while (b.empties() > 0 && consec_pass < 2) {
         const uint64_t m = bb::get_moves(b.P, b.O);
@@ -76,10 +80,29 @@ inline int play_single_arena_game(search::SearchEngine<EvalBlack>& eng_b,
         consec_pass = 0;
 
         search::SearchResult res{};
+        const auto m_t0 = std::chrono::steady_clock::now();
         if (stm_is_black) {
-            res = eng_b.search(b.P, b.O, ply, cfg_b);
+            if (game_time_ms > 0) {
+                search::SearchConfig mcfg = cfg_b;
+                search::compute_move_time_budget(rem_b_ms, b.empties(), mcfg.soft_time_limit_ms, mcfg.time_limit_ms);
+                res = eng_b.search(b.P, b.O, ply, mcfg);
+                const int spent = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - m_t0).count());
+                rem_b_ms = std::max(5, rem_b_ms - spent);
+            } else {
+                res = eng_b.search(b.P, b.O, ply, cfg_b);
+            }
         } else {
-            res = eng_w.search(b.P, b.O, ply, cfg_w);
+            if (game_time_ms > 0) {
+                search::SearchConfig mcfg = cfg_w;
+                search::compute_move_time_budget(rem_w_ms, b.empties(), mcfg.soft_time_limit_ms, mcfg.time_limit_ms);
+                res = eng_w.search(b.P, b.O, ply, mcfg);
+                const int spent = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - m_t0).count());
+                rem_w_ms = std::max(5, rem_w_ms - spent);
+            } else {
+                res = eng_w.search(b.P, b.O, ply, cfg_w);
+            }
         }
         nodes_out += res.nodes;
 
@@ -152,10 +175,10 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
             const auto& op = openings[static_cast<size_t>(pid) % openings.size()];
             tt_c.clear();
             tt_b.clear();
-            const int blk_diff1 = play_single_arena_game(eng_c, eng_b, op, scfg_c, scfg_b, result.total_nodes);
+            const int blk_diff1 = play_single_arena_game(eng_c, eng_b, op, scfg_c, scfg_b, result.total_nodes, cfg.game_time_ms);
             tt_c.clear();
             tt_b.clear();
-            const int blk_diff2 = play_single_arena_game(eng_b, eng_c, op, scfg_b, scfg_c, result.total_nodes);
+            const int blk_diff2 = play_single_arena_game(eng_b, eng_c, op, scfg_b, scfg_c, result.total_nodes, cfg.game_time_ms);
 
             result.sprt.record_pair(blk_diff1, -blk_diff2);
             if (result.sprt.state() != SprtState::RUNNING) break;
@@ -189,10 +212,10 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
                     const auto& op = openings[static_cast<size_t>(pid) % openings.size()];
                     tt_c.clear();
                     tt_b.clear();
-                    const int blk_diff1 = play_single_arena_game(eng_c, eng_b, op, scfg_c, scfg_b, local_nodes);
+                    const int blk_diff1 = play_single_arena_game(eng_c, eng_b, op, scfg_c, scfg_b, local_nodes, cfg.game_time_ms);
                     tt_c.clear();
                     tt_b.clear();
-                    const int blk_diff2 = play_single_arena_game(eng_b, eng_c, op, scfg_b, scfg_c, local_nodes);
+                    const int blk_diff2 = play_single_arena_game(eng_b, eng_c, op, scfg_b, scfg_c, local_nodes, cfg.game_time_ms);
 
                     std::lock_guard<std::mutex> lk(sprt_mtx);
                     if (result.sprt.state() == SprtState::RUNNING) {

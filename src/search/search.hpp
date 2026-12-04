@@ -31,7 +31,8 @@ struct SearchConfig {
     int     endgame_mpc_empties    = 0;     // 0 = disabled (legacy behavior)
     float   endgame_mpc_t          = 1.85f; // Selective endgame MPC sigma multiplier
     int     endgame_mpc_leaf_exact = 16;    // Exact leaf handoff inside selective endgame
-    int     time_limit_ms          = 0;     // 0 = unlimited
+    int     time_limit_ms          = 0;     // 0 = unlimited (Hard Deadline)
+    int     soft_time_limit_ms     = 0;     // 0 = disabled (Soft Deadline for natural ID stop)
     int     num_threads            = 1;     // 1 = self-play; 4 = Lazy SMP
     bool    mpc_enabled            = false;
     bool    mpc_dyn_t              = true;
@@ -80,6 +81,39 @@ struct TreeStrapNode {
     uint8_t  search_depth = 0;
     uint8_t  flags        = 0;
 };
+
+// Dynamic game-clock budget allocator (phase-weighted remaining-move ratio).
+inline void compute_move_time_budget(int remaining_ms, int empties,
+                                     int& out_soft_ms, int& out_hard_ms) noexcept {
+    auto phase_weight = [](int e) constexpr noexcept -> double {
+        if (e <= 12) return 0.10;
+        if (e <= 18) return 0.55;
+        if (e <= 28) return 1.50;
+        if (e <= 42) return 1.15;
+        return 0.70;
+    };
+
+    const int emp_c = std::clamp(empties, 1, 60);
+    double w_sum = 0.0;
+    for (int e = emp_c; e >= 1; e -= 2) {
+        w_sum += phase_weight(e);
+    }
+    const double w_cur = phase_weight(emp_c);
+
+    const int rem     = std::max(5, remaining_ms);
+    const int reserve = std::min(40, std::max(0, rem / 10));
+    const int usable  = std::max(5, rem - reserve);
+
+    const double raw_soft = static_cast<double>(rem) * (w_cur / std::max(1e-6, w_sum));
+    const int soft_cap    = std::max(5, static_cast<int>(static_cast<double>(usable) * 0.35));
+    const int soft        = std::clamp(static_cast<int>(std::lround(raw_soft)), 5, soft_cap);
+
+    const int hard_cap = std::max(soft, static_cast<int>(static_cast<double>(usable) * 0.60));
+    const int hard     = std::clamp(static_cast<int>(std::lround(static_cast<double>(soft) * 2.2)), soft, hard_cap);
+
+    out_soft_ms = soft;
+    out_hard_ms = hard;
+}
 
 struct TreeStrapCollector {
     static constexpr size_t kDedupSlots = 4096u;
@@ -440,6 +474,10 @@ public:
             opp.score = -opp.score;
             return opp;
         }
+        if ((root_moves & (root_moves - 1)) == 0ULL &&
+            (cfg.time_limit_ms > 0 || cfg.soft_time_limit_ms > 0)) {
+            return SearchResult{bb::ctz(root_moves), 0, 1, 1, false};
+        }
 
         // Initialize safe fallback before any depth completes (guarantees valid move on 1ms abort)
         Eval main_eval = base_eval_;
@@ -495,6 +533,13 @@ public:
         }
 
         const uint8_t mpc_lvl = (cfg.mpc_enabled && mpc_ != nullptr) ? cfg.mpc_level : 0;
+        const bool has_soft   = (cfg.soft_time_limit_ms > 0);
+        double cur_soft_ms    = static_cast<double>(cfg.soft_time_limit_ms);
+        const double hard_cap = has_deadline ? static_cast<double>(std::max(1, cfg.time_limit_ms))
+                                             : (cur_soft_ms * 2.2);
+        int prev_move  = best_res.best_move;
+        int prev_score = best_res.score;
+        int stable_cnt = 0;
 
         for (int d = 1; d <= warmup_depth; ++d) {
             if (has_deadline && std::chrono::steady_clock::now() >= deadline) {
@@ -522,6 +567,32 @@ public:
             if (exact_eg && d >= empties) {
                 best_res.exact_endgame = true;
                 break;
+            }
+
+            if (d >= 2) {
+                const int score_diff = std::abs(best_res.score - prev_score);
+                if (iter_move != prev_move || score_diff >= 192) {
+                    stable_cnt = 0;
+                    if (has_soft) {
+                        cur_soft_ms = std::min(hard_cap,
+                            std::max(cur_soft_ms, static_cast<double>(cfg.soft_time_limit_ms) * 1.4));
+                    }
+                } else if (score_diff <= 64) {
+                    ++stable_cnt;
+                } else {
+                    stable_cnt = 0;
+                }
+            }
+            prev_move  = iter_move;
+            prev_score = best_res.score;
+
+            if (has_soft && !exact_eg && !wld_eg && !sel_eg && d < warmup_depth) {
+                const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start_tp).count();
+                if (elapsed_ms >= cur_soft_ms ||
+                    (d >= 10 && stable_cnt >= 3 && elapsed_ms >= cur_soft_ms * 0.65)) {
+                    break;
+                }
             }
         }
 
@@ -619,8 +690,12 @@ public:
                     if (target_lvl < 4) {
                         if (run_sel_eg_aspiration(P, O, empties, ply, 4, cfg, main_eval, main_ts,
                                                   best_res.best_move, best_res.score, best_res.completed_depth, true)) {
-                            (void)run_sel_eg_aspiration(P, O, empties, ply, target_lvl, cfg, main_eval, main_ts,
-                                                        best_res.best_move, best_res.score, best_res.completed_depth, true);
+                            const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - start_tp).count();
+                            if (!has_soft || elapsed_ms < cur_soft_ms) {
+                                (void)run_sel_eg_aspiration(P, O, empties, ply, target_lvl, cfg, main_eval, main_ts,
+                                                            best_res.best_move, best_res.score, best_res.completed_depth, true);
+                            }
                         }
                     } else {
                         (void)run_sel_eg_aspiration(P, O, empties, ply, target_lvl, cfg, main_eval, main_ts,

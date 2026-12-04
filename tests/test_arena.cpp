@@ -1131,6 +1131,99 @@ static void test_phase_e2_multi_mpc_and_static_probcut(const std::vector<XotOpen
     std::printf("[PASS] Phase E2 3-bit mpc_level TT protection, d=2->0 Static ProbCut, & multi_stage_mpc smoke\n");
 }
 
+static void test_phase_e3_dynamic_time_and_forced_move(const std::vector<XotOpening>& openings) {
+    // 1. Verify compute_move_time_budget bounds and phase weighting
+    int soft_mid = 0, hard_mid = 0;
+    int soft_crit = 0, hard_crit = 0;
+    int soft_end = 0, hard_end = 0;
+    compute_move_time_budget(3000, 36, soft_mid, hard_mid);
+    compute_move_time_budget(3000, 24, soft_crit, hard_crit);
+    compute_move_time_budget(3000, 10, soft_end, hard_end);
+    CHECK(soft_mid >= 5 && hard_mid >= soft_mid);
+    CHECK(soft_crit >= 5 && hard_crit >= soft_crit);
+    CHECK(soft_crit > soft_mid); // empties=24 critical zone has fewer remaining moves & higher weight 1.50
+    CHECK(soft_end >= 5 && hard_end >= soft_end);
+
+    int tiny_soft = 0, tiny_hard = 0;
+    compute_move_time_budget(12, 24, tiny_soft, tiny_hard);
+    CHECK(tiny_soft >= 5 && tiny_hard >= tiny_soft);
+
+    // 2. Forced 1-legal-move immediate fast-path when timed
+    Board forced_b{};
+    forced_b.P = (1ULL << 0);
+    forced_b.O = (1ULL << 1);
+    const uint64_t fm = bb::get_moves(forced_b.P, forced_b.O);
+    CHECK(bb::popcount(fm) == 1);
+    const int expected_mv = bb::ctz(fm);
+
+    TranspositionTable tt(8);
+    SearchEngine<MobilityEval> eng(tt, nullptr, MobilityEval{});
+    SearchConfig fcfg{};
+    fcfg.max_depth          = 60;
+    fcfg.soft_time_limit_ms = 50;
+    fcfg.time_limit_ms      = 100;
+    fcfg.num_threads        = 4;
+    const auto fr = eng.search(forced_b.P, forced_b.O, 57, fcfg);
+    CHECK(fr.best_move == expected_mv);
+    CHECK(fr.nodes == 1ULL);
+
+    // 3. Paired arena with game_time_ms = 2000 finishes within time budget
+    ArenaConfig acfg{};
+    acfg.depth                 = 60;
+    acfg.game_time_ms          = 2000;
+    acfg.endgame_empties       = 14;
+    acfg.num_threads           = 1;
+    acfg.tt_mb                 = 8;
+    acfg.sprt.max_games        = 2;
+    const auto ar = run_xot_arena(MobilityEval{}, nullptr, MobilityEval{}, nullptr, openings, acfg);
+    CHECK(ar.sprt.total_games() == 2);
+    CHECK(ar.elapsed_sec < 9.5);
+    std::printf("[PASS] Phase E3 dynamic time management (soft=%dms crit=%dms), forced 1-move skip, & Arena clock (%.2fs)\n",
+                soft_mid, soft_crit, ar.elapsed_sec);
+}
+
+static void test_phase_e3_edax_equal_time_smoke(const std::vector<XotOpening>& openings) {
+    const std::string edax_bin = "/home/ubuntu/edax-reversi/bin/lEdax-armv8.2-a";
+    if (!EdaxProcess::is_available(edax_bin)) {
+        std::printf("[SKIP] Edax 4.7 binary not present at %s\n", edax_bin.c_str());
+        return;
+    }
+
+    // 1. Equal game-time benchmark (2000ms/game vs -l 60, 2 pairs = 4 games)
+    EdaxBenchConfig cfg{};
+    cfg.edax_bin            = edax_bin;
+    cfg.edax_level          = 60;
+    cfg.edax_game_time_ms   = 2000;
+    cfg.engine_game_time_ms = 2000;
+    cfg.engine_depth        = 60;
+    cfg.num_pairs           = 2;
+    cfg.endgame_empties     = 14;
+    cfg.num_threads         = 2;
+    cfg.tt_mb               = 8;
+
+    const auto res = run_edax_benchmark(MobilityEval{}, nullptr, openings, cfg);
+    CHECK(res.available);
+    CHECK(res.games == 4);
+    CHECK(res.protocol_errors == 0);
+    CHECK(res.p2c_total_sec > 0.0 && res.edax_total_sec > 0.0);
+    CHECK(res.p2c_moves > 0 && res.edax_moves > 0);
+    CHECK(res.p2c_avg_depth > 0.0);
+    CHECK((res.p2c_total_sec / 4.0) <= 3.5);
+
+    // 2. Direct move-time 1000ms smoke with -l 60
+    EdaxProcess ep;
+    CHECK(ep.start(edax_bin, 60, 1, "", 1000, 0));
+    CHECK(ep.clear_board());
+    CHECK(ep.play_move(true, 37));  // f5
+    CHECK(ep.play_move(false, 45)); // f6
+    const int mv = ep.genmove(true);
+    CHECK(mv >= 0 && mv < 64);
+    ep.close();
+
+    std::printf("[PASS] Phase E3 Edax equal-time (2000ms/g, -l 60): P2C=%.2fs/g (avg_d=%.1f) vs Edax=%.2fs/g, errs=%d\n",
+                res.p2c_total_sec / 4.0, res.p2c_avg_depth, res.edax_total_sec / 4.0, res.protocol_errors);
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -1145,6 +1238,8 @@ int main() {
     test_phase_e2_local_tt_and_egmo();
     test_phase_e2_wld_first_proof(openings);
     test_phase_e2_multi_mpc_and_static_probcut(openings);
+    test_phase_e3_dynamic_time_and_forced_move(openings);
+    test_phase_e3_edax_equal_time_smoke(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);
