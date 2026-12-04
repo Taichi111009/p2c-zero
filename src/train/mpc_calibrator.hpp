@@ -23,8 +23,9 @@
 namespace p2c::train {
 
 struct MpcCalibConfig {
-    int      max_depth            = 8; // Supports up to 16 (extrapolated above max_depth)
+    int      max_depth            = 8; // Supports up to 16 (two-stage d=11..14 + extrap d=15..16)
     int      samples_per_bucket   = 128;
+    int      high_depth_samples   = 32; // Per-bucket samples for Step 1B d=11..max_depth
     int      num_threads          = 4;
     size_t   tt_mb_per_thread     = 16;
     uint64_t seed                 = 0x39CCA11BULL;
@@ -118,8 +119,9 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
     constexpr int kBuckets  = search::MpcTable::kNumBuckets;
     constexpr int kEgMin    = search::MpcTable::kEgMpcMinEmpties;
     constexpr int kEgMaxAll = search::MpcTable::kEgMpcMaxEmpties;
-    const int max_d  = std::clamp(cfg.max_depth, 3, search::MpcTable::kMaxDepth);
-    const int eg_max = std::clamp(cfg.eg_max_empties, kEgMin, kEgMaxAll);
+    const int max_d     = std::clamp(cfg.max_depth, 3, search::MpcTable::kMaxDepth);
+    const int low_max_d = std::min(max_d, 10);
+    const int eg_max    = std::clamp(cfg.eg_max_empties, kEgMin, kEgMaxAll);
 
     struct CalItem {
         uint64_t P;
@@ -138,6 +140,12 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
     std::vector<CalItem> items;
     items.reserve(static_cast<size_t>(kBuckets * cfg.samples_per_bucket));
 
+    std::array<int, kBuckets> hi_cnt{};
+    std::vector<CalItem> hi_items;
+    if (max_d > 10 && cfg.high_depth_samples > 0) {
+        hi_items.reserve(static_cast<size_t>(kBuckets * cfg.high_depth_samples));
+    }
+
     std::array<std::vector<EgCalItem>, kEgMaxAll + 1> eg_buckets{};
     const size_t eg_cand_cap = static_cast<size_t>(std::max(1, cfg.eg_samples_per_empty)) * 6u;
 
@@ -147,9 +155,14 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
         const int empties = 64 - bb::popcount(s.P | s.O);
 
         const int pb = std::clamp(static_cast<int>(s.ply) / 10, 0, kBuckets - 1);
-        if (bucket_cnt[pb] < cfg.samples_per_bucket && empties > max_d + 1) {
+        if (bucket_cnt[pb] < cfg.samples_per_bucket && empties > low_max_d + 1) {
             items.push_back(CalItem{s.P, s.O, static_cast<int>(s.ply), pb});
             ++bucket_cnt[pb];
+        }
+        if (max_d > 10 && cfg.high_depth_samples > 0 &&
+            hi_cnt[pb] < cfg.high_depth_samples && empties > max_d + 1) {
+            hi_items.push_back(CalItem{s.P, s.O, static_cast<int>(s.ply), pb});
+            ++hi_cnt[pb];
         }
 
         if (cfg.calibrate_endgame && empties >= kEgMin && empties <= eg_max &&
@@ -250,13 +263,13 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
         uint64_t nodes = 0;
     };
 
-    const size_t total_jobs = std::max(items.size(), eg_items.size());
+    const size_t total_jobs = std::max({items.size(), hi_items.size(), eg_items.size()});
     const int nthreads = std::max(1, std::min<int>(cfg.num_threads, static_cast<int>(total_jobs)));
     std::vector<ThreadAccum> t_acc(static_cast<size_t>(nthreads));
 
     const auto t0 = std::chrono::steady_clock::now();
 
-    // 1. Midgame d = 3..max_d calibration
+    // 1A. Midgame d = 3..min(max_d, 10) calibration (non-MPC full-width ID)
     if (!items.empty()) {
         std::atomic<size_t> next_idx{0};
         const int n_mid = std::max(1, std::min<int>(nthreads, static_cast<int>(items.size())));
@@ -285,8 +298,8 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                         }
                     }
 
-                    engine.search_depths_for_mpc(it.P, it.O, it.ply, max_d, scores, valid, acc.nodes);
-                    for (int d = 3; d <= max_d; ++d) {
+                    engine.search_depths_for_mpc(it.P, it.O, it.ply, low_max_d, scores, valid, acc.nodes);
+                    for (int d = 3; d <= low_max_d; ++d) {
                         const int ds = search::eg_d2_shallow_depth(d);
                         if (ds < 1 || !valid[d] || !valid[ds]) continue;
                         const double x = static_cast<double>(scores[ds]);
@@ -305,7 +318,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
         for (auto& th : workers) th.join();
     }
 
-    // Fit midgame table before Step 2 so deep (ds >= 5) endgame probes reuse calibrated midgame MPC.
+    // Fit d=3..low_max_d midgame table & conservatively extrapolate higher depths as bootstrap for Step 1B
     std::array<std::array<PairAccum, kDepthDim>, kBuckets> agg{};
     std::array<double, kBuckets> sig_sum{};
     std::array<int, kBuckets> sig_cnt{};
@@ -313,7 +326,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
         for (int pb = 0; pb < kBuckets; ++pb) {
             sig_sum[pb] += ta.sig_sum[pb];
             sig_cnt[pb] += ta.sig_cnt[pb];
-            for (int d = 3; d <= max_d; ++d) {
+            for (int d = 3; d <= low_max_d; ++d) {
                 merge_pa(agg[pb][d], ta.stats[pb][d]);
             }
         }
@@ -328,7 +341,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
 
     std::array<std::array<search::MpcEntry, kDepthDim>, kBuckets> fitted{};
     for (int pb = 0; pb < kBuckets; ++pb) {
-        for (int d = 3; d <= max_d; ++d) {
+        for (int d = 3; d <= low_max_d; ++d) {
             if (fit_ols(agg[pb][d], 4, 0.50, 1.50, -1.0, fitted[pb][d])) {
                 ++res.pairs_fitted;
             }
@@ -339,7 +352,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
     table.set_mean_leaf_sigma(res.mean_leaf_sigma);
     if (res.pairs_fitted > 0) {
         for (int pb = 0; pb < kBuckets; ++pb) {
-            for (int d = 3; d <= max_d; ++d) {
+            for (int d = 3; d <= low_max_d; ++d) {
                 if (!fitted[pb][d].valid) {
                     int best_dist = 999;
                     for (int qb = 0; qb < kBuckets; ++qb) {
@@ -355,6 +368,104 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                 table.set_entry(pb, d, fitted[pb][d]);
             }
         }
+        table.extrapolate_high_depths();
+    }
+
+    // 1B. Two-stage empirical d = 11..max_d calibration using wide MPC t=2.40 (y) vs ds with MPC t=1.55 (x)
+    if (max_d > 10 && !hi_items.empty() && res.pairs_fitted > 0) {
+        int ds_max = 0;
+        for (int d = 11; d <= max_d; ++d) {
+            ds_max = std::max(ds_max, search::eg_d2_shallow_depth(d));
+        }
+        std::atomic<size_t> next_hi{0};
+        const int n_hi = std::max(1, std::min<int>(nthreads, static_cast<int>(hi_items.size())));
+        std::vector<std::thread> hi_workers;
+        hi_workers.reserve(static_cast<size_t>(n_hi));
+
+        for (int tid = 0; tid < n_hi; ++tid) {
+            hi_workers.emplace_back([&, tid]() {
+                search::TranspositionTable tt_x(4);
+                search::SearchEngine<Eval> sh_engine(tt_x, &table, base_eval);
+                search::TranspositionTable tt_y(cfg.tt_mb_per_thread);
+                search::SearchEngine<Eval> deep_engine(tt_y, &table, base_eval);
+                auto& acc = t_acc[static_cast<size_t>(tid)];
+                std::array<int, kDepthDim> x_scores{};
+                std::array<bool, kDepthDim> x_valid{};
+                std::array<int, kDepthDim> y_scores{};
+                std::array<bool, kDepthDim> y_valid{};
+
+                while (true) {
+                    const size_t i = next_hi.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= hi_items.size()) break;
+                    const auto& it = hi_items[i];
+
+                    if (ds_max >= 5) {
+                        sh_engine.search_depths_for_mpc_with_table(
+                            it.P, it.O, it.ply, ds_max, 1.55f, x_scores, x_valid, acc.nodes
+                        );
+                    } else {
+                        sh_engine.search_depths_for_mpc(
+                            it.P, it.O, it.ply, ds_max, x_scores, x_valid, acc.nodes
+                        );
+                    }
+                    deep_engine.search_depths_for_mpc_with_table(
+                        it.P, it.O, it.ply, max_d, 2.40f, y_scores, y_valid, acc.nodes
+                    );
+
+                    for (int d = 11; d <= max_d; ++d) {
+                        const int ds = search::eg_d2_shallow_depth(d);
+                        if (ds < 1 || !y_valid[d] || !x_valid[ds]) continue;
+                        const double x = static_cast<double>(x_scores[ds]);
+                        const double y = static_cast<double>(y_scores[d]);
+                        auto& pa = acc.stats[it.bucket][d];
+                        pa.sum_x  += x;
+                        pa.sum_y  += y;
+                        pa.sum_xx += x * x;
+                        pa.sum_yy += y * y;
+                        pa.sum_xy += x * y;
+                        ++pa.cnt;
+                    }
+                }
+            });
+        }
+        for (auto& th : hi_workers) th.join();
+
+        for (const auto& ta : t_acc) {
+            for (int pb = 0; pb < kBuckets; ++pb) {
+                for (int d = 11; d <= max_d; ++d) {
+                    merge_pa(agg[pb][d], ta.stats[pb][d]);
+                }
+            }
+        }
+        for (int pb = 0; pb < kBuckets; ++pb) {
+            for (int d = 11; d <= max_d; ++d) {
+                if (fit_ols(agg[pb][d], 8, 0.75, 1.30, -1.0, fitted[pb][d])) {
+                    ++res.pairs_fitted;
+                }
+            }
+        }
+        for (int d = 11; d <= max_d; ++d) {
+            bool any_valid = false;
+            for (int pb = 0; pb < kBuckets; ++pb) {
+                if (fitted[pb][d].valid) { any_valid = true; break; }
+            }
+            if (!any_valid) continue;
+            for (int pb = 0; pb < kBuckets; ++pb) {
+                if (!fitted[pb][d].valid) {
+                    int best_dist = 999;
+                    for (int qb = 0; qb < kBuckets; ++qb) {
+                        if (fitted[qb][d].valid && std::abs(qb - pb) < best_dist) {
+                            best_dist = std::abs(qb - pb);
+                            fitted[pb][d] = fitted[qb][d];
+                        }
+                    }
+                }
+                if (fitted[pb][d].valid) {
+                    table.set_entry(pb, d, fitted[pb][d]);
+                }
+            }
+        }
+        table.clear_entries_above(max_d);
         table.extrapolate_high_depths();
     }
 
@@ -438,7 +549,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
 
     std::ofstream ofs(out_csv_path);
     if (!ofs) return res;
-    ofs << "# P2C-Zero eg_d2 auto-calibrated MPC table (midgame d=3..16 + endgame 15..28)\n";
+    ofs << "# P2C-Zero eg_d2 auto-calibrated MPC table (midgame d=3..16 + endgame 15..30)\n";
     ofs << "# mean_leaf_sigma:";
     for (int pb = 0; pb < kBuckets; ++pb) {
         ofs << ' ' << std::fixed << std::setprecision(2) << res.mean_leaf_sigma[pb];

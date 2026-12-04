@@ -580,6 +580,7 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
     p2c::train::MpcCalibConfig mcfg{};
     mcfg.max_depth            = ap.get_int("--max-depth", 8);
     mcfg.samples_per_bucket   = ap.get_int("--samples-per-bucket", 128);
+    mcfg.high_depth_samples   = ap.get_int("--high-depth-samples", 32);
     mcfg.num_threads          = ap.get_int("--threads", 4);
     mcfg.calibrate_endgame    = !ap.has_flag("--no-eg-calib");
     mcfg.eg_max_empties       = ap.get_int("--eg-max", 22);
@@ -1633,7 +1634,7 @@ inline void print_usage() {
         "Subcommands:\n"
         "  selfplay       Run 4-core independent self-play into mmap ring buffer (--treestrap, --opening-min/max)\n"
         "  train          Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate (--ring-v2, --leaf-weight, --pair-rank)\n"
-        "  calibrate-mpc  Calibrate eg_d2 MPC (d=3..16) & endgame MPC (15..28) to CSV (--ring-v2, --eg-max, --eg-samples)\n"
+        "  calibrate-mpc  Calibrate eg_d2 MPC (d=3..16) & endgame MPC (15..30) to CSV (--ring-v2, --high-depth-samples, --eg-max, --eg-samples)\n"
         "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv, --endgame-mpc)\n"
         "  bench-edax     Play fixed-depth XOT benchmark against Edax 4.6/4.7 (--endgame-mpc, --endgame-mpc-t, --endgame-mpc-leaf)\n"
         "  bench-ffo      Evaluate trained model (and optional --exact solve) on FFO #40-59 (--endgame-mpc, --endgame-mpc-leaf)\n"

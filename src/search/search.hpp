@@ -309,6 +309,47 @@ public:
         out_nodes += ts.nodes;
     }
 
+    // Calibrated-table iterative deepening 1..max_depth (used for two-stage d=11..14 calibration).
+    void search_depths_for_mpc_with_table(uint64_t P, uint64_t O, int ply, int max_depth,
+                                          float mpc_t_base,
+                                          std::array<int, MpcTable::kMaxDepth + 1>& out_scores,
+                                          std::array<bool, MpcTable::kMaxDepth + 1>& out_valid,
+                                          uint64_t& out_nodes) noexcept {
+        out_scores.fill(0);
+        out_valid.fill(false);
+        const int empties = 64 - bb::popcount(P | O);
+        const int limit = std::min({max_depth, empties - 1, MpcTable::kMaxDepth});
+        if (limit < 1 || bb::get_moves(P, O) == 0ULL) return;
+
+        bump_generation();
+        SearchConfig cfg{};
+        cfg.max_depth = limit;
+        cfg.endgame_exact_empties = 0;
+        cfg.endgame_mpc_empties = 0;
+        cfg.num_threads = 1;
+        cfg.mpc_enabled = (mpc_ != nullptr);
+        cfg.mpc_t_base = mpc_t_base;
+        const uint8_t mpc_lvl = cfg.mpc_enabled ? 1 : 0;
+
+        Eval ev = base_eval_;
+        ev.reset(P, O);
+        detail::ThreadState ts{};
+        ts.tid = 0;
+        ts.nodes = 0;
+        std::atomic<bool> never_stop{false};
+        ts.abort = AbortGuard{&never_stop, false, {}, false};
+        ts.clear_heuristics();
+
+        int best_m = bb::ctz(bb::get_moves(P, O));
+        for (int d = 1; d <= limit; ++d) {
+            int sc = search_root(P, O, d, ply, mpc_lvl, cfg, ev, ts, best_m);
+            if (std::abs(sc) >= SCORE_ABORT) break;
+            out_scores[d] = std::clamp(sc, -SCORE_MAX, SCORE_MAX);
+            out_valid[d] = true;
+        }
+        out_nodes += ts.nodes;
+    }
+
     // Fast non-MPC full-width fixed-depth search (and optional midgame MPC probe for Endgame MPC calib).
     int search_fixed_depth_for_eg_calib(uint64_t P, uint64_t O, int ply, int depth,
                                         bool use_mpc, float mpc_t_base,
@@ -400,9 +441,10 @@ public:
                                cfg.endgame_mpc_empties > cfg.endgame_exact_empties &&
                                empties <= cfg.endgame_mpc_empties &&
                                mpc_->has_eg_entries());
+        const int sel_warmup_cap = (empties >= 27) ? 10 : 8;
         const int warmup_depth = exact_eg
             ? ((empties <= 12) ? 0 : std::min(6, empties - 2))
-            : (sel_eg ? std::min({cfg.max_depth, 8, std::max(1, empties - 2)})
+            : (sel_eg ? std::min({cfg.max_depth, sel_warmup_cap, std::max(1, empties - 2)})
                       : std::min(cfg.max_depth, empties));
         const int target_depth = (exact_eg || sel_eg) ? empties : warmup_depth;
         const int num_workers = num_threads - 1;
@@ -771,9 +813,10 @@ private:
                                    cfg.endgame_mpc_empties > cfg.endgame_exact_empties &&
                                    empties <= cfg.endgame_mpc_empties &&
                                    mpc_->has_eg_entries());
+            const int sel_warmup_cap = (empties >= 27) ? 10 : 8;
             const int warmup_depth = exact_eg
                 ? ((empties <= 12) ? 0 : std::min(6, empties - 2))
-                : (sel_eg ? std::min({cfg.max_depth, 8, std::max(1, empties - 2)})
+                : (sel_eg ? std::min({cfg.max_depth, sel_warmup_cap, std::max(1, empties - 2)})
                           : target_depth);
             const int start_d = 1 + (tid & 1);
             int warmup_score = std::clamp<int>(local_eval.evaluate(P, O, ply).score, -SCORE_MAX, SCORE_MAX);
@@ -1028,7 +1071,7 @@ private:
         }
 
         // Sound O(1) stability cutoff during full-to-endgame search
-        if (depth >= empties && empties <= 26 &&
+        if (depth >= empties && empties <= MpcTable::kEgMpcMaxEmpties &&
             std::abs(alpha) < SCORE_MAX && std::abs(beta) < SCORE_MAX) {
             const int a_eg = std::clamp(floor_div128(alpha), -64, 64);
             const int b_eg = std::clamp(ceil_div128(beta), -64, 64);
@@ -1094,14 +1137,13 @@ private:
         eval::EvalOutput static_eo{0, 0};
         bool has_static_eval = false;
 
-        // Multi-ProbCut (non-PV nodes): Endgame MPC (13..28 empties) or Midgame MPC (d=3..16)
+        // Multi-ProbCut (non-PV nodes): Endgame MPC (15..30 empties) or Midgame MPC (d=3..16)
         if (!is_pv && mpc_lvl > 0 && cfg.mpc_enabled && mpc_ != nullptr &&
             std::abs(alpha) < SCORE_MAX && std::abs(beta) < SCORE_MAX) {
             MpcEntry me{};
             int ds = 0;
             int margin = 0;
             bool mpc_ready = false;
-            bool is_eg_mpc = false;
 
             auto init_sigma_margin = [&](bool is_eg) {
                 if constexpr (Eval::kHasSigma) {
@@ -1119,7 +1161,6 @@ private:
                 if (mpc_->get_eg_entry(empties, me)) {
                     init_sigma_margin(true);
                     ds = eg_mpc_shallow_depth(empties);
-                    is_eg_mpc = true;
                     mpc_ready = (ds >= 1);
                 }
             } else if (depth < empties && depth >= 3 && depth <= MpcTable::kMaxDepth) {
@@ -1131,10 +1172,10 @@ private:
             }
 
             if (mpc_ready) {
-                // Disable TreeStrap collector during shallow MPC probes; allow midgame MPC inside deep (ds>=5) eg probes
+                // Disable TreeStrap collector during shallow MPC probes; allow recursive MPC for ds >= 5
                 TreeStrapCollector* const saved_ts = ts.ts_collector;
                 ts.ts_collector = nullptr;
-                const uint8_t probe_mpc_lvl = (is_eg_mpc && ds >= 5) ? mpc_lvl : 0;
+                const uint8_t probe_mpc_lvl = (ds >= 5) ? mpc_lvl : 0;
                 const uint8_t tt_d = static_cast<uint8_t>(std::min(depth, 63));
                 int mpc_ret = 0;
                 bool mpc_done = false;

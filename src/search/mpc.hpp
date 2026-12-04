@@ -38,7 +38,7 @@ public:
     static constexpr int kNumBuckets      = 6;  // ply / 10 clamped to [0, 5]
     static constexpr int kMaxDepth        = 16;
     static constexpr int kEgMpcMinEmpties = 15;
-    static constexpr int kEgMpcMaxEmpties = 28;
+    static constexpr int kEgMpcMaxEmpties = 30;
 
     MpcTable() noexcept {
         mean_leaf_sigma_.fill(640.0f);
@@ -134,6 +134,14 @@ public:
             if (eg_entries_[e].valid) return true;
         }
         return false;
+    }
+
+    void clear_entries_above(int max_d) noexcept {
+        for (int pb = 0; pb < kNumBuckets; ++pb) {
+            for (int d = std::max(3, max_d + 1); d <= kMaxDepth; ++d) {
+                entries_[pb][d] = MpcEntry{};
+            }
+        }
     }
 
     void extrapolate_high_depths() noexcept {

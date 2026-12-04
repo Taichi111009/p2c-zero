@@ -540,6 +540,9 @@ static void test_mpc_d16_and_eg_csv_roundtrip(const std::vector<XotOpening>& ope
     CHECK(eg_mpc_shallow_depth(19) == 5);
     CHECK(eg_mpc_shallow_depth(22) == 6);
     CHECK(eg_mpc_shallow_depth(27) == 7);
+    CHECK(eg_mpc_shallow_depth(29) == 7);
+    CHECK(eg_mpc_shallow_depth(30) == 8);
+    CHECK(MpcTable::kEgMpcMaxEmpties == 30);
 
     std::vector<TrainingSample> pool;
     uint64_t rng = 0xD16E6001ULL;
@@ -628,7 +631,124 @@ static void test_mpc_d16_and_eg_csv_roundtrip(const std::vector<XotOpening>& ope
     }
 
     fs::remove(csv_path);
-    std::printf("[PASS] MPC d=3..16 & eg_mpc=15..28 CSV roundtrip + legacy compat\n");
+    std::printf("[PASS] MPC d=3..16 & eg_mpc=15..30 CSV roundtrip + legacy compat\n");
+}
+
+static Board find_rollout_board(const std::vector<XotOpening>& openings, size_t start_idx, int target_empties, int& out_ply);
+
+static void test_mpc_two_stage_d12_and_d15_recursive_probe(const std::vector<XotOpening>& openings) {
+    namespace fs = std::filesystem;
+    std::vector<TrainingSample> pool;
+    uint64_t rng = 0x2016D120ULL;
+    auto next_u64 = [&]() -> uint64_t {
+        uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+    for (size_t i = 0; i < 160 && !openings.empty(); ++i) {
+        Board b = openings[i % openings.size()].board;
+        int ply = openings[i % openings.size()].ply;
+        while (b.empties() >= 14) {
+            uint64_t m = bb::get_moves(b.P, b.O);
+            if (!m) {
+                if (!bb::get_moves(b.O, b.P)) break;
+                b = apply_pass(b);
+                continue;
+            }
+            if (b.empties() <= 52) {
+                TrainingSample s{};
+                s.P = b.P;
+                s.O = b.O;
+                s.ply = static_cast<uint8_t>(ply);
+                pool.push_back(s);
+            }
+            const int n = bb::popcount(m);
+            int pick = static_cast<int>(next_u64() % static_cast<uint64_t>(n));
+            int sq = MOVE_NONE;
+            while (m) {
+                const int s = bb::ctz(m);
+                m &= (m - 1);
+                if (pick-- == 0) { sq = s; break; }
+            }
+            b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            ++ply;
+        }
+    }
+
+    const std::string csv_path = "/tmp/p2c_test_two_stage_d12.csv";
+    fs::remove(csv_path);
+
+    MpcCalibConfig mcfg{};
+    mcfg.max_depth            = 12;
+    mcfg.samples_per_bucket   = 16;
+    mcfg.high_depth_samples   = 12;
+    mcfg.num_threads          = 4;
+    mcfg.calibrate_endgame    = true;
+    mcfg.eg_max_empties       = 16;
+    mcfg.eg_samples_per_empty = 48;
+
+    MpcTable cal_mpc;
+    const auto cr = calibrate_mpc(MobilityEval{}, pool, csv_path, mcfg, &cal_mpc);
+    CHECK(cr.saved);
+    CHECK(cr.pairs_fitted > 0);
+    CHECK(cr.eg_pairs_fitted > 0);
+
+    MpcTable reloaded;
+    CHECK(load_calibrated_mpc(csv_path, reloaded));
+    CHECK(reloaded.has_eg_entries());
+    for (int pb = 0; pb < MpcTable::kNumBuckets; ++pb) {
+        for (int d = 3; d <= MpcTable::kMaxDepth; ++d) {
+            MpcEntry me{};
+            CHECK(reloaded.get_entry(pb * 10, d, me));
+            CHECK(me.valid && me.a > 0.1f && me.sigma > 0.0f);
+        }
+    }
+    for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
+        MpcEntry ee{};
+        CHECK(reloaded.get_eg_entry(e, ee));
+        CHECK(ee.valid && ee.a > 0.1f && ee.sigma > 0.0f);
+    }
+
+    // Verify recursive midgame probe (d=15 -> ds=7 -> ds'=3) terminates cleanly & returns legal move
+    TranspositionTable tt(8);
+    SearchEngine<MobilityEval> engine(tt, &reloaded, MobilityEval{});
+
+    int ply40 = 0;
+    const Board b40 = find_rollout_board(openings, 2, 40, ply40);
+    SearchConfig sc15{};
+    sc15.max_depth             = 15;
+    sc15.endgame_exact_empties = 0;
+    sc15.endgame_mpc_empties   = 0;
+    sc15.mpc_enabled           = true;
+    sc15.mpc_t_base            = 1.55f;
+    sc15.time_limit_ms         = 50;
+    sc15.num_threads           = 4;
+    const auto r15 = engine.search(b40.P, b40.O, ply40, sc15);
+    CHECK(std::abs(r15.score) < SCORE_ABORT);
+    CHECK(r15.best_move >= 0 && r15.best_move < 64);
+    CHECK(((bb::get_moves(b40.P, b40.O) >> r15.best_move) & 1ULL) != 0ULL);
+
+    // Verify 30-empty selective endgame search at empties=29
+    int ply29 = 0;
+    const Board b29 = find_rollout_board(openings, 4, 29, ply29);
+    SearchConfig sc29{};
+    sc29.max_depth             = 12;
+    sc29.endgame_exact_empties = 20;
+    sc29.endgame_mpc_empties   = 30;
+    sc29.mpc_enabled           = true;
+    sc29.mpc_t_base            = 1.55f;
+    sc29.endgame_mpc_t         = 1.85f;
+    sc29.time_limit_ms         = 50;
+    sc29.num_threads           = 4;
+    const auto r29 = engine.search(b29.P, b29.O, ply29, sc29);
+    CHECK(!r29.exact_endgame);
+    CHECK(std::abs(r29.score) < SCORE_ABORT);
+    CHECK(r29.best_move >= 0 && r29.best_move < 64);
+    CHECK(((bb::get_moves(b29.P, b29.O) >> r29.best_move) & 1ULL) != 0ULL);
+
+    fs::remove(csv_path);
+    std::printf("[PASS] Two-stage d=12 MPC calibration, recursive d=15 probe & 30-empty sel_eg\n");
 }
 
 static Board find_rollout_board(const std::vector<XotOpening>& openings, size_t start_idx, int target_empties, int& out_ply) {
@@ -780,6 +900,7 @@ int main() {
     test_mpc_calib_excludes_treestrap(openings);
     test_mpc_calibrator(openings);
     test_mpc_d16_and_eg_csv_roundtrip(openings);
+    test_mpc_two_stage_d12_and_d15_recursive_probe(openings);
     test_endgame_mpc_tt_nonpollution_and_abort(openings);
     test_endgame_mpc_node_reduction(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
