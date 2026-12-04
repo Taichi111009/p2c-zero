@@ -338,6 +338,91 @@ int main() {
         test_extreme_weights(ca_full_ext, positions, "CandA-FullSDOT");
     }
 
+    // E0-1: HugePageBuffer alignment / fallback & PRFM bit-exact parity
+    {
+        HugePageBuffer<int16_t> big(1u << 20); // 2 MiB exact
+        assert(big.size() == (1u << 20));
+        assert((reinterpret_cast<uintptr_t>(big.data()) & ((2u << 20) - 1u)) == 0u);
+#ifdef __linux__
+        assert(big.is_hugepage());
+#endif
+        HugePageBuffer<int16_t> big_copy(big);
+        assert(big_copy.size() == big.size());
+        HugePageBuffer<int16_t> big_moved(std::move(big_copy));
+        assert(big_moved.size() == (1u << 20) && big_copy.empty());
+
+        HugePageBuffer<int16_t> small(1024); // < 2 MiB -> 64B cacheline fallback
+        assert((reinterpret_cast<uintptr_t>(small.data()) & 63u) == 0u);
+        assert(!small.is_hugepage());
+        small.assign(512, 42);
+        assert(small.size() == 512 && small[0] == 42 && small[511] == 42);
+        small.resize(2048);
+        assert(small.size() == 2048 && small[0] == 42 && small[1024] == 0);
+
+        auto w_hp = std::make_shared<FusedNTupleEval::Weights>();
+        assert(w_hp->fused.byte_size() >= (2u << 20));
+        assert(w_hp->rest.byte_size()  >= (2u << 20));
+        assert((reinterpret_cast<uintptr_t>(w_hp->fused.data()) & ((2u << 20) - 1u)) == 0u);
+        assert((reinterpret_cast<uintptr_t>(w_hp->rest.data())  & ((2u << 20) - 1u)) == 0u);
+        std::printf("[PASS] E0-1 HugePageBuffer 2 MiB align + 64B fallback + move/copy semantics\n");
+    }
+
+    // E0-2: PwlCalTable odd symmetry, monotonicity, CSV round-trip, NEON/Scalar & D4xZ2 invariance
+    {
+        PwlCalTable off_cal{};
+        assert(!off_cal.enabled);
+        for (int v : {-SCORE_MAX, -1500, -1280, -1, 0, 1, 1280, 1500, SCORE_MAX}) {
+            assert(apply_pwl_exact(v, 25, off_cal) == v);
+        }
+
+        PwlCalTable cal{};
+        cal.enabled = true;
+        for (int p = 0; p < 60; ++p) {
+            const double s1 = 0.85 + 0.35 * (static_cast<double>(p) / 59.0);
+            const double s2 = 0.90 + 0.35 * (static_cast<double>(59 - p) / 59.0);
+            cal.m1[static_cast<size_t>(p)] = static_cast<int32_t>(std::lround(s1 * 65536.0));
+            cal.m2[static_cast<size_t>(p)] = static_cast<int32_t>(std::lround(s2 * 65536.0));
+        }
+
+        for (int ply : {0, 15, 30, 59}) {
+            assert(apply_pwl_exact(0, ply, cal) == 0);
+            int32_t prev = 0;
+            for (int32_t v = 1; v <= SCORE_MAX; ++v) {
+                const int32_t fp = apply_pwl_exact(+v, ply, cal);
+                const int32_t fn = apply_pwl_exact(-v, ply, cal);
+                assert(fn == -fp);
+                assert(fp >= prev);
+                assert(fp >= 0 && fp <= SCORE_MAX);
+                prev = fp;
+            }
+        }
+
+        const std::string csv_p = "/tmp/p2c_test_pwl.csv";
+        assert(cal.save_csv(csv_p));
+        PwlCalTable cal2{};
+        assert(cal2.load_csv(csv_p));
+        std::remove(csv_p.c_str());
+        assert(cal2.enabled && cal2.m1 == cal.m1 && cal2.m2 == cal.m2);
+
+        auto w_pwl = std::make_shared<FusedNTupleEval::Weights>();
+        w_pwl->randomize(0x9A170001ULL, false);
+        FusedNTupleEval ev_raw(w_pwl, true);
+        FusedNTupleEval ev_pwl(w_pwl, true);
+        ev_pwl.set_pwl(cal2);
+
+        for (size_t i = 0; i < 1000; ++i) {
+            const auto& pos = positions[i];
+            const EvalOutput er = ev_raw.evaluate_stateless(pos.P, pos.O, pos.ply);
+            const EvalOutput ep = ev_pwl.evaluate_stateless(pos.P, pos.O, pos.ply);
+            const EvalOutput es = ev_pwl.evaluate_stateless_scalar_ref(pos.P, pos.O, pos.ply);
+            const int32_t expected = apply_pwl_exact(er.score, pos.ply, cal2);
+            assert(ep.score == expected && ep.sigma == er.sigma);
+            assert(es.score == ep.score && es.sigma == ep.sigma);
+        }
+        test_16_symmetries(ev_pwl, positions, "CandA-FullSDOT+PWL");
+        std::printf("[PASS] E0-2 PwlCalTable exact odd-symmetry f(-v)==-f(v), monotonicity & CSV round-trip\n");
+    }
+
     // Randomized weights tests (Cand B 32->8 and 32->16)
     {
         auto w_b8 = std::make_shared<L2HybridEval<8>::Weights>();

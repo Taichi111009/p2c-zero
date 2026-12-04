@@ -3,7 +3,17 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+#include <type_traits>
+#include <utility>
+
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 namespace p2c {
 
@@ -120,5 +130,215 @@ constexpr std::array<uint64_t, 64> make_neighbor_masks() noexcept {
 }
 
 constexpr std::array<uint64_t, 64> NEIGHBOR_MASK = make_neighbor_masks();
+
+/**
+ * Aligned container using 2 MiB alignment + MADV_HUGEPAGE (Linux) when
+ * byte_size >= 2 MiB, falling back automatically to 64-byte cacheline alignment.
+ */
+template <typename T>
+class HugePageBuffer {
+public:
+    static constexpr size_t kHugeAlign  = (2u << 20); // 2 MiB
+    static constexpr size_t kCacheAlign = 64u;
+
+    HugePageBuffer() noexcept = default;
+
+    explicit HugePageBuffer(size_t n) {
+        resize(n);
+    }
+
+    HugePageBuffer(size_t n, const T& val) {
+        assign(n, val);
+    }
+
+    HugePageBuffer(const HugePageBuffer& other) {
+        static_assert(std::is_copy_constructible_v<T>, "HugePageBuffer<T> copy requires copyable T");
+        if (other.size_ > 0) {
+            allocate_raw(other.size_);
+            if constexpr (std::is_trivially_copyable_v<T>) {
+                std::memcpy(static_cast<void*>(data_), static_cast<const void*>(other.data_), other.size_ * sizeof(T));
+            } else {
+                for (size_t i = 0; i < other.size_; ++i) {
+                    ::new (static_cast<void*>(data_ + i)) T(other.data_[i]);
+                }
+            }
+        }
+    }
+
+    HugePageBuffer& operator=(const HugePageBuffer& other) {
+        static_assert(std::is_copy_constructible_v<T>, "HugePageBuffer<T> copy requires copyable T");
+        if (this == &other) return *this;
+        HugePageBuffer tmp(other);
+        swap(tmp);
+        return *this;
+    }
+
+    HugePageBuffer(HugePageBuffer&& other) noexcept
+        : data_(other.data_), size_(other.size_), alloc_bytes_(other.alloc_bytes_), hugepage_(other.hugepage_) {
+        other.data_ = nullptr;
+        other.size_ = 0;
+        other.alloc_bytes_ = 0;
+        other.hugepage_ = false;
+    }
+
+    HugePageBuffer& operator=(HugePageBuffer&& other) noexcept {
+        if (this == &other) return *this;
+        clear();
+        data_        = other.data_;
+        size_        = other.size_;
+        alloc_bytes_ = other.alloc_bytes_;
+        hugepage_    = other.hugepage_;
+        other.data_ = nullptr;
+        other.size_ = 0;
+        other.alloc_bytes_ = 0;
+        other.hugepage_ = false;
+        return *this;
+    }
+
+    ~HugePageBuffer() noexcept {
+        clear();
+    }
+
+    void swap(HugePageBuffer& other) noexcept {
+        std::swap(data_, other.data_);
+        std::swap(size_, other.size_);
+        std::swap(alloc_bytes_, other.alloc_bytes_);
+        std::swap(hugepage_, other.hugepage_);
+    }
+
+    void clear() noexcept {
+        if (data_ != nullptr) {
+            if constexpr (!std::is_trivially_destructible_v<T>) {
+                for (size_t i = 0; i < size_; ++i) {
+                    data_[i].~T();
+                }
+            }
+            std::free(data_);
+        }
+        data_        = nullptr;
+        size_        = 0;
+        alloc_bytes_ = 0;
+        hugepage_    = false;
+    }
+
+    void resize(size_t n) {
+        if (n == 0) {
+            clear();
+            return;
+        }
+        if (n == size_) return;
+
+        size_t new_bytes = 0;
+        bool new_hp = false;
+        T* new_ptr = alloc_storage(n, new_bytes, new_hp);
+        default_init(new_ptr, n);
+
+        const size_t keep = std::min(size_, n);
+        if (keep > 0) {
+            if constexpr (std::is_trivially_copyable_v<T>) {
+                std::memcpy(static_cast<void*>(new_ptr), static_cast<const void*>(data_), keep * sizeof(T));
+            } else if constexpr (std::is_move_assignable_v<T>) {
+                for (size_t i = 0; i < keep; ++i) {
+                    new_ptr[i] = std::move(data_[i]);
+                }
+            } else if constexpr (std::is_copy_assignable_v<T>) {
+                for (size_t i = 0; i < keep; ++i) {
+                    new_ptr[i] = data_[i];
+                }
+            }
+        }
+
+        clear();
+        data_        = new_ptr;
+        size_        = n;
+        alloc_bytes_ = new_bytes;
+        hugepage_    = new_hp;
+    }
+
+    void assign(size_t n, const T& val) {
+        clear();
+        if (n == 0) return;
+        allocate_raw(n);
+        if constexpr (std::is_trivially_copy_constructible_v<T>) {
+            for (size_t i = 0; i < n; ++i) {
+                data_[i] = val;
+            }
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                ::new (static_cast<void*>(data_ + i)) T(val);
+            }
+        }
+    }
+
+    size_t   size()        const noexcept { return size_; }
+    bool     empty()       const noexcept { return size_ == 0; }
+    size_t   byte_size()   const noexcept { return size_ * sizeof(T); }
+    size_t   alloc_bytes() const noexcept { return alloc_bytes_; }
+    bool     is_hugepage() const noexcept { return hugepage_; }
+
+    T*       data()       noexcept { return data_; }
+    const T* data() const noexcept { return data_; }
+
+    T&       operator[](size_t i)       noexcept { return data_[i]; }
+    const T& operator[](size_t i) const noexcept { return data_[i]; }
+
+    T*       begin()        noexcept { return data_; }
+    T*       end()          noexcept { return data_ + size_; }
+    const T* begin()  const noexcept { return data_; }
+    const T* end()    const noexcept { return data_ + size_; }
+    const T* cbegin() const noexcept { return data_; }
+    const T* cend()   const noexcept { return data_ + size_; }
+
+private:
+    static T* alloc_storage(size_t n, size_t& out_bytes, bool& out_hp) {
+        const size_t raw_bytes = n * sizeof(T);
+        void* ptr = nullptr;
+        out_hp = false;
+        out_bytes = 0;
+        if (raw_bytes >= kHugeAlign) {
+            const size_t rounded = ((raw_bytes + kHugeAlign - 1u) / kHugeAlign) * kHugeAlign;
+            if (::posix_memalign(&ptr, kHugeAlign, rounded) == 0 && ptr != nullptr) {
+#ifdef __linux__
+                (void)::madvise(ptr, rounded, MADV_HUGEPAGE);
+#endif
+                out_hp = true;
+                out_bytes = rounded;
+                return static_cast<T*>(ptr);
+            }
+            ptr = nullptr;
+        }
+        const size_t fallback_bytes = std::max<size_t>(raw_bytes, kCacheAlign);
+        if (::posix_memalign(&ptr, kCacheAlign, fallback_bytes) != 0 || ptr == nullptr) {
+            throw std::bad_alloc();
+        }
+        out_hp = false;
+        out_bytes = fallback_bytes;
+        return static_cast<T*>(ptr);
+    }
+
+    static void default_init(T* ptr, size_t n) {
+        if constexpr (std::is_trivially_constructible_v<T> && std::is_trivially_destructible_v<T>) {
+            std::memset(static_cast<void*>(ptr), 0, n * sizeof(T));
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                ::new (static_cast<void*>(ptr + i)) T();
+            }
+        }
+    }
+
+    void allocate_raw(size_t n) {
+        size_t bytes = 0;
+        bool hp = false;
+        data_ = alloc_storage(n, bytes, hp);
+        size_ = n;
+        alloc_bytes_ = bytes;
+        hugepage_ = hp;
+    }
+
+    T*     data_        = nullptr;
+    size_t size_        = 0;
+    size_t alloc_bytes_ = 0;
+    bool   hugepage_    = false;
+};
 
 } // namespace p2c

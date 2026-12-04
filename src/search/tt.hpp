@@ -185,13 +185,14 @@ public:
     }
 
     size_t num_buckets() const noexcept { return num_buckets_; }
-    const TTBucket* data_ptr() const noexcept { return buckets_.get(); }
+    const TTBucket* data_ptr() const noexcept { return buckets_.data(); }
 
 private:
     void init_buckets(size_t pow2_buckets) {
         num_buckets_ = (pow2_buckets == 0) ? 1 : pow2_buckets;
         mask_ = num_buckets_ - 1;
-        buckets_.reset(new TTBucket[num_buckets_]);
+        buckets_.clear();
+        buckets_.resize(num_buckets_);
         clear();
     }
 
@@ -224,7 +225,7 @@ private:
 
     size_t num_buckets_ = 0;
     size_t mask_ = 0;
-    std::unique_ptr<TTBucket[]> buckets_;
+    HugePageBuffer<TTBucket> buckets_;
 };
 
 } // namespace p2c::search

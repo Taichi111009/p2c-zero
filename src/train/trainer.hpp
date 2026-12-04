@@ -58,6 +58,13 @@ struct TrainConfig {
     float    pair_rank_tau          = 2.0f;   // L_pair ranking temperature tau_r (discs)
     float    pair_min_diff          = 0.5f;   // L_pair min root disc gap (discs)
     float    pair_max_diff          = 8.0f;   // L_pair max root disc gap (discs)
+    bool     learn_rank_alpha       = false;  // E1-1: learnable temperature alpha_rank[16] on Soft-WDL & L_rank
+    float    cal_huber_delta        = 8.0f;   // E1-1: calibration Huber delta when learn_rank_alpha=true
+    float    slope_reg_lambda       = 0.0f;   // E1-1: batch covariance slope regularization (>0 enables)
+    float    slope_reg_eps          = 1.0f;   // E1-1: denominator epsilon for covariance slope
+    float    wd_sub                 = 2e-5f;  // E1-2: spatial sub-tuple weight decay
+    float    eb_kf                  = 0.0f;   // E1-2: Empirical Bayes fine shrinkage constant k_f
+    float    eb_ks                  = 0.0f;   // E1-2: Empirical Bayes stage shrinkage constant k_s
     bool     qat_enabled            = false;  // STE rounding to quantized INT8/INT16 levels
 };
 
@@ -78,6 +85,8 @@ struct BatchMetrics {
     double   bellman_loss    = 0.0;
     double   pair_loss       = 0.0;
     double   pair_rank_acc   = 0.0;
+    double   slope_loss      = 0.0;
+    double   batch_slope     = 1.0;
     double   rmse_discs      = 0.0;
     double   mae_discs       = 0.0;
     double   root_rmse_discs = 0.0;
@@ -132,6 +141,7 @@ inline double huber_loss_and_grad(double pred, double target, double delta, doub
 struct SampleLossSpec {
     double l_val       = 0.0;
     double d_pred      = 0.0;
+    double d_theta     = 0.0;
     double target      = 0.0;
     double err         = 0.0;
     bool   use_sigma   = true;
@@ -155,41 +165,56 @@ inline double stable_softplus(double x) noexcept {
 }
 
 inline void eval_base_value_loss_and_grad(double y, double pred_discs, double u_sigma,
-                                          const TrainConfig& cfg, SampleLossSpec& sp) noexcept {
+                                          const TrainConfig& cfg, SampleLossSpec& sp,
+                                          double alpha = 1.0, bool alpha_saturated = false) noexcept {
     sp.target      = y;
     sp.err         = pred_discs - y;
+    sp.d_theta     = 0.0;
     sp.use_sigma   = true;
     sp.use_bellman = true;
 
     if (cfg.loss_mode == LossMode::CalRankWdl) {
-        const double tau  = std::max(1e-3, static_cast<double>(cfg.wdl_tau));
-        const double a    = pred_discs / tau;
-        const double b    = y / tau;
-        const double p_v  = stable_sigmoid(a);
-        const double p_y  = stable_sigmoid(b);
-        const double l_wdl = (tau * tau) * (stable_softplus(a) - stable_softplus(b) - p_y * (a - b));
-        const double d_wdl = tau * (p_v - p_y);
+        const double tau = std::max(1e-3, static_cast<double>(cfg.wdl_tau));
+        const double eff_alpha = cfg.learn_rank_alpha ? alpha : 1.0;
+        const double av  = eff_alpha * pred_discs;
+        const double a   = av / tau;
+        const double b   = y / tau;
+        const double p_v = stable_sigmoid(a);
+        const double p_y = stable_sigmoid(b);
+        const double l_wdl   = (tau * tau) * (stable_softplus(a) - stable_softplus(b) - p_y * (a - b));
+        const double d_wdl   = eff_alpha * tau * (p_v - p_y);
+        const double d_wdl_t = (cfg.learn_rank_alpha && !alpha_saturated)
+            ? (av * tau * (p_v - p_y))
+            : 0.0;
 
         const double r = y / 14.0;
-        const double w_close = 0.20 + 0.80 / (1.0 + r * r);
+        const double w_close = cfg.learn_rank_alpha
+            ? (0.50 + 0.50 / (1.0 + r * r))
+            : (0.20 + 0.80 / (1.0 + r * r));
+        const double h_delta = cfg.learn_rank_alpha
+            ? static_cast<double>(cfg.cal_huber_delta)
+            : static_cast<double>(cfg.huber_delta);
         double d_hub = 0.0;
-        const double l_hub = huber_loss_and_grad(pred_discs, y, cfg.huber_delta, d_hub);
+        const double l_hub = huber_loss_and_grad(pred_discs, y, h_delta, d_hub);
 
         double loss = static_cast<double>(cfg.wdl_weight) * l_wdl
                     + static_cast<double>(cfg.huber_cal_weight) * w_close * l_hub;
         double grad = static_cast<double>(cfg.wdl_weight) * d_wdl
                     + static_cast<double>(cfg.huber_cal_weight) * w_close * d_hub;
+        double grad_th = static_cast<double>(cfg.wdl_weight) * d_wdl_t;
 
         if (cfg.use_sigma_weight) {
             const double exponent = std::clamp(u_sigma / 8192.0, -10.0, 10.0);
             const double sig_d = std::clamp(5.0 * std::exp(exponent), 0.5, 32.0);
             const double sr = sig_d / 12.0;
             const double w_sig = 1.0 / (1.0 + sr * sr);
-            loss *= w_sig;
-            grad *= w_sig;
+            loss    *= w_sig;
+            grad    *= w_sig;
+            grad_th *= w_sig;
         }
-        sp.l_val  = loss;
-        sp.d_pred = grad;
+        sp.l_val   = loss;
+        sp.d_pred  = grad;
+        sp.d_theta = grad_th;
         return;
     }
 
@@ -245,17 +270,20 @@ inline double compute_target_discs_v2(const Sample32& s) noexcept {
 }
 
 inline SampleLossSpec eval_value_loss_and_grad_v2(const Sample32& s, double pred_discs,
-                                                  double u_sigma, const TrainConfig& cfg) noexcept {
+                                                  double u_sigma, const TrainConfig& cfg,
+                                                  double alpha = 1.0,
+                                                  bool alpha_saturated = false) noexcept {
     SampleLossSpec sp{};
     const double y = compute_target_discs_v2(s);
-    eval_base_value_loss_and_grad(y, pred_discs, u_sigma, cfg, sp);
+    eval_base_value_loss_and_grad(y, pred_discs, u_sigma, cfg, sp, alpha, alpha_saturated);
     sp.use_bellman = false;
     sp.use_sigma = (s.weight_q8 > 0u);
     const bool is_leaf = (s.flags & S32_IS_LEAF_RESEARCH) != 0u;
     const double w_s = (static_cast<double>(s.weight_q8) / 256.0)
                      * (is_leaf ? static_cast<double>(cfg.leaf_research_weight) : 1.0);
-    sp.l_val  *= w_s;
-    sp.d_pred *= w_s;
+    sp.l_val   *= w_s;
+    sp.d_pred  *= w_s;
+    sp.d_theta *= w_s;
     return sp;
 }
 
@@ -263,6 +291,7 @@ struct PairLossSpec {
     double loss    = 0.0;
     double dv1     = 0.0;
     double dv2     = 0.0;
+    double d_theta = 0.0;
     bool   valid   = false;
     bool   correct = false;
 };
@@ -271,7 +300,9 @@ inline PairLossSpec eval_pair_rank_loss_and_grad(const Sample32& first,
                                                  const Sample32& second,
                                                  double v1,
                                                  double v2,
-                                                 const TrainConfig& cfg) noexcept {
+                                                 const TrainConfig& cfg,
+                                                 double alpha = 1.0,
+                                                 bool alpha_saturated = false) noexcept {
     PairLossSpec ps{};
     const double y1 = q8_to_discs(first.root_q_q8);
     const double y2 = q8_to_discs(second.root_q_q8);
@@ -296,11 +327,16 @@ inline PairLossSpec eval_pair_rank_loss_and_grad(const Sample32& first,
     double g_hub = 0.0;
     const double l_hub = huber_loss_and_grad(dv_root, dy, 4.0, g_hub);
 
+    const double eff_alpha = cfg.learn_rank_alpha ? alpha : 1.0;
     const double tau_r = std::max(1e-3, static_cast<double>(cfg.pair_rank_tau));
     const double margin = static_cast<double>(cfg.pair_margin_kappa) * std::min(dy, 4.0);
-    const double z = (margin - dv_root) / tau_r;
+    const double z = (margin - eff_alpha * dv_root) / tau_r;
     const double l_rank = tau_r * stable_softplus(z);
-    const double g_rank = -stable_sigmoid(z);
+    const double sig_z  = stable_sigmoid(z);
+    const double g_rank = -eff_alpha * sig_z;
+    const double g_rank_th = (cfg.learn_rank_alpha && !alpha_saturated)
+        ? (-eff_alpha * dv_root * sig_z)
+        : 0.0;
 
     const double c_hub  = static_cast<double>(cfg.pair_huber_coeff);
     const double c_rank = static_cast<double>(cfg.pair_rank_coeff);
@@ -308,6 +344,7 @@ inline PairLossSpec eval_pair_rank_loss_and_grad(const Sample32& first,
     const double d_dv = W * (c_hub * g_hub + c_rank * g_rank);
     ps.dv1     = s1 * d_dv;
     ps.dv2     = -s2 * d_dv;
+    ps.d_theta = W * (c_rank * g_rank_th);
     ps.valid   = true;
     ps.correct = (dv_root > 0.0);
     return ps;
@@ -413,6 +450,8 @@ public:
     static constexpr int kRest40States   = EvalT::kRest40States;
     static constexpr int kNumPlies       = EvalT::kNumPlies;
     static constexpr int kNumEo16Blocks  = EvalT::kNumEo16Blocks;
+    static constexpr size_t kSubStates   = 18225u; // 6561 + 729 + 729 + 6561 + 729 + 2187 + 729
+    static constexpr size_t kSubTotal    = static_cast<size_t>(kNumEo16Blocks) * kSubStates;
 
     // Dense Head layout offsets (per ply: linear_bias[1] + beta[48] + w1[512] + b1[16] + w2[64] + b2[4] = 645 floats)
     static constexpr size_t kOffLinearBias = 0;
@@ -431,6 +470,9 @@ public:
 
     struct CanonMap {
         std::array<std::vector<uint32_t>, kNumTypes> to_canon;
+        std::array<std::vector<int32_t>, kNumTypes>  sub_flat_idx;
+        std::vector<int32_t> fused_rel_to_sub;
+        std::vector<int32_t> rest_rel_to_sub;
     };
 
     static const CanonMap& canon_map() {
@@ -452,10 +494,36 @@ public:
         if (v) allocate_p2_hpf();
         invalidate_ema();
     }
+    bool spatial_sub_enabled() const noexcept { return spatial_sub_enabled_; }
+    void set_spatial_sub_enabled(bool v) {
+        spatial_sub_enabled_ = v;
+        if (v) allocate_spatial_sub();
+        invalidate_ema();
+    }
     bool ema_ready() const noexcept { return ema_initialized_; }
     void invalidate_ema() noexcept { ema_initialized_ = false; }
     uint64_t step_count() const noexcept { return step_count_; }
     void set_step_count(uint64_t s) noexcept { step_count_ = s; }
+
+    const std::array<float, kNumEo16Blocks>& theta_rank() const noexcept { return theta_rank_; }
+    std::array<float, kNumEo16Blocks>& mut_theta_rank() noexcept { return theta_rank_; }
+    double alpha_rank(int blk) const noexcept {
+        const int b = std::clamp(blk, 0, kNumEo16Blocks - 1);
+        const double th = std::clamp(static_cast<double>(theta_rank_[static_cast<size_t>(b)]), -1.0, 1.0);
+        return std::exp(th);
+    }
+    void alpha_rank_stats(double& min_a, double& mean_a, double& max_a) const noexcept {
+        min_a = 1e9;
+        max_a = -1e9;
+        double sum = 0.0;
+        for (int b = 0; b < kNumEo16Blocks; ++b) {
+            const double a = alpha_rank(b);
+            min_a = std::min(min_a, a);
+            max_a = std::max(max_a, a);
+            sum += a;
+        }
+        mean_a = sum / static_cast<double>(kNumEo16Blocks);
+    }
 
     void decompose_to_p2hpf() {
         set_p2_hpf_enabled(true);
@@ -560,6 +628,13 @@ public:
             ema_rw_glob_.clear();  ema_st_rw_glob_.clear();
             ema_rw_stage_.clear(); ema_st_rw_stage_.clear();
         }
+        if (spatial_sub_enabled_) {
+            ema_sub_w_ = sub_w_;
+            ema_st_sub_.assign(sub_w_.size(), cur);
+        } else {
+            ema_sub_w_.clear();
+            ema_st_sub_.clear();
+        }
         ema_initialized_ = true;
     }
 
@@ -591,6 +666,9 @@ public:
             sync_arr(rw_glob_,  ema_rw_glob_,  ema_st_rw_glob_);
             sync_arr(rw_stage_, ema_rw_stage_, ema_st_rw_stage_);
         }
+        if (spatial_sub_enabled_) {
+            sync_arr(sub_w_, ema_sub_w_, ema_st_sub_);
+        }
     }
 
     void init_phase0_zero() {
@@ -598,12 +676,17 @@ public:
         std::fill(fused_h_.begin(), fused_h_.end(), 0.0f);
         std::fill(rest_w_.begin(),  rest_w_.end(),  0.0f);
         std::fill(dense_.begin(),   dense_.end(),   0.0f);
+        theta_rank_.fill(0.0f);
         if (p2_hpf_enabled_) {
             std::fill(fw_glob_.begin(),  fw_glob_.end(),  0.0f);
             std::fill(fw_stage_.begin(), fw_stage_.end(), 0.0f);
             std::fill(rw_glob_.begin(),  rw_glob_.end(),  0.0f);
             std::fill(rw_stage_.begin(), rw_stage_.end(), 0.0f);
         }
+        if (spatial_sub_enabled_) {
+            std::fill(sub_w_.begin(), sub_w_.end(), 0.0f);
+        }
+        clear_eb_base_counts();
         reset_optimizer();
     }
 
@@ -616,12 +699,17 @@ public:
             std::fill(fused_w_.begin(), fused_w_.end(), 0.0f);
             std::fill(rest_w_.begin(),  rest_w_.end(),  0.0f);
             std::fill_n(dense_.begin() + kOffLinearBias, kSizeLinearBias, 0.0f);
+            theta_rank_.fill(0.0f);
             if (p2_hpf_enabled_) {
                 std::fill(fw_glob_.begin(),  fw_glob_.end(),  0.0f);
                 std::fill(fw_stage_.begin(), fw_stage_.end(), 0.0f);
                 std::fill(rw_glob_.begin(),  rw_glob_.end(),  0.0f);
                 std::fill(rw_stage_.begin(), rw_stage_.end(), 0.0f);
             }
+            if (spatial_sub_enabled_) {
+                std::fill(sub_w_.begin(), sub_w_.end(), 0.0f);
+            }
+            clear_eb_base_counts();
         }
         uint64_t st = seed ^ 0xA2A20001ULL;
         auto rng = [&]() -> uint64_t {
@@ -719,6 +807,11 @@ public:
             dense_[kOffB2 + static_cast<size_t>(p) * 4u + 0u] = rng() * 128.0f;
             dense_[kOffB2 + static_cast<size_t>(p) * 4u + 1u] = rng() * 256.0f;
         }
+        if (spatial_sub_enabled_) {
+            for (size_t i = 0; i < sub_w_.size(); ++i) {
+                sub_w_[i] = rng() * 30.0f;
+            }
+        }
         if (p2_hpf_enabled_) {
             decompose_to_p2hpf();
         } else {
@@ -739,6 +832,9 @@ public:
         std::fill(m_d_.begin(),  m_d_.end(),  0.0f);
         std::fill(v_d_.begin(),  v_d_.end(),  0.0f);
         std::fill(t_d_.begin(),  t_d_.end(),  static_cast<uint16_t>(0));
+        m_theta_.fill(0.0f);
+        v_theta_.fill(0.0f);
+        t_theta_.fill(0u);
         if (p2_hpf_enabled_) {
             std::fill(m_fw_glob_.begin(),  m_fw_glob_.end(),  0.0f);
             std::fill(v_fw_glob_.begin(),  v_fw_glob_.end(),  0.0f);
@@ -753,6 +849,11 @@ public:
             std::fill(v_rw_stage_.begin(), v_rw_stage_.end(), 0.0f);
             std::fill(t_rw_stage_.begin(), t_rw_stage_.end(), static_cast<uint16_t>(0));
         }
+        if (spatial_sub_enabled_) {
+            std::fill(m_sub_.begin(), m_sub_.end(), 0.0f);
+            std::fill(v_sub_.begin(), v_sub_.end(), 0.0f);
+            std::fill(t_sub_.begin(), t_sub_.end(), static_cast<uint16_t>(0));
+        }
         step_count_ = 0;
         invalidate_ema();
     }
@@ -763,9 +864,10 @@ public:
     };
 
     ForwardOut forward_fp32(uint64_t P, uint64_t O, int ply, bool qat = false,
-                            bool use_ema = false) const noexcept {
+                            bool use_ema = false,
+                            float eb_kf = 0.0f, float eb_ks = 0.0f) const noexcept {
         ForwardCache fc{};
-        return forward_with_cache(P, O, ply, qat, fc, use_ema);
+        return forward_with_cache(P, O, ply, qat, fc, use_ema, eb_kf, eb_ks);
     }
 
     double eval_sample_loss(const TrainBatchItem& item, const TrainConfig& cfg) const noexcept {
@@ -790,7 +892,11 @@ public:
 
     double eval_sample_loss_v2(const TrainBatchItemV2& item, const TrainConfig& cfg) const noexcept {
         const auto fo = forward_fp32(item.sample.P, item.sample.O, item.sample.ply, cfg.qat_enabled);
-        const auto spec = detail::eval_value_loss_and_grad_v2(item.sample, fo.pred_discs, fo.u_sigma, cfg);
+        bool sat = false;
+        const double alpha = alpha_for_ply(item.sample.ply, cfg, sat);
+        const auto spec = detail::eval_value_loss_and_grad_v2(
+            item.sample, fo.pred_discs, fo.u_sigma, cfg, alpha, sat
+        );
         double d_u = 0.0;
         const double sig_w = static_cast<double>(cfg.sigma_loss_weight)
                            * (static_cast<double>(item.sample.weight_q8) / 256.0);
@@ -810,7 +916,51 @@ public:
         if (!cfg.pair_rank_enabled) return 0.0;
         const auto fo1 = forward_fp32(pr.first.P,  pr.first.O,  pr.first.ply,  cfg.qat_enabled);
         const auto fo2 = forward_fp32(pr.second.P, pr.second.O, pr.second.ply, cfg.qat_enabled);
-        return detail::eval_pair_rank_loss_and_grad(pr.first, pr.second, fo1.pred_discs, fo2.pred_discs, cfg).loss;
+        bool sat = false;
+        const double alpha = alpha_for_ply(pr.first.ply, cfg, sat);
+        return detail::eval_pair_rank_loss_and_grad(
+            pr.first, pr.second, fo1.pred_discs, fo2.pred_discs, cfg, alpha, sat
+        ).loss;
+    }
+
+    double eval_batch_loss_v2(const std::vector<TrainBatchItemV2>& batch,
+                              const std::vector<Sample32Pair>* pair_batch,
+                              const TrainConfig& cfg) const noexcept {
+        double total = 0.0;
+        if (!batch.empty()) {
+            const size_t B = batch.size();
+            const double inv_b = 1.0 / static_cast<double>(B);
+            std::vector<CachedV2Item> cache(B);
+            for (size_t i = 0; i < B; ++i) {
+                const auto& s = batch[i].sample;
+                auto& item = cache[i];
+                const auto fo = forward_with_cache(s.P, s.O, s.ply, cfg.qat_enabled, item.fc);
+                bool sat = false;
+                const double alpha = alpha_for_ply(s.ply, cfg, sat);
+                item.spec = detail::eval_value_loss_and_grad_v2(s, fo.pred_discs, fo.u_sigma, cfg, alpha, sat);
+                double d_u = 0.0;
+                const double sig_w = static_cast<double>(cfg.sigma_loss_weight)
+                                   * (static_cast<double>(s.weight_q8) / 256.0);
+                const double l_sig = item.spec.use_sigma
+                    ? detail::sigma_nll_loss_and_grad(fo.u_sigma, fo.pred_discs, item.spec.target, sig_w, d_u)
+                    : 0.0;
+                item.eo16_blk = item.fc.eo16_blk;
+                item.is_root_for_slope = ((s.flags & S32_IS_LEAF_RESEARCH) == 0u && s.weight_q8 > 0u);
+                total += (item.spec.l_val + l_sig) * inv_b;
+            }
+            if (cfg.slope_reg_lambda > 0.0f) {
+                double l_slope = 0.0, s_val = 1.0;
+                compute_slope_reg_on_span(cache.data(), B, cfg, false, l_slope, s_val);
+                total += l_slope;
+            }
+        }
+        if (cfg.pair_rank_enabled && pair_batch != nullptr && !pair_batch->empty()) {
+            const double inv_p = 1.0 / static_cast<double>(pair_batch->size());
+            for (const auto& pr : *pair_batch) {
+                total += eval_pair_loss(pr, cfg) * inv_p;
+            }
+        }
+        return total;
     }
 
     BatchMetrics train_step_v2(const std::vector<TrainBatchItemV2>& batch,
@@ -829,6 +979,7 @@ public:
 
         auto clear_tw = [&](ThreadWork& tw) {
             std::fill(tw.dense_g.begin(), tw.dense_g.end(), 0.0);
+            tw.theta_g_list.clear();
             for (int s = 0; s < 4; ++s) {
                 tw.fw_g[s].clear();
                 tw.fh_g[s].clear();
@@ -839,45 +990,115 @@ public:
                     tw.rw_glob_g[s].clear();
                     tw.rw_stage_g[s].clear();
                 }
+                if (spatial_sub_enabled_) {
+                    tw.sub_g[s].clear();
+                }
             }
             tw.metrics = BatchMetrics{};
         };
 
-        auto compute_chunk = [&](int tid) {
-            auto& tw = work_[static_cast<size_t>(tid)];
-            clear_tw(tw);
-            if (B > 0u) {
+        const bool use_slope_reg = (cfg.slope_reg_lambda > 0.0f && B > 0u);
+        double slope_loss_val = 0.0;
+        double batch_slope_val = 1.0;
+
+        if (!use_slope_reg) {
+            auto compute_chunk = [&](int tid) {
+                auto& tw = work_[static_cast<size_t>(tid)];
+                clear_tw(tw);
+                if (B > 0u) {
+                    const size_t beg = (B * static_cast<size_t>(tid)) / static_cast<size_t>(active_threads);
+                    const size_t end = (B * static_cast<size_t>(tid + 1)) / static_cast<size_t>(active_threads);
+                    const double inv_b = 1.0 / static_cast<double>(B);
+                    for (size_t i = beg; i < end; ++i) {
+                        accumulate_sample_grad_v2(batch[i], cfg, inv_b, tw);
+                    }
+                }
+                if (has_pairs) {
+                    auto& ptw = pair_work_[static_cast<size_t>(tid)];
+                    clear_tw(ptw);
+                    const size_t pbeg = (P * static_cast<size_t>(tid)) / static_cast<size_t>(active_threads);
+                    const size_t pend = (P * static_cast<size_t>(tid + 1)) / static_cast<size_t>(active_threads);
+                    const double inv_p = 1.0 / static_cast<double>(P);
+                    for (size_t i = pbeg; i < pend; ++i) {
+                        accumulate_pair_grad((*pair_batch)[i], cfg, inv_p, ptw);
+                    }
+                }
+            };
+            if (active_threads == 1) {
+                compute_chunk(0);
+            } else {
+                std::vector<std::thread> ths;
+                ths.reserve(static_cast<size_t>(active_threads));
+                for (int tid = 0; tid < active_threads; ++tid) {
+                    ths.emplace_back(compute_chunk, tid);
+                }
+                for (auto& th : ths) th.join();
+            }
+        } else {
+            // Two-phase deterministic cached pass: single forward pass + deterministic slope barrier
+            auto compute_phase1 = [&](int tid) {
+                auto& tw = work_[static_cast<size_t>(tid)];
+                clear_tw(tw);
                 const size_t beg = (B * static_cast<size_t>(tid)) / static_cast<size_t>(active_threads);
                 const size_t end = (B * static_cast<size_t>(tid + 1)) / static_cast<size_t>(active_threads);
                 const double inv_b = 1.0 / static_cast<double>(B);
+                tw.cached_v2.resize(end - beg);
                 for (size_t i = beg; i < end; ++i) {
-                    accumulate_sample_grad_v2(batch[i], cfg, inv_b, tw);
+                    forward_sample_v2_cached(batch[i], cfg, inv_b, tw.cached_v2[i - beg], tw.metrics);
                 }
-            }
-            if (has_pairs) {
-                auto& ptw = pair_work_[static_cast<size_t>(tid)];
-                clear_tw(ptw);
-                const size_t pbeg = (P * static_cast<size_t>(tid)) / static_cast<size_t>(active_threads);
-                const size_t pend = (P * static_cast<size_t>(tid + 1)) / static_cast<size_t>(active_threads);
-                const double inv_p = 1.0 / static_cast<double>(P);
-                for (size_t i = pbeg; i < pend; ++i) {
-                    accumulate_pair_grad((*pair_batch)[i], cfg, inv_p, ptw);
+                if (has_pairs) {
+                    auto& ptw = pair_work_[static_cast<size_t>(tid)];
+                    clear_tw(ptw);
+                    const size_t pbeg = (P * static_cast<size_t>(tid)) / static_cast<size_t>(active_threads);
+                    const size_t pend = (P * static_cast<size_t>(tid + 1)) / static_cast<size_t>(active_threads);
+                    const double inv_p = 1.0 / static_cast<double>(P);
+                    for (size_t i = pbeg; i < pend; ++i) {
+                        accumulate_pair_grad((*pair_batch)[i], cfg, inv_p, ptw);
+                    }
                 }
+            };
+            if (active_threads == 1) {
+                compute_phase1(0);
+            } else {
+                std::vector<std::thread> ths;
+                ths.reserve(static_cast<size_t>(active_threads));
+                for (int tid = 0; tid < active_threads; ++tid) {
+                    ths.emplace_back(compute_phase1, tid);
+                }
+                for (auto& th : ths) th.join();
             }
-        };
 
-        if (active_threads == 1) {
-            compute_chunk(0);
-        } else {
-            std::vector<std::thread> ths;
-            ths.reserve(static_cast<size_t>(active_threads));
-            for (int tid = 0; tid < active_threads; ++tid) {
-                ths.emplace_back(compute_chunk, tid);
+            compute_slope_reg_barrier(active_threads, cfg, slope_loss_val, batch_slope_val);
+
+            auto compute_phase2 = [&](int tid) {
+                auto& tw = work_[static_cast<size_t>(tid)];
+                const double inv_b = 1.0 / static_cast<double>(B);
+                for (const auto& item : tw.cached_v2) {
+                    if (cfg.learn_rank_alpha && item.spec.d_theta != 0.0) {
+                        tw.theta_g_list.push_back(SparseKV{static_cast<uint32_t>(item.eo16_blk), item.spec.d_theta * inv_b});
+                    }
+                    const double d_pred_tot = item.spec.d_pred * inv_b + item.g_slope;
+                    if (d_pred_tot != 0.0 || item.d_u != 0.0) {
+                        backward_from_cache(item.fc, d_pred_tot, item.d_u * inv_b, cfg, tw);
+                    }
+                }
+            };
+            if (active_threads == 1) {
+                compute_phase2(0);
+            } else {
+                std::vector<std::thread> ths;
+                ths.reserve(static_cast<size_t>(active_threads));
+                for (int tid = 0; tid < active_threads; ++tid) {
+                    ths.emplace_back(compute_phase2, tid);
+                }
+                for (auto& th : ths) th.join();
             }
-            for (auto& th : ths) th.join();
         }
 
         BatchMetrics metrics{};
+        metrics.slope_loss  = slope_loss_val;
+        metrics.batch_slope = batch_slope_val;
+        metrics.total_loss  += slope_loss_val;
         for (int tid = 0; tid < active_threads; ++tid) {
             const auto& m = work_[static_cast<size_t>(tid)].metrics;
             metrics.total_loss      += m.total_loss;
@@ -925,6 +1146,8 @@ public:
         std::vector<double> fw_stage;
         std::vector<double> rw_glob;
         std::vector<double> rw_stage;
+        std::vector<double> sub_w;
+        std::array<double, kNumEo16Blocks> theta_rank{};
     };
 
     FullGrad compute_analytical_gradients(const std::vector<TrainBatchItem>& batch,
@@ -953,23 +1176,68 @@ public:
         return flatten_thread_work(tw);
     }
 
+    FullGrad compute_analytical_gradients_v2(const std::vector<TrainBatchItemV2>& batch,
+                                             const std::vector<Sample32Pair>* pair_batch,
+                                             const TrainConfig& cfg) {
+        ThreadWork tw{};
+        tw.dense_g.assign(kDenseParams, 0.0);
+        if (!batch.empty()) {
+            const size_t B = batch.size();
+            const double inv_b = 1.0 / static_cast<double>(B);
+            if (cfg.slope_reg_lambda > 0.0f) {
+                tw.cached_v2.resize(B);
+                for (size_t i = 0; i < B; ++i) {
+                    forward_sample_v2_cached(batch[i], cfg, inv_b, tw.cached_v2[i], tw.metrics);
+                }
+                double l_slope = 0.0, s_val = 1.0;
+                compute_slope_reg_on_span(tw.cached_v2.data(), B, cfg, true, l_slope, s_val);
+                for (const auto& item : tw.cached_v2) {
+                    if (cfg.learn_rank_alpha && item.spec.d_theta != 0.0) {
+                        tw.theta_g_list.push_back(SparseKV{static_cast<uint32_t>(item.eo16_blk), item.spec.d_theta * inv_b});
+                    }
+                    const double d_pred_tot = item.spec.d_pred * inv_b + item.g_slope;
+                    if (d_pred_tot != 0.0 || item.d_u != 0.0) {
+                        backward_from_cache(item.fc, d_pred_tot, item.d_u * inv_b, cfg, tw);
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < B; ++i) {
+                    accumulate_sample_grad_v2(batch[i], cfg, inv_b, tw);
+                }
+            }
+        }
+        if (cfg.pair_rank_enabled && pair_batch != nullptr && !pair_batch->empty()) {
+            const double inv_p = 1.0 / static_cast<double>(pair_batch->size());
+            for (const auto& pr : *pair_batch) {
+                accumulate_pair_grad(pr, cfg, inv_p, tw);
+            }
+        }
+        return flatten_thread_work(tw);
+    }
+
     // Read/write direct accessors for quantize.hpp
-    const std::vector<float>& fused_w()      const noexcept { return fused_w_; }
-    const std::vector<float>& fused_h()      const noexcept { return fused_h_; }
-    const std::vector<float>& rest_w()       const noexcept { return rest_w_; }
-    const std::vector<float>& dense()        const noexcept { return dense_; }
-    const std::vector<float>& fw_glob()      const noexcept { return fw_glob_; }
-    const std::vector<float>& fw_stage()     const noexcept { return fw_stage_; }
-    const std::vector<float>& rw_glob()      const noexcept { return rw_glob_; }
-    const std::vector<float>& rw_stage()     const noexcept { return rw_stage_; }
-    const std::vector<float>& ema_fw()       const noexcept { return ema_fw_; }
-    const std::vector<float>& ema_fh()       const noexcept { return ema_fh_; }
-    const std::vector<float>& ema_rw()       const noexcept { return ema_rw_; }
-    const std::vector<float>& ema_dense()    const noexcept { return ema_d_; }
-    const std::vector<float>& ema_fw_glob()  const noexcept { return ema_fw_glob_; }
-    const std::vector<float>& ema_fw_stage() const noexcept { return ema_fw_stage_; }
-    const std::vector<float>& ema_rw_glob()  const noexcept { return ema_rw_glob_; }
-    const std::vector<float>& ema_rw_stage() const noexcept { return ema_rw_stage_; }
+    const std::vector<float>&    fused_w()      const noexcept { return fused_w_; }
+    const std::vector<float>&    fused_h()      const noexcept { return fused_h_; }
+    const std::vector<float>&    rest_w()       const noexcept { return rest_w_; }
+    const std::vector<float>&    dense()        const noexcept { return dense_; }
+    const std::vector<float>&    fw_glob()      const noexcept { return fw_glob_; }
+    const std::vector<float>&    fw_stage()     const noexcept { return fw_stage_; }
+    const std::vector<float>&    rw_glob()      const noexcept { return rw_glob_; }
+    const std::vector<float>&    rw_stage()     const noexcept { return rw_stage_; }
+    const std::vector<float>&    sub_w()        const noexcept { return sub_w_; }
+    const std::vector<float>&    ema_fw()       const noexcept { return ema_fw_; }
+    const std::vector<float>&    ema_fh()       const noexcept { return ema_fh_; }
+    const std::vector<float>&    ema_rw()       const noexcept { return ema_rw_; }
+    const std::vector<float>&    ema_dense()    const noexcept { return ema_d_; }
+    const std::vector<float>&    ema_fw_glob()  const noexcept { return ema_fw_glob_; }
+    const std::vector<float>&    ema_fw_stage() const noexcept { return ema_fw_stage_; }
+    const std::vector<float>&    ema_rw_glob()  const noexcept { return ema_rw_glob_; }
+    const std::vector<float>&    ema_rw_stage() const noexcept { return ema_rw_stage_; }
+    const std::vector<float>&    ema_sub_w()    const noexcept { return ema_sub_w_; }
+    const std::vector<uint16_t>& t_fw()         const noexcept { return t_fw_; }
+    const std::vector<uint16_t>& t_rw()         const noexcept { return t_rw_; }
+    const std::vector<uint16_t>& t_fw_stage()   const noexcept { return t_fw_stage_; }
+    const std::vector<uint16_t>& t_rw_stage()   const noexcept { return t_rw_stage_; }
     std::vector<float>& mut_fused_w()  noexcept { return fused_w_; }
     std::vector<float>& mut_fused_h()  noexcept { return fused_h_; }
     std::vector<float>& mut_rest_w()   noexcept { return rest_w_; }
@@ -978,11 +1246,77 @@ public:
     std::vector<float>& mut_fw_stage() noexcept { return fw_stage_; }
     std::vector<float>& mut_rw_glob()  noexcept { return rw_glob_; }
     std::vector<float>& mut_rw_stage() noexcept { return rw_stage_; }
+    std::vector<float>& mut_sub_w()    noexcept { return sub_w_; }
+
+    uint16_t eb_count_fw(size_t i) const noexcept {
+        const uint32_t s = static_cast<uint32_t>(t_fw_[i])
+                         + (eb_base_fw_.empty() ? 0u : static_cast<uint32_t>(eb_base_fw_[i]));
+        return static_cast<uint16_t>(std::min<uint32_t>(s, 65535u));
+    }
+    uint16_t eb_count_rw(size_t i) const noexcept {
+        const uint32_t s = static_cast<uint32_t>(t_rw_[i])
+                         + (eb_base_rw_.empty() ? 0u : static_cast<uint32_t>(eb_base_rw_[i]));
+        return static_cast<uint16_t>(std::min<uint32_t>(s, 65535u));
+    }
+    uint16_t eb_count_fw_stage(size_t i) const noexcept {
+        const uint32_t base = t_fw_stage_.empty() ? 0u : static_cast<uint32_t>(t_fw_stage_[i]);
+        const uint32_t prev = eb_base_fw_stage_.empty() ? 0u : static_cast<uint32_t>(eb_base_fw_stage_[i]);
+        return static_cast<uint16_t>(std::min<uint32_t>(base + prev, 65535u));
+    }
+    uint16_t eb_count_rw_stage(size_t i) const noexcept {
+        const uint32_t base = t_rw_stage_.empty() ? 0u : static_cast<uint32_t>(t_rw_stage_[i]);
+        const uint32_t prev = eb_base_rw_stage_.empty() ? 0u : static_cast<uint32_t>(eb_base_rw_stage_[i]);
+        return static_cast<uint16_t>(std::min<uint32_t>(base + prev, 65535u));
+    }
+    void clear_eb_base_counts() noexcept {
+        eb_base_fw_.clear();
+        eb_base_rw_.clear();
+        eb_base_fw_stage_.clear();
+        eb_base_rw_stage_.clear();
+    }
+    void set_eb_base_counts(std::vector<uint16_t> fw,
+                            std::vector<uint16_t> rw,
+                            std::vector<uint16_t> fws,
+                            std::vector<uint16_t> rws) noexcept {
+        eb_base_fw_       = std::move(fw);
+        eb_base_rw_       = std::move(rw);
+        eb_base_fw_stage_ = std::move(fws);
+        eb_base_rw_stage_ = std::move(rws);
+    }
 
 private:
     struct SparseKV {
         uint32_t idx;
         double   val;
+    };
+
+    struct ForwardCache {
+        int ply_c = 0;
+        int eo16_blk = 0;
+        int sub = 0;
+        uint32_t fused_canon[kNumFused]{};
+        uint32_t fused_rel[kNumFused]{};
+        uint32_t rest_canon[40]{};
+        uint32_t rest_rel[40]{};
+        int32_t  pat_sub_idx[kNumPatterns]{};
+        double a[4][8]{};
+        bool   a_active[4][8]{};
+        double terms[48]{};
+        double mlp_in[32]{};
+        double u1[16]{};
+        bool   u1_active[16]{};
+        double h1_act[16]{};
+        double pred_discs = 0.0;
+        double u_sigma    = 0.0;
+    };
+
+    struct CachedV2Item {
+        ForwardCache fc{};
+        detail::SampleLossSpec spec{};
+        double d_u = 0.0;
+        double g_slope = 0.0;
+        int eo16_blk = 0;
+        bool is_root_for_slope = false;
     };
 
     struct ThreadWork {
@@ -994,6 +1328,9 @@ private:
         std::array<std::vector<SparseKV>, 4> fw_stage_g;
         std::array<std::vector<SparseKV>, 4> rw_glob_g;
         std::array<std::vector<SparseKV>, 4> rw_stage_g;
+        std::array<std::vector<SparseKV>, 4> sub_g;
+        std::vector<SparseKV> theta_g_list;
+        std::vector<CachedV2Item> cached_v2;
         BatchMetrics metrics{};
     };
 
@@ -1004,25 +1341,6 @@ private:
         std::vector<uint32_t> fw_touched;
         std::vector<uint32_t> rw_touched;
         uint32_t              stamp_gen = 0;
-    };
-
-    struct ForwardCache {
-        int ply_c = 0;
-        int eo16_blk = 0;
-        int sub = 0;
-        uint32_t fused_canon[kNumFused]{};
-        uint32_t fused_rel[kNumFused]{};
-        uint32_t rest_canon[40]{};
-        uint32_t rest_rel[40]{};
-        double a[4][8]{};
-        bool   a_active[4][8]{};
-        double terms[48]{};
-        double mlp_in[32]{};
-        double u1[16]{};
-        bool   u1_active[16]{};
-        double h1_act[16]{};
-        double pred_discs = 0.0;
-        double u_sigma    = 0.0;
     };
 
     static constexpr size_t kBcCacheSize = 16384u;
@@ -1135,17 +1453,135 @@ private:
         }
     }
 
+    void allocate_spatial_sub() {
+        if (sub_w_.size() == kSubTotal) return;
+        sub_w_.assign(kSubTotal, 0.0f);
+        m_sub_.assign(kSubTotal, 0.0f);
+        v_sub_.assign(kSubTotal, 0.0f);
+        t_sub_.assign(kSubTotal, static_cast<uint16_t>(0));
+    }
+
+    double alpha_for_ply(int ply, const TrainConfig& cfg, bool& out_saturated) const noexcept {
+        if (!cfg.learn_rank_alpha) {
+            out_saturated = false;
+            return 1.0;
+        }
+        const int ply_c = std::clamp(ply, 0, kNumPlies - 1);
+        const int blk   = (ply_c / 8) * 2 + (ply_c & 1);
+        const float th  = theta_rank_[static_cast<size_t>(blk)];
+        out_saturated   = (std::abs(th) >= 1.0f);
+        return std::exp(std::clamp(static_cast<double>(th), -1.0, 1.0));
+    }
+
+    static void compute_slope_reg_on_span(CachedV2Item* items, size_t n,
+                                          const TrainConfig& cfg, bool write_grads,
+                                          double& out_loss, double& out_slope) noexcept {
+        out_loss  = 0.0;
+        out_slope = 1.0;
+        if (cfg.slope_reg_lambda <= 0.0f || n == 0u) return;
+
+        double sum_v = 0.0, sum_y = 0.0;
+        size_t nr = 0u;
+        for (size_t i = 0; i < n; ++i) {
+            if (!items[i].is_root_for_slope) continue;
+            sum_v += items[i].fc.pred_discs;
+            sum_y += items[i].spec.target;
+            ++nr;
+        }
+        if (nr < 32u) return;
+
+        const double nrd   = static_cast<double>(nr);
+        const double v_bar = sum_v / nrd;
+        const double y_bar = sum_y / nrd;
+        double sum_c = 0.0, sum_v2 = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (!items[i].is_root_for_slope) continue;
+            const double dv = items[i].fc.pred_discs - v_bar;
+            const double dy = items[i].spec.target - y_bar;
+            sum_c  += dv * dy;
+            sum_v2 += dv * dv;
+        }
+        const double C   = sum_c / nrd;
+        const double V   = sum_v2 / nrd;
+        const double D   = V + static_cast<double>(cfg.slope_reg_eps);
+        const double S   = C / D;
+        const double lam = static_cast<double>(cfg.slope_reg_lambda);
+        out_loss  = lam * (S - 1.0) * (S - 1.0);
+        out_slope = S;
+
+        if (write_grads) {
+            const double coeff = (2.0 * lam * (S - 1.0)) / (nrd * D);
+            for (size_t i = 0; i < n; ++i) {
+                if (!items[i].is_root_for_slope) continue;
+                items[i].g_slope = coeff * ((items[i].spec.target - y_bar) - 2.0 * S * (items[i].fc.pred_discs - v_bar));
+            }
+        }
+    }
+
+    void compute_slope_reg_barrier(int active_threads, const TrainConfig& cfg,
+                                   double& out_loss, double& out_slope) noexcept {
+        out_loss  = 0.0;
+        out_slope = 1.0;
+        double sum_v = 0.0, sum_y = 0.0;
+        size_t nr = 0u;
+        for (int t = 0; t < active_threads; ++t) {
+            for (const auto& item : work_[static_cast<size_t>(t)].cached_v2) {
+                if (!item.is_root_for_slope) continue;
+                sum_v += item.fc.pred_discs;
+                sum_y += item.spec.target;
+                ++nr;
+            }
+        }
+        if (nr < 32u) return;
+
+        const double nrd   = static_cast<double>(nr);
+        const double v_bar = sum_v / nrd;
+        const double y_bar = sum_y / nrd;
+        double sum_c = 0.0, sum_v2 = 0.0;
+        for (int t = 0; t < active_threads; ++t) {
+            for (const auto& item : work_[static_cast<size_t>(t)].cached_v2) {
+                if (!item.is_root_for_slope) continue;
+                const double dv = item.fc.pred_discs - v_bar;
+                const double dy = item.spec.target - y_bar;
+                sum_c  += dv * dy;
+                sum_v2 += dv * dv;
+            }
+        }
+        const double C   = sum_c / nrd;
+        const double V   = sum_v2 / nrd;
+        const double D   = V + static_cast<double>(cfg.slope_reg_eps);
+        const double S   = C / D;
+        const double lam = static_cast<double>(cfg.slope_reg_lambda);
+        out_loss  = lam * (S - 1.0) * (S - 1.0);
+        out_slope = S;
+
+        const double coeff = (2.0 * lam * (S - 1.0)) / (nrd * D);
+        for (int t = 0; t < active_threads; ++t) {
+            for (auto& item : work_[static_cast<size_t>(t)].cached_v2) {
+                if (!item.is_root_for_slope) continue;
+                item.g_slope = coeff * ((item.spec.target - y_bar) - 2.0 * S * (item.fc.pred_discs - v_bar));
+            }
+        }
+    }
+
     FullGrad flatten_thread_work(ThreadWork& tw) const {
         FullGrad fg{};
         fg.fused_w.assign(fused_w_.size(), 0.0);
         fg.fused_h.assign(fused_h_.size(), 0.0);
         fg.rest_w.assign(rest_w_.size(), 0.0);
         fg.dense = std::move(tw.dense_g);
+        fg.theta_rank.fill(0.0);
         if (p2_hpf_enabled_) {
             fg.fw_glob.assign(fw_glob_.size(),   0.0);
             fg.fw_stage.assign(fw_stage_.size(), 0.0);
             fg.rw_glob.assign(rw_glob_.size(),   0.0);
             fg.rw_stage.assign(rw_stage_.size(), 0.0);
+        }
+        if (spatial_sub_enabled_) {
+            fg.sub_w.assign(sub_w_.size(), 0.0);
+        }
+        for (const auto& kv : tw.theta_g_list) {
+            if (kv.idx < kNumEo16Blocks) fg.theta_rank[kv.idx] += kv.val;
         }
         for (int s = 0; s < 4; ++s) {
             for (const auto& kv : tw.fw_g[s]) fg.fused_w[kv.idx] += kv.val;
@@ -1156,6 +1592,9 @@ private:
                 for (const auto& kv : tw.fw_stage_g[s]) fg.fw_stage[kv.idx] += kv.val;
                 for (const auto& kv : tw.rw_glob_g[s])  fg.rw_glob[kv.idx]  += kv.val;
                 for (const auto& kv : tw.rw_stage_g[s]) fg.rw_stage[kv.idx] += kv.val;
+            }
+            if (spatial_sub_enabled_) {
+                for (const auto& kv : tw.sub_g[s]) fg.sub_w[kv.idx] += kv.val;
             }
         }
         return fg;
@@ -1217,7 +1656,8 @@ private:
     }
 
     ForwardOut forward_with_cache(uint64_t P, uint64_t O, int ply, bool qat,
-                                    ForwardCache& fc, bool use_ema = false) const noexcept {
+                                    ForwardCache& fc, bool use_ema = false,
+                                    float eb_kf = 0.0f, float eb_ks = 0.0f) const noexcept {
         const auto& tbl  = EvalT::tables();
         const auto& cmap = canon_map();
 
@@ -1230,6 +1670,8 @@ private:
         const float* fw_s_p = p2_hpf_enabled_ ? (ema_on ? ema_fw_stage_.data() : fw_stage_.data()) : nullptr;
         const float* rw_g_p = p2_hpf_enabled_ ? (ema_on ? ema_rw_glob_.data()  : rw_glob_.data())  : nullptr;
         const float* rw_s_p = p2_hpf_enabled_ ? (ema_on ? ema_rw_stage_.data() : rw_stage_.data()) : nullptr;
+        const float* sub_p  = spatial_sub_enabled_ ? (ema_on ? ema_sub_w_.data() : sub_w_.data()) : nullptr;
+        const bool   do_eb  = (eb_kf > 0.0f || eb_ks > 0.0f);
 
         uint8_t trit[64];
         for (int sq = 0; sq < 64; ++sq) {
@@ -1262,15 +1704,33 @@ private:
             fc.fused_rel[p]   = rel_slot;
             fc.fused_canon[p] = static_cast<uint32_t>(fused_base + rel_slot);
 
-            const float w_fine = fw_p[static_cast<size_t>(fc.fused_canon[p]) * 4u + static_cast<size_t>(fc.sub)];
-            float raw_w = w_fine;
-            if (p2_hpf_enabled_) {
-                raw_w = static_cast<float>(
-                    static_cast<double>(fw_g_p[par * kFusedStates + rel_slot]) +
-                    static_cast<double>(fw_s_p[static_cast<size_t>(fc.eo16_blk) * kFusedStates + rel_slot]) +
-                    static_cast<double>(w_fine)
-                );
+            const size_t fw_idx = static_cast<size_t>(fc.fused_canon[p]) * 4u + static_cast<size_t>(fc.sub);
+            const float w_fine = fw_p[fw_idx];
+            double sum_w = static_cast<double>(w_fine);
+            if (do_eb && eb_kf > 0.0f) {
+                const double nf = static_cast<double>(eb_count_fw(fw_idx));
+                sum_w *= (nf / (nf + static_cast<double>(eb_kf)));
             }
+            if (p2_hpf_enabled_) {
+                const size_t s_idx = static_cast<size_t>(fc.eo16_blk) * kFusedStates + rel_slot;
+                double w_stage = static_cast<double>(fw_s_p[s_idx]);
+                if (do_eb && eb_ks > 0.0f) {
+                    const double ns = static_cast<double>(eb_count_fw_stage(s_idx));
+                    w_stage *= (ns / (ns + static_cast<double>(eb_ks)));
+                }
+                sum_w += static_cast<double>(fw_g_p[par * kFusedStates + rel_slot]) + w_stage;
+            }
+            if (spatial_sub_enabled_) {
+                const int32_t sub_local = cmap.fused_rel_to_sub[rel_slot];
+                if (sub_local >= 0) {
+                    const int32_t sub_slot = static_cast<int32_t>(static_cast<size_t>(fc.eo16_blk) * kSubStates) + sub_local;
+                    fc.pat_sub_idx[p] = sub_slot;
+                    sum_w += static_cast<double>(sub_p[sub_slot]);
+                } else {
+                    fc.pat_sub_idx[p] = -1;
+                }
+            }
+            const float raw_w = static_cast<float>(sum_w);
             const float wval = detail::qat_round_clamp(raw_w, -2047.0f, 2047.0f, qat);
             lin_sum += static_cast<double>(wval);
 
@@ -1303,14 +1763,31 @@ private:
             fc.rest_canon[p - kNumFused] = slot;
 
             const float w_fine = rw_p[slot];
-            float raw_w = w_fine;
-            if (p2_hpf_enabled_) {
-                raw_w = static_cast<float>(
-                    static_cast<double>(rw_g_p[par * kRest40States + rel_slot]) +
-                    static_cast<double>(rw_s_p[static_cast<size_t>(fc.eo16_blk) * kRest40States + rel_slot]) +
-                    static_cast<double>(w_fine)
-                );
+            double sum_w = static_cast<double>(w_fine);
+            if (do_eb && eb_kf > 0.0f) {
+                const double nf = static_cast<double>(eb_count_rw(slot));
+                sum_w *= (nf / (nf + static_cast<double>(eb_kf)));
             }
+            if (p2_hpf_enabled_) {
+                const size_t s_idx = static_cast<size_t>(fc.eo16_blk) * kRest40States + rel_slot;
+                double w_stage = static_cast<double>(rw_s_p[s_idx]);
+                if (do_eb && eb_ks > 0.0f) {
+                    const double ns = static_cast<double>(eb_count_rw_stage(s_idx));
+                    w_stage *= (ns / (ns + static_cast<double>(eb_ks)));
+                }
+                sum_w += static_cast<double>(rw_g_p[par * kRest40States + rel_slot]) + w_stage;
+            }
+            if (spatial_sub_enabled_) {
+                const int32_t sub_local = cmap.rest_rel_to_sub[rel_slot];
+                if (sub_local >= 0) {
+                    const int32_t sub_slot = static_cast<int32_t>(static_cast<size_t>(fc.eo16_blk) * kSubStates) + sub_local;
+                    fc.pat_sub_idx[p] = sub_slot;
+                    sum_w += static_cast<double>(sub_p[sub_slot]);
+                } else {
+                    fc.pat_sub_idx[p] = -1;
+                }
+            }
+            const float raw_w = static_cast<float>(sum_w);
             lin_sum += static_cast<double>(detail::qat_round_clamp(raw_w, -2047.0f, 2047.0f, qat));
         }
 
@@ -1432,6 +1909,15 @@ private:
                 const uint32_t s_idx = static_cast<uint32_t>(fc.eo16_blk) * static_cast<uint32_t>(kRest40States) + rel;
                 tw.rw_glob_g[g_idx & 3u].push_back(SparseKV{g_idx, d_lin});
                 tw.rw_stage_g[s_idx & 3u].push_back(SparseKV{s_idx, d_lin});
+            }
+        }
+        if (spatial_sub_enabled_) {
+            for (int p = 0; p < kNumPatterns; ++p) {
+                const int32_t sidx = fc.pat_sub_idx[p];
+                if (sidx >= 0) {
+                    const uint32_t uidx = static_cast<uint32_t>(sidx);
+                    tw.sub_g[uidx & 3u].push_back(SparseKV{uidx, d_lin});
+                }
             }
         }
 
@@ -1581,35 +2067,49 @@ private:
         }
     }
 
-    void accumulate_sample_grad_v2(const TrainBatchItemV2& item, const TrainConfig& cfg,
-                                   double inv_b, ThreadWork& tw) const noexcept {
-        ForwardCache fc{};
+    void forward_sample_v2_cached(const TrainBatchItemV2& item, const TrainConfig& cfg,
+                                  double inv_b, CachedV2Item& out, BatchMetrics& bm) const noexcept {
         const auto fo = forward_with_cache(item.sample.P, item.sample.O, item.sample.ply,
-                                           cfg.qat_enabled, fc);
-
-        const auto spec = detail::eval_value_loss_and_grad_v2(item.sample, fo.pred_discs, fo.u_sigma, cfg);
-        double d_u = 0.0;
+                                           cfg.qat_enabled, out.fc);
+        bool sat = false;
+        const double alpha = alpha_for_ply(item.sample.ply, cfg, sat);
+        out.spec = detail::eval_value_loss_and_grad_v2(
+            item.sample, fo.pred_discs, fo.u_sigma, cfg, alpha, sat
+        );
+        out.d_u = 0.0;
         const double sig_w = static_cast<double>(cfg.sigma_loss_weight)
                            * (static_cast<double>(item.sample.weight_q8) / 256.0);
-        const double l_sig = spec.use_sigma
-            ? detail::sigma_nll_loss_and_grad(fo.u_sigma, fo.pred_discs, spec.target, sig_w, d_u)
+        const double l_sig = out.spec.use_sigma
+            ? detail::sigma_nll_loss_and_grad(fo.u_sigma, fo.pred_discs, out.spec.target, sig_w, out.d_u)
             : 0.0;
+        out.g_slope = 0.0;
+        out.eo16_blk = out.fc.eo16_blk;
+        out.is_root_for_slope = ((item.sample.flags & S32_IS_LEAF_RESEARCH) == 0u && item.sample.weight_q8 > 0u);
 
-        tw.metrics.value_loss += spec.l_val * inv_b;
-        tw.metrics.sigma_loss += l_sig * inv_b;
-        tw.metrics.total_loss += (spec.l_val + l_sig) * inv_b;
-        tw.metrics.rmse_discs += spec.err * spec.err;
-        tw.metrics.mae_discs  += std::abs(spec.err);
+        bm.value_loss += out.spec.l_val * inv_b;
+        bm.sigma_loss += l_sig * inv_b;
+        bm.total_loss += (out.spec.l_val + l_sig) * inv_b;
+        bm.rmse_discs += out.spec.err * out.spec.err;
+        bm.mae_discs  += std::abs(out.spec.err);
         if ((item.sample.flags & S32_IS_LEAF_RESEARCH) != 0u) {
-            tw.metrics.leaf_rmse_discs += spec.err * spec.err;
-            ++tw.metrics.leaf_count;
+            bm.leaf_rmse_discs += out.spec.err * out.spec.err;
+            ++bm.leaf_count;
         } else {
-            tw.metrics.root_rmse_discs += spec.err * spec.err;
-            ++tw.metrics.root_count;
+            bm.root_rmse_discs += out.spec.err * out.spec.err;
+            ++bm.root_count;
         }
+    }
 
-        if (spec.d_pred != 0.0 || d_u != 0.0) {
-            backward_from_cache(fc, spec.d_pred * inv_b, d_u * inv_b, cfg, tw);
+    void accumulate_sample_grad_v2(const TrainBatchItemV2& item, const TrainConfig& cfg,
+                                   double inv_b, ThreadWork& tw) const noexcept {
+        CachedV2Item ci{};
+        forward_sample_v2_cached(item, cfg, inv_b, ci, tw.metrics);
+
+        if (cfg.learn_rank_alpha && ci.spec.d_theta != 0.0) {
+            tw.theta_g_list.push_back(SparseKV{static_cast<uint32_t>(ci.eo16_blk), ci.spec.d_theta * inv_b});
+        }
+        if (ci.spec.d_pred != 0.0 || ci.d_u != 0.0) {
+            backward_from_cache(ci.fc, ci.spec.d_pred * inv_b, ci.d_u * inv_b, cfg, tw);
         }
     }
 
@@ -1620,8 +2120,10 @@ private:
                                             cfg.qat_enabled, fc1);
         const auto fo2 = forward_with_cache(pr.second.P, pr.second.O, pr.second.ply,
                                             cfg.qat_enabled, fc2);
+        bool sat = false;
+        const double alpha = alpha_for_ply(pr.first.ply, cfg, sat);
         const auto ps = detail::eval_pair_rank_loss_and_grad(
-            pr.first, pr.second, fo1.pred_discs, fo2.pred_discs, cfg
+            pr.first, pr.second, fo1.pred_discs, fo2.pred_discs, cfg, alpha, sat
         );
         if (!ps.valid) return;
 
@@ -1630,6 +2132,9 @@ private:
         ++tw.metrics.pair_count;
         if (ps.correct) tw.metrics.pair_rank_acc += 1.0;
 
+        if (cfg.learn_rank_alpha && ps.d_theta != 0.0) {
+            tw.theta_g_list.push_back(SparseKV{static_cast<uint32_t>(fc1.eo16_blk), ps.d_theta * inv_p});
+        }
         if (ps.dv1 != 0.0) {
             backward_from_cache(fc1, ps.dv1 * inv_p, 0.0, cfg, tw);
         }
@@ -1655,6 +2160,7 @@ private:
 
             auto& tw = work_[static_cast<size_t>(tid)];
             std::fill(tw.dense_g.begin(), tw.dense_g.end(), 0.0);
+            tw.theta_g_list.clear();
             for (int s = 0; s < 4; ++s) {
                 tw.fw_g[s].clear();
                 tw.fh_g[s].clear();
@@ -1664,6 +2170,9 @@ private:
                     tw.fw_stage_g[s].clear();
                     tw.rw_glob_g[s].clear();
                     tw.rw_stage_g[s].clear();
+                }
+                if (spatial_sub_enabled_) {
+                    tw.sub_g[s].clear();
                 }
             }
             tw.metrics = BatchMetrics{};
@@ -1863,6 +2372,13 @@ private:
                               ema_on ? &ema_rw_stage_ : nullptr, ema_on ? &ema_st_rw_stage_ : nullptr,
                               16.0f, 2047.0f, wd_s);
             }
+            if (spatial_sub_enabled_) {
+                const float wd_sb = (cfg.weight_decay > 0.0f) ? cfg.wd_sub : 0.0f;
+                reduce_sparse([&](const ThreadWork& tw) -> const auto& { return tw.sub_g[shard]; },
+                              sub_w_, m_sub_, v_sub_, t_sub_,
+                              ema_on ? &ema_sub_w_ : nullptr, ema_on ? &ema_st_sub_ : nullptr,
+                              16.0f, 2047.0f, wd_sb);
+            }
         };
 
         if (active_threads == 1) {
@@ -1874,6 +2390,40 @@ private:
                 ths.emplace_back(update_shard, s);
             }
             for (auto& th : ths) th.join();
+        }
+
+        // Deterministic AdamW update for learnable ranking temperature theta_rank_[16]
+        if (cfg.learn_rank_alpha) {
+            std::array<double, kNumEo16Blocks> th_g{};
+            for (int t = 0; t < active_threads; ++t) {
+                for (const auto& kv : work_[static_cast<size_t>(t)].theta_g_list) {
+                    if (kv.idx < kNumEo16Blocks) th_g[kv.idx] += kv.val;
+                }
+            }
+            if (has_pairs) {
+                for (int t = 0; t < active_threads; ++t) {
+                    for (const auto& kv : pair_work_[static_cast<size_t>(t)].theta_g_list) {
+                        if (kv.idx < kNumEo16Blocks) th_g[kv.idx] += kv.val;
+                    }
+                }
+            }
+            const double lr_th = static_cast<double>(cfg.lr); // lr_scale = 1.0f, wd = 0.0f
+            for (int b = 0; b < kNumEo16Blocks; ++b) {
+                const size_t bu = static_cast<size_t>(b);
+                const double g = th_g[bu];
+                if (g == 0.0) continue;
+                if (t_theta_[bu] < 65535u) ++t_theta_[bu];
+                const uint16_t tc = t_theta_[bu];
+                const double m = static_cast<double>(cfg.beta1) * m_theta_[bu] + (1.0 - cfg.beta1) * g;
+                const double v = static_cast<double>(cfg.beta2) * v_theta_[bu] + (1.0 - cfg.beta2) * g * g;
+                m_theta_[bu] = static_cast<float>(m);
+                v_theta_[bu] = static_cast<float>(v);
+                const double mhat = m * inv_bc1_at(tc);
+                const double vhat = v * inv_bc2_at(tc);
+                double th = static_cast<double>(theta_rank_[bu]);
+                th -= lr_th * (mhat / (std::sqrt(vhat) + cfg.eps));
+                theta_rank_[bu] = std::clamp(static_cast<float>(th), -1.0f, 1.0f);
+            }
         }
 
         // Post-join race-free same-parity adjacent-ply smoothing for both rest_w_ and fused_w_
@@ -1987,13 +2537,120 @@ private:
                 cm.to_canon[tid][s] = canon;
             }
         }
+
+        // E1-2: Spatial sub-tuple canonical projections for 7 large pattern types
+        cm.fused_rel_to_sub.assign(kFusedStates, -1);
+        cm.rest_rel_to_sub.assign(kRest40States, -1);
+
+        struct SubSpec {
+            int tid;
+            int k;
+            int pos[8];
+        };
+        const std::array<SubSpec, 7> sub_specs = {{
+            { 0, 8, {0, 1, 2, 3, 4, 5, 6, 7}}, // edge+2X -> 8-cell edge (6561)
+            { 1, 6, {0, 1, 3, 4, 2, 6, 0, 0}}, // 3x3_corner -> 6-cell corner (729)
+            { 7, 6, {0, 1, 2, 5, 6, 7, 0, 0}}, // 2x5_corner -> 2x3 corner (729)
+            { 8, 8, {0, 1, 2, 3, 4, 5, 6, 7}}, // edge+2C -> 8-cell edge (6561)
+            { 9, 6, {0, 1, 2, 4, 5, 7, 0, 0}}, // tri_10 -> 6-cell triangle (729)
+            {10, 7, {0, 1, 2, 3, 4, 6, 8, 0}}, // 3x3+diag33 -> 7-cell core (2187)
+            {11, 6, {0, 1, 2, 3, 4, 5, 0, 0}}  // mid_edge_10 -> 6-cell outer mid-edge (729)
+        }};
+
+        int32_t sub_offset = 0;
+        for (const auto& ss : sub_specs) {
+            const auto& ts = tbl.types[ss.tid];
+            // Locate base pattern cells (sym==0 identity is always first instance of type_id)
+            const typename EvalT::PatSpec* base_pat = nullptr;
+            for (int p = 0; p < kNumPatterns; ++p) {
+                if (tbl.pats[p].type_id == ss.tid) {
+                    base_pat = &tbl.pats[p];
+                    break;
+                }
+            }
+            if (!base_pat) continue;
+
+            uint8_t sub_cells[8]{};
+            uint64_t sub_mask = 0ULL;
+            for (int j = 0; j < ss.k; ++j) {
+                sub_cells[j] = base_pat->cells[ss.pos[j]];
+                sub_mask |= (1ULL << sub_cells[j]);
+            }
+
+            // Compute stabilizer permutations of this sub-tuple under D4
+            uint8_t sub_stab_perms[8][8]{};
+            int n_sub_stab = 0;
+            for (int sym = 0; sym < 8; ++sym) {
+                uint64_t m = 0ULL;
+                uint8_t tr_sq[8]{};
+                for (int j = 0; j < ss.k; ++j) {
+                    tr_sq[j] = static_cast<uint8_t>(eval::d4_sq(sub_cells[j], sym));
+                    m |= (1ULL << tr_sq[j]);
+                }
+                if (m == sub_mask) {
+                    for (int j = 0; j < ss.k; ++j) {
+                        for (int q = 0; q < ss.k; ++q) {
+                            if (tr_sq[j] == sub_cells[q]) {
+                                sub_stab_perms[n_sub_stab][j] = static_cast<uint8_t>(q);
+                                break;
+                            }
+                        }
+                    }
+                    ++n_sub_stab;
+                }
+            }
+
+            const uint32_t sub_sc = pow3_arr[ss.k];
+            std::vector<uint32_t> sub_canon(sub_sc, 0u);
+            for (uint32_t subs = 0; subs < sub_sc; ++subs) {
+                uint8_t sd[8]{};
+                uint32_t tmp = subs;
+                for (int j = 0; j < ss.k; ++j) {
+                    sd[j] = static_cast<uint8_t>(tmp % 3u);
+                    tmp /= 3u;
+                }
+                uint32_t best = subs;
+                for (int si = 1; si < n_sub_stab; ++si) {
+                    uint32_t cand = 0u;
+                    for (int j = 0; j < ss.k; ++j) {
+                        cand += static_cast<uint32_t>(sd[sub_stab_perms[si][j]]) * pow3_arr[j];
+                    }
+                    if (cand < best) best = cand;
+                }
+                sub_canon[subs] = best;
+            }
+
+            cm.sub_flat_idx[ss.tid].resize(ts.state_count);
+            for (uint32_t s = 0; s < ts.state_count; ++s) {
+                const uint32_t cs = cm.to_canon[ss.tid][s];
+                uint8_t pd[10]{};
+                uint32_t tmp = cs;
+                for (int i = 0; i < ts.num_cells; ++i) {
+                    pd[i] = static_cast<uint8_t>(tmp % 3u);
+                    tmp /= 3u;
+                }
+                uint32_t sub_s = 0u;
+                for (int j = 0; j < ss.k; ++j) {
+                    sub_s += static_cast<uint32_t>(pd[ss.pos[j]]) * pow3_arr[j];
+                }
+                const int32_t flat = sub_offset + static_cast<int32_t>(sub_canon[sub_s]);
+                cm.sub_flat_idx[ss.tid][s] = flat;
+                if (ts.group < 2) {
+                    cm.fused_rel_to_sub[ts.table_offset + s] = flat;
+                } else {
+                    cm.rest_rel_to_sub[ts.table_offset + s] = flat;
+                }
+            }
+            sub_offset += static_cast<int32_t>(sub_sc);
+        }
         return cm;
     }
 
-    bool use_nonlinear_  = true;
-    bool p2_hpf_enabled_ = false;
-    bool ema_initialized_ = false;
-    uint64_t step_count_ = 0;
+    bool use_nonlinear_       = true;
+    bool p2_hpf_enabled_      = false;
+    bool spatial_sub_enabled_ = false;
+    bool ema_initialized_     = false;
+    uint64_t step_count_      = 0;
 
     std::vector<float> fused_w_, m_fw_, v_fw_;
     std::vector<uint16_t> t_fw_;
@@ -2010,11 +2667,26 @@ private:
     std::vector<float> rw_glob_,  m_rw_glob_,  v_rw_glob_;  std::vector<uint16_t> t_rw_glob_;
     std::vector<float> rw_stage_, m_rw_stage_, v_rw_stage_; std::vector<uint16_t> t_rw_stage_;
 
+    // E1-1: learnable Soft-WDL & L_rank inverse temperature theta_rank_[16]
+    std::array<float, kNumEo16Blocks>    theta_rank_{};
+    std::array<float, kNumEo16Blocks>    m_theta_{};
+    std::array<float, kNumEo16Blocks>    v_theta_{};
+    std::array<uint16_t, kNumEo16Blocks> t_theta_{};
+
+    // E1-2: Spatial sub-tuple virtual factorization arrays (16 * 18,225)
+    std::vector<float>    sub_w_, m_sub_, v_sub_;
+    std::vector<uint16_t> t_sub_;
+
+    // E1-2: Persisted Empirical Bayes observation counts from .p2zfp v3
+    std::vector<uint16_t> eb_base_fw_, eb_base_rw_, eb_base_fw_stage_, eb_base_rw_stage_;
+
     // Lazy Exact EMA shadow arrays + per-element last sync step
     std::vector<float> ema_fw_, ema_fh_, ema_rw_, ema_d_;
     std::vector<uint32_t> ema_st_fw_, ema_st_fh_, ema_st_rw_, ema_st_d_;
     std::vector<float> ema_fw_glob_, ema_fw_stage_, ema_rw_glob_, ema_rw_stage_;
     std::vector<uint32_t> ema_st_fw_glob_, ema_st_fw_stage_, ema_st_rw_glob_, ema_st_rw_stage_;
+    std::vector<float>    ema_sub_w_;
+    std::vector<uint32_t> ema_st_sub_;
 
     std::vector<double> inv_bc1_, inv_bc2_;
     float cached_beta1_ = -1.0f;

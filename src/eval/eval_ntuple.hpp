@@ -2,10 +2,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -20,6 +23,74 @@
 #include "eval/eval_interface.hpp"
 
 namespace p2c::eval {
+
+// -----------------------------------------------------------------------------
+// E0-2: Per-ply 2-segment odd-symmetric exact integer PWL score scaling
+// -----------------------------------------------------------------------------
+struct alignas(64) PwlCalTable {
+    static constexpr int32_t kKnot = 10 * SCORE_UNIT; // 1280 (10.0 discs)
+    std::array<int32_t, 60> m1{}; // Q16 (65536 = 1.0)
+    std::array<int32_t, 60> m2{}; // Q16 (65536 = 1.0)
+    bool enabled = false;
+
+    PwlCalTable() noexcept {
+        m1.fill(65536);
+        m2.fill(65536);
+    }
+
+    bool load_csv(const std::string& path) {
+        std::ifstream ifs(path);
+        if (!ifs) return false;
+
+        PwlCalTable tmp;
+        std::string line;
+        int parsed = 0;
+        while (std::getline(ifs, line)) {
+            if (line.empty()) continue;
+            size_t pos = 0;
+            while (pos < line.size() && std::isspace(static_cast<unsigned char>(line[pos]))) ++pos;
+            if (pos >= line.size() || line[pos] == '#') continue;
+            if (!std::isdigit(static_cast<unsigned char>(line[pos]))) continue; // skip header
+
+            for (char& ch : line) {
+                if (ch == ',') ch = ' ';
+            }
+            std::istringstream iss(line);
+            int ply = -1;
+            int64_t q1 = 0, q2 = 0;
+            if (!(iss >> ply >> q1 >> q2)) continue;
+            if (ply < 0 || ply >= 60 || q1 <= 0 || q2 <= 0) continue;
+            tmp.m1[static_cast<size_t>(ply)] = static_cast<int32_t>(std::clamp<int64_t>(q1, 1, 1 << 20));
+            tmp.m2[static_cast<size_t>(ply)] = static_cast<int32_t>(std::clamp<int64_t>(q2, 1, 1 << 20));
+            ++parsed;
+        }
+        if (parsed <= 0) return false;
+        tmp.enabled = true;
+        *this = tmp;
+        return true;
+    }
+
+    bool save_csv(const std::string& path) const {
+        std::ofstream ofs(path);
+        if (!ofs) return false;
+        ofs << "ply,m1_q16,m2_q16\n";
+        for (int ply = 0; ply < 60; ++ply) {
+            ofs << ply << ',' << m1[static_cast<size_t>(ply)] << ',' << m2[static_cast<size_t>(ply)] << '\n';
+        }
+        return static_cast<bool>(ofs);
+    }
+};
+
+inline int32_t apply_pwl_exact(int32_t v, int ply_c, const PwlCalTable& cal) noexcept {
+    if (!cal.enabled) return v;
+    const size_t idx    = static_cast<size_t>(std::clamp(ply_c, 0, 59));
+    const int32_t v_in  = std::clamp(v, -PwlCalTable::kKnot, PwlCalTable::kKnot);
+    const int32_t v_out = v - v_in;
+    const int64_t num   = static_cast<int64_t>(v_in)  * cal.m1[idx]
+                        + static_cast<int64_t>(v_out) * cal.m2[idx];
+    const int64_t adj   = (num >= 0) ? (num + 32768) : (num - 32768);
+    return std::clamp<int32_t>(static_cast<int32_t>(adj / 65536), -SCORE_MAX, SCORE_MAX);
+}
 
 // -----------------------------------------------------------------------------
 // Candidate A: FusedNTupleEval (FusedEntry16 + Rest-40 + 48-term Cross + SDOT MLP)
@@ -103,9 +174,9 @@ public:
     }
 
     struct Weights {
-        std::vector<FusedEntry16> fused; // kNumEo16Blocks * kFusedStates
-        std::vector<int16_t>      rest;  // kNumPlies * kRest40States
-        DenseHead                 head{};
+        HugePageBuffer<FusedEntry16> fused; // kNumEo16Blocks * kFusedStates
+        HugePageBuffer<int16_t>      rest;  // kNumPlies * kRest40States
+        DenseHead                    head{};
 
         Weights() { zero_init(); }
 
@@ -303,8 +374,8 @@ public:
             if (hdr.sub_config > 1u) return false;
             if (!validate_p2z_header(hdr, 1u, hdr.sub_config, expected_payload)) return false;
 
-            std::vector<FusedEntry16> tmp_fused(static_cast<size_t>(kNumEo16Blocks) * kFusedStates);
-            std::vector<int16_t> tmp_rest(static_cast<size_t>(kNumPlies) * kRest40States);
+            HugePageBuffer<FusedEntry16> tmp_fused(static_cast<size_t>(kNumEo16Blocks) * kFusedStates);
+            HugePageBuffer<int16_t>      tmp_rest(static_cast<size_t>(kNumPlies) * kRest40States);
             DenseHead tmp_head{};
 
             ifs.read(reinterpret_cast<char*>(tmp_fused.data()), static_cast<std::streamsize>(fused_bytes));
@@ -347,6 +418,10 @@ public:
 
     void set_use_nonlinear(bool v) noexcept { use_nonlinear_ = v; }
     bool use_nonlinear() const noexcept { return use_nonlinear_; }
+
+    void set_pwl(const PwlCalTable& cal) noexcept { pwl_ = cal; }
+    bool load_pwl_csv(const std::string& path) { return pwl_.load_csv(path); }
+    const PwlCalTable& pwl() const noexcept { return pwl_; }
 
     // EvaluatorConcept incremental hooks (absolute-color encoding + 1-sub PTM)
     void reset(uint64_t P, uint64_t O) noexcept {
@@ -497,6 +572,22 @@ private:
         const int16_t* rest_ply       = weights_->rest.data()
                                       + static_cast<size_t>(ply_c) * kRest40States;
 
+        uint32_t eff_idx[kNumPatterns];
+        for (int p = 0; p < kNumFused; ++p) {
+            const auto& ps   = tbl.pats[p];
+            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
+            const uint32_t off = ps.table_offset + i;
+            eff_idx[p] = off;
+            __builtin_prefetch(fused_blk + off, 0, 3);
+        }
+        for (int p = kNumFused; p < kNumPatterns; ++p) {
+            const auto& ps   = tbl.pats[p];
+            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
+            const uint32_t off = ps.table_offset + i;
+            eff_idx[p] = off;
+            __builtin_prefetch(rest_ply + off, 0, 3);
+        }
+
         int32_t lin_sum = weights_->head.linear_bias[ply_c];
         int16x8_t g0 = vdupq_n_s16(0); // 4 edges (0..3)
         int16x8_t g1 = vdupq_n_s16(0); // 2 diags (8..9)
@@ -505,9 +596,7 @@ private:
 
         // 1. Key-14 + Center-10 unified lookup (1 cache touch yields w[sub] + h[8])
         for (int p = 0; p < kNumFused; ++p) {
-            const auto& ps   = tbl.pats[p];
-            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
-            const FusedEntry16& e = fused_blk[ps.table_offset + i];
+            const FusedEntry16& e = fused_blk[eff_idx[p]];
             lin_sum += static_cast<int32_t>(e.w[sub]);
             if (use_nonlinear_) {
                 const int8x8_t vh = vld1_s8(e.h);
@@ -526,13 +615,12 @@ private:
 
         // 2. Rest-40 linear lookup
         for (int p = kNumFused; p < kNumPatterns; ++p) {
-            const auto& ps   = tbl.pats[p];
-            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
-            lin_sum += static_cast<int32_t>(rest_ply[ps.table_offset + i]);
+            lin_sum += static_cast<int32_t>(rest_ply[eff_idx[p]]);
         }
 
         if (!use_nonlinear_) {
-            const int32_t sc = std::clamp<int32_t>(asr32<4>(lin_sum), -SCORE_MAX, SCORE_MAX);
+            int32_t sc = std::clamp<int32_t>(asr32<4>(lin_sum), -SCORE_MAX, SCORE_MAX);
+            sc = apply_pwl_exact(sc, ply_c, pwl_);
             return EvalOutput{static_cast<int16_t>(sc), 0};
         }
 
@@ -597,8 +685,9 @@ private:
         alignas(16) int32_t h2_out[4];
         sdot_linear_neon<16, 4>(h1_act, weights_->head.w2[ply_c], weights_->head.b2[ply_c], h2_out);
 
-        const int32_t total = asr32<4>(lin_sum) + asr32<7>(cross_sum) + asr32<6>(h2_out[0]);
-        const int16_t score = static_cast<int16_t>(std::clamp<int32_t>(total, -SCORE_MAX, SCORE_MAX));
+        int32_t total = asr32<4>(lin_sum) + asr32<7>(cross_sum) + asr32<6>(h2_out[0]);
+        total = apply_pwl_exact(std::clamp<int32_t>(total, -SCORE_MAX, SCORE_MAX), ply_c, pwl_);
+        const int16_t score = static_cast<int16_t>(total);
         const uint16_t sig  = logit_to_sigma(h2_out[1]);
         return EvalOutput{score, sig};
 #else
@@ -619,13 +708,27 @@ private:
         const int16_t* rest_ply       = weights_->rest.data()
                                       + static_cast<size_t>(ply_c) * kRest40States;
 
+        uint32_t eff_idx[kNumPatterns];
+        for (int p = 0; p < kNumFused; ++p) {
+            const auto& ps   = tbl.pats[p];
+            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
+            const uint32_t off = ps.table_offset + i;
+            eff_idx[p] = off;
+            __builtin_prefetch(fused_blk + off, 0, 3);
+        }
+        for (int p = kNumFused; p < kNumPatterns; ++p) {
+            const auto& ps   = tbl.pats[p];
+            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
+            const uint32_t off = ps.table_offset + i;
+            eff_idx[p] = off;
+            __builtin_prefetch(rest_ply + off, 0, 3);
+        }
+
         int32_t lin_sum = weights_->head.linear_bias[ply_c];
         int16_t g0[8]{}, g1[8]{}, g2[8]{}, g3[8]{};
 
         for (int p = 0; p < kNumFused; ++p) {
-            const auto& ps   = tbl.pats[p];
-            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
-            const FusedEntry16& e = fused_blk[ps.table_offset + i];
+            const FusedEntry16& e = fused_blk[eff_idx[p]];
             lin_sum += static_cast<int32_t>(e.w[sub]);
             if (use_nonlinear_) {
                 if (p < kNumKey14) {
@@ -642,13 +745,12 @@ private:
         }
 
         for (int p = kNumFused; p < kNumPatterns; ++p) {
-            const auto& ps   = tbl.pats[p];
-            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
-            lin_sum += static_cast<int32_t>(rest_ply[ps.table_offset + i]);
+            lin_sum += static_cast<int32_t>(rest_ply[eff_idx[p]]);
         }
 
         if (!use_nonlinear_) {
-            const int32_t sc = std::clamp<int32_t>(asr32<4>(lin_sum), -SCORE_MAX, SCORE_MAX);
+            int32_t sc = std::clamp<int32_t>(asr32<4>(lin_sum), -SCORE_MAX, SCORE_MAX);
+            sc = apply_pwl_exact(sc, ply_c, pwl_);
             return EvalOutput{static_cast<int16_t>(sc), 0};
         }
 
@@ -695,8 +797,9 @@ private:
         int32_t h2_out[4];
         sdot_linear_scalar<16, 4>(h1_act, weights_->head.w2[ply_c], weights_->head.b2[ply_c], h2_out);
 
-        const int32_t total = asr32<4>(lin_sum) + asr32<7>(cross_sum) + asr32<6>(h2_out[0]);
-        const int16_t score = static_cast<int16_t>(std::clamp<int32_t>(total, -SCORE_MAX, SCORE_MAX));
+        int32_t total = asr32<4>(lin_sum) + asr32<7>(cross_sum) + asr32<6>(h2_out[0]);
+        total = apply_pwl_exact(std::clamp<int32_t>(total, -SCORE_MAX, SCORE_MAX), ply_c, pwl_);
+        const int16_t score = static_cast<int16_t>(total);
         const uint16_t sig  = logit_to_sigma(h2_out[1]);
         return EvalOutput{score, sig};
     }
@@ -816,6 +919,7 @@ private:
     uint16_t idx_[kNumPatterns]{};
     uint8_t  stm_           = 0;
     bool     use_nonlinear_ = true;
+    PwlCalTable pwl_{};
 };
 
 } // namespace p2c::eval

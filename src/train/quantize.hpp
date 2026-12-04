@@ -85,6 +85,16 @@ inline bool save_checkpoint_cand_a(const FusedNTupleTrainer& tr, const std::stri
     ck = detail::fnv_mix(ck, tr.dense().data(),   d_bytes);
 
     const bool hpf = tr.p2_hpf_enabled();
+    const bool sub = tr.spatial_sub_enabled();
+    bool any_theta = false;
+    for (float th : tr.theta_rank()) {
+        if (th != 0.0f) {
+            any_theta = true;
+            break;
+        }
+    }
+    const bool write_v3 = hpf || sub || any_theta;
+
     const uint64_t fwg_bytes = hpf ? (tr.fw_glob().size()  * sizeof(float)) : 0ULL;
     const uint64_t fws_bytes = hpf ? (tr.fw_stage().size() * sizeof(float)) : 0ULL;
     const uint64_t rwg_bytes = hpf ? (tr.rw_glob().size()  * sizeof(float)) : 0ULL;
@@ -97,11 +107,45 @@ inline bool save_checkpoint_cand_a(const FusedNTupleTrainer& tr, const std::stri
         ck = detail::fnv_mix(ck, tr.rw_stage().data(), rws_bytes);
     }
 
+    std::vector<uint16_t> eff_t_fw, eff_t_rw, eff_t_fws, eff_t_rws;
+    const uint64_t th_bytes  = write_v3 ? (tr.theta_rank().size() * sizeof(float)) : 0ULL;
+    const uint64_t sub_bytes = (write_v3 && sub) ? (tr.sub_w().size() * sizeof(float)) : 0ULL;
+    const uint64_t tfw_bytes = write_v3 ? (tr.fused_w().size() * sizeof(uint16_t)) : 0ULL;
+    const uint64_t trw_bytes = write_v3 ? (tr.rest_w().size()  * sizeof(uint16_t)) : 0ULL;
+    const uint64_t tfws_bytes = (write_v3 && hpf) ? (tr.fw_stage().size() * sizeof(uint16_t)) : 0ULL;
+    const uint64_t trws_bytes = (write_v3 && hpf) ? (tr.rw_stage().size() * sizeof(uint16_t)) : 0ULL;
+    if (write_v3) {
+        eff_t_fw.resize(tr.fused_w().size());
+        for (size_t i = 0; i < eff_t_fw.size(); ++i) eff_t_fw[i] = tr.eb_count_fw(i);
+        eff_t_rw.resize(tr.rest_w().size());
+        for (size_t i = 0; i < eff_t_rw.size(); ++i) eff_t_rw[i] = tr.eb_count_rw(i);
+
+        payload += th_bytes + sub_bytes + tfw_bytes + trw_bytes;
+        ck = detail::fnv_mix(ck, tr.theta_rank().data(), th_bytes);
+        if (sub) {
+            ck = detail::fnv_mix(ck, tr.sub_w().data(), sub_bytes);
+        }
+        ck = detail::fnv_mix(ck, eff_t_fw.data(), tfw_bytes);
+        ck = detail::fnv_mix(ck, eff_t_rw.data(), trw_bytes);
+
+        if (hpf) {
+            eff_t_fws.resize(tr.fw_stage().size());
+            for (size_t i = 0; i < eff_t_fws.size(); ++i) eff_t_fws[i] = tr.eb_count_fw_stage(i);
+            eff_t_rws.resize(tr.rw_stage().size());
+            for (size_t i = 0; i < eff_t_rws.size(); ++i) eff_t_rws[i] = tr.eb_count_rw_stage(i);
+
+            payload += tfws_bytes + trws_bytes;
+            ck = detail::fnv_mix(ck, eff_t_fws.data(), tfws_bytes);
+            ck = detail::fnv_mix(ck, eff_t_rws.data(), trws_bytes);
+        }
+    }
+
     P2zFpHeader hdr{};
     std::memcpy(hdr.magic, "P2CFP32\0", 8);
-    hdr.version          = hpf ? 2u : 1u;
+    hdr.version          = write_v3 ? 3u : 1u;
     hdr.model_type       = 1u;
     hdr.sub_config       = tr.use_nonlinear() ? 1u : 0u;
+    hdr.reserved0        = write_v3 ? ((hpf ? 1u : 0u) | (sub ? 2u : 0u)) : 0u;
     hdr.step_count       = tr.step_count();
     hdr.payload_bytes    = payload;
     hdr.checksum_fnv1a64 = ck;
@@ -119,6 +163,18 @@ inline bool save_checkpoint_cand_a(const FusedNTupleTrainer& tr, const std::stri
         ofs.write(reinterpret_cast<const char*>(tr.rw_glob().data()),  static_cast<std::streamsize>(rwg_bytes));
         ofs.write(reinterpret_cast<const char*>(tr.rw_stage().data()), static_cast<std::streamsize>(rws_bytes));
     }
+    if (write_v3) {
+        ofs.write(reinterpret_cast<const char*>(tr.theta_rank().data()), static_cast<std::streamsize>(th_bytes));
+        if (sub) {
+            ofs.write(reinterpret_cast<const char*>(tr.sub_w().data()), static_cast<std::streamsize>(sub_bytes));
+        }
+        ofs.write(reinterpret_cast<const char*>(eff_t_fw.data()), static_cast<std::streamsize>(tfw_bytes));
+        ofs.write(reinterpret_cast<const char*>(eff_t_rw.data()), static_cast<std::streamsize>(trw_bytes));
+        if (hpf) {
+            ofs.write(reinterpret_cast<const char*>(eff_t_fws.data()), static_cast<std::streamsize>(tfws_bytes));
+            ofs.write(reinterpret_cast<const char*>(eff_t_rws.data()), static_cast<std::streamsize>(trws_bytes));
+        }
+    }
     return static_cast<bool>(ofs);
 }
 
@@ -129,9 +185,12 @@ inline bool load_checkpoint_cand_a(FusedNTupleTrainer& tr, const std::string& pa
     ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
     if (!ifs) return false;
     if (std::memcmp(hdr.magic, "P2CFP32\0", 8) != 0 ||
-        (hdr.version != 1u && hdr.version != 2u) || hdr.model_type != 1u) {
+        (hdr.version != 1u && hdr.version != 2u && hdr.version != 3u) || hdr.model_type != 1u) {
         return false;
     }
+
+    const bool want_hpf = tr.p2_hpf_enabled();
+    const bool want_sub = tr.spatial_sub_enabled();
 
     const uint64_t fw_bytes = tr.fused_w().size() * sizeof(float);
     const uint64_t fh_bytes = tr.fused_h().size() * sizeof(float);
@@ -162,7 +221,13 @@ inline bool load_checkpoint_cand_a(FusedNTupleTrainer& tr, const std::string& pa
         tr.mut_fused_h() = std::move(fh);
         tr.mut_rest_w()  = std::move(rw);
         tr.mut_dense()   = std::move(dn);
-        if (tr.p2_hpf_enabled()) {
+        tr.mut_theta_rank().fill(0.0f);
+        tr.clear_eb_base_counts();
+        if (want_sub) {
+            tr.set_spatial_sub_enabled(true);
+            std::fill(tr.mut_sub_w().begin(), tr.mut_sub_w().end(), 0.0f);
+        }
+        if (want_hpf) {
             tr.decompose_to_p2hpf();
         } else {
             tr.reset_optimizer();
@@ -170,64 +235,183 @@ inline bool load_checkpoint_cand_a(FusedNTupleTrainer& tr, const std::string& pa
         return true;
     }
 
-    // hdr.version == 2u (P2-HPF)
-    tr.set_p2_hpf_enabled(true);
-    const uint64_t fwg_bytes = tr.fw_glob().size()  * sizeof(float);
-    const uint64_t fws_bytes = tr.fw_stage().size() * sizeof(float);
-    const uint64_t rwg_bytes = tr.rw_glob().size()  * sizeof(float);
-    const uint64_t rws_bytes = tr.rw_stage().size() * sizeof(float);
-    if (hdr.payload_bytes != fw_bytes + fh_bytes + rw_bytes + d_bytes + fwg_bytes + fws_bytes + rwg_bytes + rws_bytes) {
-        return false;
+    if (hdr.version == 2u) {
+        tr.set_p2_hpf_enabled(true);
+        const uint64_t fwg_bytes = tr.fw_glob().size()  * sizeof(float);
+        const uint64_t fws_bytes = tr.fw_stage().size() * sizeof(float);
+        const uint64_t rwg_bytes = tr.rw_glob().size()  * sizeof(float);
+        const uint64_t rws_bytes = tr.rw_stage().size() * sizeof(float);
+        if (hdr.payload_bytes != fw_bytes + fh_bytes + rw_bytes + d_bytes + fwg_bytes + fws_bytes + rwg_bytes + rws_bytes) {
+            return false;
+        }
+
+        std::vector<float> fw(tr.fused_w().size());
+        std::vector<float> fh(tr.fused_h().size());
+        std::vector<float> rw(tr.rest_w().size());
+        std::vector<float> dn(tr.dense().size());
+        std::vector<float> fwg(tr.fw_glob().size());
+        std::vector<float> fws(tr.fw_stage().size());
+        std::vector<float> rwg(tr.rw_glob().size());
+        std::vector<float> rws(tr.rw_stage().size());
+        ifs.read(reinterpret_cast<char*>(fw.data()),  static_cast<std::streamsize>(fw_bytes));
+        ifs.read(reinterpret_cast<char*>(fh.data()),  static_cast<std::streamsize>(fh_bytes));
+        ifs.read(reinterpret_cast<char*>(rw.data()),  static_cast<std::streamsize>(rw_bytes));
+        ifs.read(reinterpret_cast<char*>(dn.data()),  static_cast<std::streamsize>(d_bytes));
+        ifs.read(reinterpret_cast<char*>(fwg.data()), static_cast<std::streamsize>(fwg_bytes));
+        ifs.read(reinterpret_cast<char*>(fws.data()), static_cast<std::streamsize>(fws_bytes));
+        ifs.read(reinterpret_cast<char*>(rwg.data()), static_cast<std::streamsize>(rwg_bytes));
+        ifs.read(reinterpret_cast<char*>(rws.data()), static_cast<std::streamsize>(rws_bytes));
+        if (!ifs) return false;
+
+        uint64_t ck = 0xCBF29CE484222325ULL;
+        ck = detail::fnv_mix(ck, fw.data(),  fw_bytes);
+        ck = detail::fnv_mix(ck, fh.data(),  fh_bytes);
+        ck = detail::fnv_mix(ck, rw.data(),  rw_bytes);
+        ck = detail::fnv_mix(ck, dn.data(),  d_bytes);
+        ck = detail::fnv_mix(ck, fwg.data(), fwg_bytes);
+        ck = detail::fnv_mix(ck, fws.data(), fws_bytes);
+        ck = detail::fnv_mix(ck, rwg.data(), rwg_bytes);
+        ck = detail::fnv_mix(ck, rws.data(), rws_bytes);
+        if (ck != hdr.checksum_fnv1a64) return false;
+
+        tr.set_use_nonlinear(hdr.sub_config != 0u);
+        tr.mut_fused_w()  = std::move(fw);
+        tr.mut_fused_h()  = std::move(fh);
+        tr.mut_rest_w()   = std::move(rw);
+        tr.mut_dense()    = std::move(dn);
+        tr.mut_fw_glob()  = std::move(fwg);
+        tr.mut_fw_stage() = std::move(fws);
+        tr.mut_rw_glob()  = std::move(rwg);
+        tr.mut_rw_stage() = std::move(rws);
+        tr.mut_theta_rank().fill(0.0f);
+        tr.clear_eb_base_counts();
+        if (want_sub) {
+            tr.set_spatial_sub_enabled(true);
+            std::fill(tr.mut_sub_w().begin(), tr.mut_sub_w().end(), 0.0f);
+        }
+        tr.reset_optimizer();
+        return true;
     }
+
+    // hdr.version == 3u
+    const bool file_hpf = ((hdr.reserved0 & 1u) != 0u);
+    const bool file_sub = ((hdr.reserved0 & 2u) != 0u);
+    if (file_hpf) tr.set_p2_hpf_enabled(true);
+    if (file_sub || want_sub) tr.set_spatial_sub_enabled(true);
+
+    const uint64_t fwg_bytes  = file_hpf ? (2ULL * FusedNTupleTrainer::kFusedStates * sizeof(float)) : 0ULL;
+    const uint64_t fws_bytes  = file_hpf ? (static_cast<uint64_t>(FusedNTupleTrainer::kNumEo16Blocks) * FusedNTupleTrainer::kFusedStates * sizeof(float)) : 0ULL;
+    const uint64_t rwg_bytes  = file_hpf ? (2ULL * FusedNTupleTrainer::kRest40States * sizeof(float)) : 0ULL;
+    const uint64_t rws_bytes  = file_hpf ? (static_cast<uint64_t>(FusedNTupleTrainer::kNumEo16Blocks) * FusedNTupleTrainer::kRest40States * sizeof(float)) : 0ULL;
+    const uint64_t th_bytes   = static_cast<uint64_t>(FusedNTupleTrainer::kNumEo16Blocks) * sizeof(float);
+    const uint64_t sub_bytes  = file_sub ? (static_cast<uint64_t>(FusedNTupleTrainer::kSubTotal) * sizeof(float)) : 0ULL;
+    const uint64_t tfw_bytes  = tr.fused_w().size() * sizeof(uint16_t);
+    const uint64_t trw_bytes  = tr.rest_w().size()  * sizeof(uint16_t);
+    const uint64_t tfws_bytes = file_hpf ? (static_cast<uint64_t>(FusedNTupleTrainer::kNumEo16Blocks) * FusedNTupleTrainer::kFusedStates * sizeof(uint16_t)) : 0ULL;
+    const uint64_t trws_bytes = file_hpf ? (static_cast<uint64_t>(FusedNTupleTrainer::kNumEo16Blocks) * FusedNTupleTrainer::kRest40States * sizeof(uint16_t)) : 0ULL;
+    const uint64_t expected   = fw_bytes + fh_bytes + rw_bytes + d_bytes
+                              + fwg_bytes + fws_bytes + rwg_bytes + rws_bytes
+                              + th_bytes + sub_bytes + tfw_bytes + trw_bytes + tfws_bytes + trws_bytes;
+    if (hdr.payload_bytes != expected) return false;
 
     std::vector<float> fw(tr.fused_w().size());
     std::vector<float> fh(tr.fused_h().size());
     std::vector<float> rw(tr.rest_w().size());
     std::vector<float> dn(tr.dense().size());
-    std::vector<float> fwg(tr.fw_glob().size());
-    std::vector<float> fws(tr.fw_stage().size());
-    std::vector<float> rwg(tr.rw_glob().size());
-    std::vector<float> rws(tr.rw_stage().size());
-    ifs.read(reinterpret_cast<char*>(fw.data()),  static_cast<std::streamsize>(fw_bytes));
-    ifs.read(reinterpret_cast<char*>(fh.data()),  static_cast<std::streamsize>(fh_bytes));
-    ifs.read(reinterpret_cast<char*>(rw.data()),  static_cast<std::streamsize>(rw_bytes));
-    ifs.read(reinterpret_cast<char*>(dn.data()),  static_cast<std::streamsize>(d_bytes));
-    ifs.read(reinterpret_cast<char*>(fwg.data()), static_cast<std::streamsize>(fwg_bytes));
-    ifs.read(reinterpret_cast<char*>(fws.data()), static_cast<std::streamsize>(fws_bytes));
-    ifs.read(reinterpret_cast<char*>(rwg.data()), static_cast<std::streamsize>(rwg_bytes));
-    ifs.read(reinterpret_cast<char*>(rws.data()), static_cast<std::streamsize>(rws_bytes));
+    std::vector<float> fwg, fws, rwg, rws;
+    std::array<float, FusedNTupleTrainer::kNumEo16Blocks> th_arr{};
+    std::vector<float> subw;
+    std::vector<uint16_t> tfw(tr.fused_w().size());
+    std::vector<uint16_t> trw(tr.rest_w().size());
+    std::vector<uint16_t> tfws, trws;
+
+    ifs.read(reinterpret_cast<char*>(fw.data()), static_cast<std::streamsize>(fw_bytes));
+    ifs.read(reinterpret_cast<char*>(fh.data()), static_cast<std::streamsize>(fh_bytes));
+    ifs.read(reinterpret_cast<char*>(rw.data()), static_cast<std::streamsize>(rw_bytes));
+    ifs.read(reinterpret_cast<char*>(dn.data()), static_cast<std::streamsize>(d_bytes));
+    if (file_hpf) {
+        fwg.resize(2u * FusedNTupleTrainer::kFusedStates);
+        fws.resize(static_cast<size_t>(FusedNTupleTrainer::kNumEo16Blocks) * FusedNTupleTrainer::kFusedStates);
+        rwg.resize(2u * FusedNTupleTrainer::kRest40States);
+        rws.resize(static_cast<size_t>(FusedNTupleTrainer::kNumEo16Blocks) * FusedNTupleTrainer::kRest40States);
+        ifs.read(reinterpret_cast<char*>(fwg.data()), static_cast<std::streamsize>(fwg_bytes));
+        ifs.read(reinterpret_cast<char*>(fws.data()), static_cast<std::streamsize>(fws_bytes));
+        ifs.read(reinterpret_cast<char*>(rwg.data()), static_cast<std::streamsize>(rwg_bytes));
+        ifs.read(reinterpret_cast<char*>(rws.data()), static_cast<std::streamsize>(rws_bytes));
+    }
+    ifs.read(reinterpret_cast<char*>(th_arr.data()), static_cast<std::streamsize>(th_bytes));
+    if (file_sub) {
+        subw.resize(FusedNTupleTrainer::kSubTotal);
+        ifs.read(reinterpret_cast<char*>(subw.data()), static_cast<std::streamsize>(sub_bytes));
+    }
+    ifs.read(reinterpret_cast<char*>(tfw.data()), static_cast<std::streamsize>(tfw_bytes));
+    ifs.read(reinterpret_cast<char*>(trw.data()), static_cast<std::streamsize>(trw_bytes));
+    if (file_hpf) {
+        tfws.resize(fws.size());
+        trws.resize(rws.size());
+        ifs.read(reinterpret_cast<char*>(tfws.data()), static_cast<std::streamsize>(tfws_bytes));
+        ifs.read(reinterpret_cast<char*>(trws.data()), static_cast<std::streamsize>(trws_bytes));
+    }
     if (!ifs) return false;
 
     uint64_t ck = 0xCBF29CE484222325ULL;
-    ck = detail::fnv_mix(ck, fw.data(),  fw_bytes);
-    ck = detail::fnv_mix(ck, fh.data(),  fh_bytes);
-    ck = detail::fnv_mix(ck, rw.data(),  rw_bytes);
-    ck = detail::fnv_mix(ck, dn.data(),  d_bytes);
-    ck = detail::fnv_mix(ck, fwg.data(), fwg_bytes);
-    ck = detail::fnv_mix(ck, fws.data(), fws_bytes);
-    ck = detail::fnv_mix(ck, rwg.data(), rwg_bytes);
-    ck = detail::fnv_mix(ck, rws.data(), rws_bytes);
+    ck = detail::fnv_mix(ck, fw.data(), fw_bytes);
+    ck = detail::fnv_mix(ck, fh.data(), fh_bytes);
+    ck = detail::fnv_mix(ck, rw.data(), rw_bytes);
+    ck = detail::fnv_mix(ck, dn.data(), d_bytes);
+    if (file_hpf) {
+        ck = detail::fnv_mix(ck, fwg.data(), fwg_bytes);
+        ck = detail::fnv_mix(ck, fws.data(), fws_bytes);
+        ck = detail::fnv_mix(ck, rwg.data(), rwg_bytes);
+        ck = detail::fnv_mix(ck, rws.data(), rws_bytes);
+    }
+    ck = detail::fnv_mix(ck, th_arr.data(), th_bytes);
+    if (file_sub) {
+        ck = detail::fnv_mix(ck, subw.data(), sub_bytes);
+    }
+    ck = detail::fnv_mix(ck, tfw.data(), tfw_bytes);
+    ck = detail::fnv_mix(ck, trw.data(), trw_bytes);
+    if (file_hpf) {
+        ck = detail::fnv_mix(ck, tfws.data(), tfws_bytes);
+        ck = detail::fnv_mix(ck, trws.data(), trws_bytes);
+    }
     if (ck != hdr.checksum_fnv1a64) return false;
 
     tr.set_use_nonlinear(hdr.sub_config != 0u);
-    tr.mut_fused_w()  = std::move(fw);
-    tr.mut_fused_h()  = std::move(fh);
-    tr.mut_rest_w()   = std::move(rw);
-    tr.mut_dense()    = std::move(dn);
-    tr.mut_fw_glob()  = std::move(fwg);
-    tr.mut_fw_stage() = std::move(fws);
-    tr.mut_rw_glob()  = std::move(rwg);
-    tr.mut_rw_stage() = std::move(rws);
+    tr.mut_fused_w()    = std::move(fw);
+    tr.mut_fused_h()    = std::move(fh);
+    tr.mut_rest_w()     = std::move(rw);
+    tr.mut_dense()      = std::move(dn);
+    tr.mut_theta_rank() = th_arr;
+    if (file_hpf) {
+        tr.mut_fw_glob()  = std::move(fwg);
+        tr.mut_fw_stage() = std::move(fws);
+        tr.mut_rw_glob()  = std::move(rwg);
+        tr.mut_rw_stage() = std::move(rws);
+    }
+    if (file_sub) {
+        tr.mut_sub_w() = std::move(subw);
+    } else if (want_sub) {
+        std::fill(tr.mut_sub_w().begin(), tr.mut_sub_w().end(), 0.0f);
+    }
     tr.reset_optimizer();
+    if (!file_hpf && want_hpf) {
+        tr.decompose_to_p2hpf();
+    }
+    tr.set_eb_base_counts(std::move(tfw), std::move(trw), std::move(tfws), std::move(trws));
     return true;
 }
 
 inline std::shared_ptr<eval::FusedNTupleEval::Weights> export_weights_cand_a(
-    const FusedNTupleTrainer& tr, bool use_ema = false) {
+    const FusedNTupleTrainer& tr, bool use_ema = false,
+    float eb_kf = 0.0f, float eb_ks = 0.0f) {
     using EvalW = eval::FusedNTupleEval::Weights;
     auto w = std::make_shared<EvalW>();
     const bool ema_on = use_ema && tr.ema_ready();
     const bool hpf    = tr.p2_hpf_enabled();
+    const bool ssub   = tr.spatial_sub_enabled();
+    const bool do_eb  = (eb_kf > 0.0f || eb_ks > 0.0f);
+    const auto& cmap  = FusedNTupleTrainer::canon_map();
 
     const auto& fw = ema_on ? tr.ema_fw()    : tr.fused_w();
     const auto& fh = ema_on ? tr.ema_fh()    : tr.fused_h();
@@ -237,23 +421,37 @@ inline std::shared_ptr<eval::FusedNTupleEval::Weights> export_weights_cand_a(
     const float* fws_p = hpf ? (ema_on ? tr.ema_fw_stage().data() : tr.fw_stage().data()) : nullptr;
     const float* rwg_p = hpf ? (ema_on ? tr.ema_rw_glob().data()  : tr.rw_glob().data())  : nullptr;
     const float* rws_p = hpf ? (ema_on ? tr.ema_rw_stage().data() : tr.rw_stage().data()) : nullptr;
+    const float* sub_p = ssub ? (ema_on ? tr.ema_sub_w().data()   : tr.sub_w().data())    : nullptr;
 
     const size_t n_fused = w->fused.size();
     for (size_t i = 0; i < n_fused; ++i) {
         const size_t blk = i / FusedNTupleTrainer::kFusedStates;
         const size_t rel = i % FusedNTupleTrainer::kFusedStates;
         const size_t par = blk & 1u;
-        for (int sub = 0; sub < 4; ++sub) {
-            const float w_fine = fw[i * 4u + static_cast<size_t>(sub)];
-            float raw = w_fine;
-            if (hpf) {
-                raw = static_cast<float>(
-                    static_cast<double>(fwg_p[par * FusedNTupleTrainer::kFusedStates + rel]) +
-                    static_cast<double>(fws_p[i]) +
-                    static_cast<double>(w_fine)
-                );
+        const int32_t sub_local = ssub ? cmap.fused_rel_to_sub[rel] : -1;
+        const double sub_val = (ssub && sub_local >= 0)
+            ? static_cast<double>(sub_p[blk * FusedNTupleTrainer::kSubStates + static_cast<size_t>(sub_local)])
+            : 0.0;
+        double w_stage = 0.0;
+        double w_glob  = 0.0;
+        if (hpf) {
+            w_glob  = static_cast<double>(fwg_p[par * FusedNTupleTrainer::kFusedStates + rel]);
+            w_stage = static_cast<double>(fws_p[i]);
+            if (do_eb && eb_ks > 0.0f) {
+                const double ns = static_cast<double>(tr.eb_count_fw_stage(i));
+                w_stage *= (ns / (ns + static_cast<double>(eb_ks)));
             }
-            w->fused[i].w[sub] = detail::round_clip_s16(raw, 2047.0f);
+        }
+        for (int sub = 0; sub < 4; ++sub) {
+            const size_t fw_idx = i * 4u + static_cast<size_t>(sub);
+            double sum_w = static_cast<double>(fw[fw_idx]);
+            if (do_eb && eb_kf > 0.0f) {
+                const double nf = static_cast<double>(tr.eb_count_fw(fw_idx));
+                sum_w *= (nf / (nf + static_cast<double>(eb_kf)));
+            }
+            if (hpf)  sum_w += w_glob + w_stage;
+            if (ssub) sum_w += sub_val;
+            w->fused[i].w[sub] = detail::round_clip_s16(static_cast<float>(sum_w), 2047.0f);
         }
         for (int k = 0; k < 8; ++k) {
             w->fused[i].h[k] = detail::round_clip_s8(fh[i * 8u + static_cast<size_t>(k)], 127.0f);
@@ -262,20 +460,31 @@ inline std::shared_ptr<eval::FusedNTupleEval::Weights> export_weights_cand_a(
 
     const size_t n_rest = w->rest.size();
     for (size_t i = 0; i < n_rest; ++i) {
-        const float w_fine = rw[i];
-        float raw = w_fine;
-        if (hpf) {
-            const size_t ply = i / FusedNTupleTrainer::kRest40States;
-            const size_t rel = i % FusedNTupleTrainer::kRest40States;
-            const size_t par = ply & 1u;
-            const size_t blk = (ply / 8u) * 2u + par;
-            raw = static_cast<float>(
-                static_cast<double>(rwg_p[par * FusedNTupleTrainer::kRest40States + rel]) +
-                static_cast<double>(rws_p[blk * FusedNTupleTrainer::kRest40States + rel]) +
-                static_cast<double>(w_fine)
-            );
+        const size_t ply = i / FusedNTupleTrainer::kRest40States;
+        const size_t rel = i % FusedNTupleTrainer::kRest40States;
+        const size_t par = ply & 1u;
+        const size_t blk = (ply / 8u) * 2u + par;
+        double sum_w = static_cast<double>(rw[i]);
+        if (do_eb && eb_kf > 0.0f) {
+            const double nf = static_cast<double>(tr.eb_count_rw(i));
+            sum_w *= (nf / (nf + static_cast<double>(eb_kf)));
         }
-        w->rest[i] = detail::round_clip_s16(raw, 2047.0f);
+        if (hpf) {
+            const size_t s_idx = blk * FusedNTupleTrainer::kRest40States + rel;
+            double w_stage = static_cast<double>(rws_p[s_idx]);
+            if (do_eb && eb_ks > 0.0f) {
+                const double ns = static_cast<double>(tr.eb_count_rw_stage(s_idx));
+                w_stage *= (ns / (ns + static_cast<double>(eb_ks)));
+            }
+            sum_w += static_cast<double>(rwg_p[par * FusedNTupleTrainer::kRest40States + rel]) + w_stage;
+        }
+        if (ssub) {
+            const int32_t sub_local = cmap.rest_rel_to_sub[rel];
+            if (sub_local >= 0) {
+                sum_w += static_cast<double>(sub_p[blk * FusedNTupleTrainer::kSubStates + static_cast<size_t>(sub_local)]);
+            }
+        }
+        w->rest[i] = detail::round_clip_s16(static_cast<float>(sum_w), 2047.0f);
     }
 
     for (int p = 0; p < FusedNTupleTrainer::kNumPlies; ++p) {
@@ -319,9 +528,11 @@ inline QuantGateReport verify_quantization_gate_cand_a(
     const std::string& p2z_path,
     double max_allowed_rms_discs = 3.0,
     double max_allowed_max_discs = 12.0,
-    bool use_ema = false) {
+    bool use_ema = false,
+    float eb_kf = 0.0f,
+    float eb_ks = 0.0f) {
     QuantGateReport rep{};
-    auto w_exp = export_weights_cand_a(tr, use_ema);
+    auto w_exp = export_weights_cand_a(tr, use_ema, eb_kf, eb_ks);
     if (!w_exp->save_p2z(p2z_path, tr.use_nonlinear())) return rep;
 
     auto w_rel = std::make_shared<eval::FusedNTupleEval::Weights>();
@@ -333,8 +544,8 @@ inline QuantGateReport verify_quantization_gate_cand_a(
     double qat_sq = 0.0, qat_max = 0.0;
     bool finite_ok = true;
     for (const auto& s : val_samples) {
-        const auto fp   = tr.forward_fp32(s.P, s.O, s.ply, false, use_ema);
-        const auto qfp  = tr.forward_fp32(s.P, s.O, s.ply, true, use_ema);
+        const auto fp   = tr.forward_fp32(s.P, s.O, s.ply, false, use_ema, eb_kf, eb_ks);
+        const auto qfp  = tr.forward_fp32(s.P, s.O, s.ply, true, use_ema, eb_kf, eb_ks);
         if (!std::isfinite(fp.pred_discs) || !std::isfinite(qfp.pred_discs)) {
             finite_ok = false;
         }
