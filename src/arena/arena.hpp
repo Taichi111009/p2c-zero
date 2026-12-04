@@ -20,18 +20,26 @@
 namespace p2c::arena {
 
 struct ArenaConfig {
-    int        depth               = 4;
-    int        time_limit_ms       = 0;
-    int        endgame_empties        = 12;
-    int        endgame_mpc_empties    = 0;
-    float      endgame_mpc_t          = 1.85f;
-    int        endgame_mpc_leaf_exact = 16;
-    int        num_threads            = 4;
-    size_t     tt_mb               = 32;
-    bool       smp                 = false; // false: num_threads parallel pair workers; true: num_threads Lazy SMP per move
-    bool       mpc_enabled         = false;
-    bool       mpc_dyn_t           = true;
-    float      mpc_t_base          = 1.55f;
+    int        depth                    = 4;
+    int        time_limit_ms            = 0;
+    int        endgame_empties          = 12;
+    int        endgame_mpc_empties      = 0;
+    float      endgame_mpc_t            = 1.85f;
+    int        endgame_mpc_leaf_exact   = 16;
+    int        cand_endgame_wld_empties = 0;
+    int        base_endgame_wld_empties = 0;
+    bool       cand_multi_stage_mpc     = false;
+    bool       base_multi_stage_mpc     = false;
+    bool       cand_static_mpc          = false;
+    bool       base_static_mpc          = false;
+    std::shared_ptr<const eval::EndgameMoEval> cand_mo_eval;
+    std::shared_ptr<const eval::EndgameMoEval> base_mo_eval;
+    int        num_threads              = 4;
+    size_t     tt_mb                    = 32;
+    bool       smp                      = false; // false: num_threads parallel pair workers; true: num_threads Lazy SMP per move
+    bool       mpc_enabled              = false;
+    bool       mpc_dyn_t                = true;
+    float      mpc_t_base               = 1.55f;
     SprtConfig sprt{};
 };
 
@@ -48,7 +56,8 @@ template <typename EvalBlack, typename EvalWhite>
 inline int play_single_arena_game(search::SearchEngine<EvalBlack>& eng_b,
                                   search::SearchEngine<EvalWhite>& eng_w,
                                   const XotOpening& op,
-                                  const search::SearchConfig& cfg,
+                                  const search::SearchConfig& cfg_b,
+                                  const search::SearchConfig& cfg_w,
                                   uint64_t& nodes_out) {
     Board b = op.board;
     int ply = op.ply;
@@ -68,9 +77,9 @@ inline int play_single_arena_game(search::SearchEngine<EvalBlack>& eng_b,
 
         search::SearchResult res{};
         if (stm_is_black) {
-            res = eng_b.search(b.P, b.O, ply, cfg);
+            res = eng_b.search(b.P, b.O, ply, cfg_b);
         } else {
-            res = eng_w.search(b.P, b.O, ply, cfg);
+            res = eng_w.search(b.P, b.O, ply, cfg_w);
         }
         nodes_out += res.nodes;
 
@@ -87,6 +96,15 @@ inline int play_single_arena_game(search::SearchEngine<EvalBlack>& eng_b,
     return stm_is_black ? final_disc_diff(b.P, b.O) : final_disc_diff(b.O, b.P);
 }
 
+template <typename EvalBlack, typename EvalWhite>
+inline int play_single_arena_game(search::SearchEngine<EvalBlack>& eng_b,
+                                  search::SearchEngine<EvalWhite>& eng_w,
+                                  const XotOpening& op,
+                                  const search::SearchConfig& cfg,
+                                  uint64_t& nodes_out) {
+    return play_single_arena_game(eng_b, eng_w, op, cfg, cfg, nodes_out);
+}
+
 template <typename CandEval, typename BaseEval>
 inline ArenaResult run_xot_arena(const CandEval& cand_eval,
                                  const search::MpcTable* cand_mpc,
@@ -100,32 +118,44 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
     const int max_pairs = (cfg.sprt.max_games + 1) / 2;
     const auto t0 = std::chrono::steady_clock::now();
 
+    auto make_side_cfg = [&](int threads, bool is_cand, const search::MpcTable* mpc_p) {
+        search::SearchConfig scfg{};
+        scfg.max_depth             = cfg.depth;
+        scfg.time_limit_ms         = cfg.time_limit_ms;
+        scfg.endgame_exact_empties  = cfg.endgame_empties;
+        scfg.endgame_wld_empties    = is_cand ? cfg.cand_endgame_wld_empties : cfg.base_endgame_wld_empties;
+        scfg.endgame_mpc_empties    = cfg.endgame_mpc_empties;
+        scfg.endgame_mpc_t          = cfg.endgame_mpc_t;
+        scfg.endgame_mpc_leaf_exact = cfg.endgame_mpc_leaf_exact;
+        scfg.num_threads            = threads;
+        scfg.mpc_enabled           = cfg.mpc_enabled && (mpc_p != nullptr);
+        scfg.mpc_dyn_t             = cfg.mpc_dyn_t;
+        scfg.mpc_t_base            = cfg.mpc_t_base;
+        scfg.multi_stage_mpc       = is_cand ? cfg.cand_multi_stage_mpc : cfg.base_multi_stage_mpc;
+        scfg.static_mpc            = is_cand ? cfg.cand_static_mpc : cfg.base_static_mpc;
+        return scfg;
+    };
+
     if (cfg.smp) {
         search::TranspositionTable tt_c(cfg.tt_mb);
         search::TranspositionTable tt_b(cfg.tt_mb);
         search::SearchEngine<CandEval> eng_c(tt_c, cand_mpc, cand_eval);
         search::SearchEngine<BaseEval> eng_b(tt_b, base_mpc, base_eval);
+        eng_c.set_endgame_mo(cfg.cand_mo_eval);
+        eng_b.set_endgame_mo(cfg.base_mo_eval);
 
-        search::SearchConfig scfg{};
-        scfg.max_depth             = cfg.depth;
-        scfg.time_limit_ms         = cfg.time_limit_ms;
-        scfg.endgame_exact_empties  = cfg.endgame_empties;
-        scfg.endgame_mpc_empties    = cfg.endgame_mpc_empties;
-        scfg.endgame_mpc_t          = cfg.endgame_mpc_t;
-        scfg.endgame_mpc_leaf_exact = cfg.endgame_mpc_leaf_exact;
-        scfg.num_threads            = std::max(1, cfg.num_threads);
-        scfg.mpc_enabled           = cfg.mpc_enabled;
-        scfg.mpc_dyn_t             = cfg.mpc_dyn_t;
-        scfg.mpc_t_base            = cfg.mpc_t_base;
+        const int th = std::max(1, cfg.num_threads);
+        const search::SearchConfig scfg_c = make_side_cfg(th, true, cand_mpc);
+        const search::SearchConfig scfg_b = make_side_cfg(th, false, base_mpc);
 
         for (int pid = 0; pid < max_pairs; ++pid) {
             const auto& op = openings[static_cast<size_t>(pid) % openings.size()];
             tt_c.clear();
             tt_b.clear();
-            const int blk_diff1 = play_single_arena_game(eng_c, eng_b, op, scfg, result.total_nodes);
+            const int blk_diff1 = play_single_arena_game(eng_c, eng_b, op, scfg_c, scfg_b, result.total_nodes);
             tt_c.clear();
             tt_b.clear();
-            const int blk_diff2 = play_single_arena_game(eng_b, eng_c, op, scfg, result.total_nodes);
+            const int blk_diff2 = play_single_arena_game(eng_b, eng_c, op, scfg_b, scfg_c, result.total_nodes);
 
             result.sprt.record_pair(blk_diff1, -blk_diff2);
             if (result.sprt.state() != SprtState::RUNNING) break;
@@ -146,18 +176,11 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
                 search::TranspositionTable tt_b(cfg.tt_mb);
                 search::SearchEngine<CandEval> eng_c(tt_c, cand_mpc, cand_eval);
                 search::SearchEngine<BaseEval> eng_b(tt_b, base_mpc, base_eval);
+                eng_c.set_endgame_mo(cfg.cand_mo_eval);
+                eng_b.set_endgame_mo(cfg.base_mo_eval);
 
-                search::SearchConfig scfg{};
-                scfg.max_depth             = cfg.depth;
-                scfg.time_limit_ms         = cfg.time_limit_ms;
-                scfg.endgame_exact_empties  = cfg.endgame_empties;
-                scfg.endgame_mpc_empties    = cfg.endgame_mpc_empties;
-                scfg.endgame_mpc_t          = cfg.endgame_mpc_t;
-                scfg.endgame_mpc_leaf_exact = cfg.endgame_mpc_leaf_exact;
-                scfg.num_threads            = 1;
-                scfg.mpc_enabled           = cfg.mpc_enabled;
-                scfg.mpc_dyn_t             = cfg.mpc_dyn_t;
-                scfg.mpc_t_base            = cfg.mpc_t_base;
+                const search::SearchConfig scfg_c = make_side_cfg(1, true, cand_mpc);
+                const search::SearchConfig scfg_b = make_side_cfg(1, false, base_mpc);
 
                 uint64_t local_nodes = 0;
                 while (!stop.load(std::memory_order_relaxed)) {
@@ -166,10 +189,10 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
                     const auto& op = openings[static_cast<size_t>(pid) % openings.size()];
                     tt_c.clear();
                     tt_b.clear();
-                    const int blk_diff1 = play_single_arena_game(eng_c, eng_b, op, scfg, local_nodes);
+                    const int blk_diff1 = play_single_arena_game(eng_c, eng_b, op, scfg_c, scfg_b, local_nodes);
                     tt_c.clear();
                     tt_b.clear();
-                    const int blk_diff2 = play_single_arena_game(eng_b, eng_c, op, scfg, local_nodes);
+                    const int blk_diff2 = play_single_arena_game(eng_b, eng_c, op, scfg_b, scfg_c, local_nodes);
 
                     std::lock_guard<std::mutex> lk(sprt_mtx);
                     if (result.sprt.state() == SprtState::RUNNING) {

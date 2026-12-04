@@ -299,9 +299,9 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                     }
 
                     engine.search_depths_for_mpc(it.P, it.O, it.ply, low_max_d, scores, valid, acc.nodes);
-                    for (int d = 3; d <= low_max_d; ++d) {
+                    for (int d = 2; d <= low_max_d; ++d) {
                         const int ds = search::eg_d2_shallow_depth(d);
-                        if (ds < 1 || !valid[d] || !valid[ds]) continue;
+                        if (ds < 0 || !valid[d] || !valid[ds]) continue;
                         const double x = static_cast<double>(scores[ds]);
                         const double y = static_cast<double>(scores[d]);
                         auto& pa = acc.stats[it.bucket][d];
@@ -318,7 +318,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
         for (auto& th : workers) th.join();
     }
 
-    // Fit d=3..low_max_d midgame table & conservatively extrapolate higher depths as bootstrap for Step 1B
+    // Fit d=2..low_max_d midgame table & conservatively extrapolate higher depths as bootstrap for Step 1B
     std::array<std::array<PairAccum, kDepthDim>, kBuckets> agg{};
     std::array<double, kBuckets> sig_sum{};
     std::array<int, kBuckets> sig_cnt{};
@@ -326,7 +326,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
         for (int pb = 0; pb < kBuckets; ++pb) {
             sig_sum[pb] += ta.sig_sum[pb];
             sig_cnt[pb] += ta.sig_cnt[pb];
-            for (int d = 3; d <= low_max_d; ++d) {
+            for (int d = 2; d <= low_max_d; ++d) {
                 merge_pa(agg[pb][d], ta.stats[pb][d]);
             }
         }
@@ -341,7 +341,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
 
     std::array<std::array<search::MpcEntry, kDepthDim>, kBuckets> fitted{};
     for (int pb = 0; pb < kBuckets; ++pb) {
-        for (int d = 3; d <= low_max_d; ++d) {
+        for (int d = 2; d <= low_max_d; ++d) {
             if (fit_ols(agg[pb][d], 4, 0.50, 1.50, -1.0, fitted[pb][d])) {
                 ++res.pairs_fitted;
             }
@@ -352,7 +352,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
     table.set_mean_leaf_sigma(res.mean_leaf_sigma);
     if (res.pairs_fitted > 0) {
         for (int pb = 0; pb < kBuckets; ++pb) {
-            for (int d = 3; d <= low_max_d; ++d) {
+            for (int d = 2; d <= low_max_d; ++d) {
                 if (!fitted[pb][d].valid) {
                     int best_dist = 999;
                     for (int qb = 0; qb < kBuckets; ++qb) {
@@ -549,7 +549,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
 
     std::ofstream ofs(out_csv_path);
     if (!ofs) return res;
-    ofs << "# P2C-Zero eg_d2 auto-calibrated MPC table (midgame d=3..16 + endgame 15..30)\n";
+    ofs << "# P2C-Zero eg_d2 auto-calibrated MPC table (midgame d=2..16 + endgame 15..30)\n";
     ofs << "# mean_leaf_sigma:";
     for (int pb = 0; pb < kBuckets; ++pb) {
         ofs << ' ' << std::fixed << std::setprecision(2) << res.mean_leaf_sigma[pb];
@@ -557,7 +557,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
     ofs << '\n';
     ofs << "ply_bucket,depth,d_shallow,a,b,sigma\n";
     for (int pb = 0; pb < kBuckets; ++pb) {
-        for (int d = 3; d <= search::MpcTable::kMaxDepth; ++d) {
+        for (int d = 2; d <= search::MpcTable::kMaxDepth; ++d) {
             search::MpcEntry e{};
             if (!table.get_entry(pb * 10, d, e)) continue;
             const int ds = search::eg_d2_shallow_depth(d);

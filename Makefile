@@ -41,10 +41,13 @@ EVAL_HDRS := \
 	src/eval/eval_interface.hpp \
 	src/eval/eval_baseline.hpp \
 	src/eval/eval_common.hpp \
+	src/eval/endgame_mo.hpp \
 	src/eval/eval_ntuple.hpp \
 	src/eval/eval_l2_hybrid.hpp
 
 SEARCH_HDRS := \
+	src/eval/eval_common.hpp \
+	src/eval/endgame_mo.hpp \
 	src/search/tt.hpp \
 	src/search/stability.hpp \
 	src/search/mpc.hpp \

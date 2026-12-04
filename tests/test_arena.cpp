@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,7 @@
 #include "core/bitboard_simd.hpp"
 #include "core/board.hpp"
 #include "core/types.hpp"
+#include "eval/endgame_mo.hpp"
 #include "eval/eval_baseline.hpp"
 #include "eval/eval_l2_hybrid.hpp"
 #include "search/mpc.hpp"
@@ -892,6 +894,243 @@ static void test_endgame_mpc_node_reduction(const std::vector<XotOpening>& openi
     std::printf("[PASS] Endgame MPC significantly reduces nodes vs exact solver\n");
 }
 
+static void test_phase_e2_local_tt_and_egmo() {
+    // 1. EndgameMoEval extract_from_ntuple + D4 symmetry invariance + .egmo save/load & corruption rejection
+    auto w = std::make_shared<FusedNTupleEval::Weights>();
+    w->randomize(0xE22B1234ULL);
+    auto mo = EndgameMoEval::extract_from_ntuple(*w);
+    CHECK(mo != nullptr && mo->loaded);
+
+    Board test_b = board_from_string(
+        "----------------"
+        "--OOOO--X-OOOO--"
+        "-XXXOXXOXOOOOX--"
+        "OOXXXXXOXXXXXXXX"
+        "OOOOX--OXXXXXXXX", 'X');
+    (void)test_b;
+    {
+        std::ifstream ifs("data/ffo40_59.pos");
+        CHECK(static_cast<bool>(ifs));
+        std::string line;
+        int checked = 0;
+        TranspositionTable tt(32);
+        while (std::getline(ifs, line) && checked < 8) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream iss(line);
+            int id = 0, exp_sc = 0;
+            std::string b64, exp_mv;
+            char side = 'X';
+            if (!(iss >> id >> b64 >> side >> exp_sc >> exp_mv)) continue;
+            Board fb = board_from_string(b64, side);
+            const int emp = fb.empties();
+            const int32_t ref_mo = mo->evaluate(fb.P, fb.O, emp);
+            for (int sym = 0; sym < 8; ++sym) {
+                const uint64_t tP = transform_bb(fb.P, sym);
+                const uint64_t tO = transform_bb(fb.O, sym);
+                CHECK(mo->evaluate(tP, tO, emp) == ref_mo);
+            }
+
+            tt.clear();
+            int mv = MOVE_NONE;
+            uint64_t nodes = 0;
+            const int sc = solve_endgame_nws_smp(fb.P, fb.O, tt, 1, 4, mv, nodes, 0, mo.get(), true);
+            CHECK(sc == exp_sc);
+            CHECK(mv >= 0 && mv < 64);
+            CHECK(((bb::get_moves(fb.P, fb.O) >> mv) & 1ULL) != 0ULL);
+            ++checked;
+        }
+        CHECK(checked == 8);
+    }
+
+    const std::string egmo_p = "/tmp/p2c_test_e2.egmo";
+    CHECK(mo->save(egmo_p));
+    EndgameMoEval mo_reloaded;
+    CHECK(mo_reloaded.load(egmo_p) && mo_reloaded.loaded);
+    CHECK(mo_reloaded.bias[0] == mo->bias[0] && mo_reloaded.bias[1] == mo->bias[1]);
+    CHECK(mo_reloaded.weights[0][123] == mo->weights[0][123]);
+    CHECK(mo_reloaded.weights[1][50000] == mo->weights[1][50000]);
+
+    // Corrupt a payload byte and check FNV-1a64 rejection
+    {
+        std::fstream fs(egmo_p, std::ios::in | std::ios::out | std::ios::binary);
+        CHECK(static_cast<bool>(fs));
+        fs.seekg(64);
+        char c = 0;
+        fs.read(&c, 1);
+        c ^= 0x5A;
+        fs.seekp(64);
+        fs.write(&c, 1);
+        fs.flush();
+    }
+    EndgameMoEval mo_bad;
+    CHECK(!mo_bad.load(egmo_p));
+    std::remove(egmo_p.c_str());
+    std::printf("[PASS] Phase E2 LocalEndgameTT + EndgameMoEval FFO #40-47 (4T 8/8 exact) & .egmo checksum\n");
+}
+
+static void test_phase_e2_wld_first_proof(const std::vector<XotOpening>& openings) {
+    TranspositionTable ex_tt(16);
+    Board win_b{}, draw_b{}, loss_b{};
+    int win_ply = 0, draw_ply = 0, loss_ply = 0;
+    bool got_win = false, got_draw = false, got_loss = false;
+
+    for (size_t idx = 0; idx < 240 && !(got_win && got_draw && got_loss); ++idx) {
+        int ply = 0;
+        const int target_e = 18 + static_cast<int>(idx % 3); // 18..20 empties
+        Board b = find_rollout_board(openings, idx, target_e, ply);
+        ex_tt.clear();
+        int mv = MOVE_NONE;
+        uint64_t n = 0;
+        const int sc = solve_endgame_nws(b.P, b.O, ex_tt, 1, mv, n, 0);
+        if (!got_win && sc > 0) {
+            win_b = b; win_ply = ply; got_win = true;
+        } else if (!got_draw && sc == 0) {
+            draw_b = b; draw_ply = ply; got_draw = true;
+        } else if (!got_loss && sc < 0) {
+            loss_b = b; loss_ply = ply; got_loss = true;
+        }
+    }
+    CHECK(got_win && got_draw && got_loss);
+
+    TranspositionTable tt(16);
+    SearchEngine<MobilityEval> eng(tt, nullptr, MobilityEval{});
+    SearchConfig sc{};
+    sc.max_depth             = 8;
+    sc.endgame_exact_empties = 12;
+    sc.endgame_wld_empties   = 22;
+    sc.num_threads           = 4;
+    sc.mpc_enabled           = false;
+
+    // 1. WIN position -> exact_endgame=true, score > 0, winning move
+    tt.clear();
+    const auto rw = eng.search(win_b.P, win_b.O, win_ply, sc);
+    CHECK(rw.exact_endgame);
+    CHECK(rw.score > 0);
+    CHECK(rw.best_move >= 0 && rw.best_move < 64 && ((bb::get_moves(win_b.P, win_b.O) >> rw.best_move) & 1ULL));
+    {
+        const uint64_t fl = bb::calc_flip(win_b.P, win_b.O, rw.best_move);
+        ex_tt.clear();
+        int cmv = MOVE_NONE;
+        uint64_t cn = 0;
+        const int child_sc = solve_endgame_nws(win_b.O ^ fl, win_b.P ^ fl ^ (1ULL << rw.best_move),
+                                               ex_tt, 1, cmv, cn, 0);
+        CHECK(-child_sc > 0);
+    }
+
+    // 2. DRAW position -> exact_endgame=true, score == 0, non-losing move
+    tt.clear();
+    const auto rd = eng.search(draw_b.P, draw_b.O, draw_ply, sc);
+    CHECK(rd.exact_endgame);
+    CHECK(rd.score == 0);
+    CHECK(rd.best_move >= 0 && rd.best_move < 64 && ((bb::get_moves(draw_b.P, draw_b.O) >> rd.best_move) & 1ULL));
+    {
+        const uint64_t fl = bb::calc_flip(draw_b.P, draw_b.O, rd.best_move);
+        ex_tt.clear();
+        int cmv = MOVE_NONE;
+        uint64_t cn = 0;
+        const int child_sc = solve_endgame_nws(draw_b.O ^ fl, draw_b.P ^ fl ^ (1ULL << rd.best_move),
+                                               ex_tt, 1, cmv, cn, 0);
+        CHECK(-child_sc >= 0);
+    }
+
+    // 3. LOSS position -> no false win/draw claim, valid fallback move
+    tt.clear();
+    const auto rl = eng.search(loss_b.P, loss_b.O, loss_ply, sc);
+    CHECK(!rl.exact_endgame);
+    CHECK(rl.best_move >= 0 && rl.best_move < 64 && ((bb::get_moves(loss_b.P, loss_b.O) >> rl.best_move) & 1ULL));
+
+    // 4. 4T 1ms deadline abort safety in WLD range
+    int p22 = 0;
+    const Board b22 = find_rollout_board(openings, 5, 22, p22);
+    SearchConfig sc_abort = sc;
+    sc_abort.time_limit_ms = 1;
+    for (int k = 0; k < 4; ++k) {
+        const auto ra = eng.search(b22.P, b22.O, p22, sc_abort);
+        CHECK(std::abs(ra.score) < SCORE_ABORT);
+        CHECK(ra.best_move >= 0 && ra.best_move < 64 && ((bb::get_moves(b22.P, b22.O) >> ra.best_move) & 1ULL));
+    }
+    std::printf("[PASS] Phase E2 WLD-first proof (Win=%+d/exact, Draw=0/exact, Loss fallback, 4T 1ms abort safe)\n",
+                rw.score / SCORE_UNIT);
+}
+
+static void test_phase_e2_multi_mpc_and_static_probcut(const std::vector<XotOpening>& openings) {
+    // 1. 3-bit mpc_level priority protection in shared TT
+    {
+        TranspositionTable tt(4);
+        const uint64_t key = 0x123456789ABCDEF0ULL;
+        tt.store(key, 10, false, 2, 100, 200, 12, 1);
+        tt.store(key, 10, false, 4, 300, 400, 15, 1); // weaker confidence (4 > 2): must NOT overwrite
+        TTData td{};
+        CHECK(tt.probe(key, td));
+        CHECK(td.mpc_level == 2);
+        CHECK(td.score_lo == 100 && td.score_hi == 200);
+
+        tt.store(key, 10, false, 1, 150, 250, 16, 1); // higher confidence (1 < 2): MUST overwrite
+        CHECK(tt.probe(key, td));
+        CHECK(td.mpc_level == 1);
+        CHECK(td.score_lo == 150 && td.score_hi == 250);
+    }
+
+    // 2. MpcTable d=2->0 CSV roundtrip + legacy d=4 fallback synthesis
+    {
+        const std::string csv_p = "/tmp/p2c_test_static_mpc.csv";
+        {
+            std::ofstream ofs(csv_p);
+            ofs << "ply_bucket,depth,d_shallow,a,b,sigma\n";
+            for (int pb = 0; pb < 6; ++pb) {
+                ofs << pb << ",2,0,0.95000,1.000,340.000\n";
+                ofs << pb << ",4,2,0.98000,0.500,300.000\n";
+            }
+            ofs << "# eg_mpc: 16,4,1.00000,0.0,320.0\n";
+        }
+        MpcTable tbl;
+        CHECK(tbl.load_csv(csv_p));
+        MpcEntry e2{};
+        CHECK(tbl.get_entry(25, 2, e2) && e2.valid);
+        CHECK(std::abs(e2.a - 0.95f) < 1e-4f && std::abs(e2.sigma - 340.0f) < 1e-3f);
+        std::remove(csv_p.c_str());
+
+        CHECK(std::abs(MpcTable::selectivity_t(0) - 0.0f) < 1e-6f);
+        CHECK(std::abs(MpcTable::selectivity_t(2) - 2.25f) < 1e-6f);
+        CHECK(std::abs(MpcTable::selectivity_t(3) - 1.90f) < 1e-6f);
+        CHECK(std::abs(MpcTable::selectivity_t(4) - 1.50f) < 1e-6f);
+    }
+
+    // Legacy fallback: load_csv("data/mpc_default.csv") synthesizes d=2 from d=4
+    MpcTable mpc_def;
+    CHECK(mpc_def.load_csv("data/mpc_default.csv"));
+    MpcEntry e2_fb{};
+    CHECK(mpc_def.get_entry(20, 2, e2_fb) && e2_fb.valid);
+
+    // 3. 4T SearchEngine smoke with multi_stage_mpc + static_mpc enabled
+    TranspositionTable tt(16);
+    SearchEngine<MobilityEval> eng(tt, &mpc_def, MobilityEval{});
+    int p20 = 0;
+    const Board b20 = find_rollout_board(openings, 2, 20, p20);
+    SearchConfig sc{};
+    sc.max_depth             = 8;
+    sc.endgame_exact_empties = 14;
+    sc.endgame_mpc_empties   = 28;
+    sc.num_threads           = 4;
+    sc.mpc_enabled           = true;
+    sc.multi_stage_mpc       = true;
+    sc.static_mpc            = true;
+    const auto r = eng.search(b20.P, b20.O, p20, sc);
+    CHECK(!r.exact_endgame && r.completed_depth == 20);
+    CHECK(std::abs(r.score) <= SCORE_MAX);
+    CHECK(r.best_move >= 0 && r.best_move < 64 && ((bb::get_moves(b20.P, b20.O) >> r.best_move) & 1ULL));
+
+    // Also test 26-empty multi-stage (lvl 4 -> lvl 3) with 200ms deadline
+    int p26 = 0;
+    const Board b26 = find_rollout_board(openings, 2, 26, p26);
+    SearchConfig sc26 = sc;
+    sc26.time_limit_ms = 200;
+    const auto r26 = eng.search(b26.P, b26.O, p26, sc26);
+    CHECK(std::abs(r26.score) <= SCORE_MAX);
+    CHECK(r26.best_move >= 0 && r26.best_move < 64 && ((bb::get_moves(b26.P, b26.O) >> r26.best_move) & 1ULL));
+    std::printf("[PASS] Phase E2 3-bit mpc_level TT protection, d=2->0 Static ProbCut, & multi_stage_mpc smoke\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -903,6 +1142,9 @@ int main() {
     test_mpc_two_stage_d12_and_d15_recursive_probe(openings);
     test_endgame_mpc_tt_nonpollution_and_abort(openings);
     test_endgame_mpc_node_reduction(openings);
+    test_phase_e2_local_tt_and_egmo();
+    test_phase_e2_wld_first_proof(openings);
+    test_phase_e2_multi_mpc_and_static_probcut(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);

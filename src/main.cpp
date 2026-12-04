@@ -17,6 +17,7 @@
 #include "arena/sprt.hpp"
 #include "arena/xot.hpp"
 #include "core/types.hpp"
+#include "eval/endgame_mo.hpp"
 #include "eval/eval_baseline.hpp"
 #include "eval/eval_l2_hybrid.hpp"
 #include "eval/eval_ntuple.hpp"
@@ -823,6 +824,299 @@ inline int cmd_calibrate_pwl(const ArgParser& ap) {
     return ok ? 0 : 1;
 }
 
+inline int cmd_train_eg_mo(const ArgParser& ap) {
+    const std::string ring_v2_p = ap.get_str("--ring-v2", "");
+    const uint64_t    ring_cap  = ap.get_u64("--ring-cap", 50000000ULL);
+    const std::string out_path  = ap.get_str("--out", "eg_mo.egmo");
+    const int         steps     = std::max(100, ap.get_int("--steps", 6000));
+    const int         batch_sz  = std::clamp(ap.get_int("--batch", 1024), 64, 8192);
+    const double      base_lr   = std::clamp(ap.get_double("--lr", 0.05), 1e-4, 1.0);
+    const int         nthreads  = std::max(1, ap.get_int("--threads", 4));
+
+    if (ring_v2_p.empty()) {
+        std::fprintf(stderr, "Error: train-eg-mo requires --ring-v2 <path>\n");
+        return 1;
+    }
+    p2c::train::MmapRingBufferV2 ring_v2;
+    const uint64_t v2_cap = ap.has_flag("--ring-cap") ? ring_cap : 0ULL;
+    if (!ring_v2.open(ring_v2_p, v2_cap, false, true) || ring_v2.size() == 0) {
+        std::fprintf(stderr, "Error: v2 ring buffer '%s' missing or empty\n", ring_v2_p.c_str());
+        return 1;
+    }
+
+    struct MoSample {
+        uint64_t P;
+        uint64_t O;
+        float    y;
+        uint8_t  empties;
+        uint8_t  par;
+    };
+
+    const size_t target_pool = 360000u;
+    const size_t val_target  = 10000u;
+    std::vector<MoSample> pool;
+    std::vector<MoSample> val;
+    pool.reserve(target_pool);
+    val.reserve(val_target);
+
+    const size_t max_draws = (target_pool + val_target) * 10u;
+    size_t drawn = 0u;
+    uint64_t chunk_idx = 0u;
+    while ((pool.size() < target_pool || val.size() < val_target) && drawn < max_draws) {
+        const auto batch = ring_v2.sample_batch_v2(
+            16384u, 0xE6300001ULL + chunk_idx * 1013ULL, 0ULL, 0.50
+        );
+        if (batch.empty()) break;
+        ++chunk_idx;
+        drawn += batch.size();
+        for (const auto& s : batch) {
+            if ((s.flags & p2c::S32_IS_LEAF_RESEARCH) != 0u || s.weight_q8 == 0u) continue;
+            const int emp = 64 - p2c::bb::popcount(s.P | s.O);
+            if (emp < 6 || emp > 26) continue;
+            const int16_t raw_q8 = (s.flags & p2c::S32_ENDGAME_EXACT)
+                ? s.td_anchor_q8
+                : ((s.td_anchor_q8 != 0) ? s.td_anchor_q8 : s.leaf_val_q8);
+            const float y = static_cast<float>(std::clamp(p2c::q8_to_discs(raw_q8), -64.0, 64.0));
+            const MoSample ms{s.P, s.O, y, static_cast<uint8_t>(emp), static_cast<uint8_t>(emp & 1)};
+            if (val.size() < val_target && ((drawn + pool.size()) % 17u) == 0u) {
+                val.push_back(ms);
+            } else if (pool.size() < target_pool) {
+                pool.push_back(ms);
+            }
+            if (pool.size() >= target_pool && val.size() >= val_target) break;
+        }
+    }
+    if (pool.size() < 256u) {
+        std::fprintf(stderr, "Error: insufficient endgame [6..26] samples in '%s' (got %zu)\n",
+                     ring_v2_p.c_str(), pool.size());
+        return 1;
+    }
+
+    constexpr int kStates = p2c::eval::EndgameMoEval::kNumStates;
+    constexpr int kPats   = p2c::eval::EndgameMoEval::kNumPatterns;
+    constexpr int kTotalW = p2c::eval::EndgameMoEval::kNumParities * kStates;
+    const auto& cmap = p2c::eval::EndgameMoEval::tables().canon_map;
+
+    std::vector<float> w_fp(static_cast<size_t>(kTotalW), 0.0f);
+    std::vector<float> m_w(static_cast<size_t>(kTotalW), 0.0f);
+    std::vector<float> v_w(static_cast<size_t>(kTotalW), 0.0f);
+    std::vector<float> grad_acc(static_cast<size_t>(kTotalW), 0.0f);
+    std::vector<int>   seen_step(static_cast<size_t>(kTotalW), 0);
+    std::vector<int>   touched;
+    touched.reserve(static_cast<size_t>(batch_sz) * static_cast<size_t>(kPats));
+
+    float b_fp[2]{0.0f, 0.0f};
+    float m_b[2]{0.0f, 0.0f};
+    float v_b[2]{0.0f, 0.0f};
+
+    auto eval_fp_val = [&](double& out_mae, double& out_rmse) {
+        if (val.empty()) { out_mae = 0.0; out_rmse = 0.0; return; }
+        double abs_s = 0.0, sq_s = 0.0;
+        for (const auto& s : val) {
+            uint32_t off[kPats];
+            p2c::eval::EndgameMoEval::compute_offsets(s.P, s.O, off);
+            const size_t base = static_cast<size_t>(s.par) * kStates;
+            float pred = b_fp[s.par];
+            for (int p = 0; p < kPats; ++p) {
+                pred += w_fp[base + cmap[off[p]]];
+            }
+            const double d = static_cast<double>(pred - s.y);
+            abs_s += std::abs(d);
+            sq_s  += d * d;
+        }
+        const double inv = 1.0 / static_cast<double>(val.size());
+        out_mae  = abs_s * inv;
+        out_rmse = std::sqrt(sq_s * inv);
+    };
+
+    double mae0 = 0.0, rmse0 = 0.0;
+    eval_fp_val(mae0, rmse0);
+
+    struct ThreadGradBuf {
+        std::vector<uint32_t> idx;
+        std::vector<float>    val;
+    };
+    const int n_work = std::min(nthreads, batch_sz / 16);
+    std::vector<ThreadGradBuf> tbufs(static_cast<size_t>(std::max(1, n_work)));
+    for (auto& tb : tbufs) {
+        tb.idx.reserve(static_cast<size_t>(batch_sz) * static_cast<size_t>(kPats) / static_cast<size_t>(tbufs.size()) + 64u);
+        tb.val.reserve(tb.idx.capacity());
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    uint64_t rng = 0x51A7E630ULL;
+    auto next_u64 = [&]() noexcept -> uint64_t {
+        uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+
+    constexpr float kBeta1 = 0.9f;
+    constexpr float kBeta2 = 0.999f;
+    constexpr float kEps   = 1e-8f;
+    constexpr float kWd    = 1e-4f;
+    constexpr float kHuber = 6.0f;
+    constexpr double kPi   = 3.14159265358979323846;
+
+    std::vector<uint32_t> batch_idx(static_cast<size_t>(batch_sz));
+    float b1_pow = 1.0f;
+    float b2_pow = 1.0f;
+
+    for (int st = 1; st <= steps; ++st) {
+        for (int i = 0; i < batch_sz; ++i) {
+            batch_idx[static_cast<size_t>(i)] = static_cast<uint32_t>(next_u64() % pool.size());
+        }
+
+        const int tw = static_cast<int>(tbufs.size());
+        std::vector<float> bgrad_t(static_cast<size_t>(tw) * 2u, 0.0f);
+        auto run_slice = [&](int tid) {
+            auto& tb = tbufs[static_cast<size_t>(tid)];
+            tb.idx.clear();
+            tb.val.clear();
+            float gb0 = 0.0f, gb1 = 0.0f;
+            const int i0 = (batch_sz * tid) / tw;
+            const int i1 = (batch_sz * (tid + 1)) / tw;
+            const float inv_b = 1.0f / static_cast<float>(batch_sz);
+
+            for (int i = i0; i < i1; ++i) {
+                const auto& s = pool[batch_idx[static_cast<size_t>(i)]];
+                uint32_t off[kPats];
+                p2c::eval::EndgameMoEval::compute_offsets(s.P, s.O, off);
+                const size_t base = static_cast<size_t>(s.par) * kStates;
+                float pred = b_fp[s.par];
+                uint32_t coff[kPats];
+                for (int p = 0; p < kPats; ++p) {
+                    const uint32_t ci = static_cast<uint32_t>(base) + cmap[off[p]];
+                    coff[p] = ci;
+                    pred += w_fp[ci];
+                }
+                const float err = pred - s.y;
+                const float g   = std::clamp(err, -kHuber, kHuber) * inv_b;
+                if (s.par == 0) gb0 += g;
+                else            gb1 += g;
+                for (int p = 0; p < kPats; ++p) {
+                    tb.idx.push_back(coff[p]);
+                    tb.val.push_back(g);
+                }
+            }
+            bgrad_t[static_cast<size_t>(tid) * 2u + 0u] = gb0;
+            bgrad_t[static_cast<size_t>(tid) * 2u + 1u] = gb1;
+        };
+
+        if (tw <= 1) {
+            run_slice(0);
+        } else {
+            std::vector<std::thread> ths;
+            ths.reserve(static_cast<size_t>(tw - 1));
+            for (int t = 1; t < tw; ++t) ths.emplace_back(run_slice, t);
+            run_slice(0);
+            for (auto& th : ths) th.join();
+        }
+
+        float bg[2]{0.0f, 0.0f};
+        for (int t = 0; t < tw; ++t) {
+            bg[0] += bgrad_t[static_cast<size_t>(t) * 2u + 0u];
+            bg[1] += bgrad_t[static_cast<size_t>(t) * 2u + 1u];
+        }
+
+        touched.clear();
+        for (const auto& tb : tbufs) {
+            const size_t m = tb.idx.size();
+            for (size_t k = 0; k < m; ++k) {
+                const uint32_t idx = tb.idx[k];
+                if (seen_step[idx] != st) {
+                    seen_step[idx] = st;
+                    grad_acc[idx]  = tb.val[k];
+                    touched.push_back(static_cast<int>(idx));
+                } else {
+                    grad_acc[idx] += tb.val[k];
+                }
+            }
+        }
+
+        const double warmup = (st <= 200) ? (0.1 + 0.9 * static_cast<double>(st) / 200.0) : 1.0;
+        const double prog = static_cast<double>(st) / static_cast<double>(steps);
+        const double cos_d = 0.05 + 0.95 * 0.5 * (1.0 + std::cos(kPi * prog));
+        const float lr = static_cast<float>(base_lr * warmup * cos_d);
+
+        b1_pow *= kBeta1;
+        b2_pow *= kBeta2;
+        const float inv_bc1 = 1.0f / (1.0f - b1_pow);
+        const float inv_bc2 = 1.0f / (1.0f - b2_pow);
+
+        for (int par = 0; par < 2; ++par) {
+            m_b[par] = kBeta1 * m_b[par] + (1.0f - kBeta1) * bg[par];
+            v_b[par] = kBeta2 * v_b[par] + (1.0f - kBeta2) * (bg[par] * bg[par]);
+            const float mh = m_b[par] * inv_bc1;
+            const float vh = v_b[par] * inv_bc2;
+            b_fp[par] -= lr * mh / (std::sqrt(vh) + kEps);
+        }
+
+        for (int idx : touched) {
+            const float g = grad_acc[static_cast<size_t>(idx)];
+            const float m = kBeta1 * m_w[static_cast<size_t>(idx)] + (1.0f - kBeta1) * g;
+            const float v = kBeta2 * v_w[static_cast<size_t>(idx)] + (1.0f - kBeta2) * (g * g);
+            m_w[static_cast<size_t>(idx)] = m;
+            v_w[static_cast<size_t>(idx)] = v;
+            const float mh = m * inv_bc1;
+            const float vh = v * inv_bc2;
+            const float wi = w_fp[static_cast<size_t>(idx)];
+            w_fp[static_cast<size_t>(idx)] = wi * (1.0f - lr * kWd) - lr * mh / (std::sqrt(vh) + kEps);
+        }
+    }
+
+    double mae1 = 0.0, rmse1 = 0.0;
+    eval_fp_val(mae1, rmse1);
+
+    auto mo = std::make_shared<p2c::eval::EndgameMoEval>();
+    for (int par = 0; par < 2; ++par) {
+        const long bq = std::lround(static_cast<double>(b_fp[par]) * 512.0);
+        mo->bias[par] = static_cast<int32_t>(std::clamp<long>(bq, -2000000L, 2000000L));
+        const size_t base = static_cast<size_t>(par) * kStates;
+        for (int s = 0; s < kStates; ++s) {
+            const float wf = w_fp[base + cmap[static_cast<size_t>(s)]];
+            const long wq = std::lround(static_cast<double>(wf) * 512.0);
+            mo->weights[par][s] = static_cast<int16_t>(std::clamp<long>(wq, -32767L, 32767L));
+        }
+    }
+    mo->symmetrize();
+    mo->loaded = true;
+
+    double q_abs = 0.0;
+    for (const auto& s : val) {
+        const double pred = static_cast<double>(mo->evaluate(s.P, s.O, s.empties))
+                          / static_cast<double>(p2c::SCORE_UNIT);
+        q_abs += std::abs(pred - static_cast<double>(s.y));
+    }
+    const double q_mae = val.empty() ? 0.0 : (q_abs / static_cast<double>(val.size()));
+
+    if (fs::path(out_path).has_parent_path()) {
+        fs::create_directories(fs::path(out_path).parent_path());
+    }
+    if (!mo->save(out_path)) {
+        std::fprintf(stderr, "Error: failed to save EndgameMoEval to '%s'\n", out_path.c_str());
+        return 1;
+    }
+
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("TrainEgMo: pool=%zu val=%zu steps=%d | ValMAE: %.3f -> %.3f (RMSE %.3f, QuantMAE=%.3f) | %.2fs -> %s\n",
+                pool.size(), val.size(), steps, mae0, mae1, rmse1, q_mae, sec, out_path.c_str());
+    return 0;
+}
+
+inline std::shared_ptr<const p2c::eval::EndgameMoEval> load_eg_mo_file(const std::string& path, bool& ok) {
+    ok = true;
+    if (path.empty()) return nullptr;
+    auto mo = std::make_shared<p2c::eval::EndgameMoEval>();
+    if (!mo->load(path)) {
+        std::fprintf(stderr, "Error: failed to load EndgameMoEval '%s'\n", path.c_str());
+        ok = false;
+        return nullptr;
+    }
+    return mo;
+}
+
 inline int cmd_arena(const ArgParser& ap) {
     ModelKind mk_cand = ModelKind::CandB8;
     ModelKind mk_base = ModelKind::Null;
@@ -838,6 +1132,14 @@ inline int cmd_arena(const ArgParser& ap) {
     const std::string pwl_shared = ap.get_str("--pwl-csv", "");
     const std::string cand_pwl_p = ap.get_str("--cand-pwl-csv", pwl_shared);
     const std::string base_pwl_p = ap.get_str("--base-pwl-csv", pwl_shared);
+    const std::string mo_shared  = ap.get_str("--eg-mo", "");
+    const std::string cand_mo_p  = ap.get_str("--cand-eg-mo", mo_shared);
+    const std::string base_mo_p  = ap.get_str("--base-eg-mo", mo_shared);
+
+    bool mo_ok1 = true, mo_ok2 = true;
+    auto cand_mo = load_eg_mo_file(cand_mo_p, mo_ok1);
+    auto base_mo = load_eg_mo_file(base_mo_p, mo_ok2);
+    if (!mo_ok1 || !mo_ok2) return 1;
 
     auto openings = p2c::arena::load_xot_openings(xot_p);
     if (openings.empty()) {
@@ -862,14 +1164,26 @@ inline int cmd_arena(const ArgParser& ap) {
         base_mpc_ptr = &base_mpc;
     }
 
+    const int shared_wld   = ap.get_int("--endgame-wld", 0);
+    const bool shared_mmpc = ap.has_flag("--multi-mpc");
+    const bool shared_smpc = ap.has_flag("--static-mpc");
+
     p2c::arena::ArenaConfig cfg{};
     cfg.depth               = ap.get_int("--depth", 4);
     cfg.time_limit_ms       = ap.get_int("--time-ms", 0);
-    cfg.endgame_empties        = ap.get_int("--endgame", 12);
-    cfg.endgame_mpc_empties    = ap.get_int("--endgame-mpc", 0);
-    cfg.endgame_mpc_t          = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
-    cfg.endgame_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", 16);
-    cfg.num_threads            = ap.get_int("--threads", 4);
+    cfg.endgame_empties          = ap.get_int("--endgame", 12);
+    cfg.endgame_mpc_empties      = ap.get_int("--endgame-mpc", 0);
+    cfg.endgame_mpc_t            = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
+    cfg.endgame_mpc_leaf_exact   = ap.get_int("--endgame-mpc-leaf", 16);
+    cfg.cand_endgame_wld_empties = ap.get_int("--cand-endgame-wld", shared_wld);
+    cfg.base_endgame_wld_empties = ap.get_int("--base-endgame-wld", shared_wld);
+    cfg.cand_multi_stage_mpc     = shared_mmpc || ap.has_flag("--cand-multi-mpc");
+    cfg.base_multi_stage_mpc     = shared_mmpc || ap.has_flag("--base-multi-mpc");
+    cfg.cand_static_mpc          = shared_smpc || ap.has_flag("--cand-static-mpc");
+    cfg.base_static_mpc          = shared_smpc || ap.has_flag("--base-static-mpc");
+    cfg.cand_mo_eval             = cand_mo;
+    cfg.base_mo_eval             = base_mo;
+    cfg.num_threads              = ap.get_int("--threads", 4);
     cfg.tt_mb               = static_cast<size_t>(ap.get_int("--tt-mb", 32));
     cfg.smp                 = ap.has_flag("--smp");
     cfg.mpc_enabled         = (cand_mpc_ptr != nullptr || base_mpc_ptr != nullptr);
@@ -897,6 +1211,11 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     const std::string xot_p   = ap.get_str("--xot", "data/xot_openings.txt");
     const std::string mpc_p   = ap.get_str("--mpc-csv", "");
     const std::string pwl_p   = ap.get_str("--pwl-csv", "");
+    const std::string mo_p    = ap.get_str("--eg-mo", "");
+
+    bool mo_ok = true;
+    auto mo_eval = load_eg_mo_file(mo_p, mo_ok);
+    if (!mo_ok) return 1;
 
     auto openings = p2c::arena::load_xot_openings(xot_p);
     if (openings.empty()) openings = p2c::arena::generate_xot_openings(300);
@@ -915,6 +1234,7 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.engine_depth        = ap.get_int("--depth", 4);
     cfg.engine_time_ms      = ap.get_int("--time-ms", 0);
     cfg.endgame_empties        = ap.get_int("--endgame", 12);
+    cfg.endgame_wld_empties    = ap.get_int("--endgame-wld", 0);
     cfg.endgame_mpc_empties    = ap.get_int("--endgame-mpc", 0);
     cfg.endgame_mpc_t          = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
     cfg.endgame_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", 16);
@@ -922,6 +1242,9 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.tt_mb               = static_cast<size_t>(ap.get_int("--tt-mb", 32));
     cfg.mpc_enabled         = (mpc_ptr != nullptr);
     cfg.mpc_t_base          = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
+    cfg.multi_stage_mpc     = ap.has_flag("--multi-mpc");
+    cfg.static_mpc          = ap.has_flag("--static-mpc");
+    cfg.mo_eval             = mo_eval;
     cfg.log_csv             = ap.get_str("--log", "");
     cfg.gen_id              = static_cast<uint32_t>(ap.get_int("--gen", 0));
     cfg.model_name          = model_kind_name(mk);
@@ -947,16 +1270,25 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     const std::string ffo_p   = ap.get_str("--ffo", "data/ffo40_59.pos");
     const std::string mpc_p   = ap.get_str("--mpc-csv", "");
     const std::string pwl_p   = ap.get_str("--pwl-csv", "");
+    const std::string mo_p    = ap.get_str("--eg-mo", "");
     const int limit           = std::clamp(ap.get_int("--limit", 20), 1, 20);
     const int eval_depth        = ap.get_int("--eval-depth", 10);
     const int eg_exact          = ap.get_int("--endgame", 0);
+    const int eg_wld            = ap.get_int("--endgame-wld", 0);
     const int eg_mpc_empties    = ap.get_int("--endgame-mpc", 0);
     const float eg_mpc_t        = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
     const int eg_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", 16);
     const int threads           = std::max(1, ap.get_int("--threads", 4));
     const size_t tt_mb          = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 256)));
     const bool run_exact        = ap.has_flag("--exact");
+    const bool no_local_tt      = ap.has_flag("--no-local-tt");
+    const bool multi_mpc        = ap.has_flag("--multi-mpc");
+    const bool static_mpc       = ap.has_flag("--static-mpc");
     const float mpc_t_base      = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
+
+    bool mo_ok = true;
+    auto mo_eval = load_eg_mo_file(mo_p, mo_ok);
+    if (!mo_ok) return 1;
 
     struct FfoItem {
         int id;
@@ -1001,9 +1333,11 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
         using EvalT = std::decay_t<decltype(ev)>;
         p2c::search::TranspositionTable tt(tt_mb);
         p2c::search::SearchEngine<EvalT> engine(tt, mpc_ptr, ev);
+        engine.set_endgame_mo(mo_eval);
 
-        std::printf("=== Trained-Eval FFO Benchmark (%zu problems, eval_d=%d, mpc=%s, T=%d, exact=%d) ===\n",
-                    count, eval_depth, mpc_ptr ? "ON" : "OFF", threads, run_exact ? 1 : 0);
+        std::printf("=== Trained-Eval FFO Benchmark (%zu problems, eval_d=%d, mpc=%s, T=%d, exact=%d, eg_mo=%s, local_tt=%d) ===\n",
+                    count, eval_depth, mpc_ptr ? "ON" : "OFF", threads, run_exact ? 1 : 0,
+                    mo_eval ? "ON" : "OFF", no_local_tt ? 0 : 1);
         std::printf("  ID   Emp   Ply  Eval(d)   Exp   Move/Exp   Exact   ExactNodes\n");
 
         for (size_t i = 0; i < count; ++i) {
@@ -1016,12 +1350,15 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             p2c::search::SearchConfig sc{};
             sc.max_depth             = eval_depth;
             sc.endgame_exact_empties  = eg_exact;
+            sc.endgame_wld_empties    = eg_wld;
             sc.endgame_mpc_empties    = eg_mpc_empties;
             sc.endgame_mpc_t          = eg_mpc_t;
             sc.endgame_mpc_leaf_exact = eg_mpc_leaf_exact;
             sc.num_threads            = threads;
             sc.mpc_enabled           = (mpc_ptr != nullptr);
             sc.mpc_t_base            = mpc_t_base;
+            sc.multi_stage_mpc       = multi_mpc;
+            sc.static_mpc            = static_mpc;
             const auto t0 = std::chrono::steady_clock::now();
             const auto er = engine.search(b.P, b.O, ply, sc);
             const auto t1 = std::chrono::steady_clock::now();
@@ -1043,7 +1380,9 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
                 tt.clear();
                 int ex_mv = p2c::MOVE_NONE;
                 const auto e0 = std::chrono::steady_clock::now();
-                ex_sc = p2c::search::solve_endgame_nws(b.P, b.O, tt, 1, ex_mv, ex_n, 0);
+                ex_sc = p2c::search::solve_endgame_nws_smp(
+                    b.P, b.O, tt, 1, threads, ex_mv, ex_n, 0, mo_eval.get(), !no_local_tt
+                );
                 const auto e1 = std::chrono::steady_clock::now();
                 exact_ms    += std::chrono::duration<double, std::milli>(e1 - e0).count();
                 exact_nodes += ex_n;
@@ -1886,11 +2225,12 @@ inline void print_usage() {
         "Subcommands:\n"
         "  selfplay       Run 4-core independent self-play into mmap ring buffer (--treestrap, --opening-min/max)\n"
         "  train          Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate (--ring-v2, --spatial-sub, --learn-alpha, --slope-reg, --eb-kf/ks)\n"
-        "  calibrate-mpc  Calibrate eg_d2 MPC (d=3..16) & endgame MPC (15..30) to CSV (--ring-v2, --pwl-csv, --high-depth-samples, --eg-max, --eg-samples)\n"
+        "  calibrate-mpc  Calibrate eg_d2 MPC (d=2..16) & endgame MPC (15..30) to CSV (--ring-v2, --pwl-csv, --high-depth-samples, --eg-max, --eg-samples)\n"
         "  calibrate-pwl  Fit odd-symmetric per-ply 2-segment PWL integer scaling (--ring-v2, --samples, --out)\n"
-        "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv, --pwl-csv, --endgame-mpc)\n"
-        "  bench-edax     Play fixed-depth XOT benchmark against Edax 4.6/4.7 (--pwl-csv, --endgame-mpc, --endgame-mpc-t, --endgame-mpc-leaf)\n"
-        "  bench-ffo      Evaluate trained model (and optional --exact solve) on FFO #40-59 (--pwl-csv, --endgame-mpc, --endgame-mpc-leaf)\n"
+        "  train-eg-mo    Train L2-resident 4-pattern EndgameMoEval (.egmo) from v2 ring buffer (--ring-v2, --out, --steps)\n"
+        "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv, --pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc)\n"
+        "  bench-edax     Play fixed-depth XOT benchmark against Edax 4.6/4.7 (--pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc)\n"
+        "  bench-ffo      Evaluate trained model (and optional --exact solve) on FFO #40-59 (--pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc)\n"
         "  evolve         Run curriculum or Phase B/C DCR (--dcr, --pair-rank, --d-fast/deep, --eg-anchor, --p-deep, --pool-prob)\n"
     );
 }
@@ -1909,6 +2249,7 @@ int main(int argc, char** argv) {
     if (sub == "train")         return cmd_train(ap);
     if (sub == "calibrate-mpc") return cmd_calibrate_mpc(ap);
     if (sub == "calibrate-pwl") return cmd_calibrate_pwl(ap);
+    if (sub == "train-eg-mo")   return cmd_train_eg_mo(ap);
     if (sub == "arena")         return cmd_arena(ap);
     if (sub == "bench-edax")    return cmd_bench_edax(ap);
     if (sub == "bench-ffo")     return cmd_bench_ffo(ap);

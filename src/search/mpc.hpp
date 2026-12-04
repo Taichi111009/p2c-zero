@@ -36,9 +36,21 @@ struct MpcEntry {
 class MpcTable {
 public:
     static constexpr int kNumBuckets      = 6;  // ply / 10 clamped to [0, 5]
+    static constexpr int kMinDepth        = 2;
     static constexpr int kMaxDepth        = 16;
     static constexpr int kEgMpcMinEmpties = 15;
     static constexpr int kEgMpcMaxEmpties = 30;
+
+    static constexpr float selectivity_t(uint8_t lvl) noexcept {
+        switch (lvl) {
+            case 0:  return 0.0f;
+            case 1:  return 2.60f; // ~99%
+            case 2:  return 2.25f; // ~98%
+            case 3:  return 1.90f; // ~95%
+            case 4:  return 1.50f; // ~87%
+            default: return 1.10f; // ~73%
+        }
+    }
 
     MpcTable() noexcept {
         mean_leaf_sigma_.fill(640.0f);
@@ -92,7 +104,7 @@ public:
             int pb = -1, d = -1, ds = -1;
             float a = 1.0f, b = 0.0f, sig = 0.0f;
             if (!(iss >> pb >> d >> ds >> a >> b >> sig)) continue;
-            if (pb < 0 || pb >= kNumBuckets || d < 3 || d > kMaxDepth) continue;
+            if (pb < 0 || pb >= kNumBuckets || d < kMinDepth || d > kMaxDepth) continue;
             if (ds != eg_d2_shallow_depth(d)) continue;
             if (a <= 0.1f || sig < 0.0f) continue;
 
@@ -109,7 +121,7 @@ public:
     }
 
     void set_entry(int ply_bucket, int depth, const MpcEntry& e) noexcept {
-        if (ply_bucket < 0 || ply_bucket >= kNumBuckets || depth < 3 || depth > kMaxDepth) return;
+        if (ply_bucket < 0 || ply_bucket >= kNumBuckets || depth < kMinDepth || depth > kMaxDepth) return;
         if (e.a <= 0.1f || e.sigma < 0.0f) return;
         entries_[ply_bucket][depth] = e;
         entries_[ply_bucket][depth].valid = true;
@@ -138,7 +150,7 @@ public:
 
     void clear_entries_above(int max_d) noexcept {
         for (int pb = 0; pb < kNumBuckets; ++pb) {
-            for (int d = std::max(3, max_d + 1); d <= kMaxDepth; ++d) {
+            for (int d = std::max(kMinDepth, max_d + 1); d <= kMaxDepth; ++d) {
                 entries_[pb][d] = MpcEntry{};
             }
         }
@@ -146,10 +158,16 @@ public:
 
     void extrapolate_high_depths() noexcept {
         for (int pb = 0; pb < kNumBuckets; ++pb) {
+            if (!entries_[pb][2].valid && entries_[pb][4].valid) {
+                const MpcEntry& ref4 = entries_[pb][4];
+                entries_[pb][2] = MpcEntry{
+                    ref4.a, ref4.b, std::max(ref4.sigma * 1.15f, 160.0f), true
+                };
+            }
             for (int d = 4; d <= kMaxDepth; ++d) {
                 if (entries_[pb][d].valid) continue;
                 int d_ref = -1;
-                for (int r = d - 1; r >= 3; --r) {
+                for (int r = d - 1; r >= kMinDepth; --r) {
                     if ((r & 1) == (d & 1) && entries_[pb][r].valid) {
                         d_ref = r;
                         break;
@@ -258,7 +276,7 @@ public:
     }
 
     bool get_entry(int ply, int depth, MpcEntry& out) const noexcept {
-        if (depth < 3 || depth > kMaxDepth) return false;
+        if (depth < kMinDepth || depth > kMaxDepth) return false;
         const int pb = std::clamp(ply / 10, 0, kNumBuckets - 1);
         if (!entries_[pb][depth].valid) return false;
         out = entries_[pb][depth];

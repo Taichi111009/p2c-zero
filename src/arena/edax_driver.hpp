@@ -229,6 +229,7 @@ struct EdaxBenchConfig {
     int         engine_depth        = 4;
     int         engine_time_ms      = 0;
     int         endgame_empties        = 12;
+    int         endgame_wld_empties    = 0;
     int         endgame_mpc_empties    = 0;
     float       endgame_mpc_t          = 1.85f;
     int         endgame_mpc_leaf_exact = 16;
@@ -236,6 +237,9 @@ struct EdaxBenchConfig {
     size_t      tt_mb               = 32;
     bool        mpc_enabled         = false;
     float       mpc_t_base          = 1.55f;
+    bool        multi_stage_mpc     = false;
+    bool        static_mpc          = false;
+    std::shared_ptr<const eval::EndgameMoEval> mo_eval;
     std::string log_csv;
     uint32_t    gen_id              = 0;
     std::string model_name          = "model";
@@ -351,16 +355,20 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
             }
             search::TranspositionTable tt(cfg.tt_mb);
             search::SearchEngine<Eval> engine(tt, mpc, base_eval);
+            engine.set_endgame_mo(cfg.mo_eval);
             search::SearchConfig scfg{};
             scfg.max_depth             = cfg.engine_depth;
             scfg.time_limit_ms         = cfg.engine_time_ms;
             scfg.endgame_exact_empties  = cfg.endgame_empties;
+            scfg.endgame_wld_empties    = cfg.endgame_wld_empties;
             scfg.endgame_mpc_empties    = cfg.endgame_mpc_empties;
             scfg.endgame_mpc_t          = cfg.endgame_mpc_t;
             scfg.endgame_mpc_leaf_exact = cfg.endgame_mpc_leaf_exact;
             scfg.num_threads            = 1;
             scfg.mpc_enabled           = cfg.mpc_enabled && (mpc != nullptr);
             scfg.mpc_t_base            = cfg.mpc_t_base;
+            scfg.multi_stage_mpc       = cfg.multi_stage_mpc;
+            scfg.static_mpc            = cfg.static_mpc;
 
             while (true) {
                 const int pid = next_pair.fetch_add(1, std::memory_order_relaxed);
