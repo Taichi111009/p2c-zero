@@ -228,10 +228,11 @@ struct EdaxBenchConfig {
     int         num_pairs           = 100; // 100 pairs = 200 games
     int         engine_depth        = 4;
     int         engine_time_ms      = 0;
-    int         endgame_empties     = 12;
-    int         endgame_mpc_empties = 0;
-    float       endgame_mpc_t       = 1.85f;
-    int         num_threads         = 4;
+    int         endgame_empties        = 12;
+    int         endgame_mpc_empties    = 0;
+    float       endgame_mpc_t          = 1.85f;
+    int         endgame_mpc_leaf_exact = 16;
+    int         num_threads            = 4;
     size_t      tt_mb               = 32;
     bool        mpc_enabled         = false;
     float       mpc_t_base          = 1.55f;
@@ -353,10 +354,11 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
             search::SearchConfig scfg{};
             scfg.max_depth             = cfg.engine_depth;
             scfg.time_limit_ms         = cfg.engine_time_ms;
-            scfg.endgame_exact_empties = cfg.endgame_empties;
-            scfg.endgame_mpc_empties   = cfg.endgame_mpc_empties;
-            scfg.endgame_mpc_t         = cfg.endgame_mpc_t;
-            scfg.num_threads           = 1;
+            scfg.endgame_exact_empties  = cfg.endgame_empties;
+            scfg.endgame_mpc_empties    = cfg.endgame_mpc_empties;
+            scfg.endgame_mpc_t          = cfg.endgame_mpc_t;
+            scfg.endgame_mpc_leaf_exact = cfg.endgame_mpc_leaf_exact;
+            scfg.num_threads            = 1;
             scfg.mpc_enabled           = cfg.mpc_enabled && (mpc != nullptr);
             scfg.mpc_t_base            = cfg.mpc_t_base;
 

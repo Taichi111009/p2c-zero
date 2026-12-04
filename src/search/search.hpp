@@ -27,7 +27,7 @@ struct SearchConfig {
     int     endgame_exact_empties  = 14;
     int     endgame_mpc_empties    = 0;     // 0 = disabled (legacy behavior)
     float   endgame_mpc_t          = 1.85f; // Selective endgame MPC sigma multiplier
-    int     endgame_mpc_leaf_exact = 12;    // Exact leaf handoff inside selective endgame
+    int     endgame_mpc_leaf_exact = 16;    // Exact leaf handoff inside selective endgame
     int     time_limit_ms          = 0;     // 0 = unlimited
     int     num_threads            = 1;     // 1 = self-play; 4 = Lazy SMP
     bool    mpc_enabled            = false;
@@ -309,9 +309,10 @@ public:
         out_nodes += ts.nodes;
     }
 
-    // Fast non-MPC full-width fixed-depth search (for Endgame MPC shallow calibration probes).
-    int search_fixed_depth_nompc(uint64_t P, uint64_t O, int ply, int depth,
-                                 uint64_t& out_nodes) noexcept {
+    // Fast non-MPC full-width fixed-depth search (and optional midgame MPC probe for Endgame MPC calib).
+    int search_fixed_depth_for_eg_calib(uint64_t P, uint64_t O, int ply, int depth,
+                                        bool use_mpc, float mpc_t_base,
+                                        uint64_t& out_nodes) noexcept {
         const int empties = 64 - bb::popcount(P | O);
         const int limit = std::clamp(depth, 1, std::max(1, empties - 1));
         if (bb::get_moves(P, O) == 0ULL) {
@@ -326,7 +327,9 @@ public:
         cfg.endgame_exact_empties = 0;
         cfg.endgame_mpc_empties = 0;
         cfg.num_threads = 1;
-        cfg.mpc_enabled = false;
+        cfg.mpc_enabled = (use_mpc && mpc_ != nullptr);
+        cfg.mpc_t_base = mpc_t_base;
+        const uint8_t mpc_lvl = cfg.mpc_enabled ? 1 : 0;
 
         Eval ev = base_eval_;
         ev.reset(P, O);
@@ -340,12 +343,17 @@ public:
         int best_m = bb::ctz(bb::get_moves(P, O));
         int score = std::clamp<int>(ev.evaluate(P, O, ply).score, -SCORE_MAX, SCORE_MAX);
         for (int d = 1; d <= limit; ++d) {
-            int sc = search_root(P, O, d, ply, 0, cfg, ev, ts, best_m);
+            int sc = search_root(P, O, d, ply, mpc_lvl, cfg, ev, ts, best_m);
             if (std::abs(sc) >= SCORE_ABORT) break;
             score = std::clamp(sc, -SCORE_MAX, SCORE_MAX);
         }
         out_nodes += ts.nodes;
         return score;
+    }
+
+    int search_fixed_depth_nompc(uint64_t P, uint64_t O, int ply, int depth,
+                                 uint64_t& out_nodes) noexcept {
+        return search_fixed_depth_for_eg_calib(P, O, ply, depth, false, 1.55f, out_nodes);
     }
 
     SearchResult search(uint64_t P, uint64_t O, int ply, const SearchConfig& cfg,
@@ -768,6 +776,7 @@ private:
                 : (sel_eg ? std::min({cfg.max_depth, 8, std::max(1, empties - 2)})
                           : target_depth);
             const int start_d = 1 + (tid & 1);
+            int warmup_score = std::clamp<int>(local_eval.evaluate(P, O, ply).score, -SCORE_MAX, SCORE_MAX);
             for (int d = start_d; d <= warmup_depth; ++d) {
                 if (stop_flag_.load(std::memory_order_relaxed)) break;
                 int dummy_move = MOVE_NONE;
@@ -775,14 +784,34 @@ private:
                 if (std::abs(sc) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
                     break;
                 }
+                warmup_score = std::clamp(sc, -SCORE_MAX, SCORE_MAX);
             }
             if (exact_eg && !stop_flag_.load(std::memory_order_relaxed)) {
                 int dummy_move = MOVE_NONE;
                 (void)search_root(P, O, empties, ply, mpc_lvl, cfg, local_eval, ts, dummy_move);
             } else if (sel_eg && !stop_flag_.load(std::memory_order_relaxed)) {
-                int dummy_move = MOVE_NONE;
-                (void)search_root_window(P, O, empties, -SCORE_INF, SCORE_INF, ply, mpc_lvl, cfg,
-                                         local_eval, ts, dummy_move);
+                int delta = 256 + tid * 128;
+                int a = std::max(-SCORE_INF, warmup_score - delta);
+                int b = std::min(SCORE_INF, warmup_score + delta);
+                while (!stop_flag_.load(std::memory_order_relaxed)) {
+                    int dummy_move = MOVE_NONE;
+                    const int sc = search_root_window(P, O, empties, a, b, ply, mpc_lvl, cfg,
+                                                      local_eval, ts, dummy_move);
+                    if (std::abs(sc) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
+                        break;
+                    }
+                    if (sc <= a && a > -SCORE_INF) {
+                        delta *= 2;
+                        a = (delta >= SCORE_MAX) ? -SCORE_INF : std::max(-SCORE_INF, sc - delta);
+                        continue;
+                    }
+                    if (sc >= b && b < SCORE_INF) {
+                        delta *= 2;
+                        b = (delta >= SCORE_MAX) ? SCORE_INF : std::min(SCORE_INF, sc + delta);
+                        continue;
+                    }
+                    break;
+                }
             }
 
             {

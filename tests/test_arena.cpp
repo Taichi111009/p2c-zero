@@ -533,9 +533,13 @@ static void test_mpc_d16_and_eg_csv_roundtrip(const std::vector<XotOpening>& ope
     namespace fs = std::filesystem;
     for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
         const int ds = eg_mpc_shallow_depth(e);
-        CHECK(ds >= 1 && ds < e);
+        CHECK(ds >= 2 && ds < e);
         CHECK(((e - ds) & 1) == 0);
     }
+    CHECK(eg_mpc_shallow_depth(15) == 3);
+    CHECK(eg_mpc_shallow_depth(19) == 5);
+    CHECK(eg_mpc_shallow_depth(22) == 6);
+    CHECK(eg_mpc_shallow_depth(27) == 7);
 
     std::vector<TrainingSample> pool;
     uint64_t rng = 0xD16E6001ULL;
@@ -545,10 +549,10 @@ static void test_mpc_d16_and_eg_csv_roundtrip(const std::vector<XotOpening>& ope
         z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
         return z ^ (z >> 31);
     };
-    for (size_t i = 0; i < 64 && !openings.empty(); ++i) {
+    for (size_t i = 0; i < 192 && !openings.empty(); ++i) {
         Board b = openings[i % openings.size()].board;
         int ply = openings[i % openings.size()].ply;
-        while (b.empties() >= 13) {
+        while (b.empties() >= 14) {
             uint64_t m = bb::get_moves(b.P, b.O);
             if (!m) {
                 if (!bb::get_moves(b.O, b.P)) break;
@@ -584,7 +588,7 @@ static void test_mpc_d16_and_eg_csv_roundtrip(const std::vector<XotOpening>& ope
     mcfg.num_threads          = 2;
     mcfg.calibrate_endgame    = true;
     mcfg.eg_max_empties       = 16;
-    mcfg.eg_samples_per_empty = 16;
+    mcfg.eg_samples_per_empty = 64;
 
     MpcTable cal_mpc;
     const auto cr = calibrate_mpc(MobilityEval{}, pool, csv_path, mcfg, &cal_mpc);
@@ -605,7 +609,7 @@ static void test_mpc_d16_and_eg_csv_roundtrip(const std::vector<XotOpening>& ope
     for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
         MpcEntry ee{};
         CHECK(reloaded.get_eg_entry(e, ee));
-        CHECK(ee.valid && ee.a > 0.1f && ee.sigma > 0.0f);
+        CHECK(ee.valid && ee.a >= 0.849f && ee.a <= 1.151f && std::abs(ee.b) <= 128.1f && ee.sigma > 0.0f);
     }
 
     // Legacy CSV backward compatibility (no # eg_mpc: rows, only d=3..10 midgame rows)
@@ -624,7 +628,7 @@ static void test_mpc_d16_and_eg_csv_roundtrip(const std::vector<XotOpening>& ope
     }
 
     fs::remove(csv_path);
-    std::printf("[PASS] MPC d=3..16 & eg_mpc=13..28 CSV roundtrip + legacy compat\n");
+    std::printf("[PASS] MPC d=3..16 & eg_mpc=15..28 CSV roundtrip + legacy compat\n");
 }
 
 static Board find_rollout_board(const std::vector<XotOpening>& openings, size_t start_idx, int target_empties, int& out_ply) {

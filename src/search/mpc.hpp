@@ -17,13 +17,13 @@ inline constexpr int eg_d2_shallow_depth(int d) noexcept {
     return (d / 2) - (((d / 2) ^ d) & 1);
 }
 
-// Parity-matched shallow depth schedule for selective endgame search (13..28 empties).
+// Parity-matched shallow depth schedule for selective endgame search (15..28 empties).
 // Preserves (empties - ds) % 2 == 0 so side-to-move at leaf matches parity.
-// Produces: 13->3, 14->2, 15->3, 16->4, 17->3, 18->4, 19->3, 20->4, 21->5, 22->4, ..., 28->6.
+// Produces: 15->3, 16->4, 17->3, 18->4, 19->5, 20->4, 21->5, 22->6, 23->5, 24->6, 25->5, 26->6, 27->7, 28->6.
 inline constexpr int eg_mpc_shallow_depth(int empties) noexcept {
-    const int q = empties / 4;
+    const int q = (empties + 2) / 4;
     const int ds = q - ((q ^ empties) & 1);
-    return (ds >= 1) ? ds : ((empties & 1) ? 1 : 2);
+    return (ds >= 2) ? ds : ((empties & 1) ? 3 : 2);
 }
 
 struct MpcEntry {
@@ -37,7 +37,7 @@ class MpcTable {
 public:
     static constexpr int kNumBuckets      = 6;  // ply / 10 clamped to [0, 5]
     static constexpr int kMaxDepth        = 16;
-    static constexpr int kEgMpcMinEmpties = 13;
+    static constexpr int kEgMpcMinEmpties = 15;
     static constexpr int kEgMpcMaxEmpties = 28;
 
     MpcTable() noexcept {
