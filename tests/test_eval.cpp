@@ -556,6 +556,64 @@ int main() {
                     static_cast<unsigned long long>(total_steps));
     }
 
+    // E1-3B: evaluate_lazy (miss bit-exactness & conservative cuts) + evaluate_stateless_fast == evaluate_fast_score
+    {
+        auto wf = std::make_shared<FusedNTupleEval::Weights>();
+        wf->randomize(0xE13BFA57ULL, false);
+        PwlCalTable pwl{};
+        pwl.enabled = true;
+        for (int p = 0; p < 60; ++p) {
+            pwl.m1[static_cast<size_t>(p)] = 65536 + (p % 7) * 512;
+            pwl.m2[static_cast<size_t>(p)] = 65536 - (p % 5) * 512;
+        }
+        FusedNTupleEval ev(wf, true);
+        ev.set_pwl(pwl);
+
+        int miss_checked = 0, alpha_cuts = 0, beta_cuts = 0, fast_eq = 0;
+        for (size_t i = 0; i < 200u; ++i) {
+            const auto& pos = positions[i];
+            ev.reset(pos.P, pos.O);
+            const EvalOutput full = ev.evaluate(pos.P, pos.O, pos.ply);
+            const int16_t f_inc   = ev.evaluate_fast_score(pos.P, pos.O, pos.ply);
+            const EvalOutput f_st = ev.evaluate_stateless_fast(pos.P, pos.O, pos.ply);
+            assert(f_inc == f_st.score && f_st.sigma == 0);
+            ++fast_eq;
+
+            // 1. Wide window -> guaranteed miss, must be bit-exact with evaluate()
+            bool lazy_hit = true;
+            const EvalOutput miss = ev.evaluate_lazy(pos.P, pos.O, pos.ply, -SCORE_MAX, SCORE_MAX, 384, lazy_hit);
+            assert(!lazy_hit);
+            assert(miss.score == full.score && miss.sigma == full.sigma);
+            ++miss_checked;
+
+            // 2. Alpha cut when alpha >= v_fast + margin
+            const int margin = 384;
+            if (static_cast<int>(f_inc) + margin <= 7000) {
+                const int alpha = static_cast<int>(f_inc) + margin;
+                bool hit = false;
+                const EvalOutput acut = ev.evaluate_lazy(pos.P, pos.O, pos.ply, alpha, alpha + 1, margin, hit);
+                assert(hit);
+                assert(acut.score <= alpha);
+                assert(acut.score == std::clamp(static_cast<int>(f_inc) + margin, -SCORE_MAX, SCORE_MAX));
+                ++alpha_cuts;
+            }
+
+            // 3. Beta cut when beta <= v_fast - margin
+            if (static_cast<int>(f_inc) - margin >= -7000) {
+                const int beta = static_cast<int>(f_inc) - margin;
+                bool hit = false;
+                const EvalOutput bcut = ev.evaluate_lazy(pos.P, pos.O, pos.ply, beta - 1, beta, margin, hit);
+                assert(hit);
+                assert(bcut.score >= beta);
+                assert(bcut.score == std::clamp(static_cast<int>(f_inc) - margin, -SCORE_MAX, SCORE_MAX));
+                ++beta_cuts;
+            }
+        }
+        assert(miss_checked == 200 && alpha_cuts > 150 && beta_cuts > 150 && fast_eq == 200);
+        std::printf("[PASS] E1-3B evaluate_lazy (miss=200 bit-exact, alpha_cuts=%d, beta_cuts=%d) & fast_score==stateless_fast\n",
+                    alpha_cuts, beta_cuts);
+    }
+
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;
 }

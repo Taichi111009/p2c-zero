@@ -33,6 +33,13 @@ struct ArenaConfig {
     bool       base_multi_stage_mpc     = false;
     bool       cand_static_mpc          = false;
     bool       base_static_mpc          = false;
+    bool       cand_fast_gate           = false;
+    bool       base_fast_gate           = false;
+    float      fast_gate_mult           = 2.5f;
+    bool       cand_fast_move_order     = false;
+    bool       base_fast_move_order     = false;
+    bool       cand_midgame_lmr_v2      = false;
+    bool       base_midgame_lmr_v2      = false;
     std::shared_ptr<const eval::EndgameMoEval> cand_mo_eval;
     std::shared_ptr<const eval::EndgameMoEval> base_mo_eval;
     int        num_threads              = 4;
@@ -44,11 +51,20 @@ struct ArenaConfig {
     SprtConfig sprt{};
 };
 
+struct ArenaSideStats {
+    uint64_t nodes     = 0;
+    uint64_t moves     = 0;
+    uint64_t depth_sum = 0;
+    double   sec       = 0.0;
+};
+
 struct ArenaResult {
     PentanomialSprt sprt;
     SprtState       final_state = SprtState::RUNNING;
     double          elapsed_sec = 0.0;
     uint64_t        total_nodes = 0;
+    ArenaSideStats  cand_stats{};
+    ArenaSideStats  base_stats{};
 
     explicit ArenaResult(SprtConfig s = SprtConfig{}) : sprt(s) {}
 };
@@ -60,7 +76,9 @@ inline int play_single_arena_game(search::SearchEngine<EvalBlack>& eng_b,
                                   const search::SearchConfig& cfg_b,
                                   const search::SearchConfig& cfg_w,
                                   uint64_t& nodes_out,
-                                  int game_time_ms = 0) {
+                                  int game_time_ms = 0,
+                                  ArenaSideStats* black_stats = nullptr,
+                                  ArenaSideStats* white_stats = nullptr) {
     Board b = op.board;
     int ply = op.ply;
     bool stm_is_black = ((ply & 1) == 0);
@@ -86,22 +104,40 @@ inline int play_single_arena_game(search::SearchEngine<EvalBlack>& eng_b,
                 search::SearchConfig mcfg = cfg_b;
                 search::compute_move_time_budget(rem_b_ms, b.empties(), mcfg.soft_time_limit_ms, mcfg.time_limit_ms);
                 res = eng_b.search(b.P, b.O, ply, mcfg);
-                const int spent = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - m_t0).count());
-                rem_b_ms = std::max(5, rem_b_ms - spent);
             } else {
                 res = eng_b.search(b.P, b.O, ply, cfg_b);
+            }
+            const auto m_t1 = std::chrono::steady_clock::now();
+            if (game_time_ms > 0) {
+                const int spent = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    m_t1 - m_t0).count());
+                rem_b_ms = std::max(5, rem_b_ms - spent);
+            }
+            if (black_stats != nullptr) {
+                black_stats->nodes     += res.nodes;
+                black_stats->moves     += 1ULL;
+                black_stats->depth_sum += static_cast<uint64_t>(std::max(0, res.completed_depth));
+                black_stats->sec       += std::chrono::duration<double>(m_t1 - m_t0).count();
             }
         } else {
             if (game_time_ms > 0) {
                 search::SearchConfig mcfg = cfg_w;
                 search::compute_move_time_budget(rem_w_ms, b.empties(), mcfg.soft_time_limit_ms, mcfg.time_limit_ms);
                 res = eng_w.search(b.P, b.O, ply, mcfg);
-                const int spent = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - m_t0).count());
-                rem_w_ms = std::max(5, rem_w_ms - spent);
             } else {
                 res = eng_w.search(b.P, b.O, ply, cfg_w);
+            }
+            const auto m_t1 = std::chrono::steady_clock::now();
+            if (game_time_ms > 0) {
+                const int spent = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    m_t1 - m_t0).count());
+                rem_w_ms = std::max(5, rem_w_ms - spent);
+            }
+            if (white_stats != nullptr) {
+                white_stats->nodes     += res.nodes;
+                white_stats->moves     += 1ULL;
+                white_stats->depth_sum += static_cast<uint64_t>(std::max(0, res.completed_depth));
+                white_stats->sec       += std::chrono::duration<double>(m_t1 - m_t0).count();
             }
         }
         nodes_out += res.nodes;
@@ -156,6 +192,10 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
         scfg.mpc_t_base            = cfg.mpc_t_base;
         scfg.multi_stage_mpc       = is_cand ? cfg.cand_multi_stage_mpc : cfg.base_multi_stage_mpc;
         scfg.static_mpc            = is_cand ? cfg.cand_static_mpc : cfg.base_static_mpc;
+        scfg.fast_gate             = is_cand ? cfg.cand_fast_gate : cfg.base_fast_gate;
+        scfg.fast_gate_mult        = cfg.fast_gate_mult;
+        scfg.fast_move_order       = is_cand ? cfg.cand_fast_move_order : cfg.base_fast_move_order;
+        scfg.midgame_lmr_v2        = is_cand ? cfg.cand_midgame_lmr_v2 : cfg.base_midgame_lmr_v2;
         return scfg;
     };
 
@@ -175,10 +215,16 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
             const auto& op = openings[static_cast<size_t>(pid) % openings.size()];
             tt_c.clear();
             tt_b.clear();
-            const int blk_diff1 = play_single_arena_game(eng_c, eng_b, op, scfg_c, scfg_b, result.total_nodes, cfg.game_time_ms);
+            const int blk_diff1 = play_single_arena_game(
+                eng_c, eng_b, op, scfg_c, scfg_b, result.total_nodes, cfg.game_time_ms,
+                &result.cand_stats, &result.base_stats
+            );
             tt_c.clear();
             tt_b.clear();
-            const int blk_diff2 = play_single_arena_game(eng_b, eng_c, op, scfg_b, scfg_c, result.total_nodes, cfg.game_time_ms);
+            const int blk_diff2 = play_single_arena_game(
+                eng_b, eng_c, op, scfg_b, scfg_c, result.total_nodes, cfg.game_time_ms,
+                &result.base_stats, &result.cand_stats
+            );
 
             result.sprt.record_pair(blk_diff1, -blk_diff2);
             if (result.sprt.state() != SprtState::RUNNING) break;
@@ -190,11 +236,12 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
         std::atomic<uint64_t> nodes_sum{0};
         std::mutex sprt_mtx;
 
+        std::vector<ArenaSideStats> cand_vec(static_cast<size_t>(nthreads));
+        std::vector<ArenaSideStats> base_vec(static_cast<size_t>(nthreads));
         std::vector<std::thread> workers;
         workers.reserve(static_cast<size_t>(nthreads));
         for (int tid = 0; tid < nthreads; ++tid) {
             workers.emplace_back([&, tid]() {
-                (void)tid;
                 search::TranspositionTable tt_c(cfg.tt_mb);
                 search::TranspositionTable tt_b(cfg.tt_mb);
                 search::SearchEngine<CandEval> eng_c(tt_c, cand_mpc, cand_eval);
@@ -206,16 +253,22 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
                 const search::SearchConfig scfg_b = make_side_cfg(1, false, base_mpc);
 
                 uint64_t local_nodes = 0;
+                auto& cs = cand_vec[static_cast<size_t>(tid)];
+                auto& bs = base_vec[static_cast<size_t>(tid)];
                 while (!stop.load(std::memory_order_relaxed)) {
                     const int pid = next_pair.fetch_add(1, std::memory_order_relaxed);
                     if (pid >= max_pairs) break;
                     const auto& op = openings[static_cast<size_t>(pid) % openings.size()];
                     tt_c.clear();
                     tt_b.clear();
-                    const int blk_diff1 = play_single_arena_game(eng_c, eng_b, op, scfg_c, scfg_b, local_nodes, cfg.game_time_ms);
+                    const int blk_diff1 = play_single_arena_game(
+                        eng_c, eng_b, op, scfg_c, scfg_b, local_nodes, cfg.game_time_ms, &cs, &bs
+                    );
                     tt_c.clear();
                     tt_b.clear();
-                    const int blk_diff2 = play_single_arena_game(eng_b, eng_c, op, scfg_b, scfg_c, local_nodes, cfg.game_time_ms);
+                    const int blk_diff2 = play_single_arena_game(
+                        eng_b, eng_c, op, scfg_b, scfg_c, local_nodes, cfg.game_time_ms, &bs, &cs
+                    );
 
                     std::lock_guard<std::mutex> lk(sprt_mtx);
                     if (result.sprt.state() == SprtState::RUNNING) {
@@ -232,6 +285,16 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
         }
         for (auto& th : workers) th.join();
         result.total_nodes = nodes_sum.load(std::memory_order_relaxed);
+        for (int tid = 0; tid < nthreads; ++tid) {
+            result.cand_stats.nodes     += cand_vec[static_cast<size_t>(tid)].nodes;
+            result.cand_stats.moves     += cand_vec[static_cast<size_t>(tid)].moves;
+            result.cand_stats.depth_sum += cand_vec[static_cast<size_t>(tid)].depth_sum;
+            result.cand_stats.sec       += cand_vec[static_cast<size_t>(tid)].sec;
+            result.base_stats.nodes     += base_vec[static_cast<size_t>(tid)].nodes;
+            result.base_stats.moves     += base_vec[static_cast<size_t>(tid)].moves;
+            result.base_stats.depth_sum += base_vec[static_cast<size_t>(tid)].depth_sum;
+            result.base_stats.sec       += base_vec[static_cast<size_t>(tid)].sec;
+        }
     }
 
     const auto t1 = std::chrono::steady_clock::now();

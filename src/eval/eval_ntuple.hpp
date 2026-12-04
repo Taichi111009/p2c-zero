@@ -107,6 +107,7 @@ class FusedNTupleEval {
 public:
     static constexpr bool kIncremental = true;
     static constexpr bool kHasSigma    = true;
+    static constexpr bool kHasFastGate = true;
 
     static constexpr int kNumTypes       = 16;
     static constexpr int kNumPatterns    = 64;
@@ -537,6 +538,22 @@ public:
         return evaluate_with_indices_neon(P, O, ply, local_idx, 0u);
     }
 
+    int16_t evaluate_fast_score(uint64_t, uint64_t, int ply) const noexcept {
+        return eval_fast_from_indices(ply, idx_, stm_);
+    }
+
+    EvalOutput evaluate_stateless_fast(uint64_t P, uint64_t O, int ply) const noexcept {
+        uint16_t local_idx[kNumFused];
+        compute_fused_indices_rel(P, O, local_idx);
+        return EvalOutput{eval_fast_from_indices(ply, local_idx, 0u), 0};
+    }
+
+    EvalOutput evaluate_lazy(uint64_t P, uint64_t O, int ply,
+                             int alpha, int beta, int margin,
+                             bool& out_lazy_hit) const noexcept {
+        return evaluate_lazy_with_indices_neon(P, O, ply, idx_, stm_, alpha, beta, margin, out_lazy_hit);
+    }
+
     EvalOutput evaluate_scalar_ref(uint64_t P, uint64_t O, int ply) const noexcept {
         return evaluate_with_indices_scalar(P, O, ply, idx_, stm_);
     }
@@ -558,6 +575,25 @@ public:
             trit[sq] = (O & bit) ? 2u : ((P & bit) ? 0u : 1u);
         }
         for (int p = 0; p < kNumPatterns; ++p) {
+            const auto& ps = tbl.pats[p];
+            uint32_t idx = 0;
+            uint32_t mul = 1;
+            for (int i = 0; i < ps.num_cells; ++i) {
+                idx += static_cast<uint32_t>(trit[ps.cells[i]]) * mul;
+                mul *= 3u;
+            }
+            out_idx[p] = static_cast<uint16_t>(idx);
+        }
+    }
+
+    static void compute_fused_indices_rel(uint64_t P, uint64_t O, uint16_t out_idx[kNumFused]) noexcept {
+        const auto& tbl = tables();
+        uint8_t trit[64];
+        for (int sq = 0; sq < 64; ++sq) {
+            const uint64_t bit = 1ULL << sq;
+            trit[sq] = (O & bit) ? 2u : ((P & bit) ? 0u : 1u);
+        }
+        for (int p = 0; p < kNumFused; ++p) {
             const auto& ps = tbl.pats[p];
             uint32_t idx = 0;
             uint32_t mul = 1;
@@ -630,6 +666,98 @@ private:
     }
 #endif
 
+    int16_t eval_fast_from_indices(int ply, const uint16_t pat_idx[kNumFused], uint8_t stm) const noexcept {
+        const auto& tbl = tables();
+        const int ply_c    = std::clamp(ply, 0, kNumPlies - 1);
+        const int eo16_blk = (ply_c / 8) * 2 + (ply_c & 1);
+        const int sub      = (ply_c / 2) & 3;
+        const FusedEntry16* fused_blk = weights_->fused.data()
+                                      + static_cast<size_t>(eo16_blk) * kFusedStates;
+
+        uint32_t eff_idx[kNumFused];
+        for (int p = 0; p < kNumFused; ++p) {
+            const auto& ps   = tbl.pats[p];
+            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
+            const uint32_t off = ps.table_offset + i;
+            eff_idx[p] = off;
+            __builtin_prefetch(fused_blk + off, 0, 3);
+        }
+
+        int32_t lin_sum = weights_->head.linear_bias[ply_c];
+        for (int p = 0; p < kNumFused; ++p) {
+            lin_sum += static_cast<int32_t>(fused_blk[eff_idx[p]].w[sub]);
+        }
+        const int32_t sc = apply_pwl_exact(
+            std::clamp<int32_t>(asr32<4>(lin_sum), -SCORE_MAX, SCORE_MAX), ply_c, pwl_
+        );
+        return static_cast<int16_t>(sc);
+    }
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    EvalOutput finish_eval_neon(uint64_t P, uint64_t O, int ply_c, int32_t lin_sum,
+                                int16x8_t g0, int16x8_t g1, int16x8_t g2, int16x8_t g3) const noexcept {
+        const int16x8_t zero16 = vdupq_n_s16(0);
+        const int16x8_t c127   = vdupq_n_s16(127);
+        const int16x8_t a0 = vminq_s16(vmaxq_s16(vshrq_n_s16(g0, 2), zero16), c127);
+        const int16x8_t a1 = vminq_s16(vmaxq_s16(vshrq_n_s16(g1, 1), zero16), c127);
+        const int16x8_t a2 = vminq_s16(vmaxq_s16(vshrq_n_s16(g2, 4), zero16), c127);
+        const int16x8_t a3 = vminq_s16(vmaxq_s16(vshrq_n_s16(g3, 3), zero16), c127);
+
+        const int16x8_t r0 = vshrq_n_s16(vmulq_s16(a0, a0), 7);
+        const int16x8_t r1 = vshrq_n_s16(vmulq_s16(a1, a1), 7);
+        const int16x8_t r2 = vshrq_n_s16(vmulq_s16(a2, a2), 7);
+        const int16x8_t r3 = vshrq_n_s16(vmulq_s16(a3, a3), 7);
+        const int16x8_t r4 = vshrq_n_s16(vmulq_s16(a0, a1), 7);
+        const int16x8_t r5 = vshrq_n_s16(vmulq_s16(a2, a3), 7);
+
+        const int16_t* bp = weights_->head.beta[ply_c];
+        int32x4_t cacc0 = vdupq_n_s32(0);
+        int32x4_t cacc1 = vdupq_n_s32(0);
+        auto mac8 = [&](int16x8_t r, int offset) noexcept {
+            const int16x8_t b = vld1q_s16(bp + offset);
+            cacc0 = vmlal_s16(cacc0, vget_low_s16(r), vget_low_s16(b));
+            cacc1 = vmlal_high_s16(cacc1, r, b);
+        };
+        mac8(r0, 0);
+        mac8(r1, 8);
+        mac8(r2, 16);
+        mac8(r3, 24);
+        mac8(r4, 32);
+        mac8(r5, 40);
+        const int32_t cross_sum = vaddvq_s32(vaddq_s32(cacc0, cacc1));
+
+        alignas(16) int8_t mlp_in[32];
+        extract_mobility_features_16_neon(P, O, mlp_in);
+
+        const int16x8_t p01 = vshrq_n_s16(vaddq_s16(r0, r1), 1);
+        const int16x8_t p23 = vshrq_n_s16(vaddq_s16(r2, r3), 1);
+        vst1q_s8(mlp_in + 16, vcombine_s8(vmovn_s16(p01), vmovn_s16(p23)));
+
+        alignas(16) int32_t h1_out[16];
+        sdot_linear_neon<32, 16>(mlp_in, weights_->head.w1[ply_c], weights_->head.b1[ply_c], h1_out);
+
+        alignas(16) int8_t h1_act[16];
+        {
+            auto screlu8 = [&](const int32_t* p) -> int8x8_t {
+                const int16x8_t q = vcombine_s16(
+                    vqmovn_s32(vshrq_n_s32(vld1q_s32(p + 0), 7)),
+                    vqmovn_s32(vshrq_n_s32(vld1q_s32(p + 4), 7))
+                );
+                const int16x8_t u = vminq_s16(vmaxq_s16(q, zero16), c127);
+                return vmovn_s16(vshrq_n_s16(vmulq_s16(u, u), 7));
+            };
+            vst1q_s8(h1_act, vcombine_s8(screlu8(h1_out + 0), screlu8(h1_out + 8)));
+        }
+
+        alignas(16) int32_t h2_out[4];
+        sdot_linear_neon<16, 4>(h1_act, weights_->head.w2[ply_c], weights_->head.b2[ply_c], h2_out);
+
+        int32_t total = asr32<4>(lin_sum) + asr32<7>(cross_sum) + asr32<6>(h2_out[0]);
+        total = apply_pwl_exact(std::clamp<int32_t>(total, -SCORE_MAX, SCORE_MAX), ply_c, pwl_);
+        return EvalOutput{static_cast<int16_t>(total), logit_to_sigma(h2_out[1])};
+    }
+#endif
+
     EvalOutput evaluate_with_indices_neon(uint64_t P, uint64_t O, int ply,
                                           const uint16_t pat_idx[kNumPatterns],
                                           uint8_t stm) const noexcept {
@@ -696,75 +824,114 @@ private:
             return EvalOutput{static_cast<int16_t>(sc), 0};
         }
 
-        // 3. Geometric SCReLU + Pairwise + Center-Outer 48-term crosses
-        const int16x8_t zero16 = vdupq_n_s16(0);
-        const int16x8_t c127   = vdupq_n_s16(127);
-        const int16x8_t a0 = vminq_s16(vmaxq_s16(vshrq_n_s16(g0, 2), zero16), c127);
-        const int16x8_t a1 = vminq_s16(vmaxq_s16(vshrq_n_s16(g1, 1), zero16), c127);
-        const int16x8_t a2 = vminq_s16(vmaxq_s16(vshrq_n_s16(g2, 4), zero16), c127);
-        const int16x8_t a3 = vminq_s16(vmaxq_s16(vshrq_n_s16(g3, 3), zero16), c127);
-
-        const int16x8_t r0 = vshrq_n_s16(vmulq_s16(a0, a0), 7); // 0..7
-        const int16x8_t r1 = vshrq_n_s16(vmulq_s16(a1, a1), 7); // 8..15
-        const int16x8_t r2 = vshrq_n_s16(vmulq_s16(a2, a2), 7); // 16..23
-        const int16x8_t r3 = vshrq_n_s16(vmulq_s16(a3, a3), 7); // 24..31
-        const int16x8_t r4 = vshrq_n_s16(vmulq_s16(a0, a1), 7); // 32..39 (Pairwise Edge x Diag)
-        const int16x8_t r5 = vshrq_n_s16(vmulq_s16(a2, a3), 7); // 40..47 (Center-Outer Key14 x Center10)
-
-        const int16_t* bp = weights_->head.beta[ply_c];
-        int32x4_t cacc0 = vdupq_n_s32(0);
-        int32x4_t cacc1 = vdupq_n_s32(0);
-        auto mac8 = [&](int16x8_t r, int offset) noexcept {
-            const int16x8_t b = vld1q_s16(bp + offset);
-            cacc0 = vmlal_s16(cacc0, vget_low_s16(r), vget_low_s16(b));
-            cacc1 = vmlal_high_s16(cacc1, r, b);
-        };
-        mac8(r0, 0);
-        mac8(r1, 8);
-        mac8(r2, 16);
-        mac8(r3, 24);
-        mac8(r4, 32);
-        mac8(r5, 40);
-        const int32_t cross_sum = vaddvq_s32(vaddq_s32(cacc0, cacc1));
-
-        // 4. Build 32-dim SDOT MLP input: [Mobility 16] ++ [Pooled SCReLU 16]
-        alignas(16) int8_t mlp_in[32];
-        extract_mobility_features_16_neon(P, O, mlp_in);
-
-        const int16x8_t p01 = vshrq_n_s16(vaddq_s16(r0, r1), 1);
-        const int16x8_t p23 = vshrq_n_s16(vaddq_s16(r2, r3), 1);
-        const int8x8_t  p01_8 = vmovn_s16(p01);
-        const int8x8_t  p23_8 = vmovn_s16(p23);
-        vst1q_s8(mlp_in + 16, vcombine_s8(p01_8, p23_8));
-
-        // 5. SDOT 32 -> 16 -> 2(4) MLP (60 plies, L1D resident)
-        alignas(16) int32_t h1_out[16];
-        sdot_linear_neon<32, 16>(mlp_in, weights_->head.w1[ply_c], weights_->head.b1[ply_c], h1_out);
-
-        alignas(16) int8_t h1_act[16];
-        {
-            auto screlu8 = [&](const int32_t* p) -> int8x8_t {
-                const int16x8_t q = vcombine_s16(
-                    vqmovn_s32(vshrq_n_s32(vld1q_s32(p + 0), 7)),
-                    vqmovn_s32(vshrq_n_s32(vld1q_s32(p + 4), 7))
-                );
-                const int16x8_t u = vminq_s16(vmaxq_s16(q, zero16), c127);
-                return vmovn_s16(vshrq_n_s16(vmulq_s16(u, u), 7));
-            };
-            vst1q_s8(h1_act, vcombine_s8(screlu8(h1_out + 0), screlu8(h1_out + 8)));
-        }
-
-        alignas(16) int32_t h2_out[4];
-        sdot_linear_neon<16, 4>(h1_act, weights_->head.w2[ply_c], weights_->head.b2[ply_c], h2_out);
-
-        int32_t total = asr32<4>(lin_sum) + asr32<7>(cross_sum) + asr32<6>(h2_out[0]);
-        total = apply_pwl_exact(std::clamp<int32_t>(total, -SCORE_MAX, SCORE_MAX), ply_c, pwl_);
-        const int16_t score = static_cast<int16_t>(total);
-        const uint16_t sig  = logit_to_sigma(h2_out[1]);
-        return EvalOutput{score, sig};
+        return finish_eval_neon(P, O, ply_c, lin_sum, g0, g1, g2, g3);
 #else
         return evaluate_with_indices_scalar(P, O, ply, pat_idx, stm);
 #endif
+    }
+
+    EvalOutput evaluate_lazy_with_indices_neon(uint64_t P, uint64_t O, int ply,
+                                               const uint16_t pat_idx[kNumPatterns],
+                                               uint8_t stm,
+                                               int alpha, int beta, int margin,
+                                               bool& out_lazy_hit) const noexcept {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const auto& tbl = tables();
+        const int ply_c    = std::clamp(ply, 0, kNumPlies - 1);
+        const int eo16_blk = (ply_c / 8) * 2 + (ply_c & 1);
+        const int sub      = (ply_c / 2) & 3;
+
+        const FusedEntry16* fused_blk = weights_->fused.data()
+                                      + static_cast<size_t>(eo16_blk) * kFusedStates;
+        const int16_t* rest_ply       = weights_->rest.data()
+                                      + static_cast<size_t>(ply_c) * kRest40States;
+
+        uint32_t eff_idx[kNumPatterns];
+        for (int p = 0; p < kNumFused; ++p) {
+            const auto& ps   = tbl.pats[p];
+            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
+            const uint32_t off = ps.table_offset + i;
+            eff_idx[p] = off;
+            __builtin_prefetch(fused_blk + off, 0, 3);
+        }
+
+        int32_t lin_sum = weights_->head.linear_bias[ply_c];
+        for (int p = 0; p < kNumFused; ++p) {
+            lin_sum += static_cast<int32_t>(fused_blk[eff_idx[p]].w[sub]);
+        }
+
+        const int32_t v_fast = apply_pwl_exact(
+            std::clamp<int32_t>(asr32<4>(lin_sum), -SCORE_MAX, SCORE_MAX), ply_c, pwl_
+        );
+        if (v_fast + margin <= alpha) {
+            out_lazy_hit = true;
+            return EvalOutput{static_cast<int16_t>(std::clamp(v_fast + margin, -SCORE_MAX, SCORE_MAX)), 0};
+        }
+        if (v_fast - margin >= beta) {
+            out_lazy_hit = true;
+            return EvalOutput{static_cast<int16_t>(std::clamp(v_fast - margin, -SCORE_MAX, SCORE_MAX)), 0};
+        }
+
+        out_lazy_hit = false;
+        for (int p = kNumFused; p < kNumPatterns; ++p) {
+            const auto& ps   = tbl.pats[p];
+            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
+            const uint32_t off = ps.table_offset + i;
+            eff_idx[p] = off;
+            __builtin_prefetch(rest_ply + off, 0, 3);
+        }
+
+        int16x8_t g0 = vdupq_n_s16(0);
+        int16x8_t g1 = vdupq_n_s16(0);
+        int16x8_t g2 = vdupq_n_s16(0);
+        int16x8_t g3 = vdupq_n_s16(0);
+        if (use_nonlinear_) {
+            for (int p = 0; p < kNumFused; ++p) {
+                const int8x8_t vh = vld1_s8(fused_blk[eff_idx[p]].h);
+                if (p < kNumKey14) {
+                    g2 = vaddw_s8(g2, vh);
+                    if (p < 4) {
+                        g0 = vaddw_s8(g0, vh);
+                    } else if (p == 8 || p == 9) {
+                        g1 = vaddw_s8(g1, vh);
+                    }
+                } else {
+                    g3 = vaddw_s8(g3, vh);
+                }
+            }
+        }
+
+        for (int p = kNumFused; p < kNumPatterns; ++p) {
+            lin_sum += static_cast<int32_t>(rest_ply[eff_idx[p]]);
+        }
+
+        if (!use_nonlinear_) {
+            int32_t sc = std::clamp<int32_t>(asr32<4>(lin_sum), -SCORE_MAX, SCORE_MAX);
+            sc = apply_pwl_exact(sc, ply_c, pwl_);
+            return EvalOutput{static_cast<int16_t>(sc), 0};
+        }
+        return finish_eval_neon(P, O, ply_c, lin_sum, g0, g1, g2, g3);
+#else
+        return evaluate_lazy_with_indices_scalar(P, O, ply, pat_idx, stm, alpha, beta, margin, out_lazy_hit);
+#endif
+    }
+
+    EvalOutput evaluate_lazy_with_indices_scalar(uint64_t P, uint64_t O, int ply,
+                                                 const uint16_t pat_idx[kNumPatterns],
+                                                 uint8_t stm,
+                                                 int alpha, int beta, int margin,
+                                                 bool& out_lazy_hit) const noexcept {
+        const int32_t v_fast = eval_fast_from_indices(ply, pat_idx, stm);
+        if (v_fast + margin <= alpha) {
+            out_lazy_hit = true;
+            return EvalOutput{static_cast<int16_t>(std::clamp(v_fast + margin, -SCORE_MAX, SCORE_MAX)), 0};
+        }
+        if (v_fast - margin >= beta) {
+            out_lazy_hit = true;
+            return EvalOutput{static_cast<int16_t>(std::clamp(v_fast - margin, -SCORE_MAX, SCORE_MAX)), 0};
+        }
+        out_lazy_hit = false;
+        return evaluate_with_indices_scalar(P, O, ply, pat_idx, stm);
     }
 
     EvalOutput evaluate_with_indices_scalar(uint64_t P, uint64_t O, int ply,

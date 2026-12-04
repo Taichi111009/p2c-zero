@@ -65,6 +65,7 @@ struct TrainConfig {
     float    wd_sub                 = 2e-5f;  // E1-2: spatial sub-tuple weight decay
     float    eb_kf                  = 0.0f;   // E1-2: Empirical Bayes fine shrinkage constant k_f
     float    eb_ks                  = 0.0f;   // E1-2: Empirical Bayes stage shrinkage constant k_s
+    float    fast_loss_weight       = 0.0f;   // E1-3A: fused 24-pattern linear auxiliary Huber loss weight
     bool     qat_enabled            = false;  // STE rounding to quantized INT8/INT16 levels
 };
 
@@ -82,6 +83,7 @@ struct BatchMetrics {
     double   total_loss      = 0.0;
     double   value_loss      = 0.0;
     double   sigma_loss      = 0.0;
+    double   fast_loss       = 0.0;
     double   bellman_loss    = 0.0;
     double   pair_loss       = 0.0;
     double   pair_rank_acc   = 0.0;
@@ -285,6 +287,20 @@ inline SampleLossSpec eval_value_loss_and_grad_v2(const Sample32& s, double pred
     sp.d_pred  *= w_s;
     sp.d_theta *= w_s;
     return sp;
+}
+
+inline double eval_fast_loss_and_grad_v2(const Sample32& s, double fast_discs, double target,
+                                         const TrainConfig& cfg, double& d_fast_out) noexcept {
+    d_fast_out = 0.0;
+    if (cfg.fast_loss_weight <= 0.0f || s.weight_q8 == 0u) return 0.0;
+    const bool is_leaf = (s.flags & S32_IS_LEAF_RESEARCH) != 0u;
+    const double w_s = (static_cast<double>(s.weight_q8) / 256.0)
+                     * (is_leaf ? static_cast<double>(cfg.leaf_research_weight) : 1.0);
+    const double wf = static_cast<double>(cfg.fast_loss_weight) * w_s;
+    double d_raw = 0.0;
+    const double l = wf * huber_loss_and_grad(fast_discs, target, cfg.huber_delta, d_raw);
+    d_fast_out = wf * d_raw;
+    return l;
 }
 
 struct PairLossSpec {
@@ -861,6 +877,7 @@ public:
     struct ForwardOut {
         double pred_discs = 0.0;
         double u_sigma    = 0.0;
+        double fast_discs = 0.0;
     };
 
     ForwardOut forward_fp32(uint64_t P, uint64_t O, int ply, bool qat = false,
@@ -903,7 +920,11 @@ public:
         const double l_sig = spec.use_sigma
             ? detail::sigma_nll_loss_and_grad(fo.u_sigma, fo.pred_discs, spec.target, sig_w, d_u)
             : 0.0;
-        return spec.l_val + l_sig;
+        double d_fast_dummy = 0.0;
+        const double l_fast = detail::eval_fast_loss_and_grad_v2(
+            item.sample, fo.fast_discs, spec.target, cfg, d_fast_dummy
+        );
+        return spec.l_val + l_sig + l_fast;
     }
 
     BatchMetrics train_step(const std::vector<TrainBatchItem>& batch, const TrainConfig& cfg) {
@@ -944,9 +965,13 @@ public:
                 const double l_sig = item.spec.use_sigma
                     ? detail::sigma_nll_loss_and_grad(fo.u_sigma, fo.pred_discs, item.spec.target, sig_w, d_u)
                     : 0.0;
+                double d_fast_dummy = 0.0;
+                const double l_fast = detail::eval_fast_loss_and_grad_v2(
+                    s, fo.fast_discs, item.spec.target, cfg, d_fast_dummy
+                );
                 item.eo16_blk = item.fc.eo16_blk;
                 item.is_root_for_slope = ((s.flags & S32_IS_LEAF_RESEARCH) == 0u && s.weight_q8 > 0u);
-                total += (item.spec.l_val + l_sig) * inv_b;
+                total += (item.spec.l_val + l_sig + l_fast) * inv_b;
             }
             if (cfg.slope_reg_lambda > 0.0f) {
                 double l_slope = 0.0, s_val = 1.0;
@@ -1078,8 +1103,9 @@ public:
                         tw.theta_g_list.push_back(SparseKV{static_cast<uint32_t>(item.eo16_blk), item.spec.d_theta * inv_b});
                     }
                     const double d_pred_tot = item.spec.d_pred * inv_b + item.g_slope;
-                    if (d_pred_tot != 0.0 || item.d_u != 0.0) {
-                        backward_from_cache(item.fc, d_pred_tot, item.d_u * inv_b, cfg, tw);
+                    const double d_fast_tot = item.d_fast * inv_b;
+                    if (d_pred_tot != 0.0 || item.d_u != 0.0 || d_fast_tot != 0.0) {
+                        backward_from_cache(item.fc, d_pred_tot, item.d_u * inv_b, cfg, tw, d_fast_tot);
                     }
                 }
             };
@@ -1104,6 +1130,7 @@ public:
             metrics.total_loss      += m.total_loss;
             metrics.value_loss      += m.value_loss;
             metrics.sigma_loss      += m.sigma_loss;
+            metrics.fast_loss       += m.fast_loss;
             metrics.rmse_discs      += m.rmse_discs;
             metrics.mae_discs       += m.mae_discs;
             metrics.root_rmse_discs += m.root_rmse_discs;
@@ -1196,8 +1223,9 @@ public:
                         tw.theta_g_list.push_back(SparseKV{static_cast<uint32_t>(item.eo16_blk), item.spec.d_theta * inv_b});
                     }
                     const double d_pred_tot = item.spec.d_pred * inv_b + item.g_slope;
-                    if (d_pred_tot != 0.0 || item.d_u != 0.0) {
-                        backward_from_cache(item.fc, d_pred_tot, item.d_u * inv_b, cfg, tw);
+                    const double d_fast_tot = item.d_fast * inv_b;
+                    if (d_pred_tot != 0.0 || item.d_u != 0.0 || d_fast_tot != 0.0) {
+                        backward_from_cache(item.fc, d_pred_tot, item.d_u * inv_b, cfg, tw, d_fast_tot);
                     }
                 }
             } else {
@@ -1308,12 +1336,14 @@ private:
         double h1_act[16]{};
         double pred_discs = 0.0;
         double u_sigma    = 0.0;
+        double fast_discs = 0.0;
     };
 
     struct CachedV2Item {
         ForwardCache fc{};
         detail::SampleLossSpec spec{};
         double d_u = 0.0;
+        double d_fast = 0.0;
         double g_slope = 0.0;
         int eo16_blk = 0;
         bool is_root_for_slope = false;
@@ -1749,6 +1779,11 @@ private:
             }
         }
 
+        const double fused_lin_sum = lin_sum;
+        fc.fast_discs = qat
+            ? (std::clamp(detail::qat_floor_only(fused_lin_sum / 16.0, true), -8192.0, 8192.0) / 128.0)
+            : (fused_lin_sum / 2048.0);
+
         for (int p = kNumFused; p < kNumPatterns; ++p) {
             const auto& ps = tbl.pats[p];
             uint32_t idx = 0, mul = 1;
@@ -1801,7 +1836,7 @@ private:
                 fc.pred_discs = lin_sum / 2048.0;
             }
             fc.u_sigma    = 0.0;
-            return ForwardOut{fc.pred_discs, 0.0};
+            return ForwardOut{fc.pred_discs, 0.0, fc.fast_discs};
         }
 
         constexpr double g_inv_shift[4] = {1.0 / 4.0, 1.0 / 2.0, 1.0 / 16.0, 1.0 / 8.0};
@@ -1880,35 +1915,37 @@ private:
             fc.pred_discs = lin_sum / 2048.0 + cross_sum / 16384.0 + h2_out[0] / 8192.0;
         }
         fc.u_sigma    = h2_out[1];
-        return ForwardOut{fc.pred_discs, fc.u_sigma};
+        return ForwardOut{fc.pred_discs, fc.u_sigma, fc.fast_discs};
     }
 
     void backward_from_cache(const ForwardCache& fc, double d_pred, double d_u_sig,
-                             const TrainConfig& cfg, ThreadWork& tw) const noexcept {
-        // Linear path gradients
-        const double d_lin = d_pred / 2048.0;
-        tw.dense_g[kOffLinearBias + fc.ply_c] += d_lin;
+                             const TrainConfig& cfg, ThreadWork& tw,
+                             double d_fast_pred = 0.0) const noexcept {
+        // Linear path gradients (d_fast_pred applies ONLY to linear_bias + fused 24 linear terms)
+        const double d_lin_fused = (d_pred + d_fast_pred) / 2048.0;
+        const double d_lin_rest  = d_pred / 2048.0;
+        tw.dense_g[kOffLinearBias + fc.ply_c] += d_lin_fused;
 
         const uint32_t par = static_cast<uint32_t>(fc.ply_c & 1);
         for (int p = 0; p < kNumFused; ++p) {
             const uint32_t raw_idx = fc.fused_canon[p] * 4u + static_cast<uint32_t>(fc.sub);
-            tw.fw_g[raw_idx & 3u].push_back(SparseKV{raw_idx, d_lin});
+            tw.fw_g[raw_idx & 3u].push_back(SparseKV{raw_idx, d_lin_fused});
             if (p2_hpf_enabled_) {
                 const uint32_t g_idx = par * static_cast<uint32_t>(kFusedStates) + fc.fused_rel[p];
                 const uint32_t s_idx = static_cast<uint32_t>(fc.eo16_blk) * static_cast<uint32_t>(kFusedStates) + fc.fused_rel[p];
-                tw.fw_glob_g[g_idx & 3u].push_back(SparseKV{g_idx, d_lin});
-                tw.fw_stage_g[s_idx & 3u].push_back(SparseKV{s_idx, d_lin});
+                tw.fw_glob_g[g_idx & 3u].push_back(SparseKV{g_idx, d_lin_fused});
+                tw.fw_stage_g[s_idx & 3u].push_back(SparseKV{s_idx, d_lin_fused});
             }
         }
         for (int p = kNumFused; p < kNumPatterns; ++p) {
             const uint32_t raw_idx = fc.rest_canon[p - kNumFused];
-            tw.rw_g[raw_idx & 3u].push_back(SparseKV{raw_idx, d_lin});
+            tw.rw_g[raw_idx & 3u].push_back(SparseKV{raw_idx, d_lin_rest});
             if (p2_hpf_enabled_) {
                 const uint32_t rel   = fc.rest_rel[p - kNumFused];
                 const uint32_t g_idx = par * static_cast<uint32_t>(kRest40States) + rel;
                 const uint32_t s_idx = static_cast<uint32_t>(fc.eo16_blk) * static_cast<uint32_t>(kRest40States) + rel;
-                tw.rw_glob_g[g_idx & 3u].push_back(SparseKV{g_idx, d_lin});
-                tw.rw_stage_g[s_idx & 3u].push_back(SparseKV{s_idx, d_lin});
+                tw.rw_glob_g[g_idx & 3u].push_back(SparseKV{g_idx, d_lin_rest});
+                tw.rw_stage_g[s_idx & 3u].push_back(SparseKV{s_idx, d_lin_rest});
             }
         }
         if (spatial_sub_enabled_) {
@@ -1916,7 +1953,8 @@ private:
                 const int32_t sidx = fc.pat_sub_idx[p];
                 if (sidx >= 0) {
                     const uint32_t uidx = static_cast<uint32_t>(sidx);
-                    tw.sub_g[uidx & 3u].push_back(SparseKV{uidx, d_lin});
+                    const double gval = (p < kNumFused) ? d_lin_fused : d_lin_rest;
+                    tw.sub_g[uidx & 3u].push_back(SparseKV{uidx, gval});
                 }
             }
         }
@@ -2082,13 +2120,18 @@ private:
         const double l_sig = out.spec.use_sigma
             ? detail::sigma_nll_loss_and_grad(fo.u_sigma, fo.pred_discs, out.spec.target, sig_w, out.d_u)
             : 0.0;
+        out.d_fast = 0.0;
+        const double l_fast = detail::eval_fast_loss_and_grad_v2(
+            item.sample, fo.fast_discs, out.spec.target, cfg, out.d_fast
+        );
         out.g_slope = 0.0;
         out.eo16_blk = out.fc.eo16_blk;
         out.is_root_for_slope = ((item.sample.flags & S32_IS_LEAF_RESEARCH) == 0u && item.sample.weight_q8 > 0u);
 
         bm.value_loss += out.spec.l_val * inv_b;
         bm.sigma_loss += l_sig * inv_b;
-        bm.total_loss += (out.spec.l_val + l_sig) * inv_b;
+        bm.fast_loss  += l_fast * inv_b;
+        bm.total_loss += (out.spec.l_val + l_sig + l_fast) * inv_b;
         bm.rmse_discs += out.spec.err * out.spec.err;
         bm.mae_discs  += std::abs(out.spec.err);
         if ((item.sample.flags & S32_IS_LEAF_RESEARCH) != 0u) {
@@ -2108,8 +2151,8 @@ private:
         if (cfg.learn_rank_alpha && ci.spec.d_theta != 0.0) {
             tw.theta_g_list.push_back(SparseKV{static_cast<uint32_t>(ci.eo16_blk), ci.spec.d_theta * inv_b});
         }
-        if (ci.spec.d_pred != 0.0 || ci.d_u != 0.0) {
-            backward_from_cache(ci.fc, ci.spec.d_pred * inv_b, ci.d_u * inv_b, cfg, tw);
+        if (ci.spec.d_pred != 0.0 || ci.d_u != 0.0 || ci.d_fast != 0.0) {
+            backward_from_cache(ci.fc, ci.spec.d_pred * inv_b, ci.d_u * inv_b, cfg, tw, ci.d_fast * inv_b);
         }
     }
 
@@ -2902,6 +2945,7 @@ public:
     struct ForwardOut {
         double pred_discs = 0.0;
         double u_sigma    = 0.0;
+        double fast_discs = 0.0;
     };
 
     ForwardOut forward_fp32(uint64_t P, uint64_t O, int ply, bool qat = false) const noexcept {

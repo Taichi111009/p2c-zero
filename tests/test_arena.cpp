@@ -1224,6 +1224,99 @@ static void test_phase_e3_edax_equal_time_smoke(const std::vector<XotOpening>& o
                 res.p2c_total_sec / 4.0, res.p2c_avg_depth, res.edax_total_sec / 4.0, res.protocol_errors);
 }
 
+static void test_phase_e4_safety_fast_gate_and_lmr(const std::vector<XotOpening>& openings) {
+    // 1. # fast_gate_sigma: CSV round-trip & legacy CSV fallback (640.0f)
+    const std::string csv_p = "/tmp/p2c_test_e4_fg_mpc.csv";
+    {
+        std::ofstream ofs(csv_p);
+        ofs << "# mean_leaf_sigma: 500.00 510.00 520.00 530.00 540.00 550.00\n"
+            << "# fast_gate_sigma: 320.50 280.25 250.00 220.75 190.50 160.00\n"
+            << "ply_bucket,depth,d_shallow,a,b,sigma\n"
+            << "4,4,2,0.99000,0.000,200.000\n"
+            << "# eg_mpc: 22,6,1.000000,0.000,320.000\n";
+    }
+    MpcTable tab;
+    CHECK(load_calibrated_mpc(csv_p, tab));
+    std::remove(csv_p.c_str());
+    CHECK(std::abs(tab.mean_leaf_sigma(2) - 520.0f) < 0.1f);
+    CHECK(std::abs(tab.fast_gate_sigma(0) - 320.50f) < 0.1f);
+    CHECK(std::abs(tab.fast_gate_sigma(5) - 160.00f) < 0.1f);
+
+    const std::string leg_p = "/tmp/p2c_test_e4_legacy.csv";
+    {
+        std::ofstream ofs(leg_p);
+        ofs << "# mean_leaf_sigma: 480.00 480.00 480.00 480.00 480.00 480.00\n"
+            << "ply_bucket,depth,d_shallow,a,b,sigma\n"
+            << "4,4,2,1.00000,0.000,200.000\n";
+    }
+    MpcTable tab_leg;
+    CHECK(load_calibrated_mpc(leg_p, tab_leg));
+    std::remove(leg_p.c_str());
+    CHECK(std::abs(tab_leg.fast_gate_sigma(0) - 640.0f) < 0.1f);
+
+    // 2. Endgame abort safety pass (pre-sel_eg at eg=22) + low-remaining-time guard + E4 search flags
+    Board b22 = Board::initial();
+    {
+        uint64_t rng = 0xE45AFE01ULL;
+        const auto& op = openings[3];
+        b22 = op.board;
+        while (b22.empties() > 22) {
+            uint64_t m = bb::get_moves(b22.P, b22.O);
+            if (!m) { b22 = apply_pass(b22); continue; }
+            int cnt = bb::popcount(m), pick = static_cast<int>((rng = rng * 6364136223846793005ULL + 1ULL) % cnt);
+            int sq = bb::ctz(m);
+            while (m) { int s = bb::ctz(m); m &= (m - 1); if (pick-- == 0) { sq = s; break; } }
+            b22 = apply_move(b22, sq, bb::calc_flip(b22.P, b22.O, sq));
+        }
+    }
+    CHECK(b22.empties() == 22);
+    auto wf = std::make_shared<eval::FusedNTupleEval::Weights>();
+    wf->randomize(0xE47E5701ULL, false);
+    eval::FusedNTupleEval f_ev(wf, true);
+
+    TranspositionTable tt(8);
+    SearchEngine<eval::FusedNTupleEval> eng(tt, &tab, f_ev);
+    SearchConfig scfg{};
+    scfg.max_depth             = 60;
+    scfg.endgame_exact_empties = 22;
+    scfg.endgame_wld_empties   = 24;
+    scfg.endgame_mpc_empties   = 26;
+    scfg.soft_time_limit_ms    = 40;
+    scfg.time_limit_ms         = 120;
+    scfg.mpc_enabled           = true;
+    scfg.multi_stage_mpc       = true;
+    scfg.static_mpc            = true;
+    scfg.fast_gate             = true;
+    scfg.fast_gate_mult        = 2.5f;
+    scfg.fast_move_order       = true;
+    scfg.midgame_lmr_v2        = true;
+    scfg.num_threads           = 2;
+
+    const auto r_safe = eng.search(b22.P, b22.O, 60 - b22.empties(), scfg);
+    const uint64_t legal22 = bb::get_moves(b22.P, b22.O);
+    CHECK(r_safe.best_move >= 0 && r_safe.best_move < 64 && ((legal22 >> r_safe.best_move) & 1ULL));
+    CHECK(r_safe.completed_depth == b22.empties() || r_safe.completed_depth >= 6);
+
+    // Low-remaining-time guard (< 100ms) skips full exact=22, keeps midgame/sel_eg fast & legal
+    scfg.soft_time_limit_ms = 25;
+    scfg.time_limit_ms      = 60;
+    tt.clear();
+    const auto r_low = eng.search(b22.P, b22.O, 60 - b22.empties(), scfg);
+    CHECK(r_low.best_move >= 0 && r_low.best_move < 64 && ((legal22 >> r_low.best_move) & 1ULL));
+
+    // Midgame Fast Gate + Fast MO + mid_lmr smoke
+    tt.clear();
+    scfg.soft_time_limit_ms = 0;
+    scfg.time_limit_ms      = 0;
+    scfg.max_depth          = 7;
+    const auto r_mid = eng.search(openings[0].board.P, openings[0].board.O, openings[0].ply, scfg);
+    CHECK(r_mid.best_move >= 0 && r_mid.best_move < 64 &&
+          ((bb::get_moves(openings[0].board.P, openings[0].board.O) >> r_mid.best_move) & 1ULL));
+
+    std::printf("[PASS] Phase E4 fast_gate_sigma CSV, endgame safety pass (cd=%d), low-rem guard, & FastGate+FastMO+MidLMR\n",
+                r_safe.completed_depth);
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -1240,6 +1333,7 @@ int main() {
     test_phase_e2_multi_mpc_and_static_probcut(openings);
     test_phase_e3_dynamic_time_and_forced_move(openings);
     test_phase_e3_edax_equal_time_smoke(openings);
+    test_phase_e4_safety_fast_gate_and_lmr(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);

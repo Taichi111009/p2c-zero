@@ -14,6 +14,7 @@ namespace p2c::eval {
 struct NullEval {
     static constexpr bool kIncremental = false;
     static constexpr bool kHasSigma    = false;
+    static constexpr bool kHasFastGate = false;
 
     void reset(uint64_t, uint64_t) noexcept {}
     void make_move(uint64_t, uint64_t, int, uint64_t) noexcept {}
@@ -28,6 +29,16 @@ struct NullEval {
     EvalOutput evaluate_stateless(uint64_t P, uint64_t O, int ply) const noexcept {
         return evaluate(P, O, ply);
     }
+
+    EvalOutput evaluate_lazy(uint64_t P, uint64_t O, int ply,
+                             int, int, int, bool& out_lazy_hit) const noexcept {
+        out_lazy_hit = false;
+        return evaluate(P, O, ply);
+    }
+
+    EvalOutput evaluate_stateless_fast(uint64_t P, uint64_t O, int ply) const noexcept {
+        return evaluate_stateless(P, O, ply);
+    }
 };
 
 // Lightweight rules-based evaluator for Milestone 1 midgame search & fuzz verification.
@@ -35,6 +46,7 @@ struct NullEval {
 struct MobilityEval {
     static constexpr bool kIncremental = false;
     static constexpr bool kHasSigma    = false;
+    static constexpr bool kHasFastGate = false;
 
     void reset(uint64_t, uint64_t) noexcept {}
     void make_move(uint64_t, uint64_t, int, uint64_t) noexcept {}
@@ -106,6 +118,16 @@ struct MobilityEval {
 
     EvalOutput evaluate_stateless(uint64_t P, uint64_t O, int ply) const noexcept {
         return evaluate(P, O, ply);
+    }
+
+    EvalOutput evaluate_lazy(uint64_t P, uint64_t O, int ply,
+                             int, int, int, bool& out_lazy_hit) const noexcept {
+        out_lazy_hit = false;
+        return evaluate(P, O, ply);
+    }
+
+    EvalOutput evaluate_stateless_fast(uint64_t P, uint64_t O, int ply) const noexcept {
+        return evaluate_stateless(P, O, ply);
     }
 };
 

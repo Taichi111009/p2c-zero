@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -236,7 +237,11 @@ private:
         size_t written = 0;
         while (written < line.size()) {
             const ssize_t n = ::write(fd_in_, line.data() + written, line.size() - written);
-            if (n <= 0) return false;
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (n == 0) return false;
             written += static_cast<size_t>(n);
         }
 
@@ -247,10 +252,28 @@ private:
                 std::string block = rx_buf_.substr(0, dbl);
                 rx_buf_.erase(0, dbl + 2);
                 if (block.empty()) continue;
-                const char kind = block[0];
-                if (kind != '=') return false;
-                // Parse optional "= <id> <payload>"
-                std::istringstream iss(block.substr(1));
+
+                // Edax 4.7 can emit stdout diagnostics (e.g. "*** SEARCH STILL RUNNING ? (0) ***")
+                // ahead of the "= <id> ..." GTP response line.
+                size_t pos = 0;
+                size_t gtp_pos = std::string::npos;
+                while (pos < block.size()) {
+                    if (block[pos] == '=' || block[pos] == '?') {
+                        gtp_pos = pos;
+                        break;
+                    }
+                    const size_t nl = block.find('\n', pos);
+                    if (nl == std::string::npos) break;
+                    pos = nl + 1;
+                }
+                if (gtp_pos == std::string::npos) continue;
+
+                if (block[gtp_pos] != '=') return false;
+                const size_t line_end = block.find('\n', gtp_pos);
+                const std::string gtp_line = (line_end == std::string::npos)
+                    ? block.substr(gtp_pos + 1)
+                    : block.substr(gtp_pos + 1, line_end - (gtp_pos + 1));
+                std::istringstream iss(gtp_line);
                 int resp_id = -1;
                 if (!(iss >> resp_id) || resp_id != id) return false;
                 std::getline(iss, out_payload);
@@ -258,7 +281,11 @@ private:
             }
             char tmp[512];
             const ssize_t r = ::read(fd_out_, tmp, sizeof(tmp));
-            if (r <= 0) return false;
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (r == 0) return false;
             rx_buf_.append(tmp, static_cast<size_t>(r));
         }
     }
@@ -291,6 +318,10 @@ struct EdaxBenchConfig {
     float       mpc_t_base          = 1.55f;
     bool        multi_stage_mpc     = false;
     bool        static_mpc          = false;
+    bool        fast_gate           = false;
+    float       fast_gate_mult      = 2.5f;
+    bool        fast_move_order     = false;
+    bool        midgame_lmr_v2      = false;
     std::shared_ptr<const eval::EndgameMoEval> mo_eval;
     std::string log_csv;
     uint32_t    gen_id              = 0;
@@ -485,6 +516,10 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
             scfg.mpc_t_base            = cfg.mpc_t_base;
             scfg.multi_stage_mpc       = cfg.multi_stage_mpc;
             scfg.static_mpc            = cfg.static_mpc;
+            scfg.fast_gate             = cfg.fast_gate;
+            scfg.fast_gate_mult        = cfg.fast_gate_mult;
+            scfg.fast_move_order       = cfg.fast_move_order;
+            scfg.midgame_lmr_v2        = cfg.midgame_lmr_v2;
 
             auto& tstats = thread_stats[static_cast<size_t>(tid)];
             while (true) {

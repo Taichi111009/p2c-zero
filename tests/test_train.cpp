@@ -2464,6 +2464,174 @@ static void test_e1_2_spatial_sub_eb_v3_and_4t_determinism() {
                 q_eb.qat_rms_discs, det_diff);
 }
 
+static void test_e1_3_l_fast_aux_loss() {
+    const auto v1_batch = generate_synthetic_batch(40, 0xE13FA570ULL);
+    std::vector<TrainBatchItemV2> batch;
+    batch.reserve(40u);
+    for (size_t i = 0; i < 40u; ++i) {
+        Sample32 s{};
+        s.P            = v1_batch[i].sample.P;
+        s.O            = v1_batch[i].sample.O;
+        s.leaf_val_q8  = score128_to_q8(v1_batch[i].sample.search_score);
+        s.td_anchor_q8 = discs_to_q8(static_cast<double>(v1_batch[i].sample.final_diff));
+        s.weight_q8    = 256u;
+        s.ply          = static_cast<uint8_t>(std::clamp<size_t>(4u + ((i * 53u) / 40u), 0u, 59u));
+        s.flags        = (i >= 36u) ? S32_IS_LEAF_RESEARCH : S32_NONE;
+        s.depth_eff    = (i >= 36u) ? 4u : 8u;
+        s.lambda_q8    = (i >= 36u) ? 255u : dcr_root_lambda_q8(s.ply);
+        batch.push_back(TrainBatchItemV2{s});
+    }
+
+    std::vector<Sample32Pair> pairs(4);
+    for (size_t i = 0; i < 4u; ++i) {
+        Sample32 s1 = batch[i * 2u].sample;
+        Sample32 s2 = batch[i * 2u + 1u].sample;
+        s1.root_q_q8 = discs_to_q8(3.5 - 0.5 * static_cast<double>(i));
+        s2.root_q_q8 = discs_to_q8(0.5 - 0.25 * static_cast<double>(i));
+        s1.flags = static_cast<uint8_t>(S32_IS_LEAF_RESEARCH | S32_PAIR_FIRST);
+        s2.flags = static_cast<uint8_t>(S32_IS_LEAF_RESEARCH | S32_PAIR_SECOND);
+        pairs[i] = Sample32Pair{s1, s2};
+    }
+
+    FusedNTupleTrainer tr(true);
+    tr.set_p2_hpf_enabled(true);
+    tr.set_spatial_sub_enabled(true);
+    tr.randomize_all_for_grad_check(0xE130F00DULL);
+
+    // 1. Isolation check: L_fast only -> zero grad to rest_w/rw_glob/rw_stage/fused_h/beta/w1/w2
+    {
+        TrainConfig iso{};
+        iso.loss_mode         = LossMode::CalRankWdl;
+        iso.wdl_weight        = 0.0f;
+        iso.huber_cal_weight  = 0.0f;
+        iso.sigma_loss_weight = 0.0f;
+        iso.pair_rank_enabled = false;
+        iso.slope_reg_lambda  = 0.0f;
+        iso.fast_loss_weight  = 0.50f;
+        iso.qat_enabled       = false;
+        const auto gi = tr.compute_analytical_gradients_v2(batch, nullptr, iso);
+        auto sum_abs = [](const std::vector<double>& v, size_t beg, size_t end) {
+            double s = 0.0;
+            for (size_t i = beg; i < end; ++i) s += std::abs(v[i]);
+            return s;
+        };
+        assert(sum_abs(gi.fw_glob,  0, gi.fw_glob.size())  > 0.0);
+        assert(sum_abs(gi.fused_w,  0, gi.fused_w.size())  > 0.0);
+        assert(sum_abs(gi.dense,    FusedNTupleTrainer::kOffLinearBias, FusedNTupleTrainer::kOffBeta) > 0.0);
+        assert(sum_abs(gi.rw_glob,  0, gi.rw_glob.size())  == 0.0);
+        assert(sum_abs(gi.rw_stage, 0, gi.rw_stage.size()) == 0.0);
+        assert(sum_abs(gi.rest_w,   0, gi.rest_w.size())   == 0.0);
+        assert(sum_abs(gi.fused_h,  0, gi.fused_h.size())  == 0.0);
+        assert(sum_abs(gi.dense,    FusedNTupleTrainer::kOffBeta, FusedNTupleTrainer::kDenseParams) == 0.0);
+    }
+
+    // 2. Full finite-diff check with P2-HPF + spatial-sub + learn-alpha + L_pair + slope_reg + fast_loss_weight=0.25
+    TrainConfig cfg{};
+    cfg.loss_mode         = LossMode::CalRankWdl;
+    cfg.wdl_weight        = 0.45f;
+    cfg.huber_cal_weight  = 0.30f;
+    cfg.cal_huber_delta   = 8.0f;
+    cfg.wdl_tau           = 8.0f;
+    cfg.use_sigma_weight  = false;
+    cfg.learn_rank_alpha  = true;
+    cfg.slope_reg_lambda  = 0.10f;
+    cfg.slope_reg_eps     = 1.0f;
+    cfg.sigma_loss_weight = 0.0f;
+    cfg.pair_rank_enabled = true;
+    cfg.pair_loss_weight  = 1.0f;
+    cfg.fast_loss_weight  = 0.25f;
+    cfg.qat_enabled       = false;
+
+    double max_rel = 0.0;
+    const auto g = tr.compute_analytical_gradients_v2(batch, &pairs, cfg);
+    auto loss_fn = [&]() { return tr.eval_batch_loss_v2(batch, &pairs, cfg); };
+    auto check_range = [&](const char* nm, std::vector<float>& vec, const std::vector<double>& gv,
+                           size_t beg, size_t end, double eps = 1e-2) {
+        int checked = 0;
+        for (size_t i = beg; i < end && checked < 4; ++i) {
+            if (std::abs(gv[i]) > 1e-6) {
+                check_rel_err(nm, gv[i], finite_diff(vec[i], loss_fn, eps), max_rel);
+                ++checked;
+            }
+        }
+        assert(checked > 0);
+    };
+    check_range("E1-3/lin_bias", tr.mut_dense(),    g.dense,    FusedNTupleTrainer::kOffLinearBias, FusedNTupleTrainer::kOffBeta, 0.25);
+    check_range("E1-3/fw_glob",  tr.mut_fw_glob(),  g.fw_glob,  0, tr.fw_glob().size(),  0.0625);
+    check_range("E1-3/fw_stage", tr.mut_fw_stage(), g.fw_stage, 0, tr.fw_stage().size(), 0.0625);
+    check_range("E1-3/fused_w",  tr.mut_fused_w(),  g.fused_w,  0, tr.fused_w().size(),  0.0625);
+    check_range("E1-3/rw_glob",  tr.mut_rw_glob(),  g.rw_glob,  0, tr.rw_glob().size(),  0.0625);
+    check_range("E1-3/rw_stage", tr.mut_rw_stage(), g.rw_stage, 0, tr.rw_stage().size(), 0.0625);
+    check_range("E1-3/rest_w",   tr.mut_rest_w(),   g.rest_w,   0, tr.rest_w().size(),   0.0625);
+    check_range("E1-3/sub_w",    tr.mut_sub_w(),    g.sub_w,    0, tr.sub_w().size(),    0.0625);
+    check_range("E1-3/fused_h",  tr.mut_fused_h(),  g.fused_h,  0, tr.fused_h().size(),  1e-2);
+    check_range("E1-3/beta",     tr.mut_dense(),    g.dense,    FusedNTupleTrainer::kOffBeta, FusedNTupleTrainer::kOffW1);
+    check_range("E1-3/w1",       tr.mut_dense(),    g.dense,    FusedNTupleTrainer::kOffW1,   FusedNTupleTrainer::kOffB1);
+    check_range("E1-3/w2",       tr.mut_dense(),    g.dense,    FusedNTupleTrainer::kOffW2,   FusedNTupleTrainer::kOffB2);
+    assert(max_rel < 1e-3);
+
+    // 3. 1T vs 4T deterministic bit-exactness + QAT gate (full & fast_discs exact match)
+    FusedNTupleTrainer tr1(true), tr4(true);
+    tr1.set_p2_hpf_enabled(true);
+    tr1.set_spatial_sub_enabled(true);
+    tr1.randomize_all_for_grad_check(0xE13444ULL);
+    const std::string ck = "/tmp/p2c_test_e13_det.p2zfp";
+    assert(save_checkpoint_cand_a(tr1, ck));
+    assert(load_checkpoint_cand_a(tr4, ck));
+    std::remove(ck.c_str());
+
+    cfg.lr = 0.01f;
+    cfg.qat_enabled = true;
+    cfg.num_threads = 1;
+    const auto m1 = tr1.train_step_v2(batch, cfg, &pairs);
+    cfg.num_threads = 4;
+    const auto m4 = tr4.train_step_v2(batch, cfg, &pairs);
+    assert(m1.fast_loss > 0.0 && std::abs(m1.fast_loss - m4.fast_loss) < 1e-12);
+
+    double det_diff = 0.0;
+    auto max_vec_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double md = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            md = std::max(md, std::abs(static_cast<double>(a[i]) - static_cast<double>(b[i])));
+        }
+        return md;
+    };
+    auto cmp_v = [&](const std::vector<float>& a, const std::vector<float>& b) {
+        det_diff = std::max(det_diff, max_vec_diff(a, b));
+    };
+    cmp_v(tr1.fused_w(), tr4.fused_w());
+    cmp_v(tr1.fw_glob(), tr4.fw_glob());
+    cmp_v(tr1.rest_w(),  tr4.rest_w());
+    cmp_v(tr1.sub_w(),   tr4.sub_w());
+    cmp_v(tr1.dense(),   tr4.dense());
+    assert(det_diff == 0.0);
+
+    std::vector<TrainingSample> vals;
+    vals.reserve(batch.size());
+    for (const auto& it : batch) {
+        TrainingSample ts{};
+        ts.P = it.sample.P; ts.O = it.sample.O; ts.ply = it.sample.ply;
+        vals.push_back(ts);
+    }
+    const std::string p2z_p = "/tmp/p2c_test_e13.p2z";
+    const auto qrep = verify_quantization_gate_cand_a(tr1, vals, p2z_p);
+    assert(qrep.passed && qrep.qat_rms_discs == 0.0);
+
+    auto w_load = std::make_shared<eval::FusedNTupleEval::Weights>();
+    assert(w_load->load_p2z(p2z_p));
+    std::remove(p2z_p.c_str());
+    eval::FusedNTupleEval ev(w_load, true);
+    for (const auto& ts : vals) {
+        const auto fo = tr1.forward_fp32(ts.P, ts.O, ts.ply, true);
+        ev.reset(ts.P, ts.O);
+        const int16_t inf_fast = ev.evaluate_fast_score(ts.P, ts.O, ts.ply);
+        const int16_t exp_fast = static_cast<int16_t>(std::lround(fo.fast_discs * 128.0));
+        assert(inf_fast == exp_fast);
+    }
+    std::printf("[PASS] E1-3 L_fast finite-diff (max_rel=%.2e < 1e-3), isolation, fast_discs QAT=0.0000, 1T vs 4T=%.2e\n",
+                max_rel, det_diff);
+}
+
 } // namespace
 
 int main() {
@@ -2484,6 +2652,7 @@ int main() {
     test_train_step_v2_pair_determinism();
     test_e1_1_alpha_ldiff_slope_reg_gradients();
     test_e1_2_spatial_sub_eb_v3_and_4t_determinism();
+    test_e1_3_l_fast_aux_loss();
     test_dead_zero_and_overfit();
     test_4t_determinism();
     test_checkpoints_and_quant_gate();

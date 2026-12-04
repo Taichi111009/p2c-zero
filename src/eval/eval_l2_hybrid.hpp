@@ -35,6 +35,7 @@ public:
 
     static constexpr bool kIncremental = false;
     static constexpr bool kHasSigma    = true;
+    static constexpr bool kHasFastGate = false;
 
     static constexpr int kNumPlies       = 60;
     static constexpr int kNumEo16Blocks  = 16;
@@ -265,6 +266,16 @@ public:
 
     EvalOutput evaluate_stateless(uint64_t P, uint64_t O, int ply) const noexcept {
         return evaluate_neon(P, O, ply);
+    }
+
+    EvalOutput evaluate_lazy(uint64_t P, uint64_t O, int ply,
+                             int, int, int, bool& out_lazy_hit) const noexcept {
+        out_lazy_hit = false;
+        return evaluate_neon(P, O, ply);
+    }
+
+    EvalOutput evaluate_stateless_fast(uint64_t P, uint64_t O, int ply) const noexcept {
+        return evaluate_stateless(P, O, ply);
     }
 
     EvalOutput evaluate_scalar_ref(uint64_t P, uint64_t O, int ply) const noexcept {

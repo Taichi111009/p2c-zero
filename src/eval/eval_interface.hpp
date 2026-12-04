@@ -15,6 +15,7 @@ struct EvalOutput {
 struct EvaluatorConcept {
     static constexpr bool kIncremental = false;
     static constexpr bool kHasSigma    = false;
+    static constexpr bool kHasFastGate = false;
 
     void reset(uint64_t P, uint64_t O) noexcept {
         (void)P;
@@ -49,6 +50,18 @@ struct EvaluatorConcept {
     // mutating incremental accumulator state.
     EvalOutput evaluate_stateless(uint64_t P, uint64_t O, int ply) const noexcept {
         return evaluate(P, O, ply);
+    }
+
+    EvalOutput evaluate_lazy(uint64_t P, uint64_t O, int ply,
+                             int alpha, int beta, int margin,
+                             bool& out_lazy_hit) const noexcept {
+        (void)alpha; (void)beta; (void)margin;
+        out_lazy_hit = false;
+        return evaluate(P, O, ply);
+    }
+
+    EvalOutput evaluate_stateless_fast(uint64_t P, uint64_t O, int ply) const noexcept {
+        return evaluate_stateless(P, O, ply);
     }
 };
 

@@ -306,6 +306,7 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
     tcfg.slope_reg_eps     = static_cast<float>(ap.get_double("--slope-reg-eps", 1.0));
     tcfg.eb_kf             = static_cast<float>(ap.get_double("--eb-kf", 0.0));
     tcfg.eb_ks             = static_cast<float>(ap.get_double("--eb-ks", 0.0));
+    tcfg.fast_loss_weight  = static_cast<float>(ap.get_double("--fast-loss-weight", 0.0));
     const bool use_cosine_lr  = ap.has_flag("--cosine-lr");
     const double lr_min_ratio = std::clamp(ap.get_double("--lr-min-ratio", 0.10), 0.0, 1.0);
     const int steps        = ap.get_int("--steps", 200);
@@ -466,6 +467,10 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
             pos += std::snprintf(pair_disp + pos, sizeof(pair_disp) - static_cast<size_t>(pos),
                                  " PairLoss=%.3f PairAcc=%.1f%%",
                                  last_m.pair_loss, last_m.pair_rank_acc * 100.0);
+        }
+        if (tcfg.fast_loss_weight > 0.0f) {
+            pos += std::snprintf(pair_disp + pos, sizeof(pair_disp) - static_cast<size_t>(pos),
+                                 " FastLoss=%.3f", last_m.fast_loss);
         }
         if (tcfg.slope_reg_lambda > 0.0f) {
             pos += std::snprintf(pair_disp + pos, sizeof(pair_disp) - static_cast<size_t>(pos),
@@ -632,6 +637,12 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
         std::printf("CalibrateMPC[%s]: saved=%d pairs_fitted=%d eg_pairs_fitted=%d nodes=%llu (%.2fs) -> %s\n",
                     model_kind_name(mk), cr.saved ? 1 : 0, cr.pairs_fitted, cr.eg_pairs_fitted,
                     static_cast<unsigned long long>(cr.nodes), cr.elapsed_sec, out_csv.c_str());
+        if constexpr (std::decay_t<decltype(ev)>::kHasFastGate) {
+            std::printf("FastGateSigma(discs)=[%.2f, %.2f, %.2f, %.2f, %.2f, %.2f]\n",
+                        cr.fast_gate_sigma[0] / 128.0f, cr.fast_gate_sigma[1] / 128.0f,
+                        cr.fast_gate_sigma[2] / 128.0f, cr.fast_gate_sigma[3] / 128.0f,
+                        cr.fast_gate_sigma[4] / 128.0f, cr.fast_gate_sigma[5] / 128.0f);
+        }
     }, pwl_csv);
     return ok ? 0 : 1;
 }
@@ -1167,6 +1178,9 @@ inline int cmd_arena(const ArgParser& ap) {
     const int shared_wld   = ap.get_int("--endgame-wld", 0);
     const bool shared_mmpc = ap.has_flag("--multi-mpc");
     const bool shared_smpc = ap.has_flag("--static-mpc");
+    const bool shared_fg   = ap.has_flag("--fast-gate");
+    const bool shared_fmo  = ap.has_flag("--fast-mo");
+    const bool shared_lmr  = ap.has_flag("--mid-lmr");
 
     p2c::arena::ArenaConfig cfg{};
     cfg.depth               = ap.get_int("--depth", 4);
@@ -1182,6 +1196,13 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.base_multi_stage_mpc     = shared_mmpc || ap.has_flag("--base-multi-mpc");
     cfg.cand_static_mpc          = shared_smpc || ap.has_flag("--cand-static-mpc");
     cfg.base_static_mpc          = shared_smpc || ap.has_flag("--base-static-mpc");
+    cfg.cand_fast_gate           = shared_fg || ap.has_flag("--cand-fast-gate");
+    cfg.base_fast_gate           = shared_fg || ap.has_flag("--base-fast-gate");
+    cfg.fast_gate_mult           = static_cast<float>(ap.get_double("--fast-gate-mult", 2.5));
+    cfg.cand_fast_move_order     = shared_fmo || ap.has_flag("--cand-fast-mo");
+    cfg.base_fast_move_order     = shared_fmo || ap.has_flag("--base-fast-mo");
+    cfg.cand_midgame_lmr_v2      = shared_lmr || ap.has_flag("--cand-mid-lmr");
+    cfg.base_midgame_lmr_v2      = shared_lmr || ap.has_flag("--base-mid-lmr");
     cfg.cand_mo_eval             = cand_mo;
     cfg.base_mo_eval             = base_mo;
     cfg.num_threads              = ap.get_int("--threads", 4);
@@ -1200,6 +1221,21 @@ inline int cmd_arena(const ArgParser& ap) {
             std::printf("%s (%.2fs, %llu nodes)\n",
                         res.sprt.format_summary().c_str(), res.elapsed_sec,
                         static_cast<unsigned long long>(res.total_nodes));
+            const double c_avgd = (res.cand_stats.moves > 0)
+                ? (static_cast<double>(res.cand_stats.depth_sum) / static_cast<double>(res.cand_stats.moves))
+                : 0.0;
+            const double b_avgd = (res.base_stats.moves > 0)
+                ? (static_cast<double>(res.base_stats.depth_sum) / static_cast<double>(res.base_stats.moves))
+                : 0.0;
+            const double c_knps = (res.cand_stats.sec > 1e-6)
+                ? (static_cast<double>(res.cand_stats.nodes) / (res.cand_stats.sec * 1000.0))
+                : 0.0;
+            const double b_knps = (res.base_stats.sec > 1e-6)
+                ? (static_cast<double>(res.base_stats.nodes) / (res.base_stats.sec * 1000.0))
+                : 0.0;
+            std::printf("SideStats[Cand: nodes=%llu (%.1fkNPS, avg_d=%.2f, %.2fs) vs Base: nodes=%llu (%.1fkNPS, avg_d=%.2f, %.2fs)]\n",
+                        static_cast<unsigned long long>(res.cand_stats.nodes), c_knps, c_avgd, res.cand_stats.sec,
+                        static_cast<unsigned long long>(res.base_stats.nodes), b_knps, b_avgd, res.base_stats.sec);
         }, base_pwl_p);
     }, cand_pwl_p);
     return (ok && ok2) ? 0 : 1;
@@ -1265,6 +1301,10 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.mpc_t_base          = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
     cfg.multi_stage_mpc     = ap.has_flag("--multi-mpc");
     cfg.static_mpc          = ap.has_flag("--static-mpc");
+    cfg.fast_gate           = ap.has_flag("--fast-gate");
+    cfg.fast_gate_mult      = static_cast<float>(ap.get_double("--fast-gate-mult", 2.5));
+    cfg.fast_move_order     = ap.has_flag("--fast-mo");
+    cfg.midgame_lmr_v2      = ap.has_flag("--mid-lmr");
     cfg.mo_eval             = mo_eval;
     cfg.log_csv             = ap.get_str("--log", "");
     cfg.gen_id              = static_cast<uint32_t>(ap.get_int("--gen", 0));
@@ -1286,6 +1326,9 @@ inline int cmd_bench_edax(const ArgParser& ap) {
         const double edax_mpm = (res.edax_moves > 0) ? (res.edax_total_sec * 1000.0 / static_cast<double>(res.edax_moves)) : 0.0;
         std::printf("Time[P2C=%.2fs/g (%.0fms/m, avg_d=%.1f) vs Edax=%.2fs/g (%.0fms/m)]\n",
                     p2c_spg, p2c_mpm, res.p2c_avg_depth, edax_spg, edax_mpm);
+        if (res.protocol_errors > 0) {
+            std::fprintf(stderr, "Warning: EdaxBench protocol_errors=%d\n", res.protocol_errors);
+        }
     }, pwl_p);
     return ok ? 0 : 1;
 }
@@ -1311,6 +1354,10 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     const bool use_local_tt     = ap.has_flag("--use-local-tt");
     const bool multi_mpc        = ap.has_flag("--multi-mpc");
     const bool static_mpc       = ap.has_flag("--static-mpc");
+    const bool fast_gate        = ap.has_flag("--fast-gate");
+    const float fast_gate_mult  = static_cast<float>(ap.get_double("--fast-gate-mult", 2.5));
+    const bool fast_mo          = ap.has_flag("--fast-mo");
+    const bool mid_lmr          = ap.has_flag("--mid-lmr");
     const float mpc_t_base      = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
 
     bool mo_ok = true;
@@ -1386,6 +1433,10 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             sc.mpc_t_base            = mpc_t_base;
             sc.multi_stage_mpc       = multi_mpc;
             sc.static_mpc            = static_mpc;
+            sc.fast_gate             = fast_gate;
+            sc.fast_gate_mult        = fast_gate_mult;
+            sc.fast_move_order       = fast_mo;
+            sc.midgame_lmr_v2        = mid_lmr;
             sc.use_local_tt          = use_local_tt;
             const auto t0 = std::chrono::steady_clock::now();
             const auto er = engine.search(b.P, b.O, ply, sc);
@@ -2252,13 +2303,13 @@ inline void print_usage() {
         "Usage: p2c_zero <subcommand> [options]\n\n"
         "Subcommands:\n"
         "  selfplay       Run 4-core independent self-play into mmap ring buffer (--treestrap, --opening-min/max)\n"
-        "  train          Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate (--ring-v2, --spatial-sub, --learn-alpha, --slope-reg, --eb-kf/ks)\n"
+        "  train          Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate (--ring-v2, --spatial-sub, --learn-alpha, --slope-reg, --eb-kf/ks, --fast-loss-weight)\n"
         "  calibrate-mpc  Calibrate eg_d2 MPC (d=2..16) & endgame MPC (15..30) to CSV (--ring-v2, --pwl-csv, --high-depth-samples, --eg-max, --eg-samples)\n"
         "  calibrate-pwl  Fit odd-symmetric per-ply 2-segment PWL integer scaling (--ring-v2, --samples, --out)\n"
         "  train-eg-mo    Train L2-resident 4-pattern EndgameMoEval (.egmo) from v2 ring buffer (--ring-v2, --out, --steps)\n"
-        "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv, --game-time-ms, --pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc)\n"
-        "  bench-edax     Play XOT benchmark against Edax 4.6/4.7 (--equal-game-time-ms, --equal-move-time-ms, --game-time-ms, --edax-game-time-ms, --edax-move-time-ms, --pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc)\n"
-        "  bench-ffo      Evaluate trained model (and optional --exact solve) on FFO #40-59 (--pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc)\n"
+        "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv, --game-time-ms, --pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc, --fast-gate, --fast-mo, --mid-lmr)\n"
+        "  bench-edax     Play XOT benchmark against Edax 4.6/4.7 (--equal-game-time-ms, --equal-move-time-ms, --game-time-ms, --edax-game-time-ms, --edax-move-time-ms, --pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc, --fast-gate, --fast-mo, --mid-lmr)\n"
+        "  bench-ffo      Evaluate trained model (and optional --exact solve) on FFO #40-59 (--pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc, --fast-gate, --fast-mo, --mid-lmr)\n"
         "  evolve         Run curriculum or Phase B/C DCR (--dcr, --pair-rank, --d-fast/deep, --eg-anchor, --p-deep, --pool-prob)\n"
     );
 }

@@ -40,6 +40,7 @@ struct MpcCalibResult {
     uint64_t nodes      = 0;
     double elapsed_sec  = 0.0;
     std::array<float, search::MpcTable::kNumBuckets> mean_leaf_sigma{};
+    std::array<float, search::MpcTable::kNumBuckets> fast_gate_sigma{};
     bool saved          = false;
 };
 
@@ -114,6 +115,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                                     search::MpcTable* out_table = nullptr) {
     MpcCalibResult res{};
     res.mean_leaf_sigma.fill(640.0f);
+    res.fast_gate_sigma.fill(640.0f);
 
     constexpr int kDepthDim = search::MpcTable::kMaxDepth + 1;
     constexpr int kBuckets  = search::MpcTable::kNumBuckets;
@@ -260,6 +262,8 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
         std::array<PairAccum, kEgMaxAll + 1> eg_stats{};
         std::array<double, kBuckets> sig_sum{};
         std::array<int, kBuckets> sig_cnt{};
+        std::array<double, kBuckets> fg_sse{};
+        std::array<int, kBuckets> fg_cnt{};
         uint64_t nodes = 0;
     };
 
@@ -290,11 +294,19 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                     if (i >= items.size()) break;
                     const auto& it = items[i];
 
-                    if constexpr (Eval::kHasSigma) {
+                    if constexpr (Eval::kHasSigma || Eval::kHasFastGate) {
                         const auto eo = leaf_ev.evaluate_stateless(it.P, it.O, it.ply);
-                        if (eo.sigma > 0) {
-                            acc.sig_sum[it.bucket] += static_cast<double>(eo.sigma);
-                            ++acc.sig_cnt[it.bucket];
+                        if constexpr (Eval::kHasSigma) {
+                            if (eo.sigma > 0) {
+                                acc.sig_sum[it.bucket] += static_cast<double>(eo.sigma);
+                                ++acc.sig_cnt[it.bucket];
+                            }
+                        }
+                        if constexpr (Eval::kHasFastGate) {
+                            const auto fo = leaf_ev.evaluate_stateless_fast(it.P, it.O, it.ply);
+                            const double diff = static_cast<double>(eo.score) - static_cast<double>(fo.score);
+                            acc.fg_sse[it.bucket] += diff * diff;
+                            ++acc.fg_cnt[it.bucket];
                         }
                     }
 
@@ -322,12 +334,44 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
     std::array<std::array<PairAccum, kDepthDim>, kBuckets> agg{};
     std::array<double, kBuckets> sig_sum{};
     std::array<int, kBuckets> sig_cnt{};
+    std::array<double, kBuckets> fg_sse{};
+    std::array<int, kBuckets> fg_cnt{};
     for (const auto& ta : t_acc) {
         for (int pb = 0; pb < kBuckets; ++pb) {
             sig_sum[pb] += ta.sig_sum[pb];
             sig_cnt[pb] += ta.sig_cnt[pb];
+            fg_sse[pb]  += ta.fg_sse[pb];
+            fg_cnt[pb]  += ta.fg_cnt[pb];
             for (int d = 2; d <= low_max_d; ++d) {
                 merge_pa(agg[pb][d], ta.stats[pb][d]);
+            }
+        }
+    }
+    if constexpr (Eval::kHasFastGate) {
+        bool need_extra = false;
+        for (int pb = 0; pb < kBuckets; ++pb) {
+            if (fg_cnt[pb] == 0) { need_extra = true; break; }
+        }
+        if (need_extra) {
+            Eval extra_ev = base_eval;
+            const int cap = std::max(1, cfg.samples_per_bucket);
+            for (const auto& s : pool) {
+                if ((s.flags & FLAG_TREESTRAP_NODE) != 0u) continue;
+                if (bb::get_moves(s.P, s.O) == 0ULL) continue;
+                const int pb = std::clamp(static_cast<int>(s.ply) / 10, 0, kBuckets - 1);
+                if (fg_cnt[pb] >= cap) continue;
+                const auto eo = extra_ev.evaluate_stateless(s.P, s.O, static_cast<int>(s.ply));
+                const auto fo = extra_ev.evaluate_stateless_fast(s.P, s.O, static_cast<int>(s.ply));
+                const double diff = static_cast<double>(eo.score) - static_cast<double>(fo.score);
+                fg_sse[pb] += diff * diff;
+                ++fg_cnt[pb];
+            }
+        }
+        for (int pb = 0; pb < kBuckets; ++pb) {
+            if (fg_cnt[pb] > 0) {
+                res.fast_gate_sigma[pb] = std::max(
+                    64.0f, static_cast<float>(std::sqrt(fg_sse[pb] / static_cast<double>(fg_cnt[pb])))
+                );
             }
         }
     }
@@ -555,6 +599,11 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
         ofs << ' ' << std::fixed << std::setprecision(2) << res.mean_leaf_sigma[pb];
     }
     ofs << '\n';
+    ofs << "# fast_gate_sigma:";
+    for (int pb = 0; pb < kBuckets; ++pb) {
+        ofs << ' ' << std::fixed << std::setprecision(2) << res.fast_gate_sigma[pb];
+    }
+    ofs << '\n';
     ofs << "ply_bucket,depth,d_shallow,a,b,sigma\n";
     for (int pb = 0; pb < kBuckets; ++pb) {
         for (int d = 2; d <= search::MpcTable::kMaxDepth; ++d) {
@@ -584,6 +633,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
     if (out_table != nullptr && res.saved) {
         out_table->load_csv(out_csv_path);
         out_table->set_mean_leaf_sigma(res.mean_leaf_sigma);
+        out_table->set_fast_gate_sigma(res.fast_gate_sigma);
     }
     return res;
 }
@@ -594,6 +644,7 @@ inline bool load_calibrated_mpc(const std::string& csv_path, search::MpcTable& t
     std::string line;
     while (std::getline(ifs, line)) {
         const std::string prefix = "# mean_leaf_sigma:";
+        const std::string fg_prefix = "# fast_gate_sigma:";
         if (line.rfind(prefix, 0) == 0) {
             std::istringstream iss(line.substr(prefix.size()));
             std::array<float, search::MpcTable::kNumBuckets> vals{};
@@ -602,7 +653,14 @@ inline bool load_calibrated_mpc(const std::string& csv_path, search::MpcTable& t
                 if (!(iss >> vals[pb])) { ok = false; break; }
             }
             if (ok) table.set_mean_leaf_sigma(vals);
-            break;
+        } else if (line.rfind(fg_prefix, 0) == 0) {
+            std::istringstream iss(line.substr(fg_prefix.size()));
+            std::array<float, search::MpcTable::kNumBuckets> vals{};
+            bool ok = true;
+            for (int pb = 0; pb < search::MpcTable::kNumBuckets; ++pb) {
+                if (!(iss >> vals[pb])) { ok = false; break; }
+            }
+            if (ok) table.set_fast_gate_sigma(vals);
         }
     }
     return true;

@@ -54,6 +54,7 @@ public:
 
     MpcTable() noexcept {
         mean_leaf_sigma_.fill(640.0f);
+        fast_gate_sigma_.fill(640.0f);
     }
 
     // CSV columns: ply_bucket,depth,d_shallow,a,b,sigma
@@ -64,6 +65,8 @@ public:
 
         std::array<std::array<MpcEntry, kMaxDepth + 1>, kNumBuckets> tmp{};
         std::array<MpcEntry, kEgMpcMaxEmpties + 1> eg_tmp{};
+        std::array<float, kNumBuckets> fg_tmp{};
+        fg_tmp.fill(640.0f);
 
         std::string line;
         int loaded = 0;
@@ -76,6 +79,7 @@ public:
             if (first_ns == std::string::npos) continue;
             if (line[first_ns] == '#') {
                 const std::string eg_prefix = "# eg_mpc:";
+                const std::string fg_prefix = "# fast_gate_sigma:";
                 if (line.compare(first_ns, eg_prefix.size(), eg_prefix) == 0) {
                     std::string rest = line.substr(first_ns + eg_prefix.size());
                     for (char& ch : rest) {
@@ -91,6 +95,13 @@ public:
                             eg_tmp[emp] = MpcEntry{a, b, sig, true};
                             ++eg_loaded;
                         }
+                    }
+                } else if (line.compare(first_ns, fg_prefix.size(), fg_prefix) == 0) {
+                    std::istringstream fiss(line.substr(first_ns + fg_prefix.size()));
+                    for (int pb = 0; pb < kNumBuckets; ++pb) {
+                        float val = 0.0f;
+                        if (!(fiss >> val)) break;
+                        if (val > 1.0f) fg_tmp[pb] = val;
                     }
                 }
                 continue;
@@ -115,6 +126,7 @@ public:
 
         entries_ = tmp;
         eg_entries_ = eg_tmp;
+        fast_gate_sigma_ = fg_tmp;
         extrapolate_high_depths();
         extrapolate_eg_entries();
         return true;
@@ -275,6 +287,25 @@ public:
         return mean_leaf_sigma_[pb];
     }
 
+    void set_fast_gate_sigma(int bucket, float val) noexcept {
+        if (bucket >= 0 && bucket < kNumBuckets && val > 1.0f) {
+            fast_gate_sigma_[bucket] = val;
+        }
+    }
+
+    void set_fast_gate_sigma(const std::array<float, kNumBuckets>& vals) noexcept {
+        for (int pb = 0; pb < kNumBuckets; ++pb) {
+            if (vals[pb] > 1.0f) {
+                fast_gate_sigma_[pb] = vals[pb];
+            }
+        }
+    }
+
+    float fast_gate_sigma(int bucket) const noexcept {
+        const int pb = std::clamp(bucket, 0, kNumBuckets - 1);
+        return fast_gate_sigma_[pb];
+    }
+
     bool get_entry(int ply, int depth, MpcEntry& out) const noexcept {
         if (depth < kMinDepth || depth > kMaxDepth) return false;
         const int pb = std::clamp(ply / 10, 0, kNumBuckets - 1);
@@ -316,6 +347,7 @@ private:
     std::array<std::array<MpcEntry, kMaxDepth + 1>, kNumBuckets> entries_{};
     std::array<MpcEntry, kEgMpcMaxEmpties + 1> eg_entries_{};
     std::array<float, kNumBuckets> mean_leaf_sigma_{};
+    std::array<float, kNumBuckets> fast_gate_sigma_{};
 };
 
 } // namespace p2c::search
