@@ -264,6 +264,10 @@ public:
         return evaluate_neon(P, O, ply);
     }
 
+    EvalOutput evaluate_with_moves(uint64_t P, uint64_t O, int ply, uint64_t) const noexcept {
+        return evaluate_neon(P, O, ply);
+    }
+
     EvalOutput evaluate_stateless(uint64_t P, uint64_t O, int ply) const noexcept {
         return evaluate_neon(P, O, ply);
     }

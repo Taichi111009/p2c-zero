@@ -221,7 +221,7 @@ inline void extract_mobility_features_16_scalar(uint64_t P, uint64_t O, int8_t o
 }
 
 inline void extract_mobility_features_16_neon(uint64_t P, uint64_t O, int8_t out[16],
-                                              uint64_t mP_precomputed) noexcept {
+                                              uint64_t mP_known = ~0ULL) noexcept {
 #if defined(__ARM_NEON) || defined(__aarch64__)
     constexpr uint64_t kCornerMask   = 0x8100000000000081ULL;
     constexpr uint64_t kXSquareMask  = 0x0042000000004200ULL;
@@ -229,7 +229,7 @@ inline void extract_mobility_features_16_neon(uint64_t P, uint64_t O, int8_t out
     constexpr uint64_t kCenter16Mask = 0x00003C3C3C3C0000ULL;
 
     const uint64_t E  = ~(P | O);
-    const uint64_t mP = mP_precomputed;
+    const uint64_t mP = (mP_known != ~0ULL) ? mP_known : bb::neon::get_moves(P, O);
     const uint64_t mO = bb::neon::get_moves(O, P);
 
     // 128-bit NEON parallel 8-neighbor dilation for {O, P} simultaneously
@@ -307,15 +307,7 @@ inline void extract_mobility_features_16_neon(uint64_t P, uint64_t O, int8_t out
     );
     vst1q_s8(out, packed);
 #else
-    (void)mP_precomputed;
-    extract_mobility_features_16_scalar(P, O, out);
-#endif
-}
-
-inline void extract_mobility_features_16_neon(uint64_t P, uint64_t O, int8_t out[16]) noexcept {
-#if defined(__ARM_NEON) || defined(__aarch64__)
-    extract_mobility_features_16_neon(P, O, out, bb::neon::get_moves(P, O));
-#else
+    (void)mP_known;
     extract_mobility_features_16_scalar(P, O, out);
 #endif
 }

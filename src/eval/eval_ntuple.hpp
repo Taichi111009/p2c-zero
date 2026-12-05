@@ -115,6 +115,15 @@ public:
         uint8_t stm = 0;
     };
 
+    // E5-A: Pre-inverted parent base indices for depth==1 NWS:
+    //   if parent stm==0: base[p] = max_idx[p] - idx_[p]
+    //   if parent stm==1: base[p] = idx_[p]
+    // Then for EVERY child move (regardless of stm), child's stm-adjusted effective index
+    // is unconditionally: eff[p] = base[p] + delta_pow3[sq][p] + 2 * sum(delta_pow3[fsq][p])!
+    struct alignas(16) PreInvertedState {
+        alignas(16) uint16_t base[64]{};
+    };
+
     static constexpr int kNumTypes       = 16;
     static constexpr int kNumPatterns    = 64;
     static constexpr int kNumKey14       = 14;
@@ -172,6 +181,8 @@ public:
         alignas(64) std::array<std::array<uint16_t, kNumPatterns>, 64> delta_pow3{};
         alignas(16) std::array<uint16_t, kNumPatterns> max_idx_arr{};
         alignas(16) std::array<uint32_t, kNumPatterns> table_offset_arr{};
+        alignas(64) std::array<uint32_t, kNumFused> fused_byte_off{};
+        alignas(64) std::array<uint32_t, kNumPatterns - kNumFused> rest_byte_off{};
         std::array<PatSpec, kNumPatterns>         pats{};
         std::array<TypeSymInfo, kNumTypes>        types{};
         std::array<std::array<SqPatUpdate, 20>, 64> sq_updates{};
@@ -581,6 +592,183 @@ public:
         return eval_fast_from_indices(child_ply, child_fused, static_cast<uint8_t>(parent.stm ^ 1u));
     }
 
+    // E5-A: Pre-inverted depth==1 state preparation (once per parent node)
+    void prepare_d1_state(PreInvertedState& st) const noexcept {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        if (stm_ == 0) {
+            const uint16_t* mp = tables().max_idx_arr.data();
+            for (int k = 0; k < 8; ++k) {
+                const int off = k * 8;
+                vst1q_u16(st.base + off, vsubq_u16(vld1q_u16(mp + off), vld1q_u16(idx_ + off)));
+            }
+        } else {
+            for (int k = 0; k < 8; ++k) {
+                const int off = k * 8;
+                vst1q_u16(st.base + off, vld1q_u16(idx_ + off));
+            }
+        }
+#else
+        if (stm_ == 0) {
+            const auto& mp = tables().max_idx_arr;
+            for (int p = 0; p < kNumPatterns; ++p) {
+                st.base[p] = static_cast<uint16_t>(mp[p] - idx_[p]);
+            }
+        } else {
+            std::memcpy(st.base, idx_, sizeof(idx_));
+        }
+#endif
+    }
+
+    // E5-A: Zero-unmake, zero-stm-inversion child evaluation for depth==1 NWS
+    // Always uses unconditional addition (eff = st.base + delta) for both stm==0 and stm==1!
+    EvalOutput evaluate_d1_child(const PreInvertedState& st, int sq, uint64_t flipped,
+                                 uint64_t cP, uint64_t cO, int child_ply,
+                                 int alpha, int beta, int fg_margin,
+                                 bool use_fg) const noexcept {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const auto& dp3 = tables().delta_pow3;
+        uint16x8_t f0 = vdupq_n_u16(0), f1 = vdupq_n_u16(0), f2 = vdupq_n_u16(0), f3 = vdupq_n_u16(0);
+        uint16x8_t f4 = vdupq_n_u16(0), f5 = vdupq_n_u16(0), f6 = vdupq_n_u16(0), f7 = vdupq_n_u16(0);
+        uint64_t f = flipped;
+        while (f) {
+            const int fsq = bb::ctz(f);
+            f &= (f - 1);
+            const uint16_t* fp = dp3[fsq].data();
+            f0 = vaddq_u16(f0, vld1q_u16(fp + 0));
+            f1 = vaddq_u16(f1, vld1q_u16(fp + 8));
+            f2 = vaddq_u16(f2, vld1q_u16(fp + 16));
+            f3 = vaddq_u16(f3, vld1q_u16(fp + 24));
+            f4 = vaddq_u16(f4, vld1q_u16(fp + 32));
+            f5 = vaddq_u16(f5, vld1q_u16(fp + 40));
+            f6 = vaddq_u16(f6, vld1q_u16(fp + 48));
+            f7 = vaddq_u16(f7, vld1q_u16(fp + 56));
+        }
+        const uint16_t* sp = dp3[sq].data();
+        const uint16x8_t eff_v[8] = {
+            vaddq_u16(vld1q_u16(st.base + 0),  vaddq_u16(vld1q_u16(sp + 0),  vshlq_n_u16(f0, 1))),
+            vaddq_u16(vld1q_u16(st.base + 8),  vaddq_u16(vld1q_u16(sp + 8),  vshlq_n_u16(f1, 1))),
+            vaddq_u16(vld1q_u16(st.base + 16), vaddq_u16(vld1q_u16(sp + 16), vshlq_n_u16(f2, 1))),
+            vaddq_u16(vld1q_u16(st.base + 24), vaddq_u16(vld1q_u16(sp + 24), vshlq_n_u16(f3, 1))),
+            vaddq_u16(vld1q_u16(st.base + 32), vaddq_u16(vld1q_u16(sp + 32), vshlq_n_u16(f4, 1))),
+            vaddq_u16(vld1q_u16(st.base + 40), vaddq_u16(vld1q_u16(sp + 40), vshlq_n_u16(f5, 1))),
+            vaddq_u16(vld1q_u16(st.base + 48), vaddq_u16(vld1q_u16(sp + 48), vshlq_n_u16(f6, 1))),
+            vaddq_u16(vld1q_u16(st.base + 56), vaddq_u16(vld1q_u16(sp + 56), vshlq_n_u16(f7, 1)))
+        };
+        if (use_fg) {
+            alignas(16) uint16_t eff_buf[kNumPatterns];
+            for (int k = 0; k < 8; ++k) vst1q_u16(eff_buf + k * 8, eff_v[k]);
+            bool dummy_hit = false;
+            return evaluate_lazy_with_indices_neon(cP, cO, child_ply, eff_buf, 0u,
+                                                   alpha, beta, fg_margin, dummy_hit, false, ~0ULL);
+        }
+        return evaluate_with_eff_v_neon(cP, cO, child_ply, eff_v, ~0ULL);
+#else
+        alignas(16) uint16_t eff_buf[kNumPatterns];
+        std::memcpy(eff_buf, st.base, sizeof(eff_buf));
+        const auto& tbl = tables();
+        const uint8_t sc = tbl.sq_count[sq];
+        const auto& su   = tbl.sq_updates[sq];
+        for (uint8_t i = 0; i < sc; ++i) {
+            eff_buf[su[i].pat_id] = static_cast<uint16_t>(eff_buf[su[i].pat_id] + su[i].pow3);
+        }
+        uint64_t f = flipped;
+        while (f) {
+            const int fsq = bb::ctz(f);
+            f &= (f - 1);
+            const uint8_t fc = tbl.sq_count[fsq];
+            const auto& fu   = tbl.sq_updates[fsq];
+            for (uint8_t i = 0; i < fc; ++i) {
+                eff_buf[fu[i].pat_id] = static_cast<uint16_t>(eff_buf[fu[i].pat_id] + 2u * fu[i].pow3);
+            }
+        }
+        if (use_fg) {
+            bool dummy_hit = false;
+            return evaluate_lazy_with_indices_scalar(cP, cO, child_ply, eff_buf, 0u,
+                                                     alpha, beta, fg_margin, dummy_hit);
+        }
+        return evaluate_with_indices_scalar(cP, cO, child_ply, eff_buf, 0u);
+#endif
+    }
+
+    // E5-A: Pass evaluation at depth==1 using pre-inverted parent state (zero make/unmake pass)
+    EvalOutput evaluate_d1_pass(const PreInvertedState& st, uint64_t opp_P, uint64_t opp_O,
+                                int ply, uint64_t opp_moves) const noexcept {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const uint16x8_t eff_v[8] = {
+            vld1q_u16(st.base + 0),  vld1q_u16(st.base + 8),
+            vld1q_u16(st.base + 16), vld1q_u16(st.base + 24),
+            vld1q_u16(st.base + 32), vld1q_u16(st.base + 40),
+            vld1q_u16(st.base + 48), vld1q_u16(st.base + 56)
+        };
+        return evaluate_with_eff_v_neon(opp_P, opp_O, ply, eff_v, opp_moves);
+#else
+        (void)opp_moves;
+        return evaluate_with_indices_scalar(opp_P, opp_O, ply, st.base, 0u);
+#endif
+    }
+
+    // E5-A: Ultra-fast Key-14 (14 patterns, 2 NEON regs) delta move-ordering eval (zero unmake)
+    int16_t eval_key14_delta_neon(int sq, uint64_t flipped, int child_ply) const noexcept {
+        const auto& tbl    = tables();
+        const int ply_c    = std::clamp(child_ply, 0, kNumPlies - 1);
+        const int eo16_blk = (ply_c / 8) * 2 + (ply_c & 1);
+        const int sub      = (ply_c / 2) & 3;
+        const auto* fbase  = reinterpret_cast<const uint8_t*>(
+            weights_->fused.data() + static_cast<size_t>(eo16_blk) * kFusedStates
+        );
+
+        alignas(16) uint16_t eff16[16];
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const auto& dp3 = tbl.delta_pow3;
+        uint16x8_t f0 = vdupq_n_u16(0), f1 = vdupq_n_u16(0);
+        uint64_t f = flipped;
+        while (f) {
+            const int fsq = bb::ctz(f);
+            f &= (f - 1);
+            const uint16_t* fp = dp3[fsq].data();
+            f0 = vaddq_u16(f0, vld1q_u16(fp + 0));
+            f1 = vaddq_u16(f1, vld1q_u16(fp + 8));
+        }
+        const uint16_t* sp = dp3[sq].data();
+        const uint16x8_t d0 = vaddq_u16(vld1q_u16(sp + 0), vshlq_n_u16(f0, 1));
+        const uint16x8_t d1 = vaddq_u16(vld1q_u16(sp + 8), vshlq_n_u16(f1, 1));
+        uint16x8_t b0 = vld1q_u16(idx_ + 0);
+        uint16x8_t b1 = vld1q_u16(idx_ + 8);
+        if (stm_ == 0) {
+            const uint16_t* mp = tbl.max_idx_arr.data();
+            b0 = vsubq_u16(vld1q_u16(mp + 0), b0);
+            b1 = vsubq_u16(vld1q_u16(mp + 8), b1);
+        }
+        vst1q_u16(eff16 + 0, vaddq_u16(b0, d0));
+        vst1q_u16(eff16 + 8, vaddq_u16(b1, d1));
+#else
+        const auto& dp3 = tbl.delta_pow3;
+        for (int p = 0; p < kNumKey14; ++p) {
+            uint16_t base = (stm_ == 0) ? static_cast<uint16_t>(tbl.max_idx_arr[p] - idx_[p]) : idx_[p];
+            uint16_t d = dp3[sq][p];
+            uint64_t f = flipped;
+            while (f) {
+                const int fsq = bb::ctz(f);
+                f &= (f - 1);
+                d = static_cast<uint16_t>(d + 2u * dp3[fsq][p]);
+            }
+            eff16[p] = static_cast<uint16_t>(base + d);
+        }
+#endif
+        const uint32_t* fbo = tbl.fused_byte_off.data();
+        uint32_t offs[kNumKey14];
+        for (int p = 0; p < kNumKey14; ++p) {
+            offs[p] = fbo[p] + (static_cast<uint32_t>(eff16[p]) << 4);
+            __builtin_prefetch(fbase + offs[p], 0, 3);
+        }
+        int32_t lin_sum = weights_->head.linear_bias[ply_c];
+        for (int p = 0; p < kNumKey14; ++p) {
+            const auto* e = reinterpret_cast<const FusedEntry16*>(fbase + offs[p]);
+            lin_sum += static_cast<int32_t>(e->w[sub]);
+        }
+        return static_cast<int16_t>(std::clamp<int32_t>(asr32<4>(lin_sum), -SCORE_MAX, SCORE_MAX));
+    }
+
     EvalOutput evaluate_stateless(uint64_t P, uint64_t O, int ply) const noexcept {
         uint16_t local_idx[kNumPatterns];
         compute_indices_rel(P, O, local_idx);
@@ -900,7 +1088,7 @@ private:
 #if defined(__ARM_NEON) || defined(__aarch64__)
     EvalOutput finish_eval_neon(uint64_t P, uint64_t O, int ply_c, int32_t lin_sum,
                                 int16x8_t g0, int16x8_t g1, int16x8_t g2, int16x8_t g3,
-                                bool has_mP, uint64_t mP_pre) const noexcept {
+                                uint64_t mP_known) const noexcept {
         const int16x8_t zero16 = vdupq_n_s16(0);
         const int16x8_t c127   = vdupq_n_s16(127);
         const int16x8_t a0 = vminq_s16(vmaxq_s16(vshrq_n_s16(g0, 2), zero16), c127);
@@ -932,11 +1120,7 @@ private:
         const int32_t cross_sum = vaddvq_s32(vaddq_s32(cacc0, cacc1));
 
         alignas(16) int8_t mlp_in[32];
-        if (has_mP) {
-            extract_mobility_features_16_neon(P, O, mlp_in, mP_pre);
-        } else {
-            extract_mobility_features_16_neon(P, O, mlp_in);
-        }
+        extract_mobility_features_16_neon(P, O, mlp_in, mP_known);
 
         const int16x8_t p01 = vshrq_n_s16(vaddq_s16(r0, r1), 1);
         const int16x8_t p23 = vshrq_n_s16(vaddq_s16(r2, r3), 1);
@@ -967,59 +1151,87 @@ private:
     }
 #endif
 
-    EvalOutput evaluate_with_indices_neon(uint64_t P, uint64_t O, int ply,
-                                          const uint16_t pat_idx[kNumPatterns],
-                                          uint8_t stm,
-                                          bool has_mP, uint64_t mP_pre) const noexcept {
 #if defined(__ARM_NEON) || defined(__aarch64__)
-        const auto& tbl = tables();
+    template <int Shift>
+    static inline void calc_4_addrs_neon(uint16x4_t idx4, const uint32_t* byte_off_ptr,
+                                         uint32_t out_off[4]) noexcept {
+        const uint32x4_t bo = vaddq_u32(vshll_n_u16(idx4, Shift), vld1q_u32(byte_off_ptr));
+        const uint64x2_t pairs = vreinterpretq_u64_u32(bo);
+        const uint64_t p0 = vgetq_lane_u64(pairs, 0);
+        const uint64_t p1 = vgetq_lane_u64(pairs, 1);
+        out_off[0] = static_cast<uint32_t>(p0);
+        out_off[1] = static_cast<uint32_t>(p0 >> 32);
+        out_off[2] = static_cast<uint32_t>(p1);
+        out_off[3] = static_cast<uint32_t>(p1 >> 32);
+    }
+
+    // E5-A: Core branchless NEON evaluator operating on pre-inverted eff_v[0..7]
+    // with 4-wide USHLL+ADD.4S address gen, D=8 chunked PRFM PLDL1KEEP (MSHR-safe),
+    // and zero-duplication g0/g1/g2/g3 accumulation.
+    EvalOutput evaluate_with_eff_v_neon(uint64_t P, uint64_t O, int ply,
+                                        const uint16x8_t eff_v[8],
+                                        uint64_t mP_known) const noexcept {
+        const auto& tbl    = tables();
         const int ply_c    = std::clamp(ply, 0, kNumPlies - 1);
         const int eo16_blk = (ply_c / 8) * 2 + (ply_c & 1);
         const int sub      = (ply_c / 2) & 3;
 
-        const FusedEntry16* fused_blk = weights_->fused.data()
-                                      + static_cast<size_t>(eo16_blk) * kFusedStates;
-        const int16_t* rest_ply       = weights_->rest.data()
-                                      + static_cast<size_t>(ply_c) * kRest40States;
+        const auto* fbase = reinterpret_cast<const uint8_t*>(
+            weights_->fused.data() + static_cast<size_t>(eo16_blk) * kFusedStates
+        );
+        const auto* rbase = reinterpret_cast<const uint8_t*>(
+            weights_->rest.data() + static_cast<size_t>(ply_c) * kRest40States
+        );
+        const uint32_t* fbo = tbl.fused_byte_off.data();
+        const uint32_t* rbo = tbl.rest_byte_off.data();
 
-        // Vectorized stm inversion + table_offset addition across all 64 patterns
-        alignas(16) uint32_t eff_idx[kNumPatterns];
-        const uint16_t* max_p = tbl.max_idx_arr.data();
-        const uint32_t* off_p = tbl.table_offset_arr.data();
-        if (stm) {
-            for (int blk = 0; blk < 8; ++blk) {
-                const int base = blk * 8;
-                const uint16x8_t v = vsubq_u16(vld1q_u16(max_p + base), vld1q_u16(pat_idx + base));
-                const uint32x4_t lo = vaddq_u32(vmovl_u16(vget_low_u16(v)), vld1q_u32(off_p + base));
-                const uint32x4_t hi = vaddq_u32(vmovl_high_u16(v),          vld1q_u32(off_p + base + 4));
-                vst1q_u32(eff_idx + base,     lo);
-                vst1q_u32(eff_idx + base + 4, hi);
-            }
-        } else {
-            for (int blk = 0; blk < 8; ++blk) {
-                const int base = blk * 8;
-                const uint16x8_t v = vld1q_u16(pat_idx + base);
-                const uint32x4_t lo = vaddq_u32(vmovl_u16(vget_low_u16(v)), vld1q_u32(off_p + base));
-                const uint32x4_t hi = vaddq_u32(vmovl_high_u16(v),          vld1q_u32(off_p + base + 4));
-                vst1q_u32(eff_idx + base,     lo);
-                vst1q_u32(eff_idx + base + 4, hi);
-            }
-        }
+        auto get_half = [&](int blk4) -> uint16x4_t {
+            const uint16x8_t v = eff_v[blk4 >> 1];
+            return (blk4 & 1) ? vget_high_u16(v) : vget_low_u16(v);
+        };
 
-        for (int p = 0; p < kNumFused; ++p) {
-            __builtin_prefetch(fused_blk + eff_idx[p], 0, 3);
-        }
-        for (int p = kNumFused; p < kNumPatterns; ++p) {
-            __builtin_prefetch(rest_ply + eff_idx[p], 0, 3);
-        }
+        // 3-slot ring buffer of 4-pattern byte offsets for D=8 (2-block ahead) PRFM
+        uint32_t bo_ring[3][4];
+        auto prfm_fused_blk = [&](int blk4) {
+            uint32_t* dst = bo_ring[blk4 % 3];
+            calc_4_addrs_neon<4>(get_half(blk4), fbo + blk4 * 4, dst);
+            __builtin_prefetch(fbase + dst[0], 0, 3);
+            __builtin_prefetch(fbase + dst[1], 0, 3);
+            __builtin_prefetch(fbase + dst[2], 0, 3);
+            __builtin_prefetch(fbase + dst[3], 0, 3);
+        };
+        auto prfm_rest_blk = [&](int blk4) {
+            uint32_t* dst = bo_ring[blk4 % 3];
+            calc_4_addrs_neon<1>(get_half(blk4), rbo + (blk4 - 6) * 4, dst);
+            __builtin_prefetch(rbase + dst[0], 0, 3);
+            __builtin_prefetch(rbase + dst[1], 0, 3);
+            __builtin_prefetch(rbase + dst[2], 0, 3);
+            __builtin_prefetch(rbase + dst[3], 0, 3);
+        };
+
+        // Prologue: prefetch first 8 patterns (blocks 0 and 1)
+        prfm_fused_blk(0);
+        prfm_fused_blk(1);
 
         int32_t lin_sum = weights_->head.linear_bias[ply_c];
+
         if (!use_nonlinear_) {
-            for (int p = 0; p < kNumFused; ++p) {
-                lin_sum += static_cast<int32_t>(fused_blk[eff_idx[p]].w[sub]);
+            for (int blk = 0; blk < 6; ++blk) {
+                if (blk + 2 < 6) prfm_fused_blk(blk + 2);
+                else             prfm_rest_blk(blk + 2);
+                const uint32_t* cur = bo_ring[blk % 3];
+                lin_sum += static_cast<int32_t>(reinterpret_cast<const FusedEntry16*>(fbase + cur[0])->w[sub]);
+                lin_sum += static_cast<int32_t>(reinterpret_cast<const FusedEntry16*>(fbase + cur[1])->w[sub]);
+                lin_sum += static_cast<int32_t>(reinterpret_cast<const FusedEntry16*>(fbase + cur[2])->w[sub]);
+                lin_sum += static_cast<int32_t>(reinterpret_cast<const FusedEntry16*>(fbase + cur[3])->w[sub]);
             }
-            for (int p = kNumFused; p < kNumPatterns; ++p) {
-                lin_sum += static_cast<int32_t>(rest_ply[eff_idx[p]]);
+            for (int blk = 6; blk < 16; ++blk) {
+                if (blk + 2 < 16) prfm_rest_blk(blk + 2);
+                const uint32_t* cur = bo_ring[blk % 3];
+                lin_sum += static_cast<int32_t>(*reinterpret_cast<const int16_t*>(rbase + cur[0]));
+                lin_sum += static_cast<int32_t>(*reinterpret_cast<const int16_t*>(rbase + cur[1]));
+                lin_sum += static_cast<int32_t>(*reinterpret_cast<const int16_t*>(rbase + cur[2]));
+                lin_sum += static_cast<int32_t>(*reinterpret_cast<const int16_t*>(rbase + cur[3]));
             }
             int32_t sc = std::clamp<int32_t>(asr32<4>(lin_sum), -SCORE_MAX, SCORE_MAX);
             sc = apply_pwl_exact(sc, ply_c, pwl_);
@@ -1028,46 +1240,119 @@ private:
 
         int16x8_t g0 = vdupq_n_s16(0); // 4 edges (0..3)
         int16x8_t g1 = vdupq_n_s16(0); // 2 diags (8..9)
-        int16x8_t g2 = vdupq_n_s16(0); // Global Key-14 (0..13)
+        int16x8_t g2 = vdupq_n_s16(0); // Remaining Key-14 (4..7, 10..13), merged with g0+g1 after loop
         int16x8_t g3 = vdupq_n_s16(0); // Global Center-10 (14..23)
 
-        // Branchless split Fused-24 accumulation
-        for (int p = 0; p < 4; ++p) {
-            const FusedEntry16& e = fused_blk[eff_idx[p]];
-            lin_sum += static_cast<int32_t>(e.w[sub]);
-            const int8x8_t vh = vld1_s8(e.h);
-            g0 = vaddw_s8(g0, vh);
-            g2 = vaddw_s8(g2, vh);
+        auto load_f = [&](uint32_t off) -> const FusedEntry16* {
+            return reinterpret_cast<const FusedEntry16*>(fbase + off);
+        };
+
+        // Block 0 (p=0..3 -> g0 only) + PRFM block 2
+        prfm_fused_blk(2);
+        {
+            const uint32_t* cur = bo_ring[0];
+            for (int i = 0; i < 4; ++i) {
+                const FusedEntry16* e = load_f(cur[i]);
+                lin_sum += static_cast<int32_t>(e->w[sub]);
+                g0 = vaddw_s8(g0, vld1_s8(e->h));
+            }
         }
-        for (int p = 4; p < 8; ++p) {
-            const FusedEntry16& e = fused_blk[eff_idx[p]];
-            lin_sum += static_cast<int32_t>(e.w[sub]);
-            g2 = vaddw_s8(g2, vld1_s8(e.h));
+        // Block 1 (p=4..7 -> g2) + PRFM block 3
+        prfm_fused_blk(3);
+        {
+            const uint32_t* cur = bo_ring[1];
+            for (int i = 0; i < 4; ++i) {
+                const FusedEntry16* e = load_f(cur[i]);
+                lin_sum += static_cast<int32_t>(e->w[sub]);
+                g2 = vaddw_s8(g2, vld1_s8(e->h));
+            }
         }
-        for (int p = 8; p < 10; ++p) {
-            const FusedEntry16& e = fused_blk[eff_idx[p]];
-            lin_sum += static_cast<int32_t>(e.w[sub]);
-            const int8x8_t vh = vld1_s8(e.h);
-            g1 = vaddw_s8(g1, vh);
-            g2 = vaddw_s8(g2, vh);
+        // Block 2 (p=8..9 -> g1 only, p=10..11 -> g2) + PRFM block 4
+        prfm_fused_blk(4);
+        {
+            const uint32_t* cur = bo_ring[2];
+            for (int i = 0; i < 2; ++i) {
+                const FusedEntry16* e = load_f(cur[i]);
+                lin_sum += static_cast<int32_t>(e->w[sub]);
+                g1 = vaddw_s8(g1, vld1_s8(e->h));
+            }
+            for (int i = 2; i < 4; ++i) {
+                const FusedEntry16* e = load_f(cur[i]);
+                lin_sum += static_cast<int32_t>(e->w[sub]);
+                g2 = vaddw_s8(g2, vld1_s8(e->h));
+            }
         }
-        for (int p = 10; p < kNumKey14; ++p) {
-            const FusedEntry16& e = fused_blk[eff_idx[p]];
-            lin_sum += static_cast<int32_t>(e.w[sub]);
-            g2 = vaddw_s8(g2, vld1_s8(e.h));
+        // Block 3 (p=12..13 -> g2, p=14..15 -> g3) + PRFM block 5
+        prfm_fused_blk(5);
+        {
+            const uint32_t* cur = bo_ring[0];
+            for (int i = 0; i < 2; ++i) {
+                const FusedEntry16* e = load_f(cur[i]);
+                lin_sum += static_cast<int32_t>(e->w[sub]);
+                g2 = vaddw_s8(g2, vld1_s8(e->h));
+            }
+            for (int i = 2; i < 4; ++i) {
+                const FusedEntry16* e = load_f(cur[i]);
+                lin_sum += static_cast<int32_t>(e->w[sub]);
+                g3 = vaddw_s8(g3, vld1_s8(e->h));
+            }
         }
-        for (int p = kNumKey14; p < kNumFused; ++p) {
-            const FusedEntry16& e = fused_blk[eff_idx[p]];
-            lin_sum += static_cast<int32_t>(e.w[sub]);
-            g3 = vaddw_s8(g3, vld1_s8(e.h));
+        // Block 4 (p=16..19 -> g3) + PRFM block 6 (Rest 0..3)
+        prfm_rest_blk(6);
+        {
+            const uint32_t* cur = bo_ring[1];
+            for (int i = 0; i < 4; ++i) {
+                const FusedEntry16* e = load_f(cur[i]);
+                lin_sum += static_cast<int32_t>(e->w[sub]);
+                g3 = vaddw_s8(g3, vld1_s8(e->h));
+            }
+        }
+        // Block 5 (p=20..23 -> g3) + PRFM block 7 (Rest 4..7)
+        prfm_rest_blk(7);
+        {
+            const uint32_t* cur = bo_ring[2];
+            for (int i = 0; i < 4; ++i) {
+                const FusedEntry16* e = load_f(cur[i]);
+                lin_sum += static_cast<int32_t>(e->w[sub]);
+                g3 = vaddw_s8(g3, vld1_s8(e->h));
+            }
         }
 
-        // Rest-40 linear lookup
-        for (int p = kNumFused; p < kNumPatterns; ++p) {
-            lin_sum += static_cast<int32_t>(rest_ply[eff_idx[p]]);
+        // Single-instruction merge of g0 + g1 into g2 (eliminates 6 duplicate vaddw_s8)
+        g2 = vaddq_s16(g2, vaddq_s16(g0, g1));
+
+        // Blocks 6..15: Rest-40 linear lookup with D=8 chunked PRFM
+        for (int blk = 6; blk < 16; ++blk) {
+            if (blk + 2 < 16) prfm_rest_blk(blk + 2);
+            const uint32_t* cur = bo_ring[blk % 3];
+            lin_sum += static_cast<int32_t>(*reinterpret_cast<const int16_t*>(rbase + cur[0]));
+            lin_sum += static_cast<int32_t>(*reinterpret_cast<const int16_t*>(rbase + cur[1]));
+            lin_sum += static_cast<int32_t>(*reinterpret_cast<const int16_t*>(rbase + cur[2]));
+            lin_sum += static_cast<int32_t>(*reinterpret_cast<const int16_t*>(rbase + cur[3]));
         }
 
-        return finish_eval_neon(P, O, ply_c, lin_sum, g0, g1, g2, g3, has_mP, mP_pre);
+        return finish_eval_neon(P, O, ply_c, lin_sum, g0, g1, g2, g3, mP_known);
+    }
+#endif
+
+    EvalOutput evaluate_with_indices_neon(uint64_t P, uint64_t O, int ply,
+                                          const uint16_t pat_idx[kNumPatterns],
+                                          uint8_t stm,
+                                          bool has_mP, uint64_t mP_pre) const noexcept {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        uint16x8_t eff_v[8];
+        if (stm) {
+            const uint16_t* mp = tables().max_idx_arr.data();
+            for (int k = 0; k < 8; ++k) {
+                const int off = k * 8;
+                eff_v[k] = vsubq_u16(vld1q_u16(mp + off), vld1q_u16(pat_idx + off));
+            }
+        } else {
+            for (int k = 0; k < 8; ++k) {
+                eff_v[k] = vld1q_u16(pat_idx + k * 8);
+            }
+        }
+        return evaluate_with_eff_v_neon(P, O, ply, eff_v, has_mP ? mP_pre : ~0ULL);
 #else
         (void)has_mP; (void)mP_pre;
         return evaluate_with_indices_scalar(P, O, ply, pat_idx, stm);
@@ -1155,7 +1440,7 @@ private:
             sc = apply_pwl_exact(sc, ply_c, pwl_);
             return EvalOutput{static_cast<int16_t>(sc), 0};
         }
-        return finish_eval_neon(P, O, ply_c, lin_sum, g0, g1, g2, g3, has_mP, mP_pre);
+        return finish_eval_neon(P, O, ply_c, lin_sum, g0, g1, g2, g3, has_mP ? mP_pre : ~0ULL);
 #else
         (void)has_mP; (void)mP_pre;
         return evaluate_lazy_with_indices_scalar(P, O, ply, pat_idx, stm, alpha, beta, margin, out_lazy_hit);
@@ -1383,6 +1668,11 @@ private:
                     ps.table_offset = toff;
                     tbl.max_idx_arr[pat_idx]      = static_cast<uint16_t>(sc - 1u);
                     tbl.table_offset_arr[pat_idx] = toff;
+                    if (pat_idx < kNumFused) {
+                        tbl.fused_byte_off[pat_idx] = toff * static_cast<uint32_t>(sizeof(FusedEntry16));
+                    } else {
+                        tbl.rest_byte_off[pat_idx - kNumFused] = toff * static_cast<uint32_t>(sizeof(int16_t));
+                    }
                     for (int i = 0; i < k; ++i) {
                         ps.cells[i] = transformed[i];
                         const uint8_t sq = transformed[i];

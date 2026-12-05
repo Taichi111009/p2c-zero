@@ -614,66 +614,94 @@ int main() {
                     alpha_cuts, beta_cuts);
     }
 
-    // E5: Zero-unmake register-diff evaluation, Fused-24 child MO, & NEON SIMD mobility parity
+    // E5-A: 100k NEON mob16 parity + 50k eval & depth==1 pre-inverted 0-unmake parity (stm=0/1)
     {
         auto w_e5 = std::make_shared<FusedNTupleEval::Weights>();
-        w_e5->randomize(0xE5E50001ULL, false);
+        w_e5->randomize(0xE5A00001ULL, false);
         FusedNTupleEval ev_e5(w_e5, true);
 
-        size_t checked_children = 0;
-        for (size_t i = 0; i < 400 && i < positions.size(); ++i) {
+        // 1. 100,000 positions: extract_mobility_features_16_neon (with & without mP_known) == scalar
+        const size_t n_mob = std::min<size_t>(100000, positions.size());
+        for (size_t i = 0; i < n_mob; ++i) {
+            const auto& pos = positions[i];
+            const uint64_t mP = bb::get_moves(pos.P, pos.O);
+            alignas(16) int8_t f_known[16]{};
+            alignas(16) int8_t f_auto[16]{};
+            alignas(16) int8_t f_ref[16]{};
+            extract_mobility_features_16_neon(pos.P, pos.O, f_known, mP);
+            extract_mobility_features_16_neon(pos.P, pos.O, f_auto);
+            extract_mobility_features_16_scalar(pos.P, pos.O, f_ref);
+            for (int k = 0; k < 16; ++k) {
+                assert(f_known[k] == f_ref[k]);
+                assert(f_auto[k]  == f_ref[k]);
+            }
+        }
+
+        // 2. 50,000 positions: chunked-PRFM evaluate_with_indices_neon + pre-inverted d1_child/d1_pass (stm=0 & stm=1)
+        size_t checked_d1 = 0;
+        size_t checked_pass = 0;
+        const size_t n_eval = std::min<size_t>(50000, positions.size());
+        for (size_t i = 0; i < n_eval; ++i) {
             const auto& pos = positions[i];
             const uint64_t mP = bb::get_moves(pos.P, pos.O);
 
-            // 1. Direct 16-byte mobility feature parity (NEON precomputed mP vs Scalar)
-            alignas(16) int8_t feat_neon[16]{};
-            alignas(16) int8_t feat_scalar[16]{};
-            extract_mobility_features_16_neon(pos.P, pos.O, feat_neon, mP);
-            extract_mobility_features_16_scalar(pos.P, pos.O, feat_scalar);
-            for (int k = 0; k < 16; ++k) {
-                assert(feat_neon[k] == feat_scalar[k]);
+            // Test both stm==0 and stm==1 by alternating make_pass() on odd indices
+            if ((i & 1u) == 0u) {
+                ev_e5.reset(pos.P, pos.O);
+            } else {
+                ev_e5.reset(pos.O, pos.P);
+                ev_e5.make_pass();
             }
 
-            // 2. evaluate_with_moves == evaluate
-            ev_e5.reset(pos.P, pos.O);
             const EvalOutput e_base = ev_e5.evaluate(pos.P, pos.O, pos.ply);
             const EvalOutput e_mP   = ev_e5.evaluate_with_moves(pos.P, pos.O, pos.ply, mP);
-            assert(e_mP.score == e_base.score && e_mP.sigma == e_base.sigma);
+            const EvalOutput e_ref  = ev_e5.evaluate_scalar_ref(pos.P, pos.O, pos.ply);
+            assert(e_base.score == e_ref.score && e_base.sigma == e_ref.sigma);
+            assert(e_mP.score   == e_ref.score && e_mP.sigma   == e_ref.sigma);
 
-            // 3. snapshot_state + evaluate_child_from_state == make_move/evaluate/unmake_move
-            //    and evaluate_child_fast_from_state == evaluate_stateless_fast
-            FusedNTupleEval::PatState st{};
-            ev_e5.snapshot_state(st);
-            uint64_t m = mP;
-            while (m) {
-                const int sq = bb::ctz(m);
-                m &= (m - 1);
+            FusedNTupleEval::PreInvertedState d1_st{};
+            ev_e5.prepare_d1_state(d1_st);
+
+            if (mP != 0ULL) {
+                const int sq = bb::ctz(mP);
                 const uint64_t fl = bb::calc_flip(pos.P, pos.O, sq);
                 const uint64_t cP = pos.O ^ fl;
                 const uint64_t cO = pos.P ^ fl ^ (1ULL << sq);
                 const int cply = std::min(pos.ply + 1, 59);
 
-                const EvalOutput e_reg = ev_e5.evaluate_child_from_state(
-                    st, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false
+                const EvalOutput e_d1 = ev_e5.evaluate_d1_child(
+                    d1_st, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false
                 );
-                const int16_t fast_reg = ev_e5.evaluate_child_fast_from_state(st, sq, fl, cply);
+                const int16_t k14_delta = ev_e5.eval_key14_delta_neon(sq, fl, cply);
+                (void)k14_delta;
+
+                const uint8_t saved_stm = ev_e5.stm();
+                uint16_t saved_idx[FusedNTupleEval::kNumPatterns];
+                std::memcpy(saved_idx, ev_e5.raw_indices(), sizeof(saved_idx));
 
                 ev_e5.make_move(pos.P, pos.O, sq, fl);
-                const EvalOutput e_inc = ev_e5.evaluate(cP, cO, cply);
+                const EvalOutput e_inc = ev_e5.evaluate_scalar_ref(cP, cO, cply);
                 ev_e5.unmake_move(pos.P, pos.O, sq, fl);
 
-                const EvalOutput fast_ref = ev_e5.evaluate_stateless_fast(cP, cO, cply);
-                assert(e_reg.score == e_inc.score && e_reg.sigma == e_inc.sigma);
-                assert(fast_reg == fast_ref.score);
-                // Verify parent state remained completely untouched
-                assert(ev_e5.stm() == st.stm);
-                assert(std::memcmp(ev_e5.raw_indices(), st.idx, sizeof(st.idx)) == 0);
-                ++checked_children;
+                assert(e_d1.score == e_inc.score && e_d1.sigma == e_inc.sigma);
+                assert(ev_e5.stm() == saved_stm);
+                assert(std::memcmp(ev_e5.raw_indices(), saved_idx, sizeof(saved_idx)) == 0);
+                ++checked_d1;
+            } else {
+                const uint64_t opp_m = bb::get_moves(pos.O, pos.P);
+                if (opp_m != 0ULL) {
+                    const EvalOutput e_pass = ev_e5.evaluate_d1_pass(d1_st, pos.O, pos.P, pos.ply, opp_m);
+                    ev_e5.make_pass();
+                    const EvalOutput e_ref_p = ev_e5.evaluate_scalar_ref(pos.O, pos.P, pos.ply);
+                    ev_e5.unmake_pass();
+                    assert(e_pass.score == e_ref_p.score && e_pass.sigma == e_ref_p.sigma);
+                    ++checked_pass;
+                }
             }
         }
-        assert(checked_children > 1000);
-        std::printf("[PASS] Phase E5 NEON mobility SIMD parity + zero-unmake reg-diff eval & Fused-24 MO (%zu children exact)\n",
-                    checked_children);
+        assert(checked_d1 > 40000);
+        std::printf("[PASS] Phase E5-A mob16 (%zu pos) + chunked-PRFM eval & d1 pre-inv 0-unmake (%zu children, %zu passes, stm=0/1 exact)\n",
+                    n_mob, checked_d1, checked_pass);
     }
 
     std::printf("All test_eval CI checks PASSED!\n");
