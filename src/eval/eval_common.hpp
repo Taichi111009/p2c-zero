@@ -220,47 +220,101 @@ inline void extract_mobility_features_16_scalar(uint64_t P, uint64_t O, int8_t o
     );
 }
 
-inline void extract_mobility_features_16_neon(uint64_t P, uint64_t O, int8_t out[16]) noexcept {
+inline void extract_mobility_features_16_neon(uint64_t P, uint64_t O, int8_t out[16],
+                                              uint64_t mP_precomputed) noexcept {
 #if defined(__ARM_NEON) || defined(__aarch64__)
     constexpr uint64_t kCornerMask   = 0x8100000000000081ULL;
     constexpr uint64_t kXSquareMask  = 0x0042000000004200ULL;
     constexpr uint64_t kCSquareMask  = 0x4281000000008142ULL;
     constexpr uint64_t kCenter16Mask = 0x00003C3C3C3C0000ULL;
 
-    const uint64_t E    = ~(P | O);
-    const uint64_t mP   = bb::neon::get_moves(P, O);
-    const uint64_t mO   = bb::neon::get_moves(O, P);
-    const uint64_t potP = dilate8(O) & E;
-    const uint64_t potO = dilate8(P) & E;
-    const uint64_t adjE = dilate8(E);
+    const uint64_t E  = ~(P | O);
+    const uint64_t mP = mP_precomputed;
+    const uint64_t mO = bb::neon::get_moves(O, P);
 
-    auto pop2 = [](uint64_t a, uint64_t b, int& ca, int& cb) noexcept {
-        uint64x2_t v   = {a, b};
-        uint8x16_t cnt = vcntq_u8(vreinterpretq_u8_u64(v));
-        uint64x2_t sum = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(cnt)));
-        ca = static_cast<int>(vgetq_lane_u64(sum, 0));
-        cb = static_cast<int>(vgetq_lane_u64(sum, 1));
+    // 128-bit NEON parallel 8-neighbor dilation for {O, P} simultaneously
+    const uint64x2_t vNotFileA = vdupq_n_u64(0xFEFEFEFEFEFEFEFEULL);
+    const uint64x2_t vNotFileH = vdupq_n_u64(0x7F7F7F7F7F7F7F7FULL);
+    const uint64x2_t vOP       = {O, P};
+    const uint64x2_t hOP       = vorrq_u64(
+        vOP,
+        vorrq_u64(vandq_u64(vshlq_n_u64(vOP, 1), vNotFileA),
+                  vandq_u64(vshrq_n_u64(vOP, 1), vNotFileH))
+    );
+    const uint64x2_t dilOP = vbicq_u64(
+        vorrq_u64(hOP, vorrq_u64(vshlq_n_u64(hOP, 8), vshrq_n_u64(hOP, 8))),
+        vOP
+    );
+    const uint64x2_t vE    = vdupq_n_u64(E);
+    const uint64x2_t vPot  = vandq_u64(dilOP, vE); // {potP, potO}
+    const uint64_t   adjE  = dilate8(E);
+
+    const uint64x2_t vM    = {mP, mO};
+    const uint64x2_t vPO   = {P, O};
+    const uint64x2_t vFr   = vandq_u64(vPO, vdupq_n_u64(adjE));
+
+    const uint64x2_t vCorner = vdupq_n_u64(kCornerMask);
+    const uint64x2_t vMC     = vandq_u64(vM,  vCorner);
+    const uint64x2_t vCor    = vandq_u64(vPO, vCorner);
+    const uint64x2_t vX      = vandq_u64(vPO, vdupq_n_u64(kXSquareMask));
+    const uint64x2_t vC      = vandq_u64(vPO, vdupq_n_u64(kCSquareMask));
+    const uint64x2_t vCen    = vandq_u64(vPO, vdupq_n_u64(kCenter16Mask));
+    const uint64x2_t vSh     = {mP & mO, 0ULL};
+
+    // 8x uint64_t -> uint8x8_t popcount in 7 NEON instructions (zero GPR transfer)
+    auto pop8 = [](uint64x2_t b0, uint64x2_t b1,
+                   uint64x2_t b2, uint64x2_t b3) noexcept -> uint8x8_t {
+        const uint8x16_t c0  = vcntq_u8(vreinterpretq_u8_u64(b0));
+        const uint8x16_t c1  = vcntq_u8(vreinterpretq_u8_u64(b1));
+        const uint8x16_t c2  = vcntq_u8(vreinterpretq_u8_u64(b2));
+        const uint8x16_t c3  = vcntq_u8(vreinterpretq_u8_u64(b3));
+        const uint8x16_t p01 = vpaddq_u8(c0, c1);
+        const uint8x16_t p23 = vpaddq_u8(c2, c3);
+        const uint8x16_t q   = vpaddq_u8(p01, p23);
+        return vget_low_u8(vpaddq_u8(q, q));
     };
 
-    int c_mP, c_mO, c_potP, c_potO, c_fP, c_fO, c_P, c_O;
-    int c_mcP, c_mcO, c_corP, c_corO, c_xP, c_xO, c_cP, c_cO;
-    int c_cenP, c_cenO;
-    pop2(mP, mO, c_mP, c_mO);
-    pop2(potP, potO, c_potP, c_potO);
-    pop2(P & adjE, O & adjE, c_fP, c_fO);
-    pop2(P, O, c_P, c_O);
-    pop2(mP & kCornerMask, mO & kCornerMask, c_mcP, c_mcO);
-    pop2(P & kCornerMask, O & kCornerMask, c_corP, c_corO);
-    pop2(P & kXSquareMask, O & kXSquareMask, c_xP, c_xO);
-    pop2(P & kCSquareMask, O & kCSquareMask, c_cP, c_cO);
-    pop2(P & kCenter16Mask, O & kCenter16Mask, c_cenP, c_cenO);
-    const int c_shared = bb::neon::popcount(mP & mO);
+    // t0 (16B): [0]=mP [1]=mO [2]=potP [3]=potO [4]=fP [5]=fO [6]=P [7]=O
+    //           [8]=mcP [9]=mcO [10]=corP [11]=corO [12]=xP [13]=xO [14]=cP [15]=cO
+    // t1 (16B): [16]=cenP [17]=cenO [18]=shared [19..31]=0
+    const uint8x16_t t0 = vcombine_u8(pop8(vM, vPot, vFr, vPO),
+                                      pop8(vMC, vCor, vX, vC));
+    const uint8x8_t  p2 = pop8(vCen, vSh, vdupq_n_u64(0), vdupq_n_u64(0));
+    const uint8x16_t t1 = vcombine_u8(p2, vdup_n_u8(0));
+    const uint8x16x2_t tbl = {{t0, t1}};
 
-    pack_mobility_features(
-        c_mP, c_mO, c_potP, c_potO, c_fP, c_fO, c_P, c_O,
-        c_mcP, c_mcO, c_corP, c_corO, c_xP, c_xO, c_cP, c_cO,
-        c_cenP, c_cenO, c_shared, out
+    // Gather positive and negative terms for all 16 features via 2x vqtbl2q_u8 (index 31 = 0)
+    const uint8x16_t idx_pos = {0, 1, 0, 2, 3, 2, 4, 5, 6, 8, 9, 10, 12, 14, 16, 18};
+    const uint8x16_t idx_neg = {31, 31, 1, 31, 31, 3, 31, 31, 7, 31, 31, 11, 13, 15, 17, 31};
+    const uint8x16_t vpos = vqtbl2q_u8(tbl, idx_pos);
+    const uint8x16_t vneg = vqtbl2q_u8(tbl, idx_neg);
+
+    const int16x8_t diff_lo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(vpos))),
+                                        vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(vneg))));
+    const int16x8_t diff_hi = vsubq_s16(vreinterpretq_s16_u16(vmovl_high_u8(vpos)),
+                                        vreinterpretq_s16_u16(vmovl_high_u8(vneg)));
+
+    const int16x8_t sc_lo = {4, 4, 4, 3, 3, 3, 3, 3};
+    const int16x8_t sc_hi = {2, 31, 31, 31, 31, 15, 8, 4};
+
+    const int16x8_t prod_lo = vmulq_s16(diff_lo, sc_lo);
+    const int16x8_t prod_hi = vmulq_s16(diff_hi, sc_hi);
+
+    // Saturating narrow to [-128, 127], then clamp -128 -> -127 (bit-exact with clamp_u7 / clamp_s8_sym)
+    const int8x16_t packed = vmaxq_s8(
+        vcombine_s8(vqmovn_s16(prod_lo), vqmovn_s16(prod_hi)),
+        vdupq_n_s8(-127)
     );
+    vst1q_s8(out, packed);
+#else
+    (void)mP_precomputed;
+    extract_mobility_features_16_scalar(P, O, out);
+#endif
+}
+
+inline void extract_mobility_features_16_neon(uint64_t P, uint64_t O, int8_t out[16]) noexcept {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    extract_mobility_features_16_neon(P, O, out, bb::neon::get_moves(P, O));
 #else
     extract_mobility_features_16_scalar(P, O, out);
 #endif

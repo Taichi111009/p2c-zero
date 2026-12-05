@@ -614,6 +614,68 @@ int main() {
                     alpha_cuts, beta_cuts);
     }
 
+    // E5: Zero-unmake register-diff evaluation, Fused-24 child MO, & NEON SIMD mobility parity
+    {
+        auto w_e5 = std::make_shared<FusedNTupleEval::Weights>();
+        w_e5->randomize(0xE5E50001ULL, false);
+        FusedNTupleEval ev_e5(w_e5, true);
+
+        size_t checked_children = 0;
+        for (size_t i = 0; i < 400 && i < positions.size(); ++i) {
+            const auto& pos = positions[i];
+            const uint64_t mP = bb::get_moves(pos.P, pos.O);
+
+            // 1. Direct 16-byte mobility feature parity (NEON precomputed mP vs Scalar)
+            alignas(16) int8_t feat_neon[16]{};
+            alignas(16) int8_t feat_scalar[16]{};
+            extract_mobility_features_16_neon(pos.P, pos.O, feat_neon, mP);
+            extract_mobility_features_16_scalar(pos.P, pos.O, feat_scalar);
+            for (int k = 0; k < 16; ++k) {
+                assert(feat_neon[k] == feat_scalar[k]);
+            }
+
+            // 2. evaluate_with_moves == evaluate
+            ev_e5.reset(pos.P, pos.O);
+            const EvalOutput e_base = ev_e5.evaluate(pos.P, pos.O, pos.ply);
+            const EvalOutput e_mP   = ev_e5.evaluate_with_moves(pos.P, pos.O, pos.ply, mP);
+            assert(e_mP.score == e_base.score && e_mP.sigma == e_base.sigma);
+
+            // 3. snapshot_state + evaluate_child_from_state == make_move/evaluate/unmake_move
+            //    and evaluate_child_fast_from_state == evaluate_stateless_fast
+            FusedNTupleEval::PatState st{};
+            ev_e5.snapshot_state(st);
+            uint64_t m = mP;
+            while (m) {
+                const int sq = bb::ctz(m);
+                m &= (m - 1);
+                const uint64_t fl = bb::calc_flip(pos.P, pos.O, sq);
+                const uint64_t cP = pos.O ^ fl;
+                const uint64_t cO = pos.P ^ fl ^ (1ULL << sq);
+                const int cply = std::min(pos.ply + 1, 59);
+
+                const EvalOutput e_reg = ev_e5.evaluate_child_from_state(
+                    st, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false
+                );
+                const int16_t fast_reg = ev_e5.evaluate_child_fast_from_state(st, sq, fl, cply);
+
+                ev_e5.make_move(pos.P, pos.O, sq, fl);
+                const EvalOutput e_inc = ev_e5.evaluate(cP, cO, cply);
+                ev_e5.unmake_move(pos.P, pos.O, sq, fl);
+
+                const EvalOutput fast_ref = ev_e5.evaluate_stateless_fast(cP, cO, cply);
+                assert(e_reg.score == e_inc.score && e_reg.sigma == e_inc.sigma);
+                assert(fast_reg == fast_ref.score);
+                // Verify parent state remained completely untouched
+                assert(ev_e5.stm() == st.stm);
+                assert(std::memcmp(ev_e5.raw_indices(), st.idx, sizeof(st.idx)) == 0);
+                ++checked_children;
+            }
+        }
+        assert(checked_children > 1000);
+        std::printf("[PASS] Phase E5 NEON mobility SIMD parity + zero-unmake reg-diff eval & Fused-24 MO (%zu children exact)\n",
+                    checked_children);
+    }
+
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;
 }

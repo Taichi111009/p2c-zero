@@ -108,6 +108,12 @@ public:
     static constexpr bool kIncremental = true;
     static constexpr bool kHasSigma    = true;
     static constexpr bool kHasFastGate = true;
+    static constexpr bool kHasRegDiff  = true;
+
+    struct alignas(16) PatState {
+        alignas(16) uint16_t idx[64]{};
+        uint8_t stm = 0;
+    };
 
     static constexpr int kNumTypes       = 16;
     static constexpr int kNumPatterns    = 64;
@@ -164,6 +170,8 @@ public:
 
     struct PatternTables {
         alignas(64) std::array<std::array<uint16_t, kNumPatterns>, 64> delta_pow3{};
+        alignas(16) std::array<uint16_t, kNumPatterns> max_idx_arr{};
+        alignas(16) std::array<uint32_t, kNumPatterns> table_offset_arr{};
         std::array<PatSpec, kNumPatterns>         pats{};
         std::array<TypeSymInfo, kNumTypes>        types{};
         std::array<std::array<SqPatUpdate, 20>, 64> sq_updates{};
@@ -528,14 +536,55 @@ public:
     void make_pass() noexcept { stm_ ^= 1u; }
     void unmake_pass() noexcept { stm_ ^= 1u; }
 
+    void snapshot_state(PatState& st) const noexcept {
+        std::memcpy(st.idx, idx_, sizeof(idx_));
+        st.stm = stm_;
+    }
+
     EvalOutput evaluate(uint64_t P, uint64_t O, int ply) const noexcept {
-        return evaluate_with_indices_neon(P, O, ply, idx_, stm_);
+        return evaluate_with_indices_neon(P, O, ply, idx_, stm_, false, 0ULL);
+    }
+
+    EvalOutput evaluate_with_moves(uint64_t P, uint64_t O, int ply, uint64_t mP) const noexcept {
+        return evaluate_with_indices_neon(P, O, ply, idx_, stm_, true, mP);
+    }
+
+    EvalOutput evaluate_lazy_with_moves(uint64_t P, uint64_t O, int ply, uint64_t mP,
+                                        int alpha, int beta, int margin,
+                                        bool& out_lazy_hit) const noexcept {
+        return evaluate_lazy_with_indices_neon(P, O, ply, idx_, stm_, alpha, beta, margin,
+                                               out_lazy_hit, true, mP);
+    }
+
+    // E5-1: Zero-unmake child evaluation from parent PatState (for depth==1 NWS hot path)
+    EvalOutput evaluate_child_from_state(const PatState& parent, int sq, uint64_t flipped,
+                                         uint64_t cP, uint64_t cO, int child_ply,
+                                         int alpha, int beta, int fg_margin,
+                                         bool use_fg) const noexcept {
+        alignas(16) uint16_t child_idx[kNumPatterns];
+        apply_move_to_buf(parent.idx, parent.stm, sq, flipped, child_idx);
+        const uint8_t c_stm = static_cast<uint8_t>(parent.stm ^ 1u);
+        if (use_fg) {
+            bool dummy_hit = false;
+            return evaluate_lazy_with_indices_neon(cP, cO, child_ply, child_idx, c_stm,
+                                                   alpha, beta, fg_margin, dummy_hit, false, 0ULL);
+        }
+        return evaluate_with_indices_neon(cP, cO, child_ply, child_idx, c_stm, false, 0ULL);
+    }
+
+    // E5-3: Zero-unmake 24-pattern Fused fast child evaluation for Move Ordering
+    // (replaces evaluate_stateless: only updates 3 NEON registers [0..23], zero board scan)
+    int16_t evaluate_child_fast_from_state(const PatState& parent, int sq, uint64_t flipped,
+                                           int child_ply) const noexcept {
+        alignas(16) uint16_t child_fused[kNumFused];
+        apply_move_fused24_to_buf(parent.idx, parent.stm, sq, flipped, child_fused);
+        return eval_fast_from_indices(child_ply, child_fused, static_cast<uint8_t>(parent.stm ^ 1u));
     }
 
     EvalOutput evaluate_stateless(uint64_t P, uint64_t O, int ply) const noexcept {
         uint16_t local_idx[kNumPatterns];
         compute_indices_rel(P, O, local_idx);
-        return evaluate_with_indices_neon(P, O, ply, local_idx, 0u);
+        return evaluate_with_indices_neon(P, O, ply, local_idx, 0u, false, 0ULL);
     }
 
     int16_t evaluate_fast_score(uint64_t, uint64_t, int ply) const noexcept {
@@ -551,7 +600,7 @@ public:
     EvalOutput evaluate_lazy(uint64_t P, uint64_t O, int ply,
                              int alpha, int beta, int margin,
                              bool& out_lazy_hit) const noexcept {
-        return evaluate_lazy_with_indices_neon(P, O, ply, idx_, stm_, alpha, beta, margin, out_lazy_hit);
+        return evaluate_lazy_with_indices_neon(P, O, ply, idx_, stm_, alpha, beta, margin, out_lazy_hit, false, 0ULL);
     }
 
     EvalOutput evaluate_scalar_ref(uint64_t P, uint64_t O, int ply) const noexcept {
@@ -664,7 +713,162 @@ private:
         vst1q_u16(idx_ + 32, v4); vst1q_u16(idx_ + 40, v5);
         vst1q_u16(idx_ + 48, v6); vst1q_u16(idx_ + 56, v7);
     }
+
+    template <bool Add>
+    static void apply_move_to_buf_neon(const uint16_t src_idx[kNumPatterns],
+                                       int sq, uint64_t flipped,
+                                       uint16_t dst_idx[kNumPatterns]) noexcept {
+        const auto& dp3 = tables().delta_pow3;
+        uint16x8_t f0 = vdupq_n_u16(0), f1 = vdupq_n_u16(0), f2 = vdupq_n_u16(0), f3 = vdupq_n_u16(0);
+        uint16x8_t f4 = vdupq_n_u16(0), f5 = vdupq_n_u16(0), f6 = vdupq_n_u16(0), f7 = vdupq_n_u16(0);
+        uint64_t f = flipped;
+        while (f) {
+            const int fsq = bb::ctz(f);
+            f &= (f - 1);
+            const uint16_t* fp = dp3[fsq].data();
+            f0 = vaddq_u16(f0, vld1q_u16(fp + 0));
+            f1 = vaddq_u16(f1, vld1q_u16(fp + 8));
+            f2 = vaddq_u16(f2, vld1q_u16(fp + 16));
+            f3 = vaddq_u16(f3, vld1q_u16(fp + 24));
+            f4 = vaddq_u16(f4, vld1q_u16(fp + 32));
+            f5 = vaddq_u16(f5, vld1q_u16(fp + 40));
+            f6 = vaddq_u16(f6, vld1q_u16(fp + 48));
+            f7 = vaddq_u16(f7, vld1q_u16(fp + 56));
+        }
+
+        const uint16_t* sp = dp3[sq].data();
+        const uint16x8_t d0 = vaddq_u16(vld1q_u16(sp + 0),  vshlq_n_u16(f0, 1));
+        const uint16x8_t d1 = vaddq_u16(vld1q_u16(sp + 8),  vshlq_n_u16(f1, 1));
+        const uint16x8_t d2 = vaddq_u16(vld1q_u16(sp + 16), vshlq_n_u16(f2, 1));
+        const uint16x8_t d3 = vaddq_u16(vld1q_u16(sp + 24), vshlq_n_u16(f3, 1));
+        const uint16x8_t d4 = vaddq_u16(vld1q_u16(sp + 32), vshlq_n_u16(f4, 1));
+        const uint16x8_t d5 = vaddq_u16(vld1q_u16(sp + 40), vshlq_n_u16(f5, 1));
+        const uint16x8_t d6 = vaddq_u16(vld1q_u16(sp + 48), vshlq_n_u16(f6, 1));
+        const uint16x8_t d7 = vaddq_u16(vld1q_u16(sp + 56), vshlq_n_u16(f7, 1));
+
+        const uint16x8_t v0 = vld1q_u16(src_idx + 0),  v1 = vld1q_u16(src_idx + 8);
+        const uint16x8_t v2 = vld1q_u16(src_idx + 16), v3 = vld1q_u16(src_idx + 24);
+        const uint16x8_t v4 = vld1q_u16(src_idx + 32), v5 = vld1q_u16(src_idx + 40);
+        const uint16x8_t v6 = vld1q_u16(src_idx + 48), v7 = vld1q_u16(src_idx + 56);
+
+        if constexpr (Add) {
+            vst1q_u16(dst_idx + 0,  vaddq_u16(v0, d0)); vst1q_u16(dst_idx + 8,  vaddq_u16(v1, d1));
+            vst1q_u16(dst_idx + 16, vaddq_u16(v2, d2)); vst1q_u16(dst_idx + 24, vaddq_u16(v3, d3));
+            vst1q_u16(dst_idx + 32, vaddq_u16(v4, d4)); vst1q_u16(dst_idx + 40, vaddq_u16(v5, d5));
+            vst1q_u16(dst_idx + 48, vaddq_u16(v6, d6)); vst1q_u16(dst_idx + 56, vaddq_u16(v7, d7));
+        } else {
+            vst1q_u16(dst_idx + 0,  vsubq_u16(v0, d0)); vst1q_u16(dst_idx + 8,  vsubq_u16(v1, d1));
+            vst1q_u16(dst_idx + 16, vsubq_u16(v2, d2)); vst1q_u16(dst_idx + 24, vsubq_u16(v3, d3));
+            vst1q_u16(dst_idx + 32, vsubq_u16(v4, d4)); vst1q_u16(dst_idx + 40, vsubq_u16(v5, d5));
+            vst1q_u16(dst_idx + 48, vsubq_u16(v6, d6)); vst1q_u16(dst_idx + 56, vsubq_u16(v7, d7));
+        }
+    }
+
+    template <bool Add>
+    static void apply_move_fused24_to_buf_neon(const uint16_t src_idx[kNumPatterns],
+                                               int sq, uint64_t flipped,
+                                               uint16_t dst_idx[kNumFused]) noexcept {
+        const auto& dp3 = tables().delta_pow3;
+        uint16x8_t f0 = vdupq_n_u16(0), f1 = vdupq_n_u16(0), f2 = vdupq_n_u16(0);
+        uint64_t f = flipped;
+        while (f) {
+            const int fsq = bb::ctz(f);
+            f &= (f - 1);
+            const uint16_t* fp = dp3[fsq].data();
+            f0 = vaddq_u16(f0, vld1q_u16(fp + 0));
+            f1 = vaddq_u16(f1, vld1q_u16(fp + 8));
+            f2 = vaddq_u16(f2, vld1q_u16(fp + 16));
+        }
+        const uint16_t* sp = dp3[sq].data();
+        const uint16x8_t d0 = vaddq_u16(vld1q_u16(sp + 0),  vshlq_n_u16(f0, 1));
+        const uint16x8_t d1 = vaddq_u16(vld1q_u16(sp + 8),  vshlq_n_u16(f1, 1));
+        const uint16x8_t d2 = vaddq_u16(vld1q_u16(sp + 16), vshlq_n_u16(f2, 1));
+        const uint16x8_t v0 = vld1q_u16(src_idx + 0);
+        const uint16x8_t v1 = vld1q_u16(src_idx + 8);
+        const uint16x8_t v2 = vld1q_u16(src_idx + 16);
+        if constexpr (Add) {
+            vst1q_u16(dst_idx + 0,  vaddq_u16(v0, d0));
+            vst1q_u16(dst_idx + 8,  vaddq_u16(v1, d1));
+            vst1q_u16(dst_idx + 16, vaddq_u16(v2, d2));
+        } else {
+            vst1q_u16(dst_idx + 0,  vsubq_u16(v0, d0));
+            vst1q_u16(dst_idx + 8,  vsubq_u16(v1, d1));
+            vst1q_u16(dst_idx + 16, vsubq_u16(v2, d2));
+        }
+    }
 #endif
+
+    static void apply_move_to_buf(const uint16_t src_idx[kNumPatterns], uint8_t stm,
+                                  int sq, uint64_t flipped,
+                                  uint16_t dst_idx[kNumPatterns]) noexcept {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        if (stm == 0) apply_move_to_buf_neon<false>(src_idx, sq, flipped, dst_idx);
+        else          apply_move_to_buf_neon<true>(src_idx, sq, flipped, dst_idx);
+#else
+        std::memcpy(dst_idx, src_idx, sizeof(uint16_t) * kNumPatterns);
+        const auto& tbl = tables();
+        const uint8_t sc = tbl.sq_count[sq];
+        const auto& su   = tbl.sq_updates[sq];
+        if (stm == 0) {
+            for (uint8_t i = 0; i < sc; ++i)
+                dst_idx[su[i].pat_id] = static_cast<uint16_t>(dst_idx[su[i].pat_id] - su[i].pow3);
+            uint64_t f = flipped;
+            while (f) {
+                const int fsq = bb::ctz(f);
+                f &= (f - 1);
+                const uint8_t fc = tbl.sq_count[fsq];
+                const auto& fu   = tbl.sq_updates[fsq];
+                for (uint8_t i = 0; i < fc; ++i)
+                    dst_idx[fu[i].pat_id] = static_cast<uint16_t>(dst_idx[fu[i].pat_id] - 2u * fu[i].pow3);
+            }
+        } else {
+            for (uint8_t i = 0; i < sc; ++i)
+                dst_idx[su[i].pat_id] = static_cast<uint16_t>(dst_idx[su[i].pat_id] + su[i].pow3);
+            uint64_t f = flipped;
+            while (f) {
+                const int fsq = bb::ctz(f);
+                f &= (f - 1);
+                const uint8_t fc = tbl.sq_count[fsq];
+                const auto& fu   = tbl.sq_updates[fsq];
+                for (uint8_t i = 0; i < fc; ++i)
+                    dst_idx[fu[i].pat_id] = static_cast<uint16_t>(dst_idx[fu[i].pat_id] + 2u * fu[i].pow3);
+            }
+        }
+#endif
+    }
+
+    static void apply_move_fused24_to_buf(const uint16_t src_idx[kNumPatterns], uint8_t stm,
+                                          int sq, uint64_t flipped,
+                                          uint16_t dst_idx[kNumFused]) noexcept {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        if (stm == 0) apply_move_fused24_to_buf_neon<false>(src_idx, sq, flipped, dst_idx);
+        else          apply_move_fused24_to_buf_neon<true>(src_idx, sq, flipped, dst_idx);
+#else
+        std::memcpy(dst_idx, src_idx, sizeof(uint16_t) * kNumFused);
+        const auto& dp3 = tables().delta_pow3;
+        if (stm == 0) {
+            for (int p = 0; p < kNumFused; ++p)
+                dst_idx[p] = static_cast<uint16_t>(dst_idx[p] - dp3[sq][p]);
+            uint64_t f = flipped;
+            while (f) {
+                const int fsq = bb::ctz(f);
+                f &= (f - 1);
+                for (int p = 0; p < kNumFused; ++p)
+                    dst_idx[p] = static_cast<uint16_t>(dst_idx[p] - 2u * dp3[fsq][p]);
+            }
+        } else {
+            for (int p = 0; p < kNumFused; ++p)
+                dst_idx[p] = static_cast<uint16_t>(dst_idx[p] + dp3[sq][p]);
+            uint64_t f = flipped;
+            while (f) {
+                const int fsq = bb::ctz(f);
+                f &= (f - 1);
+                for (int p = 0; p < kNumFused; ++p)
+                    dst_idx[p] = static_cast<uint16_t>(dst_idx[p] + 2u * dp3[fsq][p]);
+            }
+        }
+#endif
+    }
 
     int16_t eval_fast_from_indices(int ply, const uint16_t pat_idx[kNumFused], uint8_t stm) const noexcept {
         const auto& tbl = tables();
@@ -695,7 +899,8 @@ private:
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
     EvalOutput finish_eval_neon(uint64_t P, uint64_t O, int ply_c, int32_t lin_sum,
-                                int16x8_t g0, int16x8_t g1, int16x8_t g2, int16x8_t g3) const noexcept {
+                                int16x8_t g0, int16x8_t g1, int16x8_t g2, int16x8_t g3,
+                                bool has_mP, uint64_t mP_pre) const noexcept {
         const int16x8_t zero16 = vdupq_n_s16(0);
         const int16x8_t c127   = vdupq_n_s16(127);
         const int16x8_t a0 = vminq_s16(vmaxq_s16(vshrq_n_s16(g0, 2), zero16), c127);
@@ -727,7 +932,11 @@ private:
         const int32_t cross_sum = vaddvq_s32(vaddq_s32(cacc0, cacc1));
 
         alignas(16) int8_t mlp_in[32];
-        extract_mobility_features_16_neon(P, O, mlp_in);
+        if (has_mP) {
+            extract_mobility_features_16_neon(P, O, mlp_in, mP_pre);
+        } else {
+            extract_mobility_features_16_neon(P, O, mlp_in);
+        }
 
         const int16x8_t p01 = vshrq_n_s16(vaddq_s16(r0, r1), 1);
         const int16x8_t p23 = vshrq_n_s16(vaddq_s16(r2, r3), 1);
@@ -760,7 +969,8 @@ private:
 
     EvalOutput evaluate_with_indices_neon(uint64_t P, uint64_t O, int ply,
                                           const uint16_t pat_idx[kNumPatterns],
-                                          uint8_t stm) const noexcept {
+                                          uint8_t stm,
+                                          bool has_mP, uint64_t mP_pre) const noexcept {
 #if defined(__ARM_NEON) || defined(__aarch64__)
         const auto& tbl = tables();
         const int ply_c    = std::clamp(ply, 0, kNumPlies - 1);
@@ -772,60 +982,94 @@ private:
         const int16_t* rest_ply       = weights_->rest.data()
                                       + static_cast<size_t>(ply_c) * kRest40States;
 
-        uint32_t eff_idx[kNumPatterns];
-        for (int p = 0; p < kNumFused; ++p) {
-            const auto& ps   = tbl.pats[p];
-            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
-            const uint32_t off = ps.table_offset + i;
-            eff_idx[p] = off;
-            __builtin_prefetch(fused_blk + off, 0, 3);
-        }
-        for (int p = kNumFused; p < kNumPatterns; ++p) {
-            const auto& ps   = tbl.pats[p];
-            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
-            const uint32_t off = ps.table_offset + i;
-            eff_idx[p] = off;
-            __builtin_prefetch(rest_ply + off, 0, 3);
-        }
-
-        int32_t lin_sum = weights_->head.linear_bias[ply_c];
-        int16x8_t g0 = vdupq_n_s16(0); // 4 edges (0..3)
-        int16x8_t g1 = vdupq_n_s16(0); // 2 diags (8..9)
-        int16x8_t g2 = vdupq_n_s16(0); // Global Key-14 (0..13)
-        int16x8_t g3 = vdupq_n_s16(0); // Global Center-10 (14..23)
-
-        // 1. Key-14 + Center-10 unified lookup (1 cache touch yields w[sub] + h[8])
-        for (int p = 0; p < kNumFused; ++p) {
-            const FusedEntry16& e = fused_blk[eff_idx[p]];
-            lin_sum += static_cast<int32_t>(e.w[sub]);
-            if (use_nonlinear_) {
-                const int8x8_t vh = vld1_s8(e.h);
-                if (p < kNumKey14) {
-                    g2 = vaddw_s8(g2, vh);
-                    if (p < 4) {
-                        g0 = vaddw_s8(g0, vh);
-                    } else if (p == 8 || p == 9) {
-                        g1 = vaddw_s8(g1, vh);
-                    }
-                } else {
-                    g3 = vaddw_s8(g3, vh);
-                }
+        // Vectorized stm inversion + table_offset addition across all 64 patterns
+        alignas(16) uint32_t eff_idx[kNumPatterns];
+        const uint16_t* max_p = tbl.max_idx_arr.data();
+        const uint32_t* off_p = tbl.table_offset_arr.data();
+        if (stm) {
+            for (int blk = 0; blk < 8; ++blk) {
+                const int base = blk * 8;
+                const uint16x8_t v = vsubq_u16(vld1q_u16(max_p + base), vld1q_u16(pat_idx + base));
+                const uint32x4_t lo = vaddq_u32(vmovl_u16(vget_low_u16(v)), vld1q_u32(off_p + base));
+                const uint32x4_t hi = vaddq_u32(vmovl_high_u16(v),          vld1q_u32(off_p + base + 4));
+                vst1q_u32(eff_idx + base,     lo);
+                vst1q_u32(eff_idx + base + 4, hi);
+            }
+        } else {
+            for (int blk = 0; blk < 8; ++blk) {
+                const int base = blk * 8;
+                const uint16x8_t v = vld1q_u16(pat_idx + base);
+                const uint32x4_t lo = vaddq_u32(vmovl_u16(vget_low_u16(v)), vld1q_u32(off_p + base));
+                const uint32x4_t hi = vaddq_u32(vmovl_high_u16(v),          vld1q_u32(off_p + base + 4));
+                vst1q_u32(eff_idx + base,     lo);
+                vst1q_u32(eff_idx + base + 4, hi);
             }
         }
 
-        // 2. Rest-40 linear lookup
+        for (int p = 0; p < kNumFused; ++p) {
+            __builtin_prefetch(fused_blk + eff_idx[p], 0, 3);
+        }
         for (int p = kNumFused; p < kNumPatterns; ++p) {
-            lin_sum += static_cast<int32_t>(rest_ply[eff_idx[p]]);
+            __builtin_prefetch(rest_ply + eff_idx[p], 0, 3);
         }
 
+        int32_t lin_sum = weights_->head.linear_bias[ply_c];
         if (!use_nonlinear_) {
+            for (int p = 0; p < kNumFused; ++p) {
+                lin_sum += static_cast<int32_t>(fused_blk[eff_idx[p]].w[sub]);
+            }
+            for (int p = kNumFused; p < kNumPatterns; ++p) {
+                lin_sum += static_cast<int32_t>(rest_ply[eff_idx[p]]);
+            }
             int32_t sc = std::clamp<int32_t>(asr32<4>(lin_sum), -SCORE_MAX, SCORE_MAX);
             sc = apply_pwl_exact(sc, ply_c, pwl_);
             return EvalOutput{static_cast<int16_t>(sc), 0};
         }
 
-        return finish_eval_neon(P, O, ply_c, lin_sum, g0, g1, g2, g3);
+        int16x8_t g0 = vdupq_n_s16(0); // 4 edges (0..3)
+        int16x8_t g1 = vdupq_n_s16(0); // 2 diags (8..9)
+        int16x8_t g2 = vdupq_n_s16(0); // Global Key-14 (0..13)
+        int16x8_t g3 = vdupq_n_s16(0); // Global Center-10 (14..23)
+
+        // Branchless split Fused-24 accumulation
+        for (int p = 0; p < 4; ++p) {
+            const FusedEntry16& e = fused_blk[eff_idx[p]];
+            lin_sum += static_cast<int32_t>(e.w[sub]);
+            const int8x8_t vh = vld1_s8(e.h);
+            g0 = vaddw_s8(g0, vh);
+            g2 = vaddw_s8(g2, vh);
+        }
+        for (int p = 4; p < 8; ++p) {
+            const FusedEntry16& e = fused_blk[eff_idx[p]];
+            lin_sum += static_cast<int32_t>(e.w[sub]);
+            g2 = vaddw_s8(g2, vld1_s8(e.h));
+        }
+        for (int p = 8; p < 10; ++p) {
+            const FusedEntry16& e = fused_blk[eff_idx[p]];
+            lin_sum += static_cast<int32_t>(e.w[sub]);
+            const int8x8_t vh = vld1_s8(e.h);
+            g1 = vaddw_s8(g1, vh);
+            g2 = vaddw_s8(g2, vh);
+        }
+        for (int p = 10; p < kNumKey14; ++p) {
+            const FusedEntry16& e = fused_blk[eff_idx[p]];
+            lin_sum += static_cast<int32_t>(e.w[sub]);
+            g2 = vaddw_s8(g2, vld1_s8(e.h));
+        }
+        for (int p = kNumKey14; p < kNumFused; ++p) {
+            const FusedEntry16& e = fused_blk[eff_idx[p]];
+            lin_sum += static_cast<int32_t>(e.w[sub]);
+            g3 = vaddw_s8(g3, vld1_s8(e.h));
+        }
+
+        // Rest-40 linear lookup
+        for (int p = kNumFused; p < kNumPatterns; ++p) {
+            lin_sum += static_cast<int32_t>(rest_ply[eff_idx[p]]);
+        }
+
+        return finish_eval_neon(P, O, ply_c, lin_sum, g0, g1, g2, g3, has_mP, mP_pre);
 #else
+        (void)has_mP; (void)mP_pre;
         return evaluate_with_indices_scalar(P, O, ply, pat_idx, stm);
 #endif
     }
@@ -834,7 +1078,8 @@ private:
                                                const uint16_t pat_idx[kNumPatterns],
                                                uint8_t stm,
                                                int alpha, int beta, int margin,
-                                               bool& out_lazy_hit) const noexcept {
+                                               bool& out_lazy_hit,
+                                               bool has_mP, uint64_t mP_pre) const noexcept {
 #if defined(__ARM_NEON) || defined(__aarch64__)
         const auto& tbl = tables();
         const int ply_c    = std::clamp(ply, 0, kNumPlies - 1);
@@ -910,8 +1155,9 @@ private:
             sc = apply_pwl_exact(sc, ply_c, pwl_);
             return EvalOutput{static_cast<int16_t>(sc), 0};
         }
-        return finish_eval_neon(P, O, ply_c, lin_sum, g0, g1, g2, g3);
+        return finish_eval_neon(P, O, ply_c, lin_sum, g0, g1, g2, g3, has_mP, mP_pre);
 #else
+        (void)has_mP; (void)mP_pre;
         return evaluate_lazy_with_indices_scalar(P, O, ply, pat_idx, stm, alpha, beta, margin, out_lazy_hit);
 #endif
     }
@@ -1135,6 +1381,8 @@ private:
                     ps.max_idx      = sc - 1u;
                     ps.empty_idx    = (sc - 1u) / 2u;
                     ps.table_offset = toff;
+                    tbl.max_idx_arr[pat_idx]      = static_cast<uint16_t>(sc - 1u);
+                    tbl.table_offset_arr[pat_idx] = toff;
                     for (int i = 0; i < k; ++i) {
                         ps.cells[i] = transformed[i];
                         const uint8_t sq = transformed[i];
