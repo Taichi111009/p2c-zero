@@ -1317,6 +1317,52 @@ static void test_phase_e4_safety_fast_gate_and_lmr(const std::vector<XotOpening>
                 r_safe.completed_depth);
 }
 
+static void test_phase_e5a_d1_nws_and_etc(const std::vector<XotOpening>& openings) {
+    auto w = std::make_shared<FusedNTupleEval::Weights>();
+    w->randomize(0xE5A5E5A5ULL, false);
+    FusedNTupleEval ev(w, true);
+    TranspositionTable tt(8);
+    SearchEngine<FusedNTupleEval> eng(tt, nullptr, ev);
+
+    // 1. Midgame d=1..6 search exercises pvs_depth1_nws, depth==2 TT guard, 2-pass ETC, Key-14 MO
+    SearchConfig cfg{};
+    cfg.max_depth             = 6;
+    cfg.endgame_exact_empties = 14;
+    cfg.num_threads           = 1;
+    cfg.mpc_enabled           = false;
+    for (int i = 0; i < 4 && i < static_cast<int>(openings.size()); ++i) {
+        const Board& b = openings[static_cast<size_t>(i)].board;
+        const int ply  = openings[static_cast<size_t>(i)].ply;
+        const auto r = eng.search(b.P, b.O, ply, cfg);
+        const uint64_t leg = bb::get_moves(b.P, b.O);
+        CHECK(r.best_move >= 0 && r.best_move < 64 && ((leg >> r.best_move) & 1ULL));
+        CHECK(std::abs(r.score) <= SCORE_MAX);
+        CHECK(r.completed_depth == 6);
+    }
+
+    // 2. Pass position & wipeout/terminal soundness at shallow depth (d=2 triggering d=1 NWS)
+    Board wipe_b{};
+    wipe_b.P = (1ULL << 0);
+    wipe_b.O = (1ULL << 1); // playing sq=2 flips sq=1 -> opponent has 0 discs (wipeout!)
+    SearchConfig wcfg{};
+    wcfg.max_depth             = 2;
+    wcfg.endgame_exact_empties = 0;
+    wcfg.num_threads           = 1;
+    const auto wr = eng.search(wipe_b.P, wipe_b.O, 57, wcfg);
+    CHECK(wr.best_move == 2);
+    CHECK(wr.score == SCORE_MAX);
+
+    // 3. Double-pass terminal position
+    Board dp_b{};
+    dp_b.P = (1ULL << 0);
+    dp_b.O = (1ULL << 63);
+    const auto dpr = eng.search(dp_b.P, dp_b.O, 58, wcfg);
+    CHECK(dpr.best_move == MOVE_NONE);
+    CHECK(dpr.score == 0);
+
+    std::printf("[PASS] Phase E5-A pvs_depth1_nws (pass/wipeout/beta-cut), depth==2 TT guard, & 2-pass ETC\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -1334,6 +1380,7 @@ int main() {
     test_phase_e3_dynamic_time_and_forced_move(openings);
     test_phase_e3_edax_equal_time_smoke(openings);
     test_phase_e4_safety_fast_gate_and_lmr(openings);
+    test_phase_e5a_d1_nws_and_etc(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);

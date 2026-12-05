@@ -46,6 +46,11 @@ struct EvaluatorConcept {
         return EvalOutput{0, 0};
     }
 
+    EvalOutput evaluate_with_moves(uint64_t P, uint64_t O, int ply, uint64_t mP_known) const noexcept {
+        (void)mP_known;
+        return evaluate(P, O, ply);
+    }
+
     // Stateless single-shot evaluation for move ordering (e.g. B4_HYBRID) without
     // mutating incremental accumulator state.
     EvalOutput evaluate_stateless(uint64_t P, uint64_t O, int ply) const noexcept {

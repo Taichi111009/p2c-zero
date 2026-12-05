@@ -26,6 +26,10 @@ struct NullEval {
         return EvalOutput{0, 0};
     }
 
+    EvalOutput evaluate_with_moves(uint64_t P, uint64_t O, int ply, uint64_t) const noexcept {
+        return evaluate(P, O, ply);
+    }
+
     EvalOutput evaluate_stateless(uint64_t P, uint64_t O, int ply) const noexcept {
         return evaluate(P, O, ply);
     }
@@ -114,6 +118,10 @@ struct MobilityEval {
 
         score = std::clamp(score, -SCORE_MAX, SCORE_MAX);
         return EvalOutput{static_cast<int16_t>(score), 0};
+    }
+
+    EvalOutput evaluate_with_moves(uint64_t P, uint64_t O, int ply, uint64_t) const noexcept {
+        return evaluate(P, O, ply);
     }
 
     EvalOutput evaluate_stateless(uint64_t P, uint64_t O, int ply) const noexcept {
