@@ -110,11 +110,6 @@ public:
     static constexpr bool kHasFastGate = true;
     static constexpr bool kHasRegDiff  = true;
 
-    struct alignas(16) PatState {
-        alignas(16) uint16_t idx[64]{};
-        uint8_t stm = 0;
-    };
-
     // E5-A: Pre-inverted parent base indices for depth==1 NWS:
     //   if parent stm==0: base[p] = max_idx[p] - idx_[p]
     //   if parent stm==1: base[p] = idx_[p]
@@ -547,11 +542,6 @@ public:
     void make_pass() noexcept { stm_ ^= 1u; }
     void unmake_pass() noexcept { stm_ ^= 1u; }
 
-    void snapshot_state(PatState& st) const noexcept {
-        std::memcpy(st.idx, idx_, sizeof(idx_));
-        st.stm = stm_;
-    }
-
     EvalOutput evaluate(uint64_t P, uint64_t O, int ply) const noexcept {
         return evaluate_with_indices_neon(P, O, ply, idx_, stm_, false, 0ULL);
     }
@@ -565,31 +555,6 @@ public:
                                         bool& out_lazy_hit) const noexcept {
         return evaluate_lazy_with_indices_neon(P, O, ply, idx_, stm_, alpha, beta, margin,
                                                out_lazy_hit, true, mP);
-    }
-
-    // E5-1: Zero-unmake child evaluation from parent PatState (for depth==1 NWS hot path)
-    EvalOutput evaluate_child_from_state(const PatState& parent, int sq, uint64_t flipped,
-                                         uint64_t cP, uint64_t cO, int child_ply,
-                                         int alpha, int beta, int fg_margin,
-                                         bool use_fg) const noexcept {
-        alignas(16) uint16_t child_idx[kNumPatterns];
-        apply_move_to_buf(parent.idx, parent.stm, sq, flipped, child_idx);
-        const uint8_t c_stm = static_cast<uint8_t>(parent.stm ^ 1u);
-        if (use_fg) {
-            bool dummy_hit = false;
-            return evaluate_lazy_with_indices_neon(cP, cO, child_ply, child_idx, c_stm,
-                                                   alpha, beta, fg_margin, dummy_hit, false, 0ULL);
-        }
-        return evaluate_with_indices_neon(cP, cO, child_ply, child_idx, c_stm, false, 0ULL);
-    }
-
-    // E5-3: Zero-unmake 24-pattern Fused fast child evaluation for Move Ordering
-    // (replaces evaluate_stateless: only updates 3 NEON registers [0..23], zero board scan)
-    int16_t evaluate_child_fast_from_state(const PatState& parent, int sq, uint64_t flipped,
-                                           int child_ply) const noexcept {
-        alignas(16) uint16_t child_fused[kNumFused];
-        apply_move_fused24_to_buf(parent.idx, parent.stm, sq, flipped, child_fused);
-        return eval_fast_from_indices(child_ply, child_fused, static_cast<uint8_t>(parent.stm ^ 1u));
     }
 
     // E5-A: Pre-inverted depth==1 state preparation (once per parent node)
@@ -620,11 +585,12 @@ public:
     }
 
     // E5-A: Zero-unmake, zero-stm-inversion child evaluation for depth==1 NWS
-    // Always uses unconditional addition (eff = st.base + delta) for both stm==0 and stm==1!
+    // Always uses unconditional addition (eff = st.base + delta) for both stm==0 and stm==1.
+    // Passes precomputed child legal moves `c_moves` straight into mob16 to avoid double get_moves.
     EvalOutput evaluate_d1_child(const PreInvertedState& st, int sq, uint64_t flipped,
                                  uint64_t cP, uint64_t cO, int child_ply,
                                  int alpha, int beta, int fg_margin,
-                                 bool use_fg) const noexcept {
+                                 bool use_fg, uint64_t c_moves = ~0ULL) const noexcept {
 #if defined(__ARM_NEON) || defined(__aarch64__)
         const auto& dp3 = tables().delta_pow3;
         uint16x8_t f0 = vdupq_n_u16(0), f1 = vdupq_n_u16(0), f2 = vdupq_n_u16(0), f3 = vdupq_n_u16(0);
@@ -659,10 +625,12 @@ public:
             for (int k = 0; k < 8; ++k) vst1q_u16(eff_buf + k * 8, eff_v[k]);
             bool dummy_hit = false;
             return evaluate_lazy_with_indices_neon(cP, cO, child_ply, eff_buf, 0u,
-                                                   alpha, beta, fg_margin, dummy_hit, false, ~0ULL);
+                                                   alpha, beta, fg_margin, dummy_hit,
+                                                   c_moves != ~0ULL, c_moves);
         }
-        return evaluate_with_eff_v_neon(cP, cO, child_ply, eff_v, ~0ULL);
+        return evaluate_with_eff_v_neon(cP, cO, child_ply, eff_v, c_moves);
 #else
+        (void)c_moves;
         alignas(16) uint16_t eff_buf[kNumPatterns];
         std::memcpy(eff_buf, st.base, sizeof(eff_buf));
         const auto& tbl = tables();
@@ -690,25 +658,10 @@ public:
 #endif
     }
 
-    // E5-A: Pass evaluation at depth==1 using pre-inverted parent state (zero make/unmake pass)
-    EvalOutput evaluate_d1_pass(const PreInvertedState& st, uint64_t opp_P, uint64_t opp_O,
-                                int ply, uint64_t opp_moves) const noexcept {
-#if defined(__ARM_NEON) || defined(__aarch64__)
-        const uint16x8_t eff_v[8] = {
-            vld1q_u16(st.base + 0),  vld1q_u16(st.base + 8),
-            vld1q_u16(st.base + 16), vld1q_u16(st.base + 24),
-            vld1q_u16(st.base + 32), vld1q_u16(st.base + 40),
-            vld1q_u16(st.base + 48), vld1q_u16(st.base + 56)
-        };
-        return evaluate_with_eff_v_neon(opp_P, opp_O, ply, eff_v, opp_moves);
-#else
-        (void)opp_moves;
-        return evaluate_with_indices_scalar(opp_P, opp_O, ply, st.base, 0u);
-#endif
-    }
-
-    // E5-A: Ultra-fast Key-14 (14 patterns, 2 NEON regs) delta move-ordering eval (zero unmake)
-    int16_t eval_key14_delta_neon(int sq, uint64_t flipped, int child_ply) const noexcept {
+    // E5-A: Zero-unmake 64-pattern pure linear child evaluation for deep Move Ordering
+    // (Fused-24 w[sub] + Rest-40 int16_t with D=8 chunked PRFM; no mobility/MLP, no compute_indices_rel)
+    int16_t eval_linear64_delta_neon(const PreInvertedState& st, int sq, uint64_t flipped,
+                                     int child_ply) const noexcept {
         const auto& tbl    = tables();
         const int ply_c    = std::clamp(child_ply, 0, kNumPlies - 1);
         const int eo16_blk = (ply_c / 8) * 2 + (ply_c & 1);
@@ -716,11 +669,15 @@ public:
         const auto* fbase  = reinterpret_cast<const uint8_t*>(
             weights_->fused.data() + static_cast<size_t>(eo16_blk) * kFusedStates
         );
+        const auto* rbase  = reinterpret_cast<const uint8_t*>(
+            weights_->rest.data() + static_cast<size_t>(ply_c) * kRest40States
+        );
 
-        alignas(16) uint16_t eff16[16];
+        int32_t lin_sum = weights_->head.linear_bias[ply_c];
 #if defined(__ARM_NEON) || defined(__aarch64__)
         const auto& dp3 = tbl.delta_pow3;
-        uint16x8_t f0 = vdupq_n_u16(0), f1 = vdupq_n_u16(0);
+        uint16x8_t f0 = vdupq_n_u16(0), f1 = vdupq_n_u16(0), f2 = vdupq_n_u16(0), f3 = vdupq_n_u16(0);
+        uint16x8_t f4 = vdupq_n_u16(0), f5 = vdupq_n_u16(0), f6 = vdupq_n_u16(0), f7 = vdupq_n_u16(0);
         uint64_t f = flipped;
         while (f) {
             const int fsq = bb::ctz(f);
@@ -728,45 +685,100 @@ public:
             const uint16_t* fp = dp3[fsq].data();
             f0 = vaddq_u16(f0, vld1q_u16(fp + 0));
             f1 = vaddq_u16(f1, vld1q_u16(fp + 8));
+            f2 = vaddq_u16(f2, vld1q_u16(fp + 16));
+            f3 = vaddq_u16(f3, vld1q_u16(fp + 24));
+            f4 = vaddq_u16(f4, vld1q_u16(fp + 32));
+            f5 = vaddq_u16(f5, vld1q_u16(fp + 40));
+            f6 = vaddq_u16(f6, vld1q_u16(fp + 48));
+            f7 = vaddq_u16(f7, vld1q_u16(fp + 56));
         }
         const uint16_t* sp = dp3[sq].data();
-        const uint16x8_t d0 = vaddq_u16(vld1q_u16(sp + 0), vshlq_n_u16(f0, 1));
-        const uint16x8_t d1 = vaddq_u16(vld1q_u16(sp + 8), vshlq_n_u16(f1, 1));
-        uint16x8_t b0 = vld1q_u16(idx_ + 0);
-        uint16x8_t b1 = vld1q_u16(idx_ + 8);
-        if (stm_ == 0) {
-            const uint16_t* mp = tbl.max_idx_arr.data();
-            b0 = vsubq_u16(vld1q_u16(mp + 0), b0);
-            b1 = vsubq_u16(vld1q_u16(mp + 8), b1);
+        const uint16x8_t eff_v[8] = {
+            vaddq_u16(vld1q_u16(st.base + 0),  vaddq_u16(vld1q_u16(sp + 0),  vshlq_n_u16(f0, 1))),
+            vaddq_u16(vld1q_u16(st.base + 8),  vaddq_u16(vld1q_u16(sp + 8),  vshlq_n_u16(f1, 1))),
+            vaddq_u16(vld1q_u16(st.base + 16), vaddq_u16(vld1q_u16(sp + 16), vshlq_n_u16(f2, 1))),
+            vaddq_u16(vld1q_u16(st.base + 24), vaddq_u16(vld1q_u16(sp + 24), vshlq_n_u16(f3, 1))),
+            vaddq_u16(vld1q_u16(st.base + 32), vaddq_u16(vld1q_u16(sp + 32), vshlq_n_u16(f4, 1))),
+            vaddq_u16(vld1q_u16(st.base + 40), vaddq_u16(vld1q_u16(sp + 40), vshlq_n_u16(f5, 1))),
+            vaddq_u16(vld1q_u16(st.base + 48), vaddq_u16(vld1q_u16(sp + 48), vshlq_n_u16(f6, 1))),
+            vaddq_u16(vld1q_u16(st.base + 56), vaddq_u16(vld1q_u16(sp + 56), vshlq_n_u16(f7, 1)))
+        };
+
+        const uint32_t* fbo = tbl.fused_byte_off.data();
+        const uint32_t* rbo = tbl.rest_byte_off.data();
+        auto get_half = [&](int blk4) -> uint16x4_t {
+            const uint16x8_t v = eff_v[blk4 >> 1];
+            return (blk4 & 1) ? vget_high_u16(v) : vget_low_u16(v);
+        };
+        uint32_t bo_ring[3][4];
+        auto prfm_fused = [&](int blk4) {
+            uint32_t* dst = bo_ring[blk4 % 3];
+            calc_4_addrs_neon<4>(get_half(blk4), fbo + blk4 * 4, dst);
+            __builtin_prefetch(fbase + dst[0], 0, 3);
+            __builtin_prefetch(fbase + dst[1], 0, 3);
+            __builtin_prefetch(fbase + dst[2], 0, 3);
+            __builtin_prefetch(fbase + dst[3], 0, 3);
+        };
+        auto prfm_rest = [&](int blk4) {
+            uint32_t* dst = bo_ring[blk4 % 3];
+            calc_4_addrs_neon<1>(get_half(blk4), rbo + (blk4 - 6) * 4, dst);
+            __builtin_prefetch(rbase + dst[0], 0, 3);
+            __builtin_prefetch(rbase + dst[1], 0, 3);
+            __builtin_prefetch(rbase + dst[2], 0, 3);
+            __builtin_prefetch(rbase + dst[3], 0, 3);
+        };
+
+        prfm_fused(0);
+        prfm_fused(1);
+        for (int blk = 0; blk < 6; ++blk) {
+            if (blk + 2 < 6) prfm_fused(blk + 2);
+            else             prfm_rest(blk + 2);
+            const uint32_t* cur = bo_ring[blk % 3];
+            lin_sum += static_cast<int32_t>(reinterpret_cast<const FusedEntry16*>(fbase + cur[0])->w[sub]);
+            lin_sum += static_cast<int32_t>(reinterpret_cast<const FusedEntry16*>(fbase + cur[1])->w[sub]);
+            lin_sum += static_cast<int32_t>(reinterpret_cast<const FusedEntry16*>(fbase + cur[2])->w[sub]);
+            lin_sum += static_cast<int32_t>(reinterpret_cast<const FusedEntry16*>(fbase + cur[3])->w[sub]);
         }
-        vst1q_u16(eff16 + 0, vaddq_u16(b0, d0));
-        vst1q_u16(eff16 + 8, vaddq_u16(b1, d1));
+        for (int blk = 6; blk < 16; ++blk) {
+            if (blk + 2 < 16) prfm_rest(blk + 2);
+            const uint32_t* cur = bo_ring[blk % 3];
+            lin_sum += static_cast<int32_t>(*reinterpret_cast<const int16_t*>(rbase + cur[0]));
+            lin_sum += static_cast<int32_t>(*reinterpret_cast<const int16_t*>(rbase + cur[1]));
+            lin_sum += static_cast<int32_t>(*reinterpret_cast<const int16_t*>(rbase + cur[2]));
+            lin_sum += static_cast<int32_t>(*reinterpret_cast<const int16_t*>(rbase + cur[3]));
+        }
 #else
-        const auto& dp3 = tbl.delta_pow3;
-        for (int p = 0; p < kNumKey14; ++p) {
-            uint16_t base = (stm_ == 0) ? static_cast<uint16_t>(tbl.max_idx_arr[p] - idx_[p]) : idx_[p];
-            uint16_t d = dp3[sq][p];
-            uint64_t f = flipped;
-            while (f) {
-                const int fsq = bb::ctz(f);
-                f &= (f - 1);
-                d = static_cast<uint16_t>(d + 2u * dp3[fsq][p]);
+        alignas(16) uint16_t eff_buf[kNumPatterns];
+        std::memcpy(eff_buf, st.base, sizeof(eff_buf));
+        const uint8_t sc_n = tbl.sq_count[sq];
+        const auto& su     = tbl.sq_updates[sq];
+        for (uint8_t i = 0; i < sc_n; ++i) {
+            eff_buf[su[i].pat_id] = static_cast<uint16_t>(eff_buf[su[i].pat_id] + su[i].pow3);
+        }
+        uint64_t f = flipped;
+        while (f) {
+            const int fsq = bb::ctz(f);
+            f &= (f - 1);
+            const uint8_t fc = tbl.sq_count[fsq];
+            const auto& fu   = tbl.sq_updates[fsq];
+            for (uint8_t i = 0; i < fc; ++i) {
+                eff_buf[fu[i].pat_id] = static_cast<uint16_t>(eff_buf[fu[i].pat_id] + 2u * fu[i].pow3);
             }
-            eff16[p] = static_cast<uint16_t>(base + d);
+        }
+        const uint32_t* fbo = tbl.fused_byte_off.data();
+        const uint32_t* rbo = tbl.rest_byte_off.data();
+        for (int p = 0; p < kNumFused; ++p) {
+            const uint32_t off = fbo[p] + (static_cast<uint32_t>(eff_buf[p]) << 4);
+            lin_sum += static_cast<int32_t>(reinterpret_cast<const FusedEntry16*>(fbase + off)->w[sub]);
+        }
+        for (int p = kNumFused; p < kNumPatterns; ++p) {
+            const uint32_t off = rbo[p - kNumFused] + (static_cast<uint32_t>(eff_buf[p]) << 1);
+            lin_sum += static_cast<int32_t>(*reinterpret_cast<const int16_t*>(rbase + off));
         }
 #endif
-        const uint32_t* fbo = tbl.fused_byte_off.data();
-        uint32_t offs[kNumKey14];
-        for (int p = 0; p < kNumKey14; ++p) {
-            offs[p] = fbo[p] + (static_cast<uint32_t>(eff16[p]) << 4);
-            __builtin_prefetch(fbase + offs[p], 0, 3);
-        }
-        int32_t lin_sum = weights_->head.linear_bias[ply_c];
-        for (int p = 0; p < kNumKey14; ++p) {
-            const auto* e = reinterpret_cast<const FusedEntry16*>(fbase + offs[p]);
-            lin_sum += static_cast<int32_t>(e->w[sub]);
-        }
-        return static_cast<int16_t>(std::clamp<int32_t>(asr32<4>(lin_sum), -SCORE_MAX, SCORE_MAX));
+        int32_t sc = std::clamp<int32_t>(asr32<4>(lin_sum), -SCORE_MAX, SCORE_MAX);
+        sc = apply_pwl_exact(sc, ply_c, pwl_);
+        return static_cast<int16_t>(sc);
     }
 
     EvalOutput evaluate_stateless(uint64_t P, uint64_t O, int ply) const noexcept {
@@ -902,161 +914,7 @@ private:
         vst1q_u16(idx_ + 48, v6); vst1q_u16(idx_ + 56, v7);
     }
 
-    template <bool Add>
-    static void apply_move_to_buf_neon(const uint16_t src_idx[kNumPatterns],
-                                       int sq, uint64_t flipped,
-                                       uint16_t dst_idx[kNumPatterns]) noexcept {
-        const auto& dp3 = tables().delta_pow3;
-        uint16x8_t f0 = vdupq_n_u16(0), f1 = vdupq_n_u16(0), f2 = vdupq_n_u16(0), f3 = vdupq_n_u16(0);
-        uint16x8_t f4 = vdupq_n_u16(0), f5 = vdupq_n_u16(0), f6 = vdupq_n_u16(0), f7 = vdupq_n_u16(0);
-        uint64_t f = flipped;
-        while (f) {
-            const int fsq = bb::ctz(f);
-            f &= (f - 1);
-            const uint16_t* fp = dp3[fsq].data();
-            f0 = vaddq_u16(f0, vld1q_u16(fp + 0));
-            f1 = vaddq_u16(f1, vld1q_u16(fp + 8));
-            f2 = vaddq_u16(f2, vld1q_u16(fp + 16));
-            f3 = vaddq_u16(f3, vld1q_u16(fp + 24));
-            f4 = vaddq_u16(f4, vld1q_u16(fp + 32));
-            f5 = vaddq_u16(f5, vld1q_u16(fp + 40));
-            f6 = vaddq_u16(f6, vld1q_u16(fp + 48));
-            f7 = vaddq_u16(f7, vld1q_u16(fp + 56));
-        }
-
-        const uint16_t* sp = dp3[sq].data();
-        const uint16x8_t d0 = vaddq_u16(vld1q_u16(sp + 0),  vshlq_n_u16(f0, 1));
-        const uint16x8_t d1 = vaddq_u16(vld1q_u16(sp + 8),  vshlq_n_u16(f1, 1));
-        const uint16x8_t d2 = vaddq_u16(vld1q_u16(sp + 16), vshlq_n_u16(f2, 1));
-        const uint16x8_t d3 = vaddq_u16(vld1q_u16(sp + 24), vshlq_n_u16(f3, 1));
-        const uint16x8_t d4 = vaddq_u16(vld1q_u16(sp + 32), vshlq_n_u16(f4, 1));
-        const uint16x8_t d5 = vaddq_u16(vld1q_u16(sp + 40), vshlq_n_u16(f5, 1));
-        const uint16x8_t d6 = vaddq_u16(vld1q_u16(sp + 48), vshlq_n_u16(f6, 1));
-        const uint16x8_t d7 = vaddq_u16(vld1q_u16(sp + 56), vshlq_n_u16(f7, 1));
-
-        const uint16x8_t v0 = vld1q_u16(src_idx + 0),  v1 = vld1q_u16(src_idx + 8);
-        const uint16x8_t v2 = vld1q_u16(src_idx + 16), v3 = vld1q_u16(src_idx + 24);
-        const uint16x8_t v4 = vld1q_u16(src_idx + 32), v5 = vld1q_u16(src_idx + 40);
-        const uint16x8_t v6 = vld1q_u16(src_idx + 48), v7 = vld1q_u16(src_idx + 56);
-
-        if constexpr (Add) {
-            vst1q_u16(dst_idx + 0,  vaddq_u16(v0, d0)); vst1q_u16(dst_idx + 8,  vaddq_u16(v1, d1));
-            vst1q_u16(dst_idx + 16, vaddq_u16(v2, d2)); vst1q_u16(dst_idx + 24, vaddq_u16(v3, d3));
-            vst1q_u16(dst_idx + 32, vaddq_u16(v4, d4)); vst1q_u16(dst_idx + 40, vaddq_u16(v5, d5));
-            vst1q_u16(dst_idx + 48, vaddq_u16(v6, d6)); vst1q_u16(dst_idx + 56, vaddq_u16(v7, d7));
-        } else {
-            vst1q_u16(dst_idx + 0,  vsubq_u16(v0, d0)); vst1q_u16(dst_idx + 8,  vsubq_u16(v1, d1));
-            vst1q_u16(dst_idx + 16, vsubq_u16(v2, d2)); vst1q_u16(dst_idx + 24, vsubq_u16(v3, d3));
-            vst1q_u16(dst_idx + 32, vsubq_u16(v4, d4)); vst1q_u16(dst_idx + 40, vsubq_u16(v5, d5));
-            vst1q_u16(dst_idx + 48, vsubq_u16(v6, d6)); vst1q_u16(dst_idx + 56, vsubq_u16(v7, d7));
-        }
-    }
-
-    template <bool Add>
-    static void apply_move_fused24_to_buf_neon(const uint16_t src_idx[kNumPatterns],
-                                               int sq, uint64_t flipped,
-                                               uint16_t dst_idx[kNumFused]) noexcept {
-        const auto& dp3 = tables().delta_pow3;
-        uint16x8_t f0 = vdupq_n_u16(0), f1 = vdupq_n_u16(0), f2 = vdupq_n_u16(0);
-        uint64_t f = flipped;
-        while (f) {
-            const int fsq = bb::ctz(f);
-            f &= (f - 1);
-            const uint16_t* fp = dp3[fsq].data();
-            f0 = vaddq_u16(f0, vld1q_u16(fp + 0));
-            f1 = vaddq_u16(f1, vld1q_u16(fp + 8));
-            f2 = vaddq_u16(f2, vld1q_u16(fp + 16));
-        }
-        const uint16_t* sp = dp3[sq].data();
-        const uint16x8_t d0 = vaddq_u16(vld1q_u16(sp + 0),  vshlq_n_u16(f0, 1));
-        const uint16x8_t d1 = vaddq_u16(vld1q_u16(sp + 8),  vshlq_n_u16(f1, 1));
-        const uint16x8_t d2 = vaddq_u16(vld1q_u16(sp + 16), vshlq_n_u16(f2, 1));
-        const uint16x8_t v0 = vld1q_u16(src_idx + 0);
-        const uint16x8_t v1 = vld1q_u16(src_idx + 8);
-        const uint16x8_t v2 = vld1q_u16(src_idx + 16);
-        if constexpr (Add) {
-            vst1q_u16(dst_idx + 0,  vaddq_u16(v0, d0));
-            vst1q_u16(dst_idx + 8,  vaddq_u16(v1, d1));
-            vst1q_u16(dst_idx + 16, vaddq_u16(v2, d2));
-        } else {
-            vst1q_u16(dst_idx + 0,  vsubq_u16(v0, d0));
-            vst1q_u16(dst_idx + 8,  vsubq_u16(v1, d1));
-            vst1q_u16(dst_idx + 16, vsubq_u16(v2, d2));
-        }
-    }
 #endif
-
-    static void apply_move_to_buf(const uint16_t src_idx[kNumPatterns], uint8_t stm,
-                                  int sq, uint64_t flipped,
-                                  uint16_t dst_idx[kNumPatterns]) noexcept {
-#if defined(__ARM_NEON) || defined(__aarch64__)
-        if (stm == 0) apply_move_to_buf_neon<false>(src_idx, sq, flipped, dst_idx);
-        else          apply_move_to_buf_neon<true>(src_idx, sq, flipped, dst_idx);
-#else
-        std::memcpy(dst_idx, src_idx, sizeof(uint16_t) * kNumPatterns);
-        const auto& tbl = tables();
-        const uint8_t sc = tbl.sq_count[sq];
-        const auto& su   = tbl.sq_updates[sq];
-        if (stm == 0) {
-            for (uint8_t i = 0; i < sc; ++i)
-                dst_idx[su[i].pat_id] = static_cast<uint16_t>(dst_idx[su[i].pat_id] - su[i].pow3);
-            uint64_t f = flipped;
-            while (f) {
-                const int fsq = bb::ctz(f);
-                f &= (f - 1);
-                const uint8_t fc = tbl.sq_count[fsq];
-                const auto& fu   = tbl.sq_updates[fsq];
-                for (uint8_t i = 0; i < fc; ++i)
-                    dst_idx[fu[i].pat_id] = static_cast<uint16_t>(dst_idx[fu[i].pat_id] - 2u * fu[i].pow3);
-            }
-        } else {
-            for (uint8_t i = 0; i < sc; ++i)
-                dst_idx[su[i].pat_id] = static_cast<uint16_t>(dst_idx[su[i].pat_id] + su[i].pow3);
-            uint64_t f = flipped;
-            while (f) {
-                const int fsq = bb::ctz(f);
-                f &= (f - 1);
-                const uint8_t fc = tbl.sq_count[fsq];
-                const auto& fu   = tbl.sq_updates[fsq];
-                for (uint8_t i = 0; i < fc; ++i)
-                    dst_idx[fu[i].pat_id] = static_cast<uint16_t>(dst_idx[fu[i].pat_id] + 2u * fu[i].pow3);
-            }
-        }
-#endif
-    }
-
-    static void apply_move_fused24_to_buf(const uint16_t src_idx[kNumPatterns], uint8_t stm,
-                                          int sq, uint64_t flipped,
-                                          uint16_t dst_idx[kNumFused]) noexcept {
-#if defined(__ARM_NEON) || defined(__aarch64__)
-        if (stm == 0) apply_move_fused24_to_buf_neon<false>(src_idx, sq, flipped, dst_idx);
-        else          apply_move_fused24_to_buf_neon<true>(src_idx, sq, flipped, dst_idx);
-#else
-        std::memcpy(dst_idx, src_idx, sizeof(uint16_t) * kNumFused);
-        const auto& dp3 = tables().delta_pow3;
-        if (stm == 0) {
-            for (int p = 0; p < kNumFused; ++p)
-                dst_idx[p] = static_cast<uint16_t>(dst_idx[p] - dp3[sq][p]);
-            uint64_t f = flipped;
-            while (f) {
-                const int fsq = bb::ctz(f);
-                f &= (f - 1);
-                for (int p = 0; p < kNumFused; ++p)
-                    dst_idx[p] = static_cast<uint16_t>(dst_idx[p] - 2u * dp3[fsq][p]);
-            }
-        } else {
-            for (int p = 0; p < kNumFused; ++p)
-                dst_idx[p] = static_cast<uint16_t>(dst_idx[p] + dp3[sq][p]);
-            uint64_t f = flipped;
-            while (f) {
-                const int fsq = bb::ctz(f);
-                f &= (f - 1);
-                for (int p = 0; p < kNumFused; ++p)
-                    dst_idx[p] = static_cast<uint16_t>(dst_idx[p] + 2u * dp3[fsq][p]);
-            }
-        }
-#endif
-    }
 
     int16_t eval_fast_from_indices(int ply, const uint16_t pat_idx[kNumFused], uint8_t stm) const noexcept {
         const auto& tbl = tables();

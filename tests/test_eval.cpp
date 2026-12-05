@@ -614,11 +614,12 @@ int main() {
                     alpha_cuts, beta_cuts);
     }
 
-    // E5-A: 100k NEON mob16 parity + 50k eval & depth==1 pre-inverted 0-unmake parity (stm=0/1)
+    // E5-A: 100k NEON mob16 parity + 50k eval, d1 pre-inv 0-unmake, & linear64 delta MO parity (stm=0/1)
     {
         auto w_e5 = std::make_shared<FusedNTupleEval::Weights>();
         w_e5->randomize(0xE5A00001ULL, false);
         FusedNTupleEval ev_e5(w_e5, true);
+        FusedNTupleEval ev_e5_lin(w_e5, false);
 
         // 1. 100,000 positions: extract_mobility_features_16_neon (with & without mP_known) == scalar
         const size_t n_mob = std::min<size_t>(100000, positions.size());
@@ -637,20 +638,21 @@ int main() {
             }
         }
 
-        // 2. 50,000 positions: chunked-PRFM evaluate_with_indices_neon + pre-inverted d1_child/d1_pass (stm=0 & stm=1)
+        // 2. 50,000 positions: chunked-PRFM eval + pre-inverted d1_child(c_moves) + linear64 delta MO (stm=0/1)
         size_t checked_d1 = 0;
-        size_t checked_pass = 0;
         const size_t n_eval = std::min<size_t>(50000, positions.size());
         for (size_t i = 0; i < n_eval; ++i) {
             const auto& pos = positions[i];
             const uint64_t mP = bb::get_moves(pos.P, pos.O);
 
-            // Test both stm==0 and stm==1 by alternating make_pass() on odd indices
             if ((i & 1u) == 0u) {
                 ev_e5.reset(pos.P, pos.O);
+                ev_e5_lin.reset(pos.P, pos.O);
             } else {
                 ev_e5.reset(pos.O, pos.P);
                 ev_e5.make_pass();
+                ev_e5_lin.reset(pos.O, pos.P);
+                ev_e5_lin.make_pass();
             }
 
             const EvalOutput e_base = ev_e5.evaluate(pos.P, pos.O, pos.ply);
@@ -659,21 +661,21 @@ int main() {
             assert(e_base.score == e_ref.score && e_base.sigma == e_ref.sigma);
             assert(e_mP.score   == e_ref.score && e_mP.sigma   == e_ref.sigma);
 
-            FusedNTupleEval::PreInvertedState d1_st{};
-            ev_e5.prepare_d1_state(d1_st);
-
             if (mP != 0ULL) {
+                FusedNTupleEval::PreInvertedState d1_st{};
+                ev_e5.prepare_d1_state(d1_st);
+
                 const int sq = bb::ctz(mP);
                 const uint64_t fl = bb::calc_flip(pos.P, pos.O, sq);
                 const uint64_t cP = pos.O ^ fl;
                 const uint64_t cO = pos.P ^ fl ^ (1ULL << sq);
+                const uint64_t c_moves = bb::get_moves(cP, cO);
                 const int cply = std::min(pos.ply + 1, 59);
 
                 const EvalOutput e_d1 = ev_e5.evaluate_d1_child(
-                    d1_st, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false
+                    d1_st, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false, c_moves
                 );
-                const int16_t k14_delta = ev_e5.eval_key14_delta_neon(sq, fl, cply);
-                (void)k14_delta;
+                const int16_t lin64 = ev_e5.eval_linear64_delta_neon(d1_st, sq, fl, cply);
 
                 const uint8_t saved_stm = ev_e5.stm();
                 uint16_t saved_idx[FusedNTupleEval::kNumPatterns];
@@ -683,25 +685,20 @@ int main() {
                 const EvalOutput e_inc = ev_e5.evaluate_scalar_ref(cP, cO, cply);
                 ev_e5.unmake_move(pos.P, pos.O, sq, fl);
 
+                ev_e5_lin.make_move(pos.P, pos.O, sq, fl);
+                const EvalOutput e_lin_ref = ev_e5_lin.evaluate_scalar_ref(cP, cO, cply);
+                ev_e5_lin.unmake_move(pos.P, pos.O, sq, fl);
+
                 assert(e_d1.score == e_inc.score && e_d1.sigma == e_inc.sigma);
+                assert(lin64 == e_lin_ref.score);
                 assert(ev_e5.stm() == saved_stm);
                 assert(std::memcmp(ev_e5.raw_indices(), saved_idx, sizeof(saved_idx)) == 0);
                 ++checked_d1;
-            } else {
-                const uint64_t opp_m = bb::get_moves(pos.O, pos.P);
-                if (opp_m != 0ULL) {
-                    const EvalOutput e_pass = ev_e5.evaluate_d1_pass(d1_st, pos.O, pos.P, pos.ply, opp_m);
-                    ev_e5.make_pass();
-                    const EvalOutput e_ref_p = ev_e5.evaluate_scalar_ref(pos.O, pos.P, pos.ply);
-                    ev_e5.unmake_pass();
-                    assert(e_pass.score == e_ref_p.score && e_pass.sigma == e_ref_p.sigma);
-                    ++checked_pass;
-                }
             }
         }
         assert(checked_d1 > 40000);
-        std::printf("[PASS] Phase E5-A mob16 (%zu pos) + chunked-PRFM eval & d1 pre-inv 0-unmake (%zu children, %zu passes, stm=0/1 exact)\n",
-                    n_mob, checked_d1, checked_pass);
+        std::printf("[PASS] Phase E5-A mob16 (%zu pos) + chunked-PRFM eval, d1 pre-inv & linear64 delta MO (%zu children, stm=0/1 exact)\n",
+                    n_mob, checked_d1);
     }
 
     std::printf("All test_eval CI checks PASSED!\n");
