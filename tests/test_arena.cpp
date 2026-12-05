@@ -1091,9 +1091,11 @@ static void test_phase_e2_multi_mpc_and_static_probcut(const std::vector<XotOpen
         std::remove(csv_p.c_str());
 
         CHECK(std::abs(MpcTable::selectivity_t(0) - 0.0f) < 1e-6f);
-        CHECK(std::abs(MpcTable::selectivity_t(2) - 2.25f) < 1e-6f);
-        CHECK(std::abs(MpcTable::selectivity_t(3) - 1.90f) < 1e-6f);
+        CHECK(std::abs(MpcTable::selectivity_t(1) - 3.30f) < 1e-6f);
+        CHECK(std::abs(MpcTable::selectivity_t(2) - 2.60f) < 1e-6f);
+        CHECK(std::abs(MpcTable::selectivity_t(3) - 2.00f) < 1e-6f);
         CHECK(std::abs(MpcTable::selectivity_t(4) - 1.50f) < 1e-6f);
+        CHECK(std::abs(MpcTable::selectivity_t(5) - 1.10f) < 1e-6f);
     }
 
     // Legacy fallback: load_csv("data/mpc_default.csv") synthesizes d=2 from d=4

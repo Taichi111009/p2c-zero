@@ -842,7 +842,9 @@ public:
                 stop_flag_.store(true, std::memory_order_relaxed);
             } else {
                 int iter_move = best_res.best_move;
-                int sc = search_root(P, O, empties, ply, mpc_lvl, cfg, main_eval, main_ts, iter_move);
+                SearchConfig exact_cfg = cfg;
+                exact_cfg.endgame_exact_empties = std::max(cfg.endgame_exact_empties, empties);
+                int sc = search_root(P, O, empties, ply, 0, exact_cfg, main_eval, main_ts, iter_move);
                 if (std::abs(sc) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
                     stop_flag_.store(true, std::memory_order_relaxed);
                 } else {
