@@ -1203,6 +1203,15 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.base_fast_move_order     = shared_fmo || ap.has_flag("--base-fast-mo");
     cfg.cand_midgame_lmr_v2      = shared_lmr || ap.has_flag("--cand-mid-lmr");
     cfg.base_midgame_lmr_v2      = shared_lmr || ap.has_flag("--base-mid-lmr");
+    const bool shared_eg_lad     = ap.has_flag("--eg-ladder");
+    const bool shared_no_lmr     = ap.has_flag("--no-lmr");
+    const bool shared_no_rec     = ap.has_flag("--mpc-no-rec");
+    cfg.cand_endgame_ladder      = shared_eg_lad || ap.has_flag("--cand-eg-ladder");
+    cfg.base_endgame_ladder      = shared_eg_lad || ap.has_flag("--base-eg-ladder");
+    cfg.cand_disable_lmr         = shared_no_lmr || ap.has_flag("--cand-no-lmr");
+    cfg.base_disable_lmr         = shared_no_lmr || ap.has_flag("--base-no-lmr");
+    cfg.cand_mpc_no_recursive    = shared_no_rec || ap.has_flag("--cand-mpc-no-rec");
+    cfg.base_mpc_no_recursive    = shared_no_rec || ap.has_flag("--base-mpc-no-rec");
     cfg.cand_mo_eval             = cand_mo;
     cfg.base_mo_eval             = base_mo;
     cfg.num_threads              = ap.get_int("--threads", 4);
@@ -1305,6 +1314,9 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.fast_gate_mult      = static_cast<float>(ap.get_double("--fast-gate-mult", 2.5));
     cfg.fast_move_order     = ap.has_flag("--fast-mo");
     cfg.midgame_lmr_v2      = ap.has_flag("--mid-lmr");
+    cfg.endgame_ladder      = ap.has_flag("--eg-ladder");
+    cfg.disable_lmr         = ap.has_flag("--no-lmr");
+    cfg.mpc_no_recursive    = ap.has_flag("--mpc-no-rec");
     cfg.mo_eval             = mo_eval;
     cfg.log_csv             = ap.get_str("--log", "");
     cfg.gen_id              = static_cast<uint32_t>(ap.get_int("--gen", 0));
@@ -1358,6 +1370,9 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     const float fast_gate_mult  = static_cast<float>(ap.get_double("--fast-gate-mult", 2.5));
     const bool fast_mo          = ap.has_flag("--fast-mo");
     const bool mid_lmr          = ap.has_flag("--mid-lmr");
+    const bool eg_ladder        = ap.has_flag("--eg-ladder");
+    const bool no_lmr           = ap.has_flag("--no-lmr");
+    const bool mpc_no_rec       = ap.has_flag("--mpc-no-rec");
     const float mpc_t_base      = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
 
     bool mo_ok = true;
@@ -1437,6 +1452,9 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             sc.fast_gate_mult        = fast_gate_mult;
             sc.fast_move_order       = fast_mo;
             sc.midgame_lmr_v2        = mid_lmr;
+            sc.endgame_ladder        = eg_ladder;
+            sc.disable_lmr           = no_lmr;
+            sc.mpc_no_recursive      = mpc_no_rec;
             sc.use_local_tt          = use_local_tt;
             const auto t0 = std::chrono::steady_clock::now();
             const auto er = engine.search(b.P, b.O, ply, sc);

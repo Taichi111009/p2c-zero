@@ -1091,9 +1091,11 @@ static void test_phase_e2_multi_mpc_and_static_probcut(const std::vector<XotOpen
         std::remove(csv_p.c_str());
 
         CHECK(std::abs(MpcTable::selectivity_t(0) - 0.0f) < 1e-6f);
-        CHECK(std::abs(MpcTable::selectivity_t(2) - 2.25f) < 1e-6f);
-        CHECK(std::abs(MpcTable::selectivity_t(3) - 1.90f) < 1e-6f);
+        CHECK(std::abs(MpcTable::selectivity_t(1) - 3.30f) < 1e-6f);
+        CHECK(std::abs(MpcTable::selectivity_t(2) - 2.60f) < 1e-6f);
+        CHECK(std::abs(MpcTable::selectivity_t(3) - 2.00f) < 1e-6f);
         CHECK(std::abs(MpcTable::selectivity_t(4) - 1.50f) < 1e-6f);
+        CHECK(std::abs(MpcTable::selectivity_t(5) - 1.10f) < 1e-6f);
     }
 
     // Legacy fallback: load_csv("data/mpc_default.csv") synthesizes d=2 from d=4
@@ -1363,6 +1365,122 @@ static void test_phase_e5a_d1_nws_and_etc(const std::vector<XotOpening>& opening
     std::printf("[PASS] Phase E5-A pvs_depth1_nws (pass/wipeout/beta-cut), depth==2 TT guard, & 2-pass ETC\n");
 }
 
+static void test_phase_e5b_predictive_tm_and_eg_ladder(const std::vector<XotOpening>& openings) {
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+    CHECK(mpc.has_eg_entries());
+    // Verify Edax 6-stage selectivity_t ordering
+    CHECK(MpcTable::selectivity_t(0) == 0.0f);
+    CHECK(MpcTable::selectivity_t(1) > MpcTable::selectivity_t(2));
+    CHECK(MpcTable::selectivity_t(2) > MpcTable::selectivity_t(3));
+    CHECK(MpcTable::selectivity_t(3) > MpcTable::selectivity_t(4));
+    CHECK(MpcTable::selectivity_t(4) > MpcTable::selectivity_t(5));
+
+    // 1. Predictive ID stopping finishes naturally before hard deadline with completed_depth >= 4
+    {
+        TranspositionTable tt(8);
+        SearchEngine<MobilityEval> eng(tt, &mpc, MobilityEval{});
+        const Board& b = openings[0].board;
+        const int ply  = openings[0].ply;
+        SearchConfig cfg{};
+        cfg.max_depth          = 60;
+        cfg.endgame_exact_empties = 14;
+        cfg.soft_time_limit_ms = 60;
+        cfg.time_limit_ms      = 180;
+        cfg.remaining_game_ms  = 3000;
+        cfg.num_threads        = 1;
+        cfg.mpc_enabled        = true;
+        cfg.static_mpc         = true;
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto r = eng.search(b.P, b.O, ply, cfg);
+        const double elapsed = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        const uint64_t leg = bb::get_moves(b.P, b.O);
+        CHECK(r.best_move >= 0 && r.best_move < 64 && ((leg >> r.best_move) & 1ULL));
+        CHECK(r.completed_depth >= 4);
+        CHECK(elapsed < 170.0); // Stopped predictively rather than hitting hard abort
+    }
+
+    // 2. Endgame 6-stage selectivity ladder at empties = 18, 22, 26
+    auto make_pos_at_empties = [&](int target_emp, uint64_t seed) -> Board {
+        uint64_t st = seed;
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            Board b = openings[static_cast<size_t>(attempt) % openings.size()].board;
+            while (b.empties() > target_emp) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (!m) {
+                    if (!bb::get_moves(b.O, b.P)) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                st = st * 6364136223846793005ULL + 1ULL;
+                int pick = static_cast<int>((st >> 32) % static_cast<uint64_t>(bb::popcount(m)));
+                for (int k = 0; k < pick; ++k) m &= (m - 1);
+                int sq = bb::ctz(m);
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+            if (b.empties() == target_emp && bb::get_moves(b.P, b.O) != 0ULL) return b;
+        }
+        return openings[0].board;
+    };
+
+    {
+        TranspositionTable tt(16);
+        SearchEngine<MobilityEval> eng(tt, &mpc, MobilityEval{});
+
+        // empties == 18 with ample budget -> promotes all the way to exact_endgame == true
+        Board b18 = make_pos_at_empties(18, 0xE5B18ULL);
+        CHECK(b18.empties() == 18);
+        SearchConfig cfg18{};
+        cfg18.max_depth          = 60;
+        cfg18.endgame_ladder     = true;
+        cfg18.mpc_enabled        = true;
+        cfg18.static_mpc         = true;
+        cfg18.soft_time_limit_ms = 2000;
+        cfg18.time_limit_ms      = 4000;
+        cfg18.remaining_game_ms  = 3000;
+        cfg18.num_threads        = 1;
+        const auto r18 = eng.search(b18.P, b18.O, 60 - 18, cfg18);
+        CHECK(r18.best_move >= 0 && r18.best_move < 64 && ((bb::get_moves(b18.P, b18.O) >> r18.best_move) & 1ULL));
+        CHECK(std::abs(r18.score) <= SCORE_MAX);
+        CHECK(r18.exact_endgame);
+
+        // empties == 22 & 26 under tight timed budget -> safe legal move & valid score
+        for (int emp : {22, 26}) {
+            Board be = make_pos_at_empties(emp, 0xE5B00ULL + static_cast<uint64_t>(emp));
+            CHECK(be.empties() == emp);
+            SearchConfig cfge{};
+            cfge.max_depth          = 60;
+            cfge.endgame_ladder     = true;
+            cfge.mpc_enabled        = true;
+            cfge.static_mpc         = true;
+            cfge.soft_time_limit_ms = 80;
+            cfge.time_limit_ms      = 220;
+            cfge.remaining_game_ms  = 2500;
+            cfge.num_threads        = 1;
+            const auto re = eng.search(be.P, be.O, 60 - emp, cfge);
+            CHECK(re.best_move >= 0 && re.best_move < 64 && ((bb::get_moves(be.P, be.O) >> re.best_move) & 1ULL));
+            CHECK(std::abs(re.score) <= SCORE_MAX);
+        }
+
+        // 3. --no-lmr and --mpc-no-rec audit flags smoke
+        SearchConfig acfg{};
+        acfg.max_depth             = 7;
+        acfg.endgame_exact_empties = 14;
+        acfg.mpc_enabled           = true;
+        acfg.disable_lmr           = true;
+        acfg.mpc_no_recursive      = true;
+        acfg.num_threads           = 1;
+        const Board& ba = openings[1].board;
+        const auto ra = eng.search(ba.P, ba.O, openings[1].ply, acfg);
+        CHECK(ra.best_move >= 0 && ra.best_move < 64 && ((bb::get_moves(ba.P, ba.O) >> ra.best_move) & 1ULL));
+        CHECK(std::abs(ra.score) <= SCORE_MAX);
+        CHECK(ra.completed_depth == 7);
+    }
+
+    std::printf("[PASS] Phase E5-B predictive TM, 6-stage endgame ladder (emp=18 exact, 22/26 safe), & --no-lmr/--mpc-no-rec\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -1381,6 +1499,7 @@ int main() {
     test_phase_e3_edax_equal_time_smoke(openings);
     test_phase_e4_safety_fast_gate_and_lmr(openings);
     test_phase_e5a_d1_nws_and_etc(openings);
+    test_phase_e5b_predictive_tm_and_eg_ladder(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);

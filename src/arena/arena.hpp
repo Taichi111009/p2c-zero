@@ -40,6 +40,12 @@ struct ArenaConfig {
     bool       base_fast_move_order     = false;
     bool       cand_midgame_lmr_v2      = false;
     bool       base_midgame_lmr_v2      = false;
+    bool       cand_endgame_ladder      = false;
+    bool       base_endgame_ladder      = false;
+    bool       cand_disable_lmr         = false;
+    bool       base_disable_lmr         = false;
+    bool       cand_mpc_no_recursive    = false;
+    bool       base_mpc_no_recursive    = false;
     std::shared_ptr<const eval::EndgameMoEval> cand_mo_eval;
     std::shared_ptr<const eval::EndgameMoEval> base_mo_eval;
     int        num_threads              = 4;
@@ -102,6 +108,7 @@ inline int play_single_arena_game(search::SearchEngine<EvalBlack>& eng_b,
         if (stm_is_black) {
             if (game_time_ms > 0) {
                 search::SearchConfig mcfg = cfg_b;
+                mcfg.remaining_game_ms = rem_b_ms;
                 search::compute_move_time_budget(rem_b_ms, b.empties(), mcfg.soft_time_limit_ms, mcfg.time_limit_ms);
                 res = eng_b.search(b.P, b.O, ply, mcfg);
             } else {
@@ -122,6 +129,7 @@ inline int play_single_arena_game(search::SearchEngine<EvalBlack>& eng_b,
         } else {
             if (game_time_ms > 0) {
                 search::SearchConfig mcfg = cfg_w;
+                mcfg.remaining_game_ms = rem_w_ms;
                 search::compute_move_time_budget(rem_w_ms, b.empties(), mcfg.soft_time_limit_ms, mcfg.time_limit_ms);
                 res = eng_w.search(b.P, b.O, ply, mcfg);
             } else {
@@ -196,6 +204,9 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
         scfg.fast_gate_mult        = cfg.fast_gate_mult;
         scfg.fast_move_order       = is_cand ? cfg.cand_fast_move_order : cfg.base_fast_move_order;
         scfg.midgame_lmr_v2        = is_cand ? cfg.cand_midgame_lmr_v2 : cfg.base_midgame_lmr_v2;
+        scfg.endgame_ladder        = is_cand ? cfg.cand_endgame_ladder : cfg.base_endgame_ladder;
+        scfg.disable_lmr           = is_cand ? cfg.cand_disable_lmr : cfg.base_disable_lmr;
+        scfg.mpc_no_recursive      = is_cand ? cfg.cand_mpc_no_recursive : cfg.base_mpc_no_recursive;
         return scfg;
     };
 
