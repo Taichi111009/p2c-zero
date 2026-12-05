@@ -1389,10 +1389,12 @@ private:
         return best;
     }
 
-    // E5-A: Dedicated zero-TT, zero-sort, pre-inverted 0-unmake depth==1 NWS hot path
-    // Exact pass & terminal semantics matching full pvs(); forwards child c_moves into mob16.
-    int pvs_depth1_nws(uint64_t P, uint64_t O, int alpha, int ply,
-                       const SearchConfig& cfg, Eval& eval, detail::ThreadState& ts,
+    // E5-A: Dedicated zero-sort, pre-inverted 0-unmake depth==1 NWS hot path
+    // Uses 1 TT probe/store per d=1 parent (prefetched by d=2 parent) + tt_m1/tt_m2 priority
+    // + killer/countermove updates, keeping zero OrderedMove/sort and zero unmake_move.
+    int pvs_depth1_nws(uint64_t P, uint64_t O, int alpha, int ply, int empties,
+                       uint8_t mpc_lvl, const SearchConfig& cfg, Eval& eval,
+                       detail::ThreadState& ts,
                        uint8_t prev_sq = MOVE_NONE, uint64_t pre_moves = ~0ULL) noexcept {
         ++ts.nodes;
         if (ts.abort.check(ts.nodes)) return SCORE_ABORT;
@@ -1403,12 +1405,33 @@ private:
             if (opp_moves == 0ULL) {
                 return final_disc_diff(P, O) * SCORE_UNIT;
             }
-            // Exact pass semantics: search opponent at depth==1 (not static eval)
+            // Exact pass semantics: search opponent at depth==1
             if constexpr (Eval::kIncremental) eval.make_pass();
-            const int sc = pvs_depth1_nws(O, P, -alpha - 1, ply, cfg, eval, ts, MOVE_NONE, opp_moves);
+            const int sc = pvs_depth1_nws(O, P, -alpha - 1, ply, empties, mpc_lvl, cfg, eval, ts, MOVE_NONE, opp_moves);
             if constexpr (Eval::kIncremental) eval.unmake_pass();
             if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
             return -sc;
+        }
+
+        const int beta = alpha + 1;
+        const uint64_t key = hash_board(P, O);
+        TTData td{};
+        uint8_t tt_m1 = MOVE_NONE;
+        uint8_t tt_m2 = MOVE_NONE;
+        if (tt_.probe(key, td)) {
+            tt_m1 = td.best_move;
+            tt_m2 = td.second_move;
+            if (td.is_exact && td.mpc_level == 0 && td.depth >= empties) {
+                const int lo = (td.score_lo <= -SCORE_INF) ? -SCORE_INF : static_cast<int>(td.score_lo) * SCORE_UNIT;
+                const int hi = (td.score_hi >=  SCORE_INF) ?  SCORE_INF : static_cast<int>(td.score_hi) * SCORE_UNIT;
+                if (lo >= beta)  return lo;
+                if (hi <= alpha) return hi;
+                if (lo == hi)    return lo;
+            } else if (!td.is_exact && td.depth >= 1 && td.mpc_level <= mpc_lvl) {
+                if (td.score_lo >= beta)  return td.score_lo;
+                if (td.score_hi <= alpha) return td.score_hi;
+                if (td.mpc_level == mpc_lvl && td.score_lo == td.score_hi) return td.score_lo;
+            }
         }
 
         [[maybe_unused]] detail::pre_inv_state_t<Eval> d1_st{};
@@ -1423,89 +1446,125 @@ private:
                   ((mpc_ != nullptr) ? mpc_->fast_gate_sigma((ply + 1) / 10) : 640.0f)))
             : 0;
 
-        // Pure-register priority without sorting:
-        // (1) Corners -> (2) Killer0/Countermove -> (3) Normal -> (4) Empty-corner X-squares
-        constexpr uint64_t kCorners = 0x8100000000000081ULL;
-        const uint64_t occ = P | O;
-        uint64_t bad_x = 0ULL;
-        if (((occ >>  0) & 1ULL) == 0ULL) bad_x |= (1ULL <<  9);
-        if (((occ >>  7) & 1ULL) == 0ULL) bad_x |= (1ULL << 14);
-        if (((occ >> 56) & 1ULL) == 0ULL) bad_x |= (1ULL << 49);
-        if (((occ >> 63) & 1ULL) == 0ULL) bad_x |= (1ULL << 54);
-
-        const uint64_t m_corners = moves & kCorners;
-        uint64_t kc_bits = 0ULL;
-        if ((moves & (moves - 1)) != 0ULL) {
-            const uint8_t k0 = ts.killers[ply & 63][0];
-            const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
-            if (k0 < 64) kc_bits |= (1ULL << k0);
-            if (cm < 64) kc_bits |= (1ULL << cm);
-        }
-        const uint64_t m_kc   = (moves & ~kCorners) & kc_bits;
-        const uint64_t m_norm = moves & ~(kCorners | m_kc | bad_x);
-        const uint64_t m_badx = (moves & bad_x) & ~m_kc;
-
-        const std::array<uint64_t, 4> tier_masks = {m_corners, m_kc, m_norm, m_badx};
-
         int best = -SCORE_INF;
-        for (uint64_t m : tier_masks) {
-            while (m) {
-                const int sq = bb::ctz(m);
-                m &= (m - 1);
-                const uint64_t fl = bb::calc_flip(P, O, sq);
-                const uint64_t cP = O ^ fl;
-                if (cP == 0ULL) return SCORE_MAX; // wipeout
-                const uint64_t cO = P ^ fl ^ (1ULL << sq);
+        uint8_t best_sq = MOVE_NONE;
 
-                ++ts.nodes;
-                int child_sc;
-                const uint64_t c_moves = bb::get_moves(cP, cO);
-                if (c_moves == 0ULL) {
-                    const uint64_t back_moves = bb::get_moves(cO, cP);
-                    if (back_moves == 0ULL) {
-                        // Double-pass game over at leaf
-                        child_sc = final_disc_diff(cP, cO) * SCORE_UNIT;
-                    } else {
-                        // Opponent forced pass at depth==0: exact evaluation with side-to-move restored
-                        if constexpr (Eval::kIncremental) {
-                            eval.make_move(P, O, sq, fl);
-                            eval.make_pass();
-                        }
-                        const eval::EvalOutput eo = eval.evaluate_with_moves(cO, cP, ply + 1, back_moves);
-                        if constexpr (Eval::kIncremental) {
-                            eval.unmake_pass();
-                            eval.unmake_move(P, O, sq, fl);
-                        }
-                        child_sc = -std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
-                    }
+        auto eval_one_move = [&](int sq) -> bool {
+            const uint64_t fl = bb::calc_flip(P, O, sq);
+            const uint64_t cP = O ^ fl;
+            if (cP == 0ULL) {
+                best = SCORE_MAX;
+                best_sq = static_cast<uint8_t>(sq);
+                return true;
+            }
+            const uint64_t cO = P ^ fl ^ (1ULL << sq);
+
+            ++ts.nodes;
+            int child_sc;
+            const uint64_t c_moves = bb::get_moves(cP, cO);
+            if (c_moves == 0ULL) {
+                const uint64_t back_moves = bb::get_moves(cO, cP);
+                if (back_moves == 0ULL) {
+                    child_sc = final_disc_diff(cP, cO) * SCORE_UNIT;
                 } else {
-                    if constexpr (detail::has_reg_diff_v<Eval>) {
-                        const eval::EvalOutput eo = eval.evaluate_d1_child(
-                            d1_st, sq, fl, cP, cO, ply + 1,
-                            -alpha - 1, -alpha, fg_margin, use_fg, c_moves
-                        );
-                        child_sc = std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
-                    } else {
-                        if constexpr (Eval::kIncremental) eval.make_move(P, O, sq, fl);
-                        eval::EvalOutput eo;
-                        if (use_fg) {
-                            bool dummy_hit = false;
-                            eo = eval.evaluate_lazy(cP, cO, ply + 1, -alpha - 1, -alpha, fg_margin, dummy_hit);
-                        } else {
-                            eo = eval.evaluate_with_moves(cP, cO, ply + 1, c_moves);
-                        }
-                        if constexpr (Eval::kIncremental) eval.unmake_move(P, O, sq, fl);
-                        child_sc = std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
+                    if constexpr (Eval::kIncremental) {
+                        eval.make_move(P, O, sq, fl);
+                        eval.make_pass();
                     }
+                    const eval::EvalOutput eo = eval.evaluate_with_moves(cO, cP, ply + 1, back_moves);
+                    if constexpr (Eval::kIncremental) {
+                        eval.unmake_pass();
+                        eval.unmake_move(P, O, sq, fl);
+                    }
+                    child_sc = -std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
                 }
-
-                const int sc = -child_sc;
-                if (sc > best) {
-                    best = sc;
-                    if (best > alpha) return best;
+            } else {
+                if constexpr (detail::has_reg_diff_v<Eval>) {
+                    const eval::EvalOutput eo = eval.evaluate_d1_child(
+                        d1_st, sq, fl, cP, cO, ply + 1,
+                        -alpha - 1, -alpha, fg_margin, use_fg, c_moves
+                    );
+                    child_sc = std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
+                } else {
+                    if constexpr (Eval::kIncremental) eval.make_move(P, O, sq, fl);
+                    eval::EvalOutput eo;
+                    if (use_fg) {
+                        bool dummy_hit = false;
+                        eo = eval.evaluate_lazy(cP, cO, ply + 1, -alpha - 1, -alpha, fg_margin, dummy_hit);
+                    } else {
+                        eo = eval.evaluate_with_moves(cP, cO, ply + 1, c_moves);
+                    }
+                    if constexpr (Eval::kIncremental) eval.unmake_move(P, O, sq, fl);
+                    child_sc = std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
                 }
             }
+
+            const int sc = -child_sc;
+            if (sc > best) {
+                best = sc;
+                best_sq = static_cast<uint8_t>(sq);
+                if (best > alpha) {
+                    ts.update_killer(ply, best_sq);
+                    ts.update_countermove(ply, prev_sq, best_sq);
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // 1. Try TT best moves first (exact order: tt_m1 -> tt_m2)
+        uint64_t rem = moves;
+        bool cut = false;
+        if (tt_m1 < 64 && ((rem >> tt_m1) & 1ULL)) {
+            rem &= ~(1ULL << tt_m1);
+            cut = eval_one_move(static_cast<int>(tt_m1));
         }
+        if (!cut && tt_m2 < 64 && ((rem >> tt_m2) & 1ULL)) {
+            rem &= ~(1ULL << tt_m2);
+            cut = eval_one_move(static_cast<int>(tt_m2));
+        }
+
+        // 2. Remaining moves via pure-register bitmask tiers (no OrderedMove / no sort):
+        //    Corners -> Killer0/Countermove -> Normal -> Empty-corner X-squares
+        if (!cut && rem != 0ULL) {
+            constexpr uint64_t kCorners = 0x8100000000000081ULL;
+            const uint64_t occ = P | O;
+            uint64_t bad_x = 0ULL;
+            if (((occ >>  0) & 1ULL) == 0ULL) bad_x |= (1ULL <<  9);
+            if (((occ >>  7) & 1ULL) == 0ULL) bad_x |= (1ULL << 14);
+            if (((occ >> 56) & 1ULL) == 0ULL) bad_x |= (1ULL << 49);
+            if (((occ >> 63) & 1ULL) == 0ULL) bad_x |= (1ULL << 54);
+
+            const uint64_t m_corners = rem & kCorners;
+            uint64_t kc_bits = 0ULL;
+            if ((rem & (rem - 1)) != 0ULL) {
+                const uint8_t k0 = ts.killers[ply & 63][0];
+                const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
+                if (k0 < 64) kc_bits |= (1ULL << k0);
+                if (cm < 64) kc_bits |= (1ULL << cm);
+            }
+            const uint64_t m_kc   = (rem & ~kCorners) & kc_bits;
+            const uint64_t m_norm = rem & ~(kCorners | m_kc | bad_x);
+            const uint64_t m_badx = (rem & bad_x) & ~m_kc;
+
+            const std::array<uint64_t, 4> tier_masks = {m_corners, m_kc, m_norm, m_badx};
+            for (uint64_t m : tier_masks) {
+                while (m) {
+                    const int sq = bb::ctz(m);
+                    m &= (m - 1);
+                    if (eval_one_move(sq)) {
+                        cut = true;
+                        break;
+                    }
+                }
+                if (cut) break;
+            }
+        }
+
+        const int16_t clamped  = static_cast<int16_t>(std::clamp(best, -SCORE_MAX, SCORE_MAX));
+        const int16_t store_lo = (best > alpha) ? clamped : static_cast<int16_t>(-SCORE_INF);
+        const int16_t store_hi = (best < beta)  ? clamped : static_cast<int16_t>( SCORE_INF);
+        tt_.store(key, 1, false, mpc_lvl, store_lo, store_hi, best_sq, gen_);
         return best;
     }
 
@@ -1560,7 +1619,7 @@ private:
         if (!is_pv && beta == alpha + 1 && depth == 1 && depth < empties &&
             empties > eg_handoff && ts.ts_collector == nullptr) {
             --ts.nodes; // pvs_depth1_nws increments ts.nodes itself
-            return pvs_depth1_nws(P, O, alpha, ply, cfg, eval, ts, prev_sq, pre_moves);
+            return pvs_depth1_nws(P, O, alpha, ply, empties, mpc_lvl, cfg, eval, ts, prev_sq, pre_moves);
         }
 
         uint64_t moves = (pre_moves != ~0ULL) ? pre_moves : bb::get_moves(P, O);
