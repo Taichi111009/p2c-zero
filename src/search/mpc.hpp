@@ -43,10 +43,10 @@ public:
 
     static constexpr float selectivity_t(uint8_t lvl) noexcept {
         switch (lvl) {
-            case 0:  return 0.0f;
-            case 1:  return 2.60f; // ~99%
-            case 2:  return 2.25f; // ~98%
-            case 3:  return 1.90f; // ~95%
+            case 0:  return 0.0f;  // 100% exact
+            case 1:  return 3.30f; // ~99%
+            case 2:  return 2.60f; // ~98%
+            case 3:  return 2.00f; // ~95%
             case 4:  return 1.50f; // ~87%
             default: return 1.10f; // ~73%
         }

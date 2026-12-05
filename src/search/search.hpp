@@ -45,6 +45,10 @@ struct SearchConfig {
     float   fast_gate_mult         = 2.5f;  // E1-3B: Fast Gate sigma multiplier
     bool    fast_move_order        = false; // E1-3B: use 24-pat / eg_mo in non-PV d=4..6 / eg move ordering
     bool    midgame_lmr_v2         = false; // Progressive midgame LMR (red 1..3)
+    int     remaining_game_ms      = 0;     // E5-B: remaining total game clock ms (0 = infer from soft/hard)
+    bool    endgame_ladder         = false; // E5-B: 6-stage endgame selectivity ladder (73->87->95->98->99->100%)
+    bool    disable_lmr            = false; // E5-B: audit flag to disable default 1-ply & v2 midgame LMR
+    bool    mpc_no_recursive       = false; // E5-B: audit flag to disable recursive MPC (probe_mpc_lvl = 0)
 };
 
 struct SearchResult {
@@ -86,7 +90,26 @@ struct TreeStrapNode {
     uint8_t  flags        = 0;
 };
 
-// E5-4: Dynamic game-clock budget allocator with Edax-style solvable_depth deduction.
+// E5-B: Estimate exact-solvable empties reachable within 10% of remaining game time
+// using cumulative branching sum(k=15..d, 2.05^k / 30000) <= rem / 10, clamped to [15, 22].
+inline int estimate_solvable_depth(int remaining_ms) noexcept {
+    const double budget_ms = static_cast<double>(std::max(1, remaining_ms)) * 0.10;
+    double acc_ms = 0.0;
+    double p = std::pow(2.05, 15);
+    int sd = 15;
+    for (int k = 15; k <= 22; ++k) {
+        acc_ms += p / 30000.0;
+        if (acc_ms <= budget_ms) {
+            sd = k;
+        } else {
+            break;
+        }
+        p *= 2.05;
+    }
+    return std::clamp(sd, 15, 22);
+}
+
+// E5-4 / E5-B: Dynamic game-clock budget allocator with Edax-style solvable_depth deduction.
 // Deducts quickly-solvable endgame empties from the denominator so midgame critical
 // plies (empties 42..19) receive concentrated time under 3.0s/game clocks.
 inline void compute_move_time_budget(int remaining_ms, int empties,
@@ -96,12 +119,7 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
     const int reserve = std::min(40, std::max(0, rem / 10));
     const int usable  = std::max(5, rem - reserve);
 
-    // Estimate exact-solvable empties reachable within ~10% of remaining time
-    const int sd = (rem >= 2000) ? 20
-                 : (rem >= 1000) ? 18
-                 : (rem >= 500)  ? 16
-                 : (rem >= 200)  ? 14
-                 : 12;
+    const int sd = (rem >= 200) ? estimate_solvable_depth(rem) : 12;
 
     const double moves_to_do = static_cast<double>(std::max((emp_c - sd + 1) / 2, 2));
     double phase_mult = 1.00;
@@ -525,27 +543,44 @@ public:
         const double hard_cap = has_deadline ? static_cast<double>(std::max(1, cfg.time_limit_ms))
                                              : (cur_soft_ms * 2.2);
 
-        const int eff_exact_eg = (has_deadline && cfg.time_limit_ms < 100)
-            ? std::min(cfg.endgame_exact_empties, 19)
-            : cfg.endgame_exact_empties;
-        const int eff_wld_eg = (has_deadline && cfg.time_limit_ms < 100)
-            ? std::min(cfg.endgame_wld_empties, 21)
-            : cfg.endgame_wld_empties;
+        const bool ladder_timed = cfg.endgame_ladder && (has_soft || has_deadline);
+        const int rem_for_sd = (cfg.remaining_game_ms > 0)
+            ? cfg.remaining_game_ms
+            : std::max(cfg.time_limit_ms, cfg.soft_time_limit_ms * 6);
+        const int sd_est = estimate_solvable_depth(rem_for_sd);
+        const int ladder_start_empties = std::clamp(sd_est + 8, 24, 28);
+        const bool use_eg_ladder = ladder_timed && (empties <= ladder_start_empties);
+
+        const int eff_exact_eg = use_eg_ladder
+            ? 16
+            : ((has_deadline && cfg.time_limit_ms < 100)
+                   ? std::min(cfg.endgame_exact_empties, 19)
+                   : cfg.endgame_exact_empties);
+        const int eff_wld_eg = use_eg_ladder
+            ? 0
+            : ((has_deadline && cfg.time_limit_ms < 100)
+                   ? std::min(cfg.endgame_wld_empties, 21)
+                   : cfg.endgame_wld_empties);
 
         const bool exact_eg = (empties <= eff_exact_eg);
-        const bool wld_eg   = (!exact_eg && eff_wld_eg > eff_exact_eg &&
+        const bool wld_eg   = (!use_eg_ladder && !exact_eg && eff_wld_eg > eff_exact_eg &&
                                empties <= eff_wld_eg);
-        const bool sel_eg   = (!exact_eg && cfg.mpc_enabled && mpc_ != nullptr &&
+        const bool sel_eg   = (!use_eg_ladder && !exact_eg && cfg.mpc_enabled && mpc_ != nullptr &&
                                cfg.endgame_mpc_empties > eff_exact_eg &&
                                empties <= cfg.endgame_mpc_empties &&
                                mpc_->has_eg_entries());
+        const bool ladder_stages = use_eg_ladder && !exact_eg;
         const int sel_warmup_cap = (empties >= 27) ? 10 : 8;
         const int warmup_depth = exact_eg
             ? ((empties <= 12) ? 0 : std::min(6, empties - 2))
-            : (wld_eg ? std::min({cfg.max_depth, 8, std::max(1, empties - 2)})
-                      : (sel_eg ? std::min({cfg.max_depth, sel_warmup_cap, std::max(1, empties - 2)})
-                                : std::min(cfg.max_depth, empties)));
-        const int target_depth = (exact_eg || wld_eg || sel_eg) ? empties : warmup_depth;
+            : (ladder_stages
+                   ? ((empties <= 18)
+                          ? std::min({cfg.max_depth, 6, std::max(1, empties - 2)})
+                          : std::min({cfg.max_depth, 10, std::max(1, empties - 10)}))
+                   : (wld_eg ? std::min({cfg.max_depth, 8, std::max(1, empties - 2)})
+                             : (sel_eg ? std::min({cfg.max_depth, sel_warmup_cap, std::max(1, empties - 2)})
+                                       : std::min(cfg.max_depth, empties))));
+        const int target_depth = (exact_eg || wld_eg || sel_eg || ladder_stages) ? empties : warmup_depth;
         const int num_workers = num_threads - 1;
         if (num_workers > 0) {
             ensure_workers(num_workers);
@@ -580,27 +615,32 @@ public:
         int prev_move  = best_res.best_move;
         int prev_score = best_res.score;
         int stable_cnt = 0;
+        bool extended  = false;
+        double prev_iter_ms = 0.0;
 
         for (int d = 1; d <= warmup_depth; ++d) {
-            if (has_deadline && std::chrono::steady_clock::now() >= deadline) {
+            const auto iter_t0 = std::chrono::steady_clock::now();
+            if (has_deadline && iter_t0 >= deadline) {
                 stop_flag_.store(true, std::memory_order_relaxed);
                 break;
             }
             int iter_move = best_res.best_move;
-            const bool collect_here = (!exact_eg && !wld_eg && !sel_eg && ts_collector != nullptr && d == target_depth);
+            bool iter_easy_move = false;
+            const bool collect_here = (!exact_eg && !wld_eg && !sel_eg && !ladder_stages && ts_collector != nullptr && d == target_depth);
             if (collect_here) {
                 ts_collector->reset_move(hash_board(P, O));
                 main_ts.ts_collector = ts_collector;
             }
             int sc = 0;
-            if (d >= 5 && !exact_eg && !wld_eg && !sel_eg && !collect_here &&
+            if (d >= 5 && !exact_eg && !wld_eg && !sel_eg && !ladder_stages && !collect_here &&
                 std::abs(best_res.score) < SCORE_MAX - 512) {
                 int delta = 192;
                 int aw_a  = std::max(-SCORE_INF, best_res.score - delta);
                 int aw_b  = std::min( SCORE_INF, best_res.score + delta);
                 while (true) {
                     iter_move = best_res.best_move;
-                    sc = search_root_window(P, O, d, aw_a, aw_b, ply, mpc_lvl, cfg, main_eval, main_ts, iter_move);
+                    iter_easy_move = false;
+                    sc = search_root_window(P, O, d, aw_a, aw_b, ply, mpc_lvl, cfg, main_eval, main_ts, iter_move, &iter_easy_move);
                     if (std::abs(sc) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) break;
                     if (sc <= aw_a && aw_a > -SCORE_INF) {
                         delta *= 2;
@@ -613,7 +653,7 @@ public:
                     }
                 }
             } else {
-                sc = search_root(P, O, d, ply, mpc_lvl, cfg, main_eval, main_ts, iter_move);
+                sc = search_root(P, O, d, ply, mpc_lvl, cfg, main_eval, main_ts, iter_move, &iter_easy_move);
             }
             if (collect_here) {
                 main_ts.ts_collector = nullptr;
@@ -623,6 +663,13 @@ public:
                 if (ts_collector != nullptr) ts_collector->clear_move();
                 break;
             }
+            const auto iter_t1 = std::chrono::steady_clock::now();
+            const double iter_ms = std::chrono::duration<double, std::milli>(iter_t1 - iter_t0).count();
+            const double ebf = (d <= 3 || prev_iter_ms < 0.5)
+                ? 2.5
+                : std::clamp(iter_ms / std::max(0.5, prev_iter_ms), 1.8, 3.8);
+            prev_iter_ms = iter_ms;
+
             best_res.best_move = iter_move;
             best_res.score = std::clamp(sc, -SCORE_MAX, SCORE_MAX);
             best_res.completed_depth = d;
@@ -633,11 +680,13 @@ public:
 
             if (d >= 2) {
                 const int score_diff = std::abs(best_res.score - prev_score);
-                if (iter_move != prev_move || score_diff >= 192) {
+                const bool move_changed = (iter_move != prev_move);
+                const bool score_dropped = (best_res.score <= prev_score - 192);
+                if (move_changed || score_dropped || score_diff >= 192) {
                     stable_cnt = 0;
-                    if (has_soft) {
-                        cur_soft_ms = std::min(hard_cap,
-                            std::max(cur_soft_ms, static_cast<double>(cfg.soft_time_limit_ms) * 1.4));
+                    if (has_soft && !extended && (move_changed || score_dropped)) {
+                        cur_soft_ms = std::min(hard_cap, cur_soft_ms * 1.55);
+                        extended = true;
                     }
                 } else if (score_diff <= 64) {
                     ++stable_cnt;
@@ -648,17 +697,116 @@ public:
             prev_move  = iter_move;
             prev_score = best_res.score;
 
-            if (has_soft && !exact_eg && !wld_eg && !sel_eg && d < warmup_depth) {
-                const double elapsed_ms = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - start_tp).count();
-                if (elapsed_ms >= cur_soft_ms ||
-                    (d >= 10 && stable_cnt >= 3 && elapsed_ms >= cur_soft_ms * 0.65)) {
+            if (has_soft && !exact_eg && !wld_eg && !sel_eg && !ladder_stages && d < warmup_depth) {
+                const double elapsed_ms = std::chrono::duration<double, std::milli>(iter_t1 - start_tp).count();
+                double eff_soft_ms = cur_soft_ms;
+                if (d >= 8 && stable_cnt >= 2 && (iter_easy_move || std::abs(best_res.score) >= 3072)) {
+                    eff_soft_ms = cur_soft_ms * 0.50;
+                }
+                if (elapsed_ms >= eff_soft_ms ||
+                    (d >= 4 && (elapsed_ms + 0.58 * (ebf * iter_ms) > eff_soft_ms))) {
                     break;
                 }
             }
         }
 
-        const bool do_eg_safety = (has_deadline || has_soft) && (exact_eg || wld_eg) &&
+        // E5-B: 6-stage endgame selectivity ladder (73% -> 87% -> 95% -> 98% -> 99% -> 100%)
+        if (ladder_stages && !best_res.exact_endgame && !stop_flag_.load(std::memory_order_relaxed)) {
+            const bool has_eg_mpc = (cfg.mpc_enabled && mpc_ != nullptr &&
+                                     mpc_->has_eg_entries() && empties <= MpcTable::kEgMpcMaxEmpties);
+            std::vector<uint8_t> stages;
+            if (!has_eg_mpc) {
+                stages = {0};
+            } else if (empties <= 18) {
+                stages = {2, 0};
+            } else {
+                stages = {5, 4, 3, 2, 1, 0};
+            }
+
+            // Predicted next-stage time growth factors for transitions:
+            // lvl 5->4 (73->87), 4->3 (87->95), 3->2 (95->98), 2->1 (98->99), 1->0 (99->100)
+            auto next_kappa = [](uint8_t cur_lvl, uint8_t nxt_lvl) constexpr noexcept -> double {
+                if (cur_lvl == 5) return 1.65;
+                if (cur_lvl == 4) return 1.95;
+                if (cur_lvl == 3) return 2.40;
+                if (cur_lvl == 2 && nxt_lvl == 1) return 2.25;
+                if (cur_lvl == 2 && nxt_lvl == 0) return 4.50;
+                return 3.38; // 1 -> 0
+            };
+
+            SearchConfig ladder_cfg = cfg;
+            ladder_cfg.endgame_mpc_empties = std::max(cfg.endgame_mpc_empties, empties);
+            ladder_cfg.multi_stage_mpc     = true;
+            ladder_cfg.endgame_exact_empties = std::min(cfg.endgame_exact_empties, 16);
+
+            SearchConfig exact_cfg = cfg;
+            exact_cfg.endgame_exact_empties = std::max(cfg.endgame_exact_empties, empties);
+
+            int eg_prev_move  = best_res.best_move;
+            int eg_prev_score = best_res.score;
+            int eg_stable_cnt = 0;
+
+            for (size_t si = 0; si < stages.size(); ++si) {
+                if (stop_flag_.load(std::memory_order_relaxed) ||
+                    (has_deadline && std::chrono::steady_clock::now() >= deadline)) {
+                    stop_flag_.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                const uint8_t st_lvl = stages[si];
+                const auto st_t0 = std::chrono::steady_clock::now();
+                bool ok = false;
+                if (st_lvl == 0) {
+                    int iter_move = best_res.best_move;
+                    int sc = search_root(P, O, empties, ply, 0, exact_cfg, main_eval, main_ts, iter_move);
+                    if (std::abs(sc) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
+                        stop_flag_.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    best_res.best_move = iter_move;
+                    best_res.score = std::clamp(sc, -SCORE_MAX, SCORE_MAX);
+                    best_res.completed_depth = empties;
+                    best_res.exact_endgame = true;
+                    ok = true;
+                } else {
+                    ok = run_sel_eg_aspiration(
+                        P, O, empties, ply, st_lvl, ladder_cfg, main_eval, main_ts,
+                        best_res.best_move, best_res.score, best_res.completed_depth, true
+                    );
+                    if (!ok || stop_flag_.load(std::memory_order_relaxed)) {
+                        break;
+                    }
+                    best_res.exact_endgame = false;
+                }
+                const auto st_t1 = std::chrono::steady_clock::now();
+                const double dt_s = std::chrono::duration<double, std::milli>(st_t1 - st_t0).count();
+
+                if (si > 0) {
+                    if (best_res.best_move == eg_prev_move && std::abs(best_res.score - eg_prev_score) <= 128) {
+                        ++eg_stable_cnt;
+                    } else {
+                        eg_stable_cnt = 0;
+                    }
+                }
+                eg_prev_move  = best_res.best_move;
+                eg_prev_score = best_res.score;
+
+                if (si + 1 < stages.size()) {
+                    const double elapsed_ms = std::chrono::duration<double, std::milli>(st_t1 - start_tp).count();
+                    double t_soft_eg = (empties <= sd_est)
+                        ? std::max(cur_soft_ms, hard_cap * 0.85)
+                        : cur_soft_ms;
+                    if (st_lvl <= 2 && eg_stable_cnt >= 2) {
+                        t_soft_eg *= 0.72;
+                    }
+                    const double kappa = next_kappa(st_lvl, stages[si + 1]);
+                    if (elapsed_ms + kappa * dt_s > t_soft_eg) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        const bool do_eg_safety = !ladder_stages && (has_deadline || has_soft) && (exact_eg || wld_eg) &&
                                   (empties >= 19) &&
                                   cfg.mpc_enabled && mpc_ != nullptr &&
                                   mpc_->has_eg_entries() &&
@@ -689,7 +837,7 @@ public:
             }
         }
 
-        if (!eg_safety_stop && exact_eg && !best_res.exact_endgame && !stop_flag_.load(std::memory_order_relaxed)) {
+        if (!ladder_stages && !eg_safety_stop && exact_eg && !best_res.exact_endgame && !stop_flag_.load(std::memory_order_relaxed)) {
             if (has_deadline && std::chrono::steady_clock::now() >= deadline) {
                 stop_flag_.store(true, std::memory_order_relaxed);
             } else {
@@ -704,7 +852,7 @@ public:
                     best_res.exact_endgame = true;
                 }
             }
-        } else if (!eg_safety_stop && !exact_eg) {
+        } else if (!ladder_stages && !eg_safety_stop && !exact_eg) {
             bool wld_resolved = false;
             if (wld_eg && !stop_flag_.load(std::memory_order_relaxed)) {
                 if (has_deadline && std::chrono::steady_clock::now() >= deadline) {
@@ -1215,15 +1363,15 @@ private:
 
     int search_root(uint64_t P, uint64_t O, int depth, int ply, uint8_t mpc_lvl,
                     const SearchConfig& cfg, Eval& eval, detail::ThreadState& ts,
-                    int& out_best_move) noexcept {
+                    int& out_best_move, bool* out_easy_move = nullptr) noexcept {
         return search_root_window(P, O, depth, -SCORE_INF, SCORE_INF, ply, mpc_lvl, cfg,
-                                  eval, ts, out_best_move);
+                                  eval, ts, out_best_move, out_easy_move);
     }
 
     int search_root_window(uint64_t P, uint64_t O, int depth, int alpha_in, int beta_in,
                            int ply, uint8_t mpc_lvl,
                            const SearchConfig& cfg, Eval& eval, detail::ThreadState& ts,
-                           int& out_best_move) noexcept {
+                           int& out_best_move, bool* out_easy_move = nullptr) noexcept {
         const int empties = 64 - bb::popcount(P | O);
         if (empties <= cfg.endgame_exact_empties && depth >= empties) {
             const uint8_t parity = compute_parity(P, O);
@@ -1332,7 +1480,9 @@ private:
         int alpha = alpha_in;
         const int beta = beta_in;
         int best = -SCORE_INF;
+        int second_best = -SCORE_INF;
         uint8_t best_sq = MOVE_NONE;
+        bool beta_cut = false;
 
         for (int i = 0; i < n; ++i) {
             int best_idx = i;
@@ -1367,15 +1517,24 @@ private:
             if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
 
             if (sc > best) {
+                if (best > second_best) second_best = best;
                 best = sc;
                 best_sq = mv.sq;
                 if (best > alpha) {
                     alpha = best;
                     if (alpha >= beta) {
+                        beta_cut = true;
                         break;
                     }
                 }
+            } else if (sc > second_best) {
+                second_best = sc;
             }
+        }
+
+        if (out_easy_move != nullptr) {
+            *out_easy_move = (!beta_cut && best > a0 && best < b0 &&
+                              (n == 1 || (second_best <= best - 384)));
         }
 
         if (best_sq != MOVE_NONE && (best > a0 || out_best_move == MOVE_NONE)) {
@@ -1758,7 +1917,7 @@ private:
                 // Disable TreeStrap collector during shallow MPC probes; allow recursive MPC for ds >= 5
                 TreeStrapCollector* const saved_ts = ts.ts_collector;
                 ts.ts_collector = nullptr;
-                const uint8_t probe_mpc_lvl = (ds >= 5) ? mpc_lvl : 0;
+                const uint8_t probe_mpc_lvl = (!cfg.mpc_no_recursive && ds >= 5) ? mpc_lvl : 0;
                 const uint8_t tt_d = static_cast<uint8_t>(std::min(depth, 63));
                 int mpc_ret = 0;
                 bool mpc_done = false;
@@ -1828,7 +1987,7 @@ private:
 
         auto run_child_move = [&](int sq, uint64_t fl, uint64_t cP, uint64_t cO,
                                   uint64_t c_moves = ~0ULL) -> bool {
-            if (!is_pv && depth < empties && move_index >= 3 && depth >= 3 && !has_static_eval) {
+            if (!cfg.disable_lmr && !is_pv && depth < empties && move_index >= 3 && depth >= 3 && !has_static_eval) {
                 static_eo = eval.evaluate_with_moves(P, O, ply, moves);
                 has_static_eval = true;
             }
@@ -1849,7 +2008,7 @@ private:
                 }
             } else {
                 int red = 0;
-                if (!is_pv && depth < empties && move_index >= 3 && depth >= 3) {
+                if (!cfg.disable_lmr && !is_pv && depth < empties && move_index >= 3 && depth >= 3) {
                     const int gap = alpha - static_cast<int>(static_eo.score);
                     if (cfg.midgame_lmr_v2) {
                         if (move_index >= 10 && depth >= 7 && gap > 1024) {

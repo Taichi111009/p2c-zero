@@ -322,6 +322,9 @@ struct EdaxBenchConfig {
     float       fast_gate_mult      = 2.5f;
     bool        fast_move_order     = false;
     bool        midgame_lmr_v2      = false;
+    bool        endgame_ladder      = false;
+    bool        disable_lmr         = false;
+    bool        mpc_no_recursive    = false;
     std::shared_ptr<const eval::EndgameMoEval> mo_eval;
     std::string log_csv;
     uint32_t    gen_id              = 0;
@@ -414,6 +417,7 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
         if (stm_is_black == engine_is_black) {
             search::SearchConfig mcfg = scfg;
             if (engine_game_time_ms > 0) {
+                mcfg.remaining_game_ms = p2c_rem_ms;
                 search::compute_move_time_budget(p2c_rem_ms, b.empties(),
                                                  mcfg.soft_time_limit_ms, mcfg.time_limit_ms);
             }
@@ -520,6 +524,9 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
             scfg.fast_gate_mult        = cfg.fast_gate_mult;
             scfg.fast_move_order       = cfg.fast_move_order;
             scfg.midgame_lmr_v2        = cfg.midgame_lmr_v2;
+            scfg.endgame_ladder        = cfg.endgame_ladder;
+            scfg.disable_lmr           = cfg.disable_lmr;
+            scfg.mpc_no_recursive      = cfg.mpc_no_recursive;
 
             auto& tstats = thread_stats[static_cast<size_t>(tid)];
             while (true) {
