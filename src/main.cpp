@@ -1160,18 +1160,19 @@ inline int cmd_train_eofm(const ArgParser& ap) {
     }
 
     p2c::train::EoFmTrainConfig cfg{};
-    cfg.num_threads    = ap.get_int("--threads", 4);
-    cfg.batch_size     = ap.get_int("--batch", 2048);
-    cfg.pairs_per_step = ap.get_int("--pairs-per-step", 256);
-    cfg.phase1_epochs  = ap.get_int("--phase1-epochs", 2);
-    cfg.phase2_epochs  = ap.get_int("--phase2-epochs", 3);
-    cfg.sigma_epochs   = ap.get_int("--sigma-epochs", 8);
-    cfg.p1_lr_start    = static_cast<float>(ap.get_double("--p1-lr", 0.025));
-    cfg.p1_lr_end      = static_cast<float>(ap.get_double("--p1-lr-end", 0.008));
-    cfg.p2_lr_start    = static_cast<float>(ap.get_double("--p2-lr", 0.015));
-    cfg.p2_lr_end      = static_cast<float>(ap.get_double("--p2-lr-end", 0.0015));
-    cfg.min_fm_count   = ap.get_int("--min-fm-count", 15);
-    cfg.seed           = ap.get_u64("--seed", 0xE6B00001ULL);
+    cfg.num_threads     = ap.get_int("--threads", 4);
+    cfg.batch_size      = ap.get_int("--batch", 2048);
+    cfg.pairs_per_step  = ap.get_int("--pairs-per-step", 256);
+    cfg.phase1_epochs   = ap.get_int("--phase1-epochs", 3);
+    cfg.phase2_epochs   = ap.get_int("--phase2-epochs", 4);
+    cfg.sigma_epochs    = ap.get_int("--sigma-epochs", 8);
+    cfg.p1_lr_start     = static_cast<float>(ap.get_double("--p1-lr", 0.030));
+    cfg.p1_lr_end       = static_cast<float>(ap.get_double("--p1-lr-end", 0.005));
+    cfg.p2_lr_start     = static_cast<float>(ap.get_double("--p2-lr", 0.015));
+    cfg.p2_lr_end       = static_cast<float>(ap.get_double("--p2-lr-end", 0.001));
+    cfg.p2_lin_lr_ratio = static_cast<float>(ap.get_double("--p2-lin-lr-ratio", 0.40));
+    cfg.min_fm_count    = ap.get_int("--min-fm-count", 15);
+    cfg.seed            = ap.get_u64("--seed", 0xE6B00001ULL);
 
     p2c::train::EoFmTrainer trainer(cfg.seed);
     const auto rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg);

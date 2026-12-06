@@ -62,6 +62,17 @@ public:
         }
     }
 
+    // Maps midgame/probe selectivity threshold `t` to the matching 3-bit TT confidence tier:
+    // smaller mpc_level == higher confidence (0: exact, 1: >=3.00, 2: >=2.30, 3: >=1.75, 4: >=1.30, 5: <1.30).
+    static constexpr uint8_t midgame_mpc_level_for_t(float t) noexcept {
+        if (t <= 0.0f)  return 0u;
+        if (t >= 3.00f) return 1u;
+        if (t >= 2.30f) return 2u;
+        if (t >= 1.75f) return 3u;
+        if (t >= 1.30f) return 4u;
+        return 5u;
+    }
+
     MpcTable() noexcept {
         mean_leaf_sigma_.fill(640.0f);
         fast_gate_sigma_.fill(640.0f);

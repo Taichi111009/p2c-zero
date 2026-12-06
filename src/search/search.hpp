@@ -393,6 +393,11 @@ public:
     void bump_generation() noexcept { gen_ = static_cast<uint8_t>((gen_ + 1) & 0x7F); }
     uint8_t generation() const noexcept { return gen_; }
 
+    uint8_t resolve_midgame_mpc_level(const SearchConfig& cfg) const noexcept {
+        if (!cfg.mpc_enabled || mpc_ == nullptr || cfg.mpc_level == 0u) return 0u;
+        return MpcTable::midgame_mpc_level_for_t(cfg.mpc_t_base);
+    }
+
     // Prove via TT bounds or a narrow NWS on (cP, cO) that playing `sq` from (P, O)
     // yields score >= threshold (i.e. child value <= -threshold).
     bool prove_move_ge(uint64_t P, uint64_t O, int sq, int depth, int ply,
@@ -404,7 +409,7 @@ public:
         const uint64_t cO = P ^ fl ^ (1ULL << sq);
         const int c_empties = 64 - bb::popcount(cP | cO);
         const int c_depth = std::max(0, depth - 1);
-        const uint8_t mpc_lvl = (cfg.mpc_enabled && mpc_ != nullptr) ? cfg.mpc_level : 0;
+        const uint8_t mpc_lvl = resolve_midgame_mpc_level(cfg);
 
         TTData ctd{};
         if (tt_.probe(hash_board(cP, cO), ctd)) {
@@ -502,7 +507,7 @@ public:
         cfg.num_threads = 1;
         cfg.mpc_enabled = (mpc_ != nullptr);
         cfg.mpc_t_base = mpc_t_base;
-        const uint8_t mpc_lvl = cfg.mpc_enabled ? 1 : 0;
+        const uint8_t mpc_lvl = resolve_midgame_mpc_level(cfg);
 
         Eval ev = base_eval_;
         ev.reset(P, O);
@@ -544,7 +549,7 @@ public:
         cfg.num_threads = 1;
         cfg.mpc_enabled = (use_mpc && mpc_ != nullptr);
         cfg.mpc_t_base = mpc_t_base;
-        const uint8_t mpc_lvl = cfg.mpc_enabled ? 1 : 0;
+        const uint8_t mpc_lvl = resolve_midgame_mpc_level(cfg);
 
         Eval ev = base_eval_;
         ev.reset(P, O);
@@ -690,7 +695,7 @@ public:
             main_ts.local_tt = main_local_tt_.get();
         }
 
-        const uint8_t mpc_lvl = (cfg.mpc_enabled && mpc_ != nullptr) ? cfg.mpc_level : 0;
+        const uint8_t mpc_lvl = resolve_midgame_mpc_level(cfg);
         int prev_move  = best_res.best_move;
         int prev_score = best_res.score;
         int stable_cnt = 0;
@@ -1027,7 +1032,9 @@ public:
                         best_res.exact_endgame = false;
                     }
                 } else {
-                    (void)run_sel_eg_aspiration(P, O, empties, ply, mpc_lvl, cfg, main_eval, main_ts,
+                    const uint8_t eg_mpc_lvl = (cfg.mpc_enabled && mpc_ != nullptr && cfg.mpc_level > 0u)
+                        ? MpcTable::midgame_mpc_level_for_t(cfg.endgame_mpc_t) : 0u;
+                    (void)run_sel_eg_aspiration(P, O, empties, ply, eg_mpc_lvl, cfg, main_eval, main_ts,
                                                 best_res.best_move, best_res.score, best_res.completed_depth, true);
                     if (!stop_flag_.load(std::memory_order_relaxed)) {
                         best_res.exact_endgame = false;
@@ -1126,7 +1133,7 @@ public:
                 int pv2_sq = MOVE_NONE;
                 int pv2_sc = -SCORE_INF;
                 const int c_depth = std::max(0, r.completed_depth - 1);
-                const uint8_t mpc_lvl = (cfg.mpc_enabled && mpc_ != nullptr) ? cfg.mpc_level : 0;
+                const uint8_t mpc_lvl = resolve_midgame_mpc_level(cfg);
 
                 Eval ev = base_eval_;
                 ev.reset(P, O);
@@ -1324,7 +1331,7 @@ private:
             ts.abort = AbortGuard{&stop_flag_, has_deadline, deadline, false};
             ts.clear_heuristics();
 
-            const uint8_t mpc_lvl = (cfg.mpc_enabled && mpc_ != nullptr) ? cfg.mpc_level : 0;
+            const uint8_t mpc_lvl = resolve_midgame_mpc_level(cfg);
             const int empties = 64 - bb::popcount(P | O);
             const int eff_exact_eg = (has_deadline && cfg.time_limit_ms < 100)
                 ? std::min(cfg.endgame_exact_empties, 19)
@@ -1426,7 +1433,9 @@ private:
                                                         dummy_move, warmup_score, dummy_cd, false);
                         }
                     } else {
-                        (void)run_sel_eg_aspiration(P, O, empties, ply, mpc_lvl, cfg, local_eval, ts,
+                        const uint8_t eg_mpc_lvl = (cfg.mpc_enabled && mpc_ != nullptr && cfg.mpc_level > 0u)
+                            ? MpcTable::midgame_mpc_level_for_t(cfg.endgame_mpc_t) : 0u;
+                        (void)run_sel_eg_aspiration(P, O, empties, ply, eg_mpc_lvl, cfg, local_eval, ts,
                                                     dummy_move, warmup_score, dummy_cd, false);
                     }
                 }
@@ -2115,9 +2124,7 @@ private:
                     child_t = is_eg_mpc
                         ? std::max(cur_eg_t + 0.65f, 2.20f)
                         : std::min(cur_mid_t + 0.50f, 2.10f);
-                    probe_mpc_lvl = is_eg_mpc
-                        ? std::min<uint8_t>(mpc_lvl, (child_t >= 3.30f) ? 1u : ((child_t >= 2.60f) ? 2u : 3u))
-                        : mpc_lvl;
+                    probe_mpc_lvl = std::min<uint8_t>(mpc_lvl, MpcTable::midgame_mpc_level_for_t(child_t));
                 }
                 const uint8_t next_probe_depth = static_cast<uint8_t>(mpc_probe_depth + 1);
                 int mpc_ret = 0;

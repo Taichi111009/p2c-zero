@@ -1666,6 +1666,70 @@ static void test_phase_e6b_calibrate_fastgate_smoke(const std::vector<XotOpening
                 static_cast<unsigned long long>(res.total_collected));
 }
 
+static void test_phase_e6c_mpc_level_tag_regression(const std::vector<XotOpening>& openings) {
+    CHECK(MpcTable::midgame_mpc_level_for_t(0.0f)  == 0u);
+    CHECK(MpcTable::midgame_mpc_level_for_t(3.30f) == 1u);
+    CHECK(MpcTable::midgame_mpc_level_for_t(2.60f) == 2u);
+    CHECK(MpcTable::midgame_mpc_level_for_t(1.95f) == 3u);
+    CHECK(MpcTable::midgame_mpc_level_for_t(1.45f) == 4u);
+    CHECK(MpcTable::midgame_mpc_level_for_t(1.15f) == 5u);
+
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+    TranspositionTable tt(4);
+    SearchEngine<eval::MobilityEval> eng(tt, &mpc, eval::MobilityEval{});
+
+    const Board& b = openings[0].board;
+    const int ply  = openings[0].ply;
+    const uint64_t root_key = hash_board(b.P, b.O);
+
+    // 1. Loose midgame search (t=1.45, default mpc_level=1): MUST tag TT with mpc_level == 4 (not 1).
+    SearchConfig sc_loose{};
+    sc_loose.max_depth             = 6;
+    sc_loose.endgame_exact_empties = 0;
+    sc_loose.endgame_mpc_empties   = 0;
+    sc_loose.mpc_enabled           = true;
+    sc_loose.mpc_t_base            = 1.45f;
+    sc_loose.num_threads           = 1;
+    (void)eng.search(b.P, b.O, ply, sc_loose);
+
+    TTData td{};
+    CHECK(tt.probe(root_key, td));
+    CHECK(td.mpc_level == 4u);
+
+    // 2. Stricter midgame/probe search (t=2.60 -> mpc_level=2) MUST NOT be satisfied by lvl 4:
+    // poison root_key at lvl 4 with bogus +30000 score; sc_strict (t=2.60 -> lvl 2) must reject it & store lvl 2.
+    tt.store(root_key, 6, false, 4, 30000, 30000, td.best_move, eng.generation());
+    SearchConfig sc_strict = sc_loose;
+    sc_strict.mpc_t_base = 2.60f;
+    const auto r_strict = eng.search(b.P, b.O, ply, sc_strict);
+    CHECK(std::abs(r_strict.score) < 30000);
+    CHECK(tt.probe(root_key, td));
+    CHECK(td.mpc_level == 2u);
+
+    // 3. t=3.30 (mpc_level=1) must store lvl 1, and a same-generation prove_move_ge at t=1.45 (lvl 4)
+    // must NOT downgrade child's lvl 1 tag.
+    SearchConfig sc_lvl1 = sc_loose;
+    sc_lvl1.mpc_t_base = 3.30f;
+    (void)eng.search(b.P, b.O, ply, sc_lvl1);
+    CHECK(tt.probe(root_key, td));
+    CHECK(td.mpc_level == 1u);
+
+    const uint64_t m = bb::get_moves(b.P, b.O);
+    const int sq0 = bb::ctz(m);
+    const uint64_t fl0 = bb::calc_flip(b.P, b.O, sq0);
+    const uint64_t cP0 = b.O ^ fl0;
+    const uint64_t cO0 = b.P ^ fl0 ^ (1ULL << sq0);
+    const uint64_t ck0 = hash_board(cP0, cO0);
+    tt.store(ck0, 5, false, 1, -2000, 2000, MOVE_NONE, eng.generation());
+    uint64_t pnodes = 0;
+    (void)eng.prove_move_ge(b.P, b.O, sq0, 6, ply, 0, sc_loose, pnodes);
+    CHECK(tt.probe(ck0, td));
+    CHECK(td.mpc_level == 1u);
+
+    std::printf("[PASS] Phase E6-C mpc_level false-tag regression (t=1.45->lvl4, t=2.60->lvl2, t=3.30->lvl1 TT isolation OK)\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -1688,6 +1752,7 @@ int main() {
     test_phase_e5c_mpc_and_local_tt_smoke(openings);
     test_phase_e6a_eofm_search_smoke(openings);
     test_phase_e6b_calibrate_fastgate_smoke(openings);
+    test_phase_e6c_mpc_level_tag_regression(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);

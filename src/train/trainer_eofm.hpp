@@ -35,31 +35,33 @@ namespace p2c::train {
 // -----------------------------------------------------------------------------
 
 struct EoFmTrainConfig {
-    int      batch_size      = 2048;
-    int      pairs_per_step  = 256;
-    int      num_threads     = 4;
-    int      phase1_epochs   = 2;
-    int      phase2_epochs   = 3;
-    int      sigma_epochs    = 8;
-    float    p1_lr_start     = 0.025f;
-    float    p1_lr_end       = 0.008f;
-    float    p2_lr_start     = 0.015f;
-    float    p2_lr_end       = 0.0015f;
-    float    p2_lin_lr_ratio = 0.30f;
-    float    beta1           = 0.9f;
-    float    beta2           = 0.999f;
-    float    eps             = 1e-8f;
-    int      min_fm_count    = 15;
-    float    pat_dropout     = 0.08f;
-    float    dim_dropout     = 0.15f;
-    float    lam_adj_lin     = 0.08f;
-    float    lam_adj_fm      = 0.16f;
-    float    pair_loss_w     = 0.80f;
-    bool     fm_enabled      = false;
-    bool     apply_dropout   = false;
-    float    lr              = 0.025f;
-    float    lin_lr_mult     = 1.0f;
-    uint64_t seed            = 0xE6B00001ULL;
+    int      batch_size       = 2048;
+    int      pairs_per_step   = 256;
+    int      num_threads      = 4;
+    int      phase1_epochs    = 3;
+    int      phase2_epochs    = 4;
+    int      sigma_epochs     = 8;
+    float    p1_lr_start      = 0.030f;
+    float    p1_lr_end        = 0.005f;
+    float    p2_lr_start      = 0.015f;
+    float    p2_lr_end        = 0.001f;
+    float    p2_lin_lr_ratio  = 0.40f;
+    float    beta1            = 0.9f;
+    float    beta2            = 0.999f;
+    float    eps              = 1e-8f;
+    int      min_fm_count     = 15;
+    float    pat_dropout      = 0.08f;
+    float    dim_dropout      = 0.15f;
+    float    smooth_alpha_lin = 0.02f;
+    float    smooth_alpha_fm  = 0.04f;
+    float    aux_s1_loss_w    = 0.15f;
+    float    aux_g2_loss_w    = 0.08f;
+    float    pair_loss_w      = 0.80f;
+    bool     fm_enabled       = false;
+    bool     apply_dropout    = false;
+    float    lr               = 0.030f;
+    float    lin_lr_mult      = 1.0f;
+    uint64_t seed             = 0xE6B00001ULL;
 };
 
 struct EoFmValReport {
@@ -409,7 +411,9 @@ public:
             ForwardCache fc;
             double       target   = 0.0;
             double       w_total  = 0.0;
-            double       d_pred   = 0.0; // gradient excluding L_slope
+            double       d_pred   = 0.0; // gradient wrt y_full excluding L_slope
+            double       d_s1     = 0.0; // gradient wrt y_s1 from Stage-1 auxiliary Huber
+            double       d_g2     = 0.0; // gradient wrt y_g2 from Gate-2 auxiliary Huber
             double       g_slope  = 0.0;
             bool         is_slope = false;
         };
@@ -456,7 +460,18 @@ public:
                 const double p_y = detail::stable_sigmoid(b);
                 const double l_wdl = (bs.wdl_tau * bs.wdl_tau)
                                    * (detail::stable_softplus(a) - detail::stable_softplus(b) - p_y * (a - b));
-                total += inv_b * w_tot * (bs.hub_ratio * l_hub + bs.wdl_ratio * l_wdl);
+                double l_aux = 0.0;
+                if (cfg.aux_s1_loss_w > 0.0f) {
+                    double d_s1h = 0.0;
+                    l_aux += static_cast<double>(cfg.aux_s1_loss_w)
+                           * detail::huber_loss_and_grad(fc.y_s1, target, bs.huber_delta, d_s1h);
+                }
+                if (cfg.aux_g2_loss_w > 0.0f) {
+                    double d_g2h = 0.0;
+                    l_aux += static_cast<double>(cfg.aux_g2_loss_w)
+                           * detail::huber_loss_and_grad(fc.y_g2, target, bs.huber_delta, d_g2h);
+                }
+                total += inv_b * w_tot * (bs.hub_ratio * l_hub + bs.wdl_ratio * l_wdl + l_aux);
 
                 if ((s.flags & S32_IS_LEAF_RESEARCH) == 0u) {
                     auto& bk = bstats[static_cast<size_t>(fc.bucket)];
@@ -550,8 +565,22 @@ public:
                                        * (detail::stable_softplus(a) - detail::stable_softplus(b) - p_y * (a - b));
                     const double d_wdl = bs.wdl_tau * (p_v - p_y);
 
-                    const double l_val = item.w_total * (bs.hub_ratio * l_hub + bs.wdl_ratio * l_wdl);
+                    double l_aux = 0.0;
+                    double d_s1h = 0.0;
+                    double d_g2h = 0.0;
+                    if (cfg.aux_s1_loss_w > 0.0f) {
+                        l_aux += static_cast<double>(cfg.aux_s1_loss_w)
+                               * detail::huber_loss_and_grad(item.fc.y_s1, item.target, bs.huber_delta, d_s1h);
+                    }
+                    if (cfg.aux_g2_loss_w > 0.0f) {
+                        l_aux += static_cast<double>(cfg.aux_g2_loss_w)
+                               * detail::huber_loss_and_grad(item.fc.y_g2, item.target, bs.huber_delta, d_g2h);
+                    }
+
+                    const double l_val = item.w_total * (bs.hub_ratio * l_hub + bs.wdl_ratio * l_wdl + l_aux);
                     item.d_pred = inv_b * item.w_total * (bs.hub_ratio * d_hub + bs.wdl_ratio * d_wdl);
+                    item.d_s1   = inv_b * item.w_total * static_cast<double>(cfg.aux_s1_loss_w) * d_s1h;
+                    item.d_g2   = inv_b * item.w_total * static_cast<double>(cfg.aux_g2_loss_w) * d_g2h;
                     item.is_slope = ((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
 
                     const double err = item.fc.y_full - item.target;
@@ -644,7 +673,9 @@ public:
             for (const auto& it : tw.cache) {
                 if (it.w_total <= 0.0) continue;
                 const double g = it.d_pred + it.g_slope;
-                if (g != 0.0) backward_from_cache(it.fc, g, cfg, tw);
+                if (g != 0.0 || it.d_g2 != 0.0 || it.d_s1 != 0.0) {
+                    backward_from_cache(it.fc, g, cfg, tw, it.d_g2, it.d_s1);
+                }
             }
             if (P > 0u) {
                 auto& ptw = pair_work_[static_cast<size_t>(tid)];
@@ -764,7 +795,17 @@ public:
                 const double p_v = detail::stable_sigmoid(it.fc.y_full / bs.wdl_tau);
                 const double p_y = detail::stable_sigmoid(it.target / bs.wdl_tau);
                 const double d_wdl = bs.wdl_tau * (p_v - p_y);
+                double d_s1h = 0.0;
+                double d_g2h = 0.0;
+                if (cfg.aux_s1_loss_w > 0.0f) {
+                    (void)detail::huber_loss_and_grad(it.fc.y_s1, it.target, bs.huber_delta, d_s1h);
+                }
+                if (cfg.aux_g2_loss_w > 0.0f) {
+                    (void)detail::huber_loss_and_grad(it.fc.y_g2, it.target, bs.huber_delta, d_g2h);
+                }
                 it.d_pred = inv_b * it.w_total * (bs.hub_ratio * d_hub + bs.wdl_ratio * d_wdl);
+                it.d_s1   = inv_b * it.w_total * static_cast<double>(cfg.aux_s1_loss_w) * d_s1h;
+                it.d_g2   = inv_b * it.w_total * static_cast<double>(cfg.aux_g2_loss_w) * d_g2h;
                 it.is_slope = ((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
             }
             constexpr double kLamSlope[6] = {0.06, 0.06, 0.15, 0.15, 0.15, 0.06};
@@ -799,12 +840,12 @@ public:
                 coeff[bk] = (2.0 * kLamSlope[bk] * (S_b[bk] - 1.0)) / (nrd * D);
             }
             for (auto& it : tw.cache) {
-                if (!it.is_slope || it.w_total <= 0.0) continue;
+                if (it.w_total <= 0.0) continue;
                 const size_t bk = static_cast<size_t>(it.fc.bucket);
-                const double gs = (cnt_b[bk] >= 24u)
+                const double gs = (it.is_slope && cnt_b[bk] >= 24u)
                     ? coeff[bk] * ((it.target - y_bar[bk]) - 2.0 * S_b[bk] * (it.fc.y_full - v_bar[bk]))
                     : 0.0;
-                backward_from_cache(it.fc, it.d_pred + gs, cfg, tw);
+                backward_from_cache(it.fc, it.d_pred + gs, cfg, tw, it.d_g2, it.d_s1);
             }
         }
         if (pair_batch != nullptr && !pair_batch->empty() && cfg.pair_loss_w > 0.0f) {
@@ -1173,6 +1214,14 @@ public:
                 const float bc1 = 1.0f - std::pow(0.9f, static_cast<float>(adam_t));
                 const float bc2 = 1.0f - std::pow(0.999f, static_cast<float>(adam_t));
 
+                struct VarCoal {
+                    uint32_t k;
+                    float    g;
+                    float    avg_nbr;
+                    bool     has_nbr;
+                };
+                std::vector<VarCoal> coal;
+                coal.reserve(grad_kv.size());
                 size_t pos = 0;
                 while (pos < grad_kv.size()) {
                     const uint32_t k = grad_kv[pos].key;
@@ -1184,14 +1233,22 @@ public:
                     }
                     const int stage = static_cast<int>(k / n_s1_gz2_);
                     const uint32_t cid = k - static_cast<uint32_t>(stage) * n_s1_gz2_;
-                    double g_smooth = 0.0;
+                    double nbr_sum = 0.0;
+                    int nbr_cnt = 0;
                     if (stage - 2 >= 0) {
-                        g_smooth += 0.02 * (var_fp_[k] - var_fp_[static_cast<size_t>(stage - 2) * n_s1_gz2_ + cid]);
+                        nbr_sum += static_cast<double>(var_fp_[static_cast<size_t>(stage - 2) * n_s1_gz2_ + cid]);
+                        ++nbr_cnt;
                     }
                     if (stage + 2 < kNumStages) {
-                        g_smooth += 0.02 * (var_fp_[k] - var_fp_[static_cast<size_t>(stage + 2) * n_s1_gz2_ + cid]);
+                        nbr_sum += static_cast<double>(var_fp_[static_cast<size_t>(stage + 2) * n_s1_gz2_ + cid]);
+                        ++nbr_cnt;
                     }
-                    const float gf = static_cast<float>(g + g_smooth);
+                    const float avg_nbr = (nbr_cnt > 0) ? static_cast<float>(nbr_sum / static_cast<double>(nbr_cnt)) : 0.0f;
+                    coal.push_back(VarCoal{k, static_cast<float>(g), avg_nbr, nbr_cnt > 0});
+                }
+                for (const auto& vc : coal) {
+                    const uint32_t k = vc.k;
+                    const float gf = vc.g;
                     float& mv = m_var_[k];
                     float& vv = v_var_[k];
                     mv = 0.9f * mv + 0.1f * gf;
@@ -1199,6 +1256,9 @@ public:
                     const float mhat = mv / bc1;
                     const float vhat = vv / bc2;
                     float nxt = var_fp_[k] * (1.0f - lr * 1e-4f) - lr * mhat / (std::sqrt(vhat) + 1e-8f);
+                    if (vc.has_nbr) {
+                        nxt -= lr * 0.02f * (nxt - vc.avg_nbr);
+                    }
                     var_fp_[k] = std::clamp(nxt, 0.0f, 1.25f);
                 }
             }
@@ -1521,11 +1581,22 @@ public:
 
         // 4. Phase 2: Unlock EO-FM factors + snapshot best half-epoch checkpoint
         init_fm_factors(seed_ ^ 0xE0F52222ULL, cfg.min_fm_count, 0.02);
+        adam_step_lin_ = 0;
+        adam_step_fm_  = 0;
         std::fill(m_w_.begin(), m_w_.end(), 0.0f);
+        std::fill(v_w_.begin(), v_w_.end(), 0.0f);
+        std::fill(m_e_.begin(), m_e_.end(), 0.0f);
+        std::fill(v_e_.begin(), v_e_.end(), 0.0f);
+        std::fill(m_o_.begin(), m_o_.end(), 0.0f);
+        std::fill(v_o_.begin(), v_o_.end(), 0.0f);
         std::fill(m_s2_.begin(), m_s2_.end(), 0.0f);
+        std::fill(v_s2_.begin(), v_s2_.end(), 0.0f);
         std::fill(m_vm_mob_.begin(), m_vm_mob_.end(), 0.0f);
+        std::fill(v_vm_mob_.begin(), v_vm_mob_.end(), 0.0f);
         std::fill(m_vm_pot_.begin(), m_vm_pot_.end(), 0.0f);
+        std::fill(v_vm_pot_.begin(), v_vm_pot_.end(), 0.0f);
         std::fill(m_bias_.begin(), m_bias_.end(), 0.0f);
+        std::fill(v_bias_.begin(), v_bias_.end(), 0.0f);
 
         EoFmTrainConfig p2_cfg = cfg;
         p2_cfg.fm_enabled    = true;
@@ -1588,6 +1659,7 @@ public:
 
         const auto [nll0, nll1] = train_faithful_sigma_oof(ring, val_indices, p2_cfg);
         std::printf("[Phase3 Frozen-Trunk OOF Sigma] Val Gaussian NLL: %.4f -> %.4f\n", nll0, nll1);
+        print_weight_stats(cfg.min_fm_count);
         std::fflush(stdout);
 
         auto qw = export_quantized_weights(cfg.min_fm_count, true);
@@ -1775,44 +1847,102 @@ private:
         return total;
     }
 
-    void backward_from_cache(const ForwardCache& fc, double g_out,
-                             const EoFmTrainConfig& cfg, ThreadGrad& tw) const noexcept {
-        if (g_out == 0.0) return;
+    void print_weight_stats(int min_fm_count = 15) const {
+        std::printf("[EoFmTrainer Weight Stats] Stage | w_rms/max | s2_rms/max | vm_rms/max | vp_rms/max | fm_rms/max | bias\n");
+        for (int st = 0; st < kNumStages; ++st) {
+            const size_t w_beg  = static_cast<size_t>(st) * n_s1_d4_;
+            const size_t gz_beg = static_cast<size_t>(st) * n_s1_gz2_;
+            const size_t s2_beg = static_cast<size_t>(st) * n_s2_d4_;
+            const size_t vm_beg = static_cast<size_t>(st) * kVmobStride;
+            auto rms_max = [](const float* p, size_t n, const uint32_t* cnt, uint32_t min_cnt) -> std::pair<double, double> {
+                double sq = 0.0, mx = 0.0;
+                size_t active = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    if (cnt != nullptr && cnt[i] < min_cnt) continue;
+                    const double v = static_cast<double>(p[i]);
+                    const double av = std::abs(v);
+                    sq += v * v;
+                    if (av > mx) mx = av;
+                    ++active;
+                }
+                return {active ? std::sqrt(sq / static_cast<double>(active)) : 0.0, mx};
+            };
+            const auto [wr, wm]   = rms_max(w_.data() + w_beg, n_s1_d4_, cnt_s1_d4_.data() + w_beg, 1u);
+            const auto [s2r, s2m] = rms_max(s2_.data() + s2_beg, n_s2_d4_, cnt_s2_d4_.data() + s2_beg, 1u);
+            const auto [vmr, vmm] = rms_max(vmob_mob_.data() + vm_beg, kVmobStride, nullptr, 0u);
+            const auto [vpr, vpm] = rms_max(vmob_pot_.data() + vm_beg, kVmobStride, nullptr, 0u);
+            double fsq = 0.0, fmx = 0.0;
+            size_t fact = 0;
+            for (uint32_t g = 0; g < n_s1_gz2_; ++g) {
+                if (cnt_s1_gz2_[gz_beg + g] < static_cast<uint32_t>(min_fm_count)) continue;
+                const size_t off = (gz_beg + g) * 6u;
+                for (int d = 0; d < 6; ++d) {
+                    const double ve = std::abs(static_cast<double>(e_[off + d]));
+                    const double vo = std::abs(static_cast<double>(o_[off + d]));
+                    fsq += ve * ve + vo * vo;
+                    fmx = std::max(fmx, std::max(ve, vo));
+                    fact += 2u;
+                }
+            }
+            const double fmr = fact ? std::sqrt(fsq / static_cast<double>(fact)) : 0.0;
+            std::printf("  st=%2d | %.3f/%.2f | %.3f/%.2f | %.3f/%.2f | %.3f/%.2f | %.3f/%.2f | %+.3f\n",
+                        st, wr, wm, s2r, s2m, vmr, vmm, vpr, vpm, fmr, fmx,
+                        static_cast<double>(bias_[static_cast<size_t>(st)]));
+        }
+    }
+
+    void backward_from_cache(const ForwardCache& fc, double g_full,
+                             const EoFmTrainConfig& cfg, ThreadGrad& tw,
+                             double g_g2 = 0.0, double g_s1 = 0.0) const noexcept {
+        const double g_s2_in = g_full;
+        const double g_vm_in = g_full + g_g2;
+        const double g_s1_in = g_full + g_g2 + g_s1;
+        if (g_s2_in == 0.0 && g_vm_in == 0.0 && g_s1_in == 0.0) return;
+
         const uint32_t w_base  = static_cast<uint32_t>(fc.st) * n_s1_d4_;
         const uint32_t gz_base = static_cast<uint32_t>(fc.st) * n_s1_gz2_;
         const uint32_t s2_base = static_cast<uint32_t>(fc.st) * n_s2_d4_;
         const uint32_t vm_base = static_cast<uint32_t>(fc.st) * kVmobStride;
-        const float gf = static_cast<float>(g_out);
 
-        tw.g_bias[static_cast<size_t>(fc.st)] += g_out;
-        tw.g_vm_mob.push_back(SparseKV{vm_base + fc.vm_mob_idx, gf});
-        tw.g_vm_pot.push_back(SparseKV{vm_base + fc.vm_pot_idx, gf});
-
-        for (int p = 0; p < kNumS1Inst; ++p) {
-            tw.g_w.push_back(SparseKV{w_base + fc.s1_d4[p], gf});
-        }
-        for (int p = 0; p < kNumS2Inst; ++p) {
-            tw.g_s2.push_back(SparseKV{s2_base + fc.s2_d4[p], gf});
+        if (g_vm_in != 0.0) {
+            const float gf_vm = static_cast<float>(g_vm_in);
+            tw.g_vm_mob.push_back(SparseKV{vm_base + fc.vm_mob_idx, gf_vm});
+            tw.g_vm_pot.push_back(SparseKV{vm_base + fc.vm_pot_idx, gf_vm});
         }
 
-        if (cfg.fm_enabled) {
+        if (g_s2_in != 0.0) {
+            const float gf_s2 = static_cast<float>(g_s2_in);
+            for (int p = 0; p < kNumS2Inst; ++p) {
+                tw.g_s2.push_back(SparseKV{s2_base + fc.s2_d4[p], gf_s2});
+            }
+        }
+
+        if (g_s1_in != 0.0) {
+            const float gf_s1 = static_cast<float>(g_s1_in);
+            tw.g_bias[static_cast<size_t>(fc.st)] += g_s1_in;
             for (int p = 0; p < kNumS1Inst; ++p) {
-                const float mk = fc.pat_mask[p];
-                if (mk == 0.0f) continue;
-                const uint32_t eo_base = (gz_base + fc.s1_gz2[p]) * 6u;
-                const double sgn = static_cast<double>(fc.s1_sgn[p]);
-                const double mk_d = static_cast<double>(mk);
-                for (int d = 0; d < 6; ++d) {
-                    const float cm = fc.ch_mask[d];
-                    if (cm == 0.0f) continue;
-                    const double g_ch = g_out * static_cast<double>(cm);
-                    const double ev = static_cast<double>(e_[eo_base + static_cast<size_t>(d)]);
-                    const double ov = static_cast<double>(o_[eo_base + static_cast<size_t>(d)]);
-                    const float ge = static_cast<float>(g_ch * mk_d * (fc.O[d] - mk_d * sgn * ov));
-                    const float go = static_cast<float>(g_ch * mk_d * sgn * (fc.E[d] - mk_d * ev));
-                    tw.g_e.push_back(SparseKV{eo_base + static_cast<uint32_t>(d), ge});
-                    if (sgn != 0.0) {
-                        tw.g_o.push_back(SparseKV{eo_base + static_cast<uint32_t>(d), go});
+                tw.g_w.push_back(SparseKV{w_base + fc.s1_d4[p], gf_s1});
+            }
+
+            if (cfg.fm_enabled) {
+                for (int p = 0; p < kNumS1Inst; ++p) {
+                    const float mk = fc.pat_mask[p];
+                    if (mk == 0.0f) continue;
+                    const uint32_t eo_base = (gz_base + fc.s1_gz2[p]) * 6u;
+                    const double sgn = static_cast<double>(fc.s1_sgn[p]);
+                    const double mk_d = static_cast<double>(mk);
+                    for (int d = 0; d < 6; ++d) {
+                        const float cm = fc.ch_mask[d];
+                        if (cm == 0.0f) continue;
+                        const double g_ch = g_s1_in * static_cast<double>(cm);
+                        const double ev = static_cast<double>(e_[eo_base + static_cast<size_t>(d)]);
+                        const double ov = static_cast<double>(o_[eo_base + static_cast<size_t>(d)]);
+                        const float ge = static_cast<float>(g_ch * mk_d * (fc.O[d] - mk_d * sgn * ov));
+                        const float go = static_cast<float>(g_ch * mk_d * sgn * (fc.E[d] - mk_d * ev));
+                        tw.g_e.push_back(SparseKV{eo_base + static_cast<uint32_t>(d), ge});
+                        if (sgn != 0.0) {
+                            tw.g_o.push_back(SparseKV{eo_base + static_cast<uint32_t>(d), go});
+                        }
                     }
                 }
             }
@@ -1857,13 +1987,16 @@ private:
     }
 
     void apply_sharded_updates(int active_threads, const EoFmTrainConfig& cfg, bool has_pairs) {
-        ++adam_step_;
-        const float b1   = cfg.beta1;
-        const float b2   = cfg.beta2;
-        const float bc1  = 1.0f - std::pow(b1, static_cast<float>(adam_step_));
-        const float bc2  = 1.0f - std::pow(b2, static_cast<float>(adam_step_));
-        const float lr_fm  = cfg.lr;
-        const float lr_lin = cfg.lr * cfg.lin_lr_mult;
+        ++adam_step_lin_;
+        const float b1      = cfg.beta1;
+        const float b2      = cfg.beta2;
+        const float bc1_lin = 1.0f - std::pow(b1, static_cast<float>(adam_step_lin_));
+        const float bc2_lin = 1.0f - std::pow(b2, static_cast<float>(adam_step_lin_));
+        if (cfg.fm_enabled) ++adam_step_fm_;
+        const float bc1_fm  = cfg.fm_enabled ? (1.0f - std::pow(b1, static_cast<float>(adam_step_fm_))) : 1.0f;
+        const float bc2_fm  = cfg.fm_enabled ? (1.0f - std::pow(b2, static_cast<float>(adam_step_fm_))) : 1.0f;
+        const float lr_fm   = cfg.lr;
+        const float lr_lin  = cfg.lr * cfg.lin_lr_mult;
 
         // Dense bias update (22 params)
         for (int st = 0; st < kNumStages; ++st) {
@@ -1878,7 +2011,7 @@ private:
             float& v = v_bias_[static_cast<size_t>(st)];
             m = b1 * m + (1.0f - b1) * gf;
             v = b2 * v + (1.0f - b2) * gf * gf;
-            bias_[static_cast<size_t>(st)] -= lr_lin * (m / bc1) / (std::sqrt(v / bc2) + cfg.eps);
+            bias_[static_cast<size_t>(st)] -= lr_lin * (m / bc1_lin) / (std::sqrt(v / bc2_lin) + cfg.eps);
         }
 
         // Snapshot weights only for same-parity Laplacian? With canon-sharded staging,
@@ -1922,7 +2055,15 @@ private:
         auto run_shard = [&](int sh) {
             prep_shard(sh);
 
-            // Stage-exact same-parity smoothing + Freq-AdamW updater (reads old neighbor first -> race-free!)
+            struct SmoothCoal {
+                uint32_t key;
+                float    val;
+                float    avg_nbr;
+                bool     has_nbr;
+            };
+
+            // Stage-exact Freq-AdamW updater + post-Adam Decoupled Same-Parity Smoothing
+            // (reads pre-update neighbor average before mutating param -> batch-exact & race-free!)
             auto update_linear_vec = [&](const std::vector<SparseKV>& grad_vec,
                                          std::vector<float>& param,
                                          std::vector<float>& m_vec,
@@ -1930,10 +2071,11 @@ private:
                                          const std::vector<uint32_t>* cnt_ptr,
                                          uint32_t stage_N,
                                          float lr_val,
-                                         float lam_adj,
-                                         float max_abs) {
-                // Coalesce sparse sums into (key, sum_g) first
-                std::vector<SparseKV> coal;
+                                         float smooth_alpha,
+                                         float max_abs,
+                                         double fixed_wd = -1.0) {
+                // Coalesce pure data gradients & snapshot pre-update same-parity neighbor average
+                std::vector<SmoothCoal> coal;
                 coal.reserve(grad_vec.size());
                 size_t pos = 0;
                 while (pos < grad_vec.size()) {
@@ -1944,20 +2086,22 @@ private:
                         gs += grad_vec[pos].val;
                         ++pos;
                     }
-                    // Add same-parity adjacent Laplacian BEFORE mutating param
-                    if (lam_adj > 0.0f) {
+                    double nbr_sum = 0.0;
+                    int nbr_cnt = 0;
+                    if (smooth_alpha > 0.0f) {
                         const uint32_t st  = k / stage_N;
                         const uint32_t cid = k - st * stage_N;
-                        double adj = 0.0;
                         if (st >= 2u) {
-                            adj += static_cast<double>(param[k] - param[(st - 2u) * stage_N + cid]);
+                            nbr_sum += static_cast<double>(param[(st - 2u) * stage_N + cid]);
+                            ++nbr_cnt;
                         }
                         if (st + 2u < static_cast<uint32_t>(kNumStages)) {
-                            adj += static_cast<double>(param[k] - param[(st + 2u) * stage_N + cid]);
+                            nbr_sum += static_cast<double>(param[(st + 2u) * stage_N + cid]);
+                            ++nbr_cnt;
                         }
-                        gs += static_cast<double>(lam_adj) * adj;
                     }
-                    coal.push_back(SparseKV{k, static_cast<float>(gs)});
+                    const float avg_nbr = (nbr_cnt > 0) ? static_cast<float>(nbr_sum / static_cast<double>(nbr_cnt)) : 0.0f;
+                    coal.push_back(SmoothCoal{k, static_cast<float>(gs), avg_nbr, nbr_cnt > 0});
                 }
                 for (const auto& kv : coal) {
                     const uint32_t k = kv.key;
@@ -1966,15 +2110,18 @@ private:
                     float& vp = v_vec[k];
                     mp = b1 * mp + (1.0f - b1) * g;
                     vp = b2 * vp + (1.0f - b2) * g * g;
-                    const float mhat = mp / bc1;
-                    const float vhat = vp / bc2;
-                    double wd = 1e-4;
-                    if (cnt_ptr != nullptr) {
+                    const float mhat = mp / bc1_lin;
+                    const float vhat = vp / bc2_lin;
+                    double wd = (fixed_wd >= 0.0) ? fixed_wd : 1e-4;
+                    if (fixed_wd < 0.0 && cnt_ptr != nullptr) {
                         const double n = static_cast<double>((*cnt_ptr)[k]);
                         wd = 1e-4 * std::sqrt(200.0 / (n + 10.0));
                     }
-                    const float updated = param[k] * static_cast<float>(1.0 - static_cast<double>(lr_val) * wd)
-                                        - lr_val * mhat / (std::sqrt(vhat) + cfg.eps);
+                    float updated = param[k] * static_cast<float>(1.0 - static_cast<double>(lr_val) * wd)
+                                  - lr_val * mhat / (std::sqrt(vhat) + cfg.eps);
+                    if (smooth_alpha > 0.0f && kv.has_nbr) {
+                        updated -= lr_val * smooth_alpha * (updated - kv.avg_nbr);
+                    }
                     param[k] = std::clamp(updated, -max_abs, max_abs);
                 }
             };
@@ -1984,7 +2131,7 @@ private:
                                      std::vector<float>& m_vec,
                                      std::vector<float>& v_vec) {
                 const uint32_t stage_N = n_s1_gz2_ * 6u;
-                std::vector<SparseKV> coal;
+                std::vector<SmoothCoal> coal;
                 coal.reserve(grad_vec.size());
                 size_t pos = 0;
                 while (pos < grad_vec.size()) {
@@ -1995,19 +2142,22 @@ private:
                         gs += grad_vec[pos].val;
                         ++pos;
                     }
-                    if (cfg.lam_adj_fm > 0.0f) {
+                    double nbr_sum = 0.0;
+                    int nbr_cnt = 0;
+                    if (cfg.smooth_alpha_fm > 0.0f) {
                         const uint32_t st  = k / stage_N;
                         const uint32_t cid = k - st * stage_N;
-                        double adj = 0.0;
                         if (st >= 2u) {
-                            adj += static_cast<double>(param[k] - param[(st - 2u) * stage_N + cid]);
+                            nbr_sum += static_cast<double>(param[(st - 2u) * stage_N + cid]);
+                            ++nbr_cnt;
                         }
                         if (st + 2u < static_cast<uint32_t>(kNumStages)) {
-                            adj += static_cast<double>(param[k] - param[(st + 2u) * stage_N + cid]);
+                            nbr_sum += static_cast<double>(param[(st + 2u) * stage_N + cid]);
+                            ++nbr_cnt;
                         }
-                        gs += static_cast<double>(cfg.lam_adj_fm) * adj;
                     }
-                    coal.push_back(SparseKV{k, static_cast<float>(gs)});
+                    const float avg_nbr = (nbr_cnt > 0) ? static_cast<float>(nbr_sum / static_cast<double>(nbr_cnt)) : 0.0f;
+                    coal.push_back(SmoothCoal{k, static_cast<float>(gs), avg_nbr, nbr_cnt > 0});
                 }
                 for (const auto& kv : coal) {
                     const uint32_t k     = kv.key;
@@ -2022,20 +2172,23 @@ private:
                     float& vp = v_vec[k];
                     mp = b1 * mp + (1.0f - b1) * g;
                     vp = b2 * vp + (1.0f - b2) * g * g;
-                    const float mhat = mp / bc1;
-                    const float vhat = vp / bc2;
+                    const float mhat = mp / bc1_fm;
+                    const float vhat = vp / bc2_fm;
                     const double wd  = 8e-4 * std::pow(200.0 / (static_cast<double>(n_occ) + 5.0), 0.85) + 2e-4;
-                    param[k] = param[k] * static_cast<float>(1.0 - static_cast<double>(lr_fm) * wd)
-                             - lr_fm * mhat / (std::sqrt(vhat) + cfg.eps);
-                    param[k] = std::clamp(param[k], -0.85f, 0.85f);
+                    float updated = param[k] * static_cast<float>(1.0 - static_cast<double>(lr_fm) * wd)
+                                  - lr_fm * mhat / (std::sqrt(vhat) + cfg.eps);
+                    if (cfg.smooth_alpha_fm > 0.0f && kv.has_nbr) {
+                        updated -= lr_fm * cfg.smooth_alpha_fm * (updated - kv.avg_nbr);
+                    }
+                    param[k] = std::clamp(updated, -0.85f, 0.85f);
                 }
             };
 
             const size_t s = static_cast<size_t>(sh);
-            update_linear_vec(s_w[s],  w_,        m_w_,      v_w_,      &cnt_s1_d4_, n_s1_d4_,    lr_lin, cfg.lam_adj_lin, 12.0f);
-            update_linear_vec(s_s2[s], s2_,       m_s2_,     v_s2_,     &cnt_s2_d4_, n_s2_d4_,    lr_lin, cfg.lam_adj_lin, 15.0f);
-            update_linear_vec(s_vm[s], vmob_mob_, m_vm_mob_, v_vm_mob_, nullptr,     kVmobStride, lr_lin, 0.0f, 15.5f);
-            update_linear_vec(s_vp[s], vmob_pot_, m_vm_pot_, v_vm_pot_, nullptr,     kVmobStride, lr_lin, 0.0f, 15.5f);
+            update_linear_vec(s_w[s],  w_,        m_w_,      v_w_,      &cnt_s1_d4_, n_s1_d4_,    lr_lin, cfg.smooth_alpha_lin, 12.0f, -1.0);
+            update_linear_vec(s_s2[s], s2_,       m_s2_,     v_s2_,     &cnt_s2_d4_, n_s2_d4_,    lr_lin, cfg.smooth_alpha_lin, 15.0f, -1.0);
+            update_linear_vec(s_vm[s], vmob_mob_, m_vm_mob_, v_vm_mob_, nullptr,     kVmobStride, lr_lin, cfg.smooth_alpha_lin, 15.5f, 5e-4);
+            update_linear_vec(s_vp[s], vmob_pot_, m_vm_pot_, v_vm_pot_, nullptr,     kVmobStride, lr_lin, cfg.smooth_alpha_lin, 15.5f, 5e-4);
             if (cfg.fm_enabled) {
                 update_fm_vec(s_e[s], e_, m_e_, v_e_);
                 update_fm_vec(s_o[s], o_, m_o_, v_o_);
@@ -2056,7 +2209,8 @@ private:
     uint32_t n_s1_d4_  = 0;
     uint32_t n_s1_gz2_ = 0;
     uint32_t n_s2_d4_  = 0;
-    uint64_t adam_step_ = 0;
+    uint64_t adam_step_lin_ = 0;
+    uint64_t adam_step_fm_  = 0;
 
     std::vector<float> w_, m_w_, v_w_;
     std::vector<float> e_, m_e_, v_e_;
