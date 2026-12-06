@@ -14,7 +14,8 @@ inline uint64_t hash_board(uint64_t P, uint64_t O) noexcept {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
     const uint32_t c1 = __crc32cd(0x12345678u, P);
     const uint32_t c2 = __crc32cd(c1, O);
-    return ((static_cast<uint64_t>(c1) << 32) | static_cast<uint64_t>(c2)) | 1ULL;
+    const uint32_t c3 = __crc32cd(c2, P);
+    return ((static_cast<uint64_t>(c3) << 32) | static_cast<uint64_t>(c2)) | 1ULL;
 #else
     uint64_t h1 = P * 0xBF58476D1CE4E5B9ULL;
     uint64_t h2 = O * 0x94D049BB133111EBULL;

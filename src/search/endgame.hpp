@@ -1094,42 +1094,45 @@ inline int solve_endgame_root_window(uint64_t P, uint64_t O, int alpha, int beta
 
 } // namespace detail
 
-// 4-way 64B cache-line SoA Thread-Local Endgame TT (8,192 buckets x 4 slots = 512 KiB).
-// Serves 7..10e endgame leaves in L2 cache without shared-TT atomic contention.
-struct alignas(8) LocalTTMeta {
-    int8_t  lo        = -65;
-    int8_t  hi        = 65;
-    uint8_t depth     = 0;
-    uint8_t best_move = MOVE_NONE;
-    uint8_t gen       = 0;
-    uint8_t pad[3]{};
+// 1-way per-empty (5..10e) L1D/L2-resident Thread-Local Endgame TT (6 x 1,024 x 16B = 96 KiB).
+// Serves 5..10e endgame leaves without shared-TT atomic contention or 4-way scan overhead.
+struct alignas(16) LocalTT56Entry {
+    uint64_t key       = 0ULL;
+    int8_t   lo        = -65;
+    int8_t   hi        = 65;
+    uint8_t  best_move = MOVE_NONE;
+    uint8_t  gen       = 0;
+    uint8_t  pad[4]{};
 };
-static_assert(sizeof(LocalTTMeta) == 8, "LocalTTMeta must be 8 bytes");
-
-struct alignas(64) LocalTTBucket {
-    uint64_t    keys[4]{};
-    LocalTTMeta meta[4]{};
-};
-static_assert(sizeof(LocalTTBucket) == 64, "LocalTTBucket must be 64 bytes");
+static_assert(sizeof(LocalTT56Entry) == 16, "LocalTT56Entry must be 16 bytes");
 
 class alignas(64) LocalEndgameTT {
 public:
-    static constexpr size_t kBuckets = 4096u;
-    static constexpr size_t kMask    = kBuckets - 1u;
+    static constexpr size_t kBuckets   = 4096u;
+    static constexpr size_t kMask      = kBuckets - 1u;
+    static constexpr size_t kSlots56   = 1024u;
+    static constexpr size_t kMask56    = kSlots56 - 1u;
 
     LocalEndgameTT() noexcept { clear(); }
 
     void clear() noexcept {
-        for (auto& b : table_) {
-            for (int i = 0; i < 4; ++i) {
-                b.keys[i]           = 0ULL;
-                b.meta[i].lo        = -65;
-                b.meta[i].hi        = 65;
-                b.meta[i].depth     = 0u;
-                b.meta[i].best_move = MOVE_NONE;
-                b.meta[i].gen       = 0u;
+        for (int s = 0; s < 6; ++s) {
+            for (auto& e : table1way_[s]) {
+                e.key       = 0ULL;
+                e.lo        = -65;
+                e.hi        = 65;
+                e.best_move = MOVE_NONE;
+                e.gen       = 0u;
             }
         }
+    }
+
+    bool probe56(uint64_t key, int empties, int& lo, int& hi, uint8_t& best_m) const noexcept {
+        return probe(key, empties, lo, hi, best_m);
+    }
+
+    void store56(uint64_t key, int empties, int lo, int hi, uint8_t best_m) noexcept {
+        store(key, empties, lo, hi, best_m);
     }
 
     void new_search() noexcept {
@@ -1139,97 +1142,43 @@ public:
         }
     }
 
-    void prefetch(uint64_t key) const noexcept {
-        __builtin_prefetch(&table_[static_cast<size_t>((key >> 1) & kMask)], 0, 3);
+    void prefetch(uint64_t key, int empties = 7) const noexcept {
+        __builtin_prefetch(&table1way_[std::clamp(empties - 5, 0, 5)][static_cast<size_t>((key >> 1) & kMask56)], 0, 3);
     }
 
     bool probe(uint64_t key, int empties, int& lo, int& hi, uint8_t& best_m) const noexcept {
-        const LocalTTBucket& b = table_[static_cast<size_t>((key >> 1) & kMask)];
-#if defined(__ARM_NEON) || defined(__aarch64__)
-        const uint64x2_t k01  = vld1q_u64(&b.keys[0]);
-        const uint64x2_t k23  = vld1q_u64(&b.keys[2]);
-        const uint64x2_t vkey = vdupq_n_u64(key);
-        const uint64x2_t eq01 = vceqq_u64(k01, vkey);
-        const uint64x2_t eq23 = vceqq_u64(k23, vkey);
-        const uint32x4_t eq4  = vuzp1q_u32(vreinterpretq_u32_u64(eq01),
-                                           vreinterpretq_u32_u64(eq23));
-        if (vmaxvq_u32(eq4) == 0u) {
-            return false;
-        }
-#endif
-        for (int i = 0; i < 4; ++i) {
-            if (b.keys[i] == key) {
-                const LocalTTMeta& m = b.meta[i];
-                if (m.gen == gen_) {
-                    best_m = m.best_move;
-                    if (m.depth >= static_cast<uint8_t>(empties)) {
-                        lo = static_cast<int>(m.lo);
-                        hi = static_cast<int>(m.hi);
-                        return true;
-                    }
-                    lo = -65;
-                    hi = 65;
-                    return false;
-                }
-            }
+        const LocalTT56Entry& e = table1way_[empties - 5][static_cast<size_t>((key >> 1) & kMask56)];
+        if (e.key == key && e.gen == gen_) {
+            best_m = e.best_move;
+            lo     = static_cast<int>(e.lo);
+            hi     = static_cast<int>(e.hi);
+            return true;
         }
         return false;
     }
 
     void store(uint64_t key, int empties, int lo, int hi, uint8_t best_m) noexcept {
-        LocalTTBucket& b = table_[static_cast<size_t>((key >> 1) & kMask)];
-        const uint8_t d   = static_cast<uint8_t>(std::clamp(empties, 0, 64));
-        const int8_t  lo8 = static_cast<int8_t>(std::clamp(lo, -65, 65));
-        const int8_t  hi8 = static_cast<int8_t>(std::clamp(hi, -65, 65));
-
-        int victim = 0;
-        int min_prio = 0x7FFFFFFF;
-        for (int i = 0; i < 4; ++i) {
-            if (b.keys[i] == key && b.meta[i].gen == gen_) {
-                LocalTTMeta& m = b.meta[i];
-                if (m.depth == d) {
-                    int8_t nlo = std::max(m.lo, lo8);
-                    int8_t nhi = std::min(m.hi, hi8);
-                    if (nlo > nhi) {
-                        nlo = lo8;
-                        nhi = hi8;
-                    }
-                    m.lo = nlo;
-                    m.hi = nhi;
-                    if (best_m < 64 && (m.best_move >= 64 || lo > -65)) {
-                        m.best_move = best_m;
-                    }
-                    return;
-                }
-                if (d < m.depth) return;
-                m.lo    = lo8;
-                m.hi    = hi8;
-                m.depth = d;
-                if (best_m < 64) m.best_move = best_m;
-                return;
-            }
-            if (b.keys[i] == 0ULL || b.meta[i].gen != gen_) {
-                victim = i;
-                min_prio = -1;
-            } else {
-                const int prio = static_cast<int>(b.meta[i].depth);
-                if (prio < min_prio) {
-                    min_prio = prio;
-                    victim = i;
-                }
-            }
+        LocalTT56Entry& e = table1way_[empties - 5][static_cast<size_t>((key >> 1) & kMask56)];
+        const int8_t lo8 = static_cast<int8_t>(std::clamp(lo, -65, 65));
+        const int8_t hi8 = static_cast<int8_t>(std::clamp(hi, -65, 65));
+        if (e.key == key && e.gen == gen_) {
+            int8_t nlo = std::max(e.lo, lo8);
+            int8_t nhi = std::min(e.hi, hi8);
+            if (nlo > nhi) { nlo = lo8; nhi = hi8; }
+            e.lo = nlo;
+            e.hi = nhi;
+            if (best_m < 64 && (e.best_move >= 64 || lo > -65)) e.best_move = best_m;
+            return;
         }
-
-        b.keys[victim]           = key;
-        b.meta[victim].lo        = lo8;
-        b.meta[victim].hi        = hi8;
-        b.meta[victim].depth     = d;
-        b.meta[victim].best_move = (best_m < 64) ? best_m : MOVE_NONE;
-        b.meta[victim].gen       = gen_;
+        e.key       = key;
+        e.lo        = lo8;
+        e.hi        = hi8;
+        e.best_move = (best_m < 64) ? best_m : MOVE_NONE;
+        e.gen       = gen_;
     }
 
 private:
-    std::array<LocalTTBucket, kBuckets> table_{};
+    std::array<std::array<LocalTT56Entry, kSlots56>, 6> table1way_{};
     uint8_t gen_ = 1u;
 };
 
@@ -1256,14 +1205,17 @@ struct AbortGuard {
 namespace detail {
 
 // Dedicated shallow solver for empties == 5..6:
-// - Uses single NEON bb::get_moves (~3 ns) to iterate strictly over legal moves.
+// - When pre_moves == ~0ULL, skips bb::get_moves and generates moves lazily from emp_mask
+//   with FLIP_NEIGHBOR_MASK filter so beta cutoffs skip remaining move generation.
+// - Orders: (1) lone-empty quadrants (empty1_bb) -> (2) other odd quadrants -> (3) even quadrants,
+//   with corners prioritized inside each tier.
 // - Zero AbortGuard, zero list[32] allocation.
-// - Odd-quadrant parity x corner-first ordering via pure bitmasks.
 // - Dispatches empties == 5 -> 4 directly to last4_min (returning parent P perspective).
 inline int solve_shallow_5_6(uint64_t P, uint64_t O, int alpha, int beta,
                              uint8_t parity, int empties, uint64_t emp_mask,
                              bool passed, uint64_t& nodes,
-                             uint64_t pre_moves = ~0ULL) noexcept {
+                             uint64_t pre_moves = ~0ULL,
+                             LocalEndgameTT* local_tt = nullptr) noexcept {
     int stab_score = 0;
     if (beta == alpha + 1) {
         if (stability_cutoff_nws(P, O, alpha, empties, stab_score)) {
@@ -1276,64 +1228,115 @@ inline int solve_shallow_5_6(uint64_t P, uint64_t O, int alpha, int beta,
     }
 
     ++nodes;
-    const uint64_t moves = (pre_moves != ~0ULL) ? pre_moves : bb::get_moves(P, O);
-    if (moves == 0ULL) {
-        if (passed) {
-            return final_disc_diff(P, O);
+    const int a0 = alpha;
+    const int b0 = beta;
+    const bool use_tt56 = (local_tt != nullptr && !passed);
+    const uint64_t key56 = use_tt56 ? hash_board(P, O) : 0ULL;
+    uint8_t tt_m1 = MOVE_NONE;
+    if (use_tt56) {
+        int l_lo = -65, l_hi = 65;
+        if (local_tt->probe56(key56, empties, l_lo, l_hi, tt_m1)) {
+            if (l_lo > -65 && l_lo >= beta) return l_lo;
+            if (l_hi < 65  && l_hi <= alpha) return l_hi;
+            if (l_lo > -65 && l_hi < 65 && l_lo == l_hi) return l_lo;
+            if (l_lo > alpha) alpha = l_lo;
+            if (l_hi < beta)  beta  = l_hi;
+            if (alpha >= beta) return (l_lo > -65) ? l_lo : l_hi;
         }
-        const uint64_t opp_moves = bb::get_moves(O, P);
-        if (opp_moves == 0ULL) {
-            return final_disc_diff(P, O);
-        }
-        return -solve_shallow_5_6(O, P, -beta, -alpha, parity, empties, emp_mask, true, nodes, opp_moves);
     }
 
-    const uint64_t odd_mask = PARITY_MASK[parity];
-    const uint64_t odd_m    = moves & odd_mask;
-    const uint64_t even_m   = moves & ~odd_mask;
-    const uint64_t tiers[4] = {
-        odd_m & kCornerMask,
-        odd_m & ~kCornerMask,
-        even_m & kCornerMask,
-        even_m & ~kCornerMask
-    };
+    const bool lazy = (pre_moves == ~0ULL);
+    uint64_t cand = lazy ? emp_mask : pre_moves;
 
     int best = -65;
-    for (int t = 0; t < 4; ++t) {
-        uint64_t m = tiers[t];
-        while (m) {
-            const int sq = bb::ctz(m);
-            m &= (m - 1);
-            const uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
-            const uint64_t cP = O ^ fl;
-            int sc;
-            if (cP == 0ULL) {
-                sc = 64;
+    uint8_t best_sq = MOVE_NONE;
+    auto eval_sq = [&](int sq, bool check_legal) -> bool {
+        if (check_legal && (O & FLIP_NEIGHBOR_MASK[sq]) == 0ULL) return false;
+        const uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
+        if (check_legal && fl == 0ULL) return false;
+        const uint64_t cP = O ^ fl;
+        int sc;
+        if (cP == 0ULL) {
+            sc = 64;
+        } else {
+            const uint64_t cO    = P ^ fl ^ (1ULL << sq);
+            const uint64_t c_emp = emp_mask ^ (1ULL << sq);
+            const uint8_t  c_par = static_cast<uint8_t>(parity ^ QUADRANT_BIT[sq]);
+            if (empties == 5) {
+                uint64_t e = c_emp;
+                const int s0 = bb::ctz(e); e &= (e - 1);
+                const int s1 = bb::ctz(e); e &= (e - 1);
+                const int s2 = bb::ctz(e); e &= (e - 1);
+                const int s3 = bb::ctz(e);
+                sc = last4_min(cP, cO, alpha, beta, s0, s1, s2, s3, c_par, false, nodes);
             } else {
-                const uint64_t cO    = P ^ fl ^ (1ULL << sq);
-                const uint64_t c_emp = emp_mask ^ (1ULL << sq);
-                const uint8_t  c_par = static_cast<uint8_t>(parity ^ QUADRANT_BIT[sq]);
-                if (empties == 5) {
-                    uint64_t e = c_emp;
-                    const int s0 = bb::ctz(e); e &= (e - 1);
-                    const int s1 = bb::ctz(e); e &= (e - 1);
-                    const int s2 = bb::ctz(e); e &= (e - 1);
-                    const int s3 = bb::ctz(e);
-                    sc = last4_min(cP, cO, alpha, beta, s0, s1, s2, s3, c_par, false, nodes);
-                } else {
-                    sc = -solve_shallow_5_6(cP, cO, -beta, -alpha, c_par, 5, c_emp, false, nodes);
-                }
+                sc = -solve_shallow_5_6(cP, cO, -beta, -alpha, c_par, 5, c_emp, false, nodes, ~0ULL, local_tt);
             }
-            if (sc > best) {
-                best = sc;
-                if (best > alpha) {
-                    alpha = best;
-                    if (alpha >= beta) return best;
+        }
+        if (sc > best) {
+            best = sc;
+            best_sq = static_cast<uint8_t>(sq);
+            if (best > alpha) {
+                alpha = best;
+                if (alpha >= beta) return true;
+            }
+        }
+        return false;
+    };
+
+    bool cutoff = false;
+    if (tt_m1 < 64 && ((cand >> tt_m1) & 1ULL)) {
+        cand &= ~(1ULL << tt_m1);
+        cutoff = eval_sq(tt_m1, lazy);
+    }
+
+    if (!cutoff) {
+        uint64_t empty1_bb = 0ULL;
+        if (parity & 1u) { const uint64_t e = emp_mask & QUADRANT_MASK[0]; if ((e & (e - 1)) == 0ULL) empty1_bb |= e; }
+        if (parity & 2u) { const uint64_t e = emp_mask & QUADRANT_MASK[1]; if ((e & (e - 1)) == 0ULL) empty1_bb |= e; }
+        if (parity & 4u) { const uint64_t e = emp_mask & QUADRANT_MASK[2]; if ((e & (e - 1)) == 0ULL) empty1_bb |= e; }
+        if (parity & 8u) { const uint64_t e = emp_mask & QUADRANT_MASK[3]; if ((e & (e - 1)) == 0ULL) empty1_bb |= e; }
+
+        const uint64_t odd_mask = PARITY_MASK[parity];
+        const uint64_t lone_m   = cand & empty1_bb;
+        const uint64_t odd_m    = (cand & odd_mask) & ~empty1_bb;
+        const uint64_t even_m   = cand & ~odd_mask;
+        const uint64_t tiers[6] = {
+            lone_m & kCornerMask,
+            lone_m & ~kCornerMask,
+            odd_m  & kCornerMask,
+            odd_m  & ~kCornerMask,
+            even_m & kCornerMask,
+            even_m & ~kCornerMask
+        };
+
+        for (int t = 0; t < 6 && !cutoff; ++t) {
+            uint64_t m = tiers[t];
+            while (m) {
+                const int sq = bb::ctz(m);
+                m &= (m - 1);
+                if (eval_sq(sq, lazy)) {
+                    cutoff = true;
+                    break;
                 }
             }
         }
     }
-    return best;
+
+    if (best > -65) {
+        if (use_tt56) {
+            local_tt->store56(key56, empties, (best > a0) ? best : -65, (best < b0) ? best : 65, best_sq);
+        }
+        return best;
+    }
+    if (passed) {
+        return final_disc_diff(P, O);
+    }
+    const uint64_t opp_moves = bb::get_moves(O, P);
+    if (opp_moves == 0ULL) {
+        return final_disc_diff(P, O);
+    }
+    return -solve_shallow_5_6(O, P, -beta, -alpha, parity, empties, emp_mask, true, nodes, opp_moves, local_tt);
 }
 
 // Dedicated core-local solver for empties == 7..10:
@@ -1349,7 +1352,7 @@ inline int solve_local_endgame_7_10(uint64_t P, uint64_t O, int alpha, int beta,
         return dispatch_last_le4(P, O, alpha, beta, parity, empties, nodes);
     }
     if (empties <= 6) {
-        return solve_shallow_5_6(P, O, alpha, beta, parity, empties, ~(P | O), false, nodes);
+        return solve_shallow_5_6(P, O, alpha, beta, parity, empties, ~(P | O), false, nodes, pre_moves, local_tt);
     }
     if (empties >= 9 && abort.check(nodes)) return SCORE_ABORT;
 
@@ -1362,7 +1365,7 @@ inline int solve_local_endgame_7_10(uint64_t P, uint64_t O, int alpha, int beta,
         const uint64_t cO = P ^ fl ^ (1ULL << sq);
         const uint8_t c_par = static_cast<uint8_t>(parity ^ QUADRANT_BIT[sq]);
         if (empties == 7) {
-            return -solve_shallow_5_6(cP, cO, -beta, -alpha, c_par, 6, ~(cP | cO), false, nodes);
+            return -solve_shallow_5_6(cP, cO, -beta, -alpha, c_par, 6, ~(cP | cO), false, nodes, ~0ULL, local_tt);
         }
         int sc = solve_local_endgame_7_10(cP, cO, -beta, -alpha, c_par, empties - 1,
                                           nodes, abort, local_tt, ~0ULL);
@@ -1372,7 +1375,7 @@ inline int solve_local_endgame_7_10(uint64_t P, uint64_t O, int alpha, int beta,
     ++nodes;
     const uint64_t key = (local_tt != nullptr) ? hash_board(P, O) : 0ULL;
     if (local_tt != nullptr) {
-        local_tt->prefetch(key);
+        local_tt->prefetch(key, empties);
     }
 
     int stab_score = 0;
@@ -1428,7 +1431,7 @@ inline int solve_local_endgame_7_10(uint64_t P, uint64_t O, int alpha, int beta,
         const uint8_t c_par = static_cast<uint8_t>(parity ^ QUADRANT_BIT[sq]);
         int sc;
         if (child_emp == 6) {
-            sc = -solve_shallow_5_6(cP, cO, -beta, -alpha, c_par, 6, ~(cP | cO), false, nodes, c_moves);
+            sc = -solve_shallow_5_6(cP, cO, -beta, -alpha, c_par, 6, ~(cP | cO), false, nodes, c_moves, local_tt);
         } else {
             sc = solve_local_endgame_7_10(cP, cO, -beta, -alpha, c_par, child_emp,
                                           nodes, abort, local_tt, c_moves);
@@ -1456,7 +1459,7 @@ inline int solve_local_endgame_7_10(uint64_t P, uint64_t O, int alpha, int beta,
         const uint64_t cP = O ^ fl;
         const uint64_t cO = P ^ fl ^ (1ULL << tt_m1);
         if (cP != 0ULL && child_emp >= 7 && local_tt != nullptr) {
-            local_tt->prefetch(hash_board(cP, cO));
+            local_tt->prefetch(hash_board(cP, cO), child_emp);
         }
         cutoff = try_child(tt_m1, cP, cO, ~0ULL);
         if (aborted) return SCORE_ABORT;
@@ -1497,6 +1500,14 @@ inline int solve_local_endgame_7_10(uint64_t P, uint64_t O, int alpha, int beta,
                 const uint64_t cO = P ^ fl ^ (1ULL << sq);
                 uint64_t pot_bb = 0ULL;
                 const uint64_t opp_moves = bb::get_moves_and_potential(cP, cO, pot_bb);
+                if ((opp_moves & (opp_moves - 1)) == 0ULL) {
+                    if (try_child(sq, cP, cO, opp_moves)) {
+                        if (aborted) return SCORE_ABORT;
+                        cutoff = true;
+                        break;
+                    }
+                    continue;
+                }
                 const int opp_mob = bb::popcount(opp_moves) + bb::popcount(opp_moves & kCornerMask);
                 const int pot_mob = bb::popcount(pot_bb) + bb::popcount(pot_bb & kCornerMask);
                 const int c_stab  = get_corner_stability(cO);
@@ -1508,23 +1519,25 @@ inline int solve_local_endgame_7_10(uint64_t P, uint64_t O, int alpha, int beta,
                 list[n++] = Entry710{cP, cO, opp_moves, key_score, static_cast<uint8_t>(sq)};
             }
 
-            uint8_t ord[32];
-            for (int i = 0; i < n; ++i) ord[i] = static_cast<uint8_t>(i);
-            for (int i = 0; i < n; ++i) {
-                int best_idx = i;
-                int best_ks = list[ord[i]].key_score;
-                for (int j = i + 1; j < n; ++j) {
-                    const int ks = list[ord[j]].key_score;
-                    if (ks < best_ks) {
-                        best_ks = ks;
-                        best_idx = j;
+            if (!cutoff) {
+                uint8_t ord[32];
+                for (int i = 0; i < n; ++i) ord[i] = static_cast<uint8_t>(i);
+                for (int i = 0; i < n; ++i) {
+                    int best_idx = i;
+                    int best_ks = list[ord[i]].key_score;
+                    for (int j = i + 1; j < n; ++j) {
+                        const int ks = list[ord[j]].key_score;
+                        if (ks < best_ks) {
+                            best_ks = ks;
+                            best_idx = j;
+                        }
                     }
-                }
-                if (best_idx != i) std::swap(ord[i], ord[best_idx]);
-                const auto& e = list[ord[i]];
-                if (try_child(e.sq, e.cP, e.cO, e.opp_moves)) {
-                    if (aborted) return SCORE_ABORT;
-                    break;
+                    if (best_idx != i) std::swap(ord[i], ord[best_idx]);
+                    const auto& e = list[ord[i]];
+                    if (try_child(e.sq, e.cP, e.cO, e.opp_moves)) {
+                        if (aborted) return SCORE_ABORT;
+                        break;
+                    }
                 }
             }
         }
@@ -1545,7 +1558,7 @@ inline int solve_endgame_no_tt_abort(uint64_t P, uint64_t O, int alpha, int beta
         return dispatch_last_le4(P, O, alpha, beta, parity, empties, nodes);
     }
     if (empties <= 6) {
-        return solve_shallow_5_6(P, O, alpha, beta, parity, empties, ~(P | O), false, nodes);
+        return solve_shallow_5_6(P, O, alpha, beta, parity, empties, ~(P | O), false, nodes, pre_moves, nullptr);
     }
     return solve_local_endgame_7_10(P, O, alpha, beta, parity, empties, nodes, abort, nullptr, pre_moves);
 }
@@ -1833,7 +1846,7 @@ inline int solve_endgame_tt_abort(uint64_t P, uint64_t O, int alpha, int beta,
 
     auto prefetch_child = [&](uint64_t c_key) noexcept {
         if (local_tt != nullptr && child_emp >= kLocalTTMinEmpties && child_emp < kGlobalTTMinEmpties) {
-            local_tt->prefetch(c_key);
+            local_tt->prefetch(c_key, child_emp);
         } else if (child_emp >= kGlobalTTMinEmpties) {
             tt.prefetch(c_key);
         }
@@ -2062,7 +2075,7 @@ inline int solve_endgame_root_window_abort(uint64_t P, uint64_t O, int alpha, in
 
     auto prefetch_child = [&](uint64_t c_key) noexcept {
         if (local_tt != nullptr && child_emp >= kLocalTTMinEmpties && child_emp < kGlobalTTMinEmpties) {
-            local_tt->prefetch(c_key);
+            local_tt->prefetch(c_key, child_emp);
         } else if (child_emp >= kGlobalTTMinEmpties) {
             tt.prefetch(c_key);
         }

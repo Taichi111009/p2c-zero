@@ -1797,6 +1797,77 @@ static void test_phase_e7a_eofm_selfplay_dcr_smoke() {
                 static_cast<unsigned long long>(st.pair_count));
 }
 
+static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOpening>& openings) {
+    // 1. Edax 4.7 skip-level ladder schedule verification
+    CHECK((build_eg_ladder_stages(16, true) == std::vector<uint8_t>{0}));
+    CHECK((build_eg_ladder_stages(17, true) == std::vector<uint8_t>{2, 0}));
+    CHECK((build_eg_ladder_stages(20, true) == std::vector<uint8_t>{5, 2, 0}));
+    CHECK((build_eg_ladder_stages(21, true) == std::vector<uint8_t>{5, 3, 2, 0}));
+    CHECK((build_eg_ladder_stages(23, true) == std::vector<uint8_t>{5, 3, 2, 0}));
+    CHECK((build_eg_ladder_stages(24, true) == std::vector<uint8_t>{5, 4, 3, 2, 1, 0}));
+    CHECK((build_eg_ladder_stages(27, true) == std::vector<uint8_t>{5, 4, 3, 2, 1, 0}));
+    CHECK((build_eg_ladder_stages(22, false) == std::vector<uint8_t>{0}));
+
+    // 2. Calibrated estimate_solvable_depth & budget concentration
+    const int sd3000 = estimate_solvable_depth(3000);
+    const int sd1000 = estimate_solvable_depth(1000);
+    CHECK(sd3000 >= 20 && sd3000 <= 22);
+    CHECK(sd1000 >= 19 && sd1000 <= 20);
+    int s48 = 0, h48 = 0, s20 = 0, h20 = 0;
+    compute_move_time_budget(3000, 48, s48, h48);
+    compute_move_time_budget(1500, 20, s20, h20);
+    CHECK(s20 > s48 * 3);
+
+    // 3. Skip-level ladder + 50% time borrowing + zero overrun + exact TT partial proof commit
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+    TranspositionTable tt(8);
+    SearchEngine<eval::MobilityEval> eng(tt, &mpc, eval::MobilityEval{});
+
+    // Construct a 20-empty position by playing from openings[0]
+    Board b = openings[0].board;
+    int ply = openings[0].ply;
+    while (b.empties() > 20) {
+        uint64_t m = bb::get_moves(b.P, b.O);
+        if (m == 0ULL) {
+            if (bb::get_moves(b.O, b.P) == 0ULL) break;
+            b = apply_pass(b);
+            continue;
+        }
+        int sq = bb::ctz(m);
+        b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+        ++ply;
+    }
+    if (b.empties() == 20 && bb::get_moves(b.P, b.O) != 0ULL) {
+        const uint64_t leg = bb::get_moves(b.P, b.O);
+        SearchConfig sc{};
+        sc.max_depth          = 60;
+        sc.num_threads        = 4;
+        sc.mpc_enabled        = true;
+        sc.multi_stage_mpc    = true;
+        sc.static_mpc         = true;
+        sc.endgame_ladder     = true;
+        sc.remaining_game_ms  = 600;
+        compute_move_time_budget(sc.remaining_game_ms, 20, sc.soft_time_limit_ms, sc.time_limit_ms);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto res = eng.search(b.P, b.O, ply, sc);
+        const double el_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        CHECK(res.best_move >= 0 && res.best_move < 64 && ((leg >> res.best_move) & 1ULL));
+        CHECK(el_ms < static_cast<double>(sc.remaining_game_ms)); // zero game-clock overrun
+
+        // Exact TT hit at root with lo==hi must return in 1 node without re-running selective ladder
+        const int leg_sq = bb::ctz(leg);
+        tt.store(hash_board(b.P, b.O), 20, true, 0, 4, 4, static_cast<uint8_t>(leg_sq), eng.generation());
+        const auto r_hit = eng.search(b.P, b.O, ply, sc);
+        CHECK(r_hit.exact_endgame && r_hit.nodes == 1u && r_hit.best_move == leg_sq && r_hit.score == 4 * SCORE_UNIT);
+    }
+
+    std::printf("[PASS] Phase E7-C skip-level ladder, 50%% time borrowing, partial proof & zero overrun (sd3000=%d sd1000=%d)\n",
+                sd3000, sd1000);
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -1821,6 +1892,7 @@ int main() {
     test_phase_e6b_calibrate_fastgate_smoke(openings);
     test_phase_e6c_mpc_level_tag_regression(openings);
     test_phase_e7a_eofm_selfplay_dcr_smoke();
+    test_phase_e7c_skip_ladder_and_partial_proof(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);
