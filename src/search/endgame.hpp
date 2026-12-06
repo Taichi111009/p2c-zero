@@ -1098,7 +1098,7 @@ inline int solve_endgame_root_window(uint64_t P, uint64_t O, int alpha, int beta
 } // namespace detail
 
 // 2-way depth-preferred Thread-Local Endgame TT (8,192 buckets x 2 slots x 16 B = 256 KiB).
-// Keeps deep 10..13e entries protected from eviction by 7..9e entries in L2 cache.
+// Serves 7..9e endgame leaves in L2 cache without shared-TT atomic contention.
 struct alignas(16) LocalTTEntry {
     uint64_t key       = 0ULL;
     int8_t   lo        = -65;
@@ -1249,10 +1249,11 @@ inline int solve_endgame_no_tt_abort(uint64_t P, uint64_t O, int alpha, int beta
     ++nodes;
     uint64_t moves = (pre_moves != ~0ULL) ? pre_moves : bb::get_moves(P, O);
     if (moves == 0ULL) {
-        if (bb::get_moves(O, P) == 0ULL) {
+        const uint64_t opp_moves = bb::get_moves(O, P);
+        if (opp_moves == 0ULL) {
             return final_disc_diff(P, O);
         }
-        return -solve_endgame_no_tt_abort(O, P, -beta, -alpha, parity, empties, nodes, abort, ~0ULL);
+        return -solve_endgame_no_tt_abort(O, P, -beta, -alpha, parity, empties, nodes, abort, opp_moves);
     }
 
     if (empties >= 5) {
@@ -1446,11 +1447,12 @@ inline int solve_endgame_tt_abort(uint64_t P, uint64_t O, int alpha, int beta,
     ++nodes;
     uint64_t moves = (pre_moves != ~0ULL) ? pre_moves : bb::get_moves(P, O);
     if (moves == 0ULL) {
-        if (bb::get_moves(O, P) == 0ULL) {
+        const uint64_t opp_moves = bb::get_moves(O, P);
+        if (opp_moves == 0ULL) {
             return final_disc_diff(P, O);
         }
         int sc = solve_endgame_tt_abort(O, P, -beta, -alpha, parity, empties, tt, gen,
-                                        nodes, abort, tid, local_tt, mo_eval, ~0ULL);
+                                        nodes, abort, tid, local_tt, mo_eval, opp_moves);
         if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
         return -sc;
     }

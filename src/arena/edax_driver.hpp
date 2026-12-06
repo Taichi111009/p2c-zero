@@ -592,15 +592,21 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
                 if (!ok2) proto_errs.fetch_add(1, std::memory_order_relaxed);
                 pass_sum.fetch_add(p1 + p2, std::memory_order_relaxed);
 
-                if (d_black > 0)      ++tstats.g1_wins;
-                else if (d_black < 0) ++tstats.g1_losses;
-                else                  ++tstats.g1_draws;
-                if (d_white > 0)      ++tstats.g2_wins;
-                else if (d_white < 0) ++tstats.g2_losses;
-                else                  ++tstats.g2_draws;
+                if (ok1) {
+                    if (d_black > 0)      ++tstats.g1_wins;
+                    else if (d_black < 0) ++tstats.g1_losses;
+                    else                  ++tstats.g1_draws;
+                }
+                if (ok2) {
+                    if (d_white > 0)      ++tstats.g2_wins;
+                    else if (d_white < 0) ++tstats.g2_losses;
+                    else                  ++tstats.g2_draws;
+                }
 
-                std::lock_guard<std::mutex> lk(sprt_mtx);
-                agg.record_pair(d_black, d_white);
+                if (ok1 && ok2) {
+                    std::lock_guard<std::mutex> lk(sprt_mtx);
+                    agg.record_pair(d_black, d_white);
+                }
             }
         });
     }

@@ -154,18 +154,6 @@ constexpr std::array<uint64_t, 64> make_flip_neighbor_masks() noexcept {
 
 constexpr std::array<uint64_t, 64> FLIP_NEIGHBOR_MASK = make_flip_neighbor_masks();
 
-// Higher value = better move priority in shallow last-3/last-4 ordering
-constexpr std::array<uint8_t, 64> SQUARE_VALUE = {
-    100, 15, 70, 55, 55, 70, 15, 100,
-     15,  5, 35, 35, 35, 35,  5,  15,
-     70, 35, 65, 50, 50, 65, 35,  70,
-     55, 35, 50, 60, 60, 50, 35,  55,
-     55, 35, 50, 60, 60, 50, 35,  55,
-     70, 35, 65, 50, 50, 65, 35,  70,
-     15,  5, 35, 35, 35, 35,  5,  15,
-    100, 15, 70, 55, 55, 70, 15, 100
-};
-
 /**
  * Aligned container using 2 MiB alignment + MADV_HUGEPAGE (Linux) when
  * byte_size >= 2 MiB, falling back automatically to 64-byte cacheline alignment.
