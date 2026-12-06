@@ -323,8 +323,9 @@ struct EdaxBenchConfig {
     bool        fast_move_order     = false;
     bool        midgame_lmr_v2      = false;
     bool        endgame_ladder      = false;
-    bool        disable_lmr         = false;
-    bool        mpc_no_recursive    = false;
+    bool        disable_lmr           = false;
+    bool        mpc_no_recursive      = false;
+    bool        edax_restart_per_game = false;
     std::shared_ptr<const eval::EndgameMoEval> mo_eval;
     std::string log_csv;
     uint32_t    gen_id              = 0;
@@ -347,17 +348,33 @@ struct EdaxBenchResult {
     double             elapsed_sec     = 0.0;
     double             p2c_total_sec   = 0.0;
     double             edax_total_sec  = 0.0;
-    uint64_t           p2c_moves       = 0;
-    uint64_t           edax_moves      = 0;
-    double             p2c_avg_depth   = 0.0;
+    uint64_t           p2c_moves          = 0;
+    uint64_t           edax_moves         = 0;
+    double             p2c_avg_depth      = 0.0;
+    int                g1_wins            = 0;
+    int                g1_draws           = 0;
+    int                g1_losses          = 0;
+    int                g2_wins            = 0;
+    int                g2_draws           = 0;
+    int                g2_losses          = 0;
+    int                exact_games        = 0;
+    double             exact_avg_empties  = 0.0;
 };
 
 struct EdaxGameStats {
-    double   p2c_sec       = 0.0;
-    double   edax_sec      = 0.0;
-    uint64_t p2c_moves     = 0;
-    uint64_t edax_moves    = 0;
-    uint64_t p2c_depth_sum = 0;
+    double   p2c_sec             = 0.0;
+    double   edax_sec            = 0.0;
+    uint64_t p2c_moves           = 0;
+    uint64_t edax_moves          = 0;
+    uint64_t p2c_depth_sum       = 0;
+    int      g1_wins             = 0;
+    int      g1_draws            = 0;
+    int      g1_losses           = 0;
+    int      g2_wins             = 0;
+    int      g2_draws            = 0;
+    int      g2_losses           = 0;
+    int      exact_games         = 0;
+    uint64_t exact_first_emp_sum = 0;
 };
 
 template <typename Eval>
@@ -394,6 +411,7 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
     bool stm_is_black = ((ply & 1) == 0);
     int consec_pass = 0;
     int p2c_rem_ms = engine_game_time_ms;
+    int max_exact_emp = 0;
 
     while (b.empties() > 0 && consec_pass < 2) {
         const uint64_t m = bb::get_moves(b.P, b.O);
@@ -415,10 +433,11 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
 
         int sq = MOVE_NONE;
         if (stm_is_black == engine_is_black) {
+            const int cur_emp = b.empties();
             search::SearchConfig mcfg = scfg;
             if (engine_game_time_ms > 0) {
                 mcfg.remaining_game_ms = p2c_rem_ms;
-                search::compute_move_time_budget(p2c_rem_ms, b.empties(),
+                search::compute_move_time_budget(p2c_rem_ms, cur_emp,
                                                  mcfg.soft_time_limit_ms, mcfg.time_limit_ms);
             }
             const auto mt0 = std::chrono::steady_clock::now();
@@ -429,6 +448,9 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
                 const int spent_ms = static_cast<int>(
                     std::chrono::duration_cast<std::chrono::milliseconds>(mt1 - mt0).count());
                 p2c_rem_ms = std::max(5, p2c_rem_ms - spent_ms);
+            }
+            if (r.exact_endgame && cur_emp > max_exact_emp) {
+                max_exact_emp = cur_emp;
             }
             if (stats != nullptr) {
                 stats->p2c_sec       += dt_s;
@@ -457,6 +479,10 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
         ++ply;
     }
 
+    if (stats != nullptr && max_exact_emp > 0) {
+        ++stats->exact_games;
+        stats->exact_first_emp_sum += static_cast<uint64_t>(max_exact_emp);
+    }
     const int stm_diff = final_disc_diff(b.P, b.O);
     return (stm_is_black == engine_is_black) ? stm_diff : -stm_diff;
 }
@@ -499,10 +525,12 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
     for (int tid = 0; tid < nthreads; ++tid) {
         workers.emplace_back([&, tid]() {
             EdaxProcess edax;
-            if (!edax.start(cfg.edax_bin, cfg.edax_level, 1, cfg.eval_file,
-                            cfg.edax_move_time_ms, cfg.edax_game_time_ms)) {
-                start_ok.store(false, std::memory_order_relaxed);
-                return;
+            if (!cfg.edax_restart_per_game) {
+                if (!edax.start(cfg.edax_bin, cfg.edax_level, 1, cfg.eval_file,
+                                cfg.edax_move_time_ms, cfg.edax_game_time_ms)) {
+                    start_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
             }
             search::TranspositionTable tt(cfg.tt_mb);
             search::SearchEngine<Eval> engine(tt, mpc, base_eval);
@@ -535,19 +563,41 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
                 const XotOpening& op = openings[static_cast<size_t>(pid) % openings.size()];
                 bool ok1 = true, ok2 = true;
                 int p1 = 0, p2 = 0;
-                tt.clear();
-                const int d_black = play_single_edax_game(
-                    engine, edax, op, true, scfg, ok1, p1,
-                    cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &tstats
-                );
-                tt.clear();
-                const int d_white = play_single_edax_game(
-                    engine, edax, op, false, scfg, ok2, p2,
-                    cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &tstats
-                );
+                int d_black = 0, d_white = 0;
+                if (cfg.edax_restart_per_game &&
+                    !edax.start(cfg.edax_bin, cfg.edax_level, 1, cfg.eval_file,
+                                cfg.edax_move_time_ms, cfg.edax_game_time_ms)) {
+                    ok1 = false;
+                    start_ok.store(false, std::memory_order_relaxed);
+                } else {
+                    tt.clear();
+                    d_black = play_single_edax_game(
+                        engine, edax, op, true, scfg, ok1, p1,
+                        cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &tstats
+                    );
+                }
+                if (cfg.edax_restart_per_game &&
+                    !edax.start(cfg.edax_bin, cfg.edax_level, 1, cfg.eval_file,
+                                cfg.edax_move_time_ms, cfg.edax_game_time_ms)) {
+                    ok2 = false;
+                    start_ok.store(false, std::memory_order_relaxed);
+                } else {
+                    tt.clear();
+                    d_white = play_single_edax_game(
+                        engine, edax, op, false, scfg, ok2, p2,
+                        cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &tstats
+                    );
+                }
                 if (!ok1) proto_errs.fetch_add(1, std::memory_order_relaxed);
                 if (!ok2) proto_errs.fetch_add(1, std::memory_order_relaxed);
                 pass_sum.fetch_add(p1 + p2, std::memory_order_relaxed);
+
+                if (d_black > 0)      ++tstats.g1_wins;
+                else if (d_black < 0) ++tstats.g1_losses;
+                else                  ++tstats.g1_draws;
+                if (d_white > 0)      ++tstats.g2_wins;
+                else if (d_white < 0) ++tstats.g2_losses;
+                else                  ++tstats.g2_draws;
 
                 std::lock_guard<std::mutex> lk(sprt_mtx);
                 agg.record_pair(d_black, d_white);
@@ -563,32 +613,50 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
 
     EdaxGameStats agg_stats{};
     for (const auto& ts : thread_stats) {
-        agg_stats.p2c_sec       += ts.p2c_sec;
-        agg_stats.edax_sec      += ts.edax_sec;
-        agg_stats.p2c_moves     += ts.p2c_moves;
-        agg_stats.edax_moves    += ts.edax_moves;
-        agg_stats.p2c_depth_sum += ts.p2c_depth_sum;
+        agg_stats.p2c_sec             += ts.p2c_sec;
+        agg_stats.edax_sec            += ts.edax_sec;
+        agg_stats.p2c_moves           += ts.p2c_moves;
+        agg_stats.edax_moves          += ts.edax_moves;
+        agg_stats.p2c_depth_sum       += ts.p2c_depth_sum;
+        agg_stats.g1_wins             += ts.g1_wins;
+        agg_stats.g1_draws            += ts.g1_draws;
+        agg_stats.g1_losses           += ts.g1_losses;
+        agg_stats.g2_wins             += ts.g2_wins;
+        agg_stats.g2_draws            += ts.g2_draws;
+        agg_stats.g2_losses           += ts.g2_losses;
+        agg_stats.exact_games         += ts.exact_games;
+        agg_stats.exact_first_emp_sum += ts.exact_first_emp_sum;
     }
 
-    out.available       = true;
-    out.games           = agg.total_games();
-    out.wins            = agg.wins();
-    out.draws           = agg.draws();
-    out.losses          = agg.losses();
-    out.protocol_errors = proto_errs.load(std::memory_order_relaxed);
-    out.pass_syncs      = pass_sum.load(std::memory_order_relaxed);
-    out.penta           = agg.pentanomial();
-    out.win_rate        = agg.mean_score();
-    out.avg_disc_diff   = agg.avg_disc_diff();
-    out.elo             = agg.elo();
-    out.elo_ci95        = agg.elo_ci95();
-    out.elapsed_sec     = std::chrono::duration<double>(t1 - t0).count();
-    out.p2c_total_sec   = agg_stats.p2c_sec;
-    out.edax_total_sec  = agg_stats.edax_sec;
-    out.p2c_moves       = agg_stats.p2c_moves;
-    out.edax_moves      = agg_stats.edax_moves;
-    out.p2c_avg_depth   = (agg_stats.p2c_moves > 0)
+    out.available         = true;
+    out.games             = agg.total_games();
+    out.wins              = agg.wins();
+    out.draws             = agg.draws();
+    out.losses            = agg.losses();
+    out.protocol_errors   = proto_errs.load(std::memory_order_relaxed);
+    out.pass_syncs        = pass_sum.load(std::memory_order_relaxed);
+    out.penta             = agg.pentanomial();
+    out.win_rate          = agg.mean_score();
+    out.avg_disc_diff     = agg.avg_disc_diff();
+    out.elo               = agg.elo();
+    out.elo_ci95          = agg.elo_ci95();
+    out.elapsed_sec       = std::chrono::duration<double>(t1 - t0).count();
+    out.p2c_total_sec     = agg_stats.p2c_sec;
+    out.edax_total_sec    = agg_stats.edax_sec;
+    out.p2c_moves         = agg_stats.p2c_moves;
+    out.edax_moves        = agg_stats.edax_moves;
+    out.p2c_avg_depth     = (agg_stats.p2c_moves > 0)
         ? (static_cast<double>(agg_stats.p2c_depth_sum) / static_cast<double>(agg_stats.p2c_moves))
+        : 0.0;
+    out.g1_wins           = agg_stats.g1_wins;
+    out.g1_draws          = agg_stats.g1_draws;
+    out.g1_losses         = agg_stats.g1_losses;
+    out.g2_wins           = agg_stats.g2_wins;
+    out.g2_draws          = agg_stats.g2_draws;
+    out.g2_losses         = agg_stats.g2_losses;
+    out.exact_games       = agg_stats.exact_games;
+    out.exact_avg_empties = (agg_stats.exact_games > 0)
+        ? (static_cast<double>(agg_stats.exact_first_emp_sum) / static_cast<double>(agg_stats.exact_games))
         : 0.0;
 
     if (!cfg.log_csv.empty()) {

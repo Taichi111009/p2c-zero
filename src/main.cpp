@@ -1450,9 +1450,10 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.fast_move_order     = ap.has_flag("--fast-mo");
     cfg.midgame_lmr_v2      = ap.has_flag("--mid-lmr");
     cfg.endgame_ladder      = ap.has_flag("--eg-ladder");
-    cfg.disable_lmr         = ap.has_flag("--no-lmr");
-    cfg.mpc_no_recursive    = ap.has_flag("--mpc-no-rec");
-    cfg.mo_eval             = mo_eval;
+    cfg.disable_lmr           = ap.has_flag("--no-lmr");
+    cfg.mpc_no_recursive      = ap.has_flag("--mpc-no-rec");
+    cfg.edax_restart_per_game = ap.has_flag("--edax-restart-per-game");
+    cfg.mo_eval               = mo_eval;
     cfg.log_csv             = ap.get_str("--log", "");
     cfg.gen_id              = static_cast<uint32_t>(ap.get_int("--gen", 0));
     cfg.model_name          = model_kind_name(mk);
@@ -1473,6 +1474,15 @@ inline int cmd_bench_edax(const ArgParser& ap) {
         const double edax_mpm = (res.edax_moves > 0) ? (res.edax_total_sec * 1000.0 / static_cast<double>(res.edax_moves)) : 0.0;
         std::printf("Time[P2C=%.2fs/g (%.0fms/m, avg_d=%.1f) vs Edax=%.2fs/g (%.0fms/m)]\n",
                     p2c_spg, p2c_mpm, res.p2c_avg_depth, edax_spg, edax_mpm);
+        const int g1_n = res.g1_wins + res.g1_draws + res.g1_losses;
+        const int g2_n = res.g2_wins + res.g2_draws + res.g2_losses;
+        const double g1_wr = (g1_n > 0) ? (100.0 * (res.g1_wins + 0.5 * res.g1_draws) / g1_n) : 0.0;
+        const double g2_wr = (g2_n > 0) ? (100.0 * (res.g2_wins + 0.5 * res.g2_draws) / g2_n) : 0.0;
+        const double ex_pct = (res.games > 0) ? (100.0 * res.exact_games / res.games) : 0.0;
+        std::printf("Audit[Game1(B): %d-%d-%d (%.2f%%) | Game2(W): %d-%d-%d (%.2f%%) | ExactReach=%.1f%% (avg_emp=%.1f) | restart=%d]\n",
+                    res.g1_wins, res.g1_draws, res.g1_losses, g1_wr,
+                    res.g2_wins, res.g2_draws, res.g2_losses, g2_wr,
+                    ex_pct, res.exact_avg_empties, cfg.edax_restart_per_game ? 1 : 0);
         if (res.protocol_errors > 0) {
             std::fprintf(stderr, "Warning: EdaxBench protocol_errors=%d\n", res.protocol_errors);
         }

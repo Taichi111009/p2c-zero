@@ -492,18 +492,19 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
             assert(!hit && stage_hit == 3u);
             assert(non_nws.score == full.score && non_nws.sigma == full.sigma);
 
-            // Narrow impossible high/low windows probe Gate 1 (empties > 20) vs Gate 2 (empties <= 20 bypass!)
+            // Narrow impossible high/low windows probe Gate 1 (empties > 20) vs full Stage-3 bypass (empties <= 20!)
             const int hi_a = 6500;
             bool h_hi = false;
             uint8_t st_hi = 0;
             const EvalOutput r_hi = ev_fg.evaluate_cascade_lazy(
                 pos.P, pos.O, pos.ply, ~0ULL, hi_a, hi_a + 1, 0, h_hi, &st_hi
             );
-            assert(h_hi && r_hi.score == hi_a);
-            if (empties > 20 && st_hi == 1u) ++g1_alpha;
             if (empties <= 20) {
-                assert(st_hi != 1u);
+                assert(!h_hi && st_hi == 3u && r_hi.score == full.score && r_hi.sigma == full.sigma);
                 ++emp20_bypass;
+            } else {
+                assert(h_hi && r_hi.score == hi_a);
+                if (st_hi == 1u) ++g1_alpha;
             }
 
             const int lo_a = -6501;
@@ -512,8 +513,12 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
             const EvalOutput r_lo = ev_fg.evaluate_cascade_lazy(
                 pos.P, pos.O, pos.ply, ~0ULL, lo_a, lo_a + 1, 0, h_lo, &st_lo
             );
-            assert(h_lo && r_lo.score == lo_a + 1);
-            if (empties > 20 && st_lo == 1u) ++g1_beta;
+            if (empties <= 20) {
+                assert(!h_lo && st_lo == 3u && r_lo.score == full.score && r_lo.sigma == full.sigma);
+            } else {
+                assert(h_lo && r_lo.score == lo_a + 1);
+                if (st_lo == 1u) ++g1_beta;
+            }
 
             // Search for windows hitting Gate 2 & Stage 3 miss & MPC_PROBE stricter divergence
             const int center = static_cast<int>(full.score);

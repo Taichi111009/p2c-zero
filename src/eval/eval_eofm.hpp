@@ -1271,8 +1271,9 @@ private:
                                            uint8_t* out_gate_stage) const noexcept {
         const int stage   = stage_for_ply(ply);
         const auto& tab   = weights_->stages[static_cast<size_t>(stage)];
+        const int empties = 64 - bb::popcount(P | O);
 
-        if (!use_fg || (beta != alpha + 1)) {
+        if (!use_fg || (beta != alpha + 1) || (empties <= 20)) {
             out_lazy_hit = false;
             if (out_gate_stage) *out_gate_stage = 3u;
             return evaluate_full_eff_v_neon(P, O, ply, eff_v, mP_known);
@@ -1282,13 +1283,14 @@ private:
         uint16_t sigma_q = 0;
         eval_stage1_neon(tab, eff_v, y_s1_q4, sigma_q);
 
-        const int empties = 64 - bb::popcount(P | O);
-        const auto& gp    = fg_params_.params[static_cast<size_t>(stage)][static_cast<size_t>(fg_mode & 1)];
+        const auto& gp = fg_params_.params[static_cast<size_t>(stage)][static_cast<size_t>(fg_mode & 1)];
 
-        // Gate 1: Stage-1 EO-FM only (bypass at empties <= 20; safety ramp at empties <= 28)
-        if (empties > 20) {
+        // Gate 1: Stage-1 EO-FM only (bypassed above at empties <= 20; strengthened safety ramp at <= 24 / <= 28)
+        {
             int m1 = ((static_cast<int>(gp.c1_q8) * static_cast<int>(sigma_q)) >> 8) + static_cast<int>(gp.b1);
-            if (empties <= 28) {
+            if (empties <= 24) {
+                m1 += (29 - empties) * 96;
+            } else if (empties <= 28) {
                 m1 += (29 - empties) * 64;
             }
             const int y_s1 = clamp_score_i64(sym_div_pow2_64<4>(y_s1_q4));
@@ -1306,20 +1308,24 @@ private:
 
         // Gate 2: Stage-1 + lightweight Virtual Mobility
         const int64_t y_g2_q4 = y_s1_q4 + static_cast<int64_t>(eval_vmob_q4(P, O, mP_known, tab));
-        int m2 = ((static_cast<int>(gp.c2_q8) * static_cast<int>(sigma_q)) >> 8) + static_cast<int>(gp.b2);
-        if (empties <= 28) {
-            m2 += std::max(0, 29 - empties) * 32;
-        }
-        const int y_g2 = clamp_score_i64(sym_div_pow2_64<4>(y_g2_q4));
-        if (y_g2 + m2 <= alpha) {
-            out_lazy_hit = true;
-            if (out_gate_stage) *out_gate_stage = 2u;
-            return EvalOutput{static_cast<int16_t>(std::clamp(alpha, -SCORE_MAX, SCORE_MAX)), sigma_q};
-        }
-        if (y_g2 - m2 >= beta) {
-            out_lazy_hit = true;
-            if (out_gate_stage) *out_gate_stage = 2u;
-            return EvalOutput{static_cast<int16_t>(std::clamp(beta, -SCORE_MAX, SCORE_MAX)), sigma_q};
+        {
+            int m2 = ((static_cast<int>(gp.c2_q8) * static_cast<int>(sigma_q)) >> 8) + static_cast<int>(gp.b2);
+            if (empties <= 24) {
+                m2 += (29 - empties) * 48;
+            } else if (empties <= 28) {
+                m2 += (29 - empties) * 32;
+            }
+            const int y_g2 = clamp_score_i64(sym_div_pow2_64<4>(y_g2_q4));
+            if (y_g2 + m2 <= alpha) {
+                out_lazy_hit = true;
+                if (out_gate_stage) *out_gate_stage = 2u;
+                return EvalOutput{static_cast<int16_t>(std::clamp(alpha, -SCORE_MAX, SCORE_MAX)), sigma_q};
+            }
+            if (y_g2 - m2 >= beta) {
+                out_lazy_hit = true;
+                if (out_gate_stage) *out_gate_stage = 2u;
+                return EvalOutput{static_cast<int16_t>(std::clamp(beta, -SCORE_MAX, SCORE_MAX)), sigma_q};
+            }
         }
 
         // Stage 3: Full (+ Rest-24)
@@ -1485,13 +1491,15 @@ private:
         const int64_t y_s1_q4 = static_cast<int64_t>(lin_sum_q4) + fm_q4;
         const uint16_t sigma_q = eofm_sqrt_lut()[std::min<uint32_t>(var_sum >> 8, 255u)];
 
-        const bool gate_active = use_fg && (beta == alpha + 1);
         const int empties      = 64 - bb::popcount(P | O);
+        const bool gate_active = use_fg && (beta == alpha + 1) && (empties > 20);
         const auto& gp         = fg_params_.params[static_cast<size_t>(stage)][static_cast<size_t>(fg_mode & 1)];
 
-        if (gate_active && empties > 20) {
+        if (gate_active) {
             int m1 = ((static_cast<int>(gp.c1_q8) * static_cast<int>(sigma_q)) >> 8) + static_cast<int>(gp.b1);
-            if (empties <= 28) {
+            if (empties <= 24) {
+                m1 += (29 - empties) * 96;
+            } else if (empties <= 28) {
                 m1 += (29 - empties) * 64;
             }
             const int y_s1 = clamp_score_i64(sym_div_pow2_64<4>(y_s1_q4));
@@ -1510,8 +1518,10 @@ private:
         const int64_t y_g2_q4 = y_s1_q4 + static_cast<int64_t>(eval_vmob_q4(P, O, mP_known, tab));
         if (gate_active) {
             int m2 = ((static_cast<int>(gp.c2_q8) * static_cast<int>(sigma_q)) >> 8) + static_cast<int>(gp.b2);
-            if (empties <= 28) {
-                m2 += std::max(0, 29 - empties) * 32;
+            if (empties <= 24) {
+                m2 += (29 - empties) * 48;
+            } else if (empties <= 28) {
+                m2 += (29 - empties) * 32;
             }
             const int y_g2 = clamp_score_i64(sym_div_pow2_64<4>(y_g2_q4));
             if (y_g2 + m2 <= alpha) {

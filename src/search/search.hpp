@@ -90,28 +90,28 @@ struct TreeStrapNode {
     uint8_t  flags        = 0;
 };
 
-// E5-B: Estimate exact-solvable empties reachable within 10% of remaining game time
-// using cumulative branching sum(k=15..d, 2.05^k / 30000) <= rem / 10, clamped to [15, 22].
+// E6-D: Estimate exact-solvable empties reachable within 15% of remaining game time
+// calibrated for the 2x faster endgame solver (~22.3 MNPS, ~2.06x fewer nodes), clamped to [16, 24].
 inline int estimate_solvable_depth(int remaining_ms) noexcept {
-    const double budget_ms = static_cast<double>(std::max(1, remaining_ms)) * 0.10;
+    const double budget_ms = static_cast<double>(std::max(1, remaining_ms)) * 0.15;
     double acc_ms = 0.0;
     double p = std::pow(2.05, 15);
-    int sd = 15;
-    for (int k = 15; k <= 22; ++k) {
-        acc_ms += p / 30000.0;
+    int sd = 16;
+    for (int k = 15; k <= 24; ++k) {
+        acc_ms += p / 60000.0;
         if (acc_ms <= budget_ms) {
-            sd = k;
+            sd = std::max(sd, k);
         } else {
             break;
         }
         p *= 2.05;
     }
-    return std::clamp(sd, 15, 22);
+    return std::clamp(sd, 16, 24);
 }
 
-// E5-4 / E5-B: Dynamic game-clock budget allocator with Edax-style solvable_depth deduction.
-// Deducts quickly-solvable endgame empties from the denominator so midgame critical
-// plies (empties 42..19) receive concentrated time under 3.0s/game clocks.
+// E6-D: Weighted remaining-moves game-clock allocator.
+// Conserves opening/midgame ms so critical endgame transition moves (empties 26..18)
+// receive concentrated soft/hard budgets to drive exact/near-exact endgame solves.
 inline void compute_move_time_budget(int remaining_ms, int empties,
                                      int& out_soft_ms, int& out_hard_ms) noexcept {
     const int emp_c   = std::clamp(empties, 1, 60);
@@ -119,23 +119,36 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
     const int reserve = std::min(40, std::max(0, rem / 10));
     const int usable  = std::max(5, rem - reserve);
 
-    const int sd = (rem >= 200) ? estimate_solvable_depth(rem) : 12;
+    if (emp_c <= 16) {
+        const int max_s = (emp_c <= 12) ? 40 : 80;
+        const int soft  = std::clamp(std::min(static_cast<int>(std::lround(usable * 0.40)), max_s), 5, usable);
+        const int hard  = std::clamp(std::min(static_cast<int>(std::lround(usable * 0.70)), soft * 3), soft, usable);
+        out_soft_ms = soft;
+        out_hard_ms = hard;
+        return;
+    }
 
-    const double moves_to_do = static_cast<double>(std::max((emp_c - sd + 1) / 2, 2));
-    double phase_mult = 1.00;
-    if (emp_c <= 12)      phase_mult = 0.25;
-    else if (emp_c <= 18) phase_mult = 0.75;
-    else if (emp_c <= 28) phase_mult = 1.30;
-    else if (emp_c <= 42) phase_mult = 1.05;
-    else                  phase_mult = 0.72;
+    auto weight_for = [](int e) constexpr noexcept -> double {
+        if (e >= 44) return 0.45;
+        if (e >= 30) return 1.15;
+        if (e >= 26) return 1.55;
+        if (e >= 22) return 2.40;
+        if (e >= 20) return 2.60;
+        return 1.80;
+    };
 
-    const double base_slot = (static_cast<double>(usable) / moves_to_do) * phase_mult;
-    const double raw_soft  = base_slot * 0.85;
-    const int soft_cap     = std::max(5, static_cast<int>(static_cast<double>(usable) * 0.35));
-    const int soft         = std::clamp(static_cast<int>(std::lround(raw_soft)), 5, soft_cap);
+    double w_sum = 0.40; // reserve for empties <= 16
+    for (int e = emp_c; e >= 17; e -= 2) {
+        w_sum += weight_for(e);
+    }
 
-    const int hard_cap = std::max(soft, static_cast<int>(static_cast<double>(usable) * 0.60));
-    const int hard     = std::clamp(static_cast<int>(std::lround(static_cast<double>(soft) * 2.2)), soft, hard_cap);
+    const double raw_soft = static_cast<double>(usable) * (weight_for(emp_c) / w_sum);
+    const int soft_cap    = std::max(5, static_cast<int>(static_cast<double>(usable) * 0.45));
+    const int soft        = std::clamp(static_cast<int>(std::lround(raw_soft)), 5, soft_cap);
+
+    const double hard_mult = (emp_c <= 24) ? 2.4 : 2.0;
+    const int hard_cap     = std::max(soft, static_cast<int>(static_cast<double>(usable) * 0.72));
+    const int hard         = std::clamp(static_cast<int>(std::lround(static_cast<double>(soft) * hard_mult)), soft, hard_cap);
 
     out_soft_ms = soft;
     out_hard_ms = hard;
@@ -654,7 +667,7 @@ public:
                                mpc_->has_eg_entries());
         const bool ladder_stages = use_eg_ladder && !exact_eg;
         const int sel_warmup_cap = (empties >= 27) ? 10 : 8;
-        const int warmup_depth = exact_eg
+        int warmup_depth = exact_eg
             ? ((empties <= 12) ? 0 : std::min(6, empties - 2))
             : (ladder_stages
                    ? ((empties <= 18)
@@ -663,6 +676,22 @@ public:
                    : (wld_eg ? std::min({cfg.max_depth, 8, std::max(1, empties - 2)})
                              : (sel_eg ? std::min({cfg.max_depth, sel_warmup_cap, std::max(1, empties - 2)})
                                        : std::min(cfg.max_depth, empties))));
+        if ((exact_eg || ladder_stages) && empties <= 22 && ts_collector == nullptr && fg_collector == nullptr) {
+            TTData root_td{};
+            if (tt_.probe(hash_board(P, O), root_td) && root_td.is_exact &&
+                root_td.mpc_level == 0 && root_td.depth >= empties) {
+                if (root_td.score_lo == root_td.score_hi &&
+                    root_td.best_move < 64 && ((root_moves >> root_td.best_move) & 1ULL)) {
+                    best_res.best_move = static_cast<int>(root_td.best_move);
+                    best_res.score = std::clamp(static_cast<int>(root_td.score_lo) * SCORE_UNIT, -SCORE_MAX, SCORE_MAX);
+                    best_res.completed_depth = empties;
+                    best_res.exact_endgame = true;
+                    best_res.nodes = 1;
+                    return best_res;
+                }
+                warmup_depth = 0;
+            }
+        }
         const int target_depth = (exact_eg || wld_eg || sel_eg || ladder_stages) ? empties : warmup_depth;
         const int num_workers = num_threads - 1;
         if (num_workers > 0) {
@@ -876,10 +905,11 @@ public:
 
                 if (si + 1 < stages.size()) {
                     const double elapsed_ms = std::chrono::duration<double, std::milli>(st_t1 - start_tp).count();
-                    double t_soft_eg = (empties <= sd_est)
+                    const bool force_exact_20 = (empties <= 20 && rem_for_sd >= 250);
+                    double t_soft_eg = (empties <= sd_est || force_exact_20)
                         ? std::max(cur_soft_ms, hard_cap * 0.85)
                         : cur_soft_ms;
-                    if (st_lvl <= 2 && eg_stable_cnt >= 2) {
+                    if (st_lvl <= 2 && eg_stable_cnt >= 2 && !(force_exact_20 && stages[si + 1] == 0)) {
                         t_soft_eg *= 0.72;
                     }
                     const double kappa = next_kappa(st_lvl, stages[si + 1]);
