@@ -1481,6 +1481,33 @@ static void test_phase_e5b_predictive_tm_and_eg_ladder(const std::vector<XotOpen
     std::printf("[PASS] Phase E5-B predictive TM, 6-stage endgame ladder (emp=18 exact, 22/26 safe), & --no-lmr/--mpc-no-rec\n");
 }
 
+static void test_phase_e5c_mpc_and_local_tt_smoke(const std::vector<XotOpening>& openings) {
+    CHECK(!openings.empty());
+    SearchConfig default_cfg{};
+    CHECK(default_cfg.use_local_tt);
+
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+    TranspositionTable tt(16);
+    SearchEngine<eval::MobilityEval> eng(tt, &mpc, eval::MobilityEval{});
+
+    // Multi-stage + static MPC + endgame_ladder smoke with E5-C Part 1 (d>=6 static precheck + 1-lvl ds>=7 recursion + LMR-free probe)
+    SearchConfig cfg{};
+    cfg.max_depth       = 10;
+    cfg.mpc_enabled     = true;
+    cfg.multi_stage_mpc = true;
+    cfg.static_mpc      = true;
+    cfg.endgame_ladder  = true;
+    cfg.mpc_t_base      = 1.45f;
+    cfg.num_threads     = 4;
+    const Board& b0 = openings[0].board;
+    const auto r = eng.search(b0.P, b0.O, openings[0].ply, cfg);
+    CHECK(r.best_move >= 0 && r.best_move < 64 && ((bb::get_moves(b0.P, b0.O) >> r.best_move) & 1ULL));
+    CHECK(std::abs(r.score) <= SCORE_MAX);
+
+    std::printf("[PASS] Phase E5-C Part 1 surgical MPC + use_local_tt=true default smoke\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -1500,6 +1527,7 @@ int main() {
     test_phase_e4_safety_fast_gate_and_lmr(openings);
     test_phase_e5a_d1_nws_and_etc(openings);
     test_phase_e5b_predictive_tm_and_eg_ladder(openings);
+    test_phase_e5c_mpc_and_local_tt_smoke(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);

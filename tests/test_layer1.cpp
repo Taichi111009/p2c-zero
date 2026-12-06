@@ -6,6 +6,7 @@
 
 #include "core/bitboard_simd.hpp"
 #include "core/board.hpp"
+#include "search/endgame.hpp"
 
 using namespace p2c;
 
@@ -169,9 +170,58 @@ static void test_perft_d1_d10() {
     std::printf("[PASS] Perft d1..d10 exact match\n");
 }
 
+static void test_solve_1_neon_and_flip_neighbor_mask() {
+    for (int sq = 0; sq < 64; ++sq) {
+        int r0 = sq >> 3;
+        int c0 = sq & 7;
+        uint64_t ref = 0ULL;
+        for (int dr = -1; dr <= 1; ++dr) {
+            for (int dc = -1; dc <= 1; ++dc) {
+                if (dr == 0 && dc == 0) continue;
+                int r2 = r0 + 2 * dr;
+                int c2 = c0 + 2 * dc;
+                if (r2 >= 0 && r2 < 8 && c2 >= 0 && c2 < 8) {
+                    ref |= (1ULL << ((r0 + dr) * 8 + (c0 + dc)));
+                }
+            }
+        }
+        assert(FLIP_NEIGHBOR_MASK[sq] == ref);
+    }
+
+    SplitMix64 rng(0xE5C01EADULL);
+    for (int iter = 0; iter < 50000; ++iter) {
+        int pos = iter & 63;
+        uint64_t emp_bit = 1ULL << pos;
+        uint64_t P = rng.next() & ~emp_bit;
+        if ((iter & 7) == 0) {
+            // Bias toward fewer flips / double pass cases
+            P &= ~(FLIP_NEIGHBOR_MASK[pos]);
+        }
+        uint64_t O = (~(P | emp_bit));
+        int exact = search::solve_minimax_naive(P, O);
+
+        uint64_t n_full = 0ULL;
+        int full_sc = search::detail::solve_1_neon(P, -65, pos, n_full);
+        assert(n_full == 1ULL);
+        assert(full_sc == exact);
+
+        int alpha = -64 + static_cast<int>(rng.next() % 129ULL);
+        uint64_t n_nw = 0ULL;
+        int nw_sc = search::detail::solve_1_neon(P, alpha, pos, n_nw);
+        assert(n_nw == 1ULL);
+        if (nw_sc <= alpha) {
+            assert(exact <= alpha && exact <= nw_sc);
+        } else {
+            assert(nw_sc == exact);
+        }
+    }
+    std::printf("[PASS] FLIP_NEIGHBOR_MASK[64] + solve_1_neon 50,000 random 1-empty positions exact match\n");
+}
+
 int main() {
     test_simd_1m_parity();
     test_perft_d1_d10();
+    test_solve_1_neon_and_flip_neighbor_mask();
     std::printf("All Layer 1 CI checks PASSED!\n");
     return 0;
 }

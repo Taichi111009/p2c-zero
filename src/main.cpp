@@ -1363,7 +1363,7 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     const int threads           = std::max(1, ap.get_int("--threads", 4));
     const size_t tt_mb          = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 256)));
     const bool run_exact        = ap.has_flag("--exact");
-    const bool use_local_tt     = ap.has_flag("--use-local-tt");
+    const bool use_local_tt     = !ap.has_flag("--no-local-tt");
     const bool multi_mpc        = ap.has_flag("--multi-mpc");
     const bool static_mpc       = ap.has_flag("--static-mpc");
     const bool fast_gate        = ap.has_flag("--fast-gate");

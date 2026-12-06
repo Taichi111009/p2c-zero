@@ -11,6 +11,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include "core/bitboard_simd.hpp"
 #include "core/board.hpp"
 #include "core/hash.hpp"
@@ -158,74 +162,206 @@ constexpr std::array<uint64_t, 64> make_adj_corner_masks() noexcept {
 }
 inline constexpr std::array<uint64_t, 64> ADJ_CORNER_MASK = make_adj_corner_masks();
 
-inline int last1(uint64_t P, uint64_t O, int sq, uint64_t& nodes) noexcept {
-    ++nodes;
-    const int diff_base = 2 * bb::popcount(P) - 63;
-    if ((O & NEIGHBOR_MASK[sq]) != 0ULL) {
-        uint64_t fl = bb::calc_flip(P, O, sq);
-        if (fl != 0ULL) {
-            return diff_base + 1 + 2 * bb::popcount(fl);
+inline constexpr int kGlobalTTMinEmpties = 10;
+inline constexpr int kLocalTTMinEmpties  = 7;
+inline constexpr int kEtcMinEmpties      = 11;
+inline constexpr int kMoEvalMinEmpties   = 15;
+
+constexpr std::array<std::array<uint8_t, 256>, 8> make_count_flip() noexcept {
+    std::array<std::array<uint8_t, 256>, 8> t{};
+    for (int x = 0; x < 8; ++x) {
+        for (int pat = 0; pat < 256; ++pat) {
+            int flips = 0;
+            int j = x + 1;
+            while (j < 8 && ((pat >> j) & 1) == 0) ++j;
+            if (j < 8) flips += (j - x - 1);
+            j = x - 1;
+            while (j >= 0 && ((pat >> j) & 1) == 0) --j;
+            if (j >= 0) flips += (x - 1 - j);
+            t[x][pat] = static_cast<uint8_t>(flips * 2);
         }
     }
-    if ((P & NEIGHBOR_MASK[sq]) != 0ULL) {
-        uint64_t fl_o = bb::calc_flip(O, P, sq);
-        if (fl_o != 0ULL) {
-            return diff_base - 1 - 2 * bb::popcount(fl_o);
+    return t;
+}
+inline constexpr std::array<std::array<uint8_t, 256>, 8> COUNT_FLIP = make_count_flip();
+
+struct alignas(32) LastFlipMaskNeon {
+    uint64_t mask_d9;
+    uint64_t mask_d7;
+    uint8_t  valid_d9;
+    uint8_t  valid_d7;
+    uint8_t  row;
+    uint8_t  col;
+    uint8_t  pad[12];
+};
+static_assert(sizeof(LastFlipMaskNeon) == 32, "LastFlipMaskNeon must be 32 bytes");
+
+constexpr std::array<LastFlipMaskNeon, 64> make_last_flip_masks() noexcept {
+    std::array<LastFlipMaskNeon, 64> arr{};
+    for (int sq = 0; sq < 64; ++sq) {
+        const int row = sq >> 3;
+        const int col = sq & 7;
+        uint64_t m_d9 = 0ULL, m_d7 = 0ULL;
+        uint8_t  v_d9 = 0u,   v_d7 = 0u;
+        for (int r = 0; r < 8; ++r) {
+            const int c9 = r - row + col;
+            if (c9 >= 0 && c9 < 8) {
+                m_d9 |= (1ULL << (r * 8 + c9));
+                v_d9 |= static_cast<uint8_t>(1u << r);
+            }
+            const int c7 = row + col - r;
+            if (c7 >= 0 && c7 < 8) {
+                m_d7 |= (1ULL << (r * 8 + c7));
+                v_d7 |= static_cast<uint8_t>(1u << r);
+            }
+        }
+        arr[sq] = LastFlipMaskNeon{
+            m_d9, m_d7, v_d9, v_d7,
+            static_cast<uint8_t>(row), static_cast<uint8_t>(col), {}
+        };
+    }
+    return arr;
+}
+inline constexpr std::array<LastFlipMaskNeon, 64> LAST_FLIP_MASK = make_last_flip_masks();
+
+constexpr std::array<std::array<uint8_t, 4>, 16> make_parity4_perm() noexcept {
+    std::array<std::array<uint8_t, 4>, 16> t{};
+    for (int m = 0; m < 16; ++m) {
+        int lo = 0, hi = 4;
+        for (int i = 0; i < 4; ++i) {
+            if ((m >> i) & 1) t[m][lo++] = static_cast<uint8_t>(i);
+            else              t[m][--hi] = static_cast<uint8_t>(i);
         }
     }
-    return (diff_base > 0) ? (diff_base + 1) : (diff_base - 1);
+    return t;
+}
+inline constexpr std::array<std::array<uint8_t, 4>, 16> PARITY4_PERM = make_parity4_perm();
+
+inline uint8_t pack_col0_u8(uint64_t x) noexcept {
+    const uint64_t c0 = x & 0x0101010101010101ULL;
+    return static_cast<uint8_t>((c0 * 0x0102040810204080ULL) >> 56);
 }
 
-inline int last2(uint64_t P, uint64_t O, int alpha, int beta,
-                 int sq1, int sq2, bool passed, uint64_t& nodes) noexcept {
+inline int solve_1_neon(uint64_t P, int alpha, int pos, uint64_t& nodes) noexcept {
     ++nodes;
-    int best = -65;
+    const LastFlipMaskNeon& m = LAST_FLIP_MASK[pos];
+    const int score = 2 * bb::popcount(P) - 62;
 
-    if ((O & NEIGHBOR_MASK[sq1]) != 0ULL) {
+    const uint8_t h = static_cast<uint8_t>(P >> (m.row * 8));
+    const uint8_t v = pack_col0_u8(P >> m.col);
+    uint8_t d9 = 0u, d7 = 0u;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const uint8x16_t kBitMask = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t P16   = vreinterpretq_u8_u64(vdupq_n_u64(P));
+    const uint8x16_t m16   = vreinterpretq_u8_u64(vld1q_u64(&m.mask_d9));
+    const uint8x16_t bits  = vandq_u8(vtstq_u8(P16, m16), kBitMask);
+    const uint16x8_t pairs = vreinterpretq_u16_u8(vzip1q_u8(bits, vextq_u8(bits, bits, 8)));
+    const uint16_t   tdiag = vaddvq_u16(pairs);
+    d9 = static_cast<uint8_t>(tdiag & 0xFFu);
+    d7 = static_cast<uint8_t>(tdiag >> 8);
+#else
+    const uint64_t p9 = P & m.mask_d9;
+    const uint64_t p7 = P & m.mask_d7;
+    for (int r = 0; r < 8; ++r) {
+        if ((p9 >> (r * 8)) & 0xFFULL) d9 |= static_cast<uint8_t>(1u << r);
+        if ((p7 >> (r * 8)) & 0xFFULL) d7 |= static_cast<uint8_t>(1u << r);
+    }
+#endif
+
+    const int n2 = static_cast<int>(COUNT_FLIP[m.col][h])
+                 + static_cast<int>(COUNT_FLIP[m.row][v])
+                 + static_cast<int>(COUNT_FLIP[m.row][d9])
+                 + static_cast<int>(COUNT_FLIP[m.row][d7]);
+    if (n2 != 0) {
+        return score + n2;
+    }
+
+    // Side-to-move must pass on the last square
+    const int adj_score = (score <= 0) ? (score - 2) : score;
+    if (adj_score <= alpha) {
+        return adj_score;
+    }
+
+    const uint8_t oh  = static_cast<uint8_t>(h ^ 0xFFu);
+    const uint8_t ov  = static_cast<uint8_t>(v ^ 0xFFu);
+    const uint8_t od9 = static_cast<uint8_t>(d9 ^ m.valid_d9);
+    const uint8_t od7 = static_cast<uint8_t>(d7 ^ m.valid_d7);
+    const int n2_o = static_cast<int>(COUNT_FLIP[m.col][oh])
+                   + static_cast<int>(COUNT_FLIP[m.row][ov])
+                   + static_cast<int>(COUNT_FLIP[m.row][od9])
+                   + static_cast<int>(COUNT_FLIP[m.row][od7]);
+    if (n2_o != 0) {
+        return score - 2 - n2_o;
+    }
+    return adj_score;
+}
+
+inline int last1(uint64_t P, uint64_t, int sq, uint64_t& nodes) noexcept {
+    return solve_1_neon(P, -65, sq, nodes);
+}
+
+// Alternating Min/Max last2 (returns O-perspective, minimizes in [alpha, beta]).
+// Omits P ^ fl ^ (1ULL << sq) calculation when dispatching to solve_1_neon!
+inline int last2_min(uint64_t P, uint64_t O, int alpha, int beta,
+                     int sq1, int sq2, bool passed, uint64_t& nodes) noexcept {
+    ++nodes;
+    int best = 65;
+
+    if ((O & FLIP_NEIGHBOR_MASK[sq1]) != 0ULL) {
         uint64_t fl1 = bb::calc_flip(P, O, sq1);
         if (fl1 != 0ULL) {
-            best = -last1(O ^ fl1, P ^ fl1 ^ (1ULL << sq1), sq2, nodes);
-            if (best >= beta) return best;
-            if (best > alpha) alpha = best;
+            best = solve_1_neon(O ^ fl1, alpha, sq2, nodes);
+            if (best <= alpha) return best;
+            if (best < beta) beta = best;
         }
     }
 
-    if ((O & NEIGHBOR_MASK[sq2]) != 0ULL) {
+    if ((O & FLIP_NEIGHBOR_MASK[sq2]) != 0ULL) {
         uint64_t fl2 = bb::calc_flip(P, O, sq2);
         if (fl2 != 0ULL) {
-            int sc = -last1(O ^ fl2, P ^ fl2 ^ (1ULL << sq2), sq1, nodes);
-            if (sc > best) best = sc;
+            int sc = solve_1_neon(O ^ fl2, alpha, sq1, nodes);
+            if (sc < best) best = sc;
             return best;
         }
     }
 
-    if (best > -65) {
+    if (best < 65) {
         return best;
     }
     if (passed) {
-        return final_disc_diff(P, O);
+        return final_disc_diff(O, P);
     }
-    return -last2(O, P, -beta, -alpha, sq1, sq2, true, nodes);
+    return -last2_min(O, P, -beta, -alpha, sq1, sq2, true, nodes);
 }
 
-inline int last3(uint64_t P, uint64_t O, int alpha, int beta,
-                 int sq1, int sq2, int sq3, bool passed, uint64_t& nodes) noexcept {
+// Alternating Min/Max last3 (returns P-perspective, maximizes in [alpha, beta]).
+inline int last3_max(uint64_t P, uint64_t O, int alpha, int beta,
+                     int sq1, int sq2, int sq3,
+                     uint8_t parity, bool passed, uint64_t& nodes) noexcept {
     ++nodes;
+    const bool p1 = (parity & QUADRANT_BIT[sq1]) != 0;
+    const bool p2 = (parity & QUADRANT_BIT[sq2]) != 0;
+    const int s[3] = {
+        p1 ? sq1 : (p2 ? sq2 : sq3),
+        p1 ? (p2 ? sq2 : sq3) : sq1,
+        p1 ? (p2 ? sq3 : sq2) : (p2 ? sq3 : sq2)
+    };
+
     int best = -65;
 
-    if ((O & NEIGHBOR_MASK[sq1]) != 0ULL) {
-        uint64_t fl1 = bb::calc_flip(P, O, sq1);
-        if (fl1 != 0ULL) {
-            best = -last2(O ^ fl1, P ^ fl1 ^ (1ULL << sq1), -beta, -alpha, sq2, sq3, false, nodes);
+    if ((O & FLIP_NEIGHBOR_MASK[s[0]]) != 0ULL) {
+        uint64_t fl0 = bb::calc_flip(P, O, s[0]);
+        if (fl0 != 0ULL) {
+            best = last2_min(O ^ fl0, P ^ fl0 ^ (1ULL << s[0]), alpha, beta, s[1], s[2], false, nodes);
             if (best >= beta) return best;
             if (best > alpha) alpha = best;
         }
     }
 
-    if ((O & NEIGHBOR_MASK[sq2]) != 0ULL) {
-        uint64_t fl2 = bb::calc_flip(P, O, sq2);
-        if (fl2 != 0ULL) {
-            int sc = -last2(O ^ fl2, P ^ fl2 ^ (1ULL << sq2), -beta, -alpha, sq1, sq3, false, nodes);
+    if ((O & FLIP_NEIGHBOR_MASK[s[1]]) != 0ULL) {
+        uint64_t fl1 = bb::calc_flip(P, O, s[1]);
+        if (fl1 != 0ULL) {
+            int sc = last2_min(O ^ fl1, P ^ fl1 ^ (1ULL << s[1]), alpha, beta, s[0], s[2], false, nodes);
             if (sc > best) {
                 best = sc;
                 if (best >= beta) return best;
@@ -234,10 +370,10 @@ inline int last3(uint64_t P, uint64_t O, int alpha, int beta,
         }
     }
 
-    if ((O & NEIGHBOR_MASK[sq3]) != 0ULL) {
-        uint64_t fl3 = bb::calc_flip(P, O, sq3);
-        if (fl3 != 0ULL) {
-            int sc = -last2(O ^ fl3, P ^ fl3 ^ (1ULL << sq3), -beta, -alpha, sq1, sq2, false, nodes);
+    if ((O & FLIP_NEIGHBOR_MASK[s[2]]) != 0ULL) {
+        uint64_t fl2 = bb::calc_flip(P, O, s[2]);
+        if (fl2 != 0ULL) {
+            int sc = last2_min(O ^ fl2, P ^ fl2 ^ (1ULL << s[2]), alpha, beta, s[0], s[1], false, nodes);
             if (sc > best) best = sc;
             return best;
         }
@@ -247,53 +383,60 @@ inline int last3(uint64_t P, uint64_t O, int alpha, int beta,
         return best;
     }
     if (passed) {
-        return final_disc_diff(P, O);
+        // 61 discs occupied (odd -> never draw)
+        const int diff = 2 * bb::popcount(P) - 61;
+        return (diff > 0) ? (diff + 3) : (diff - 3);
     }
-    return -last3(O, P, -beta, -alpha, sq1, sq2, sq3, true, nodes);
+    return -last3_max(O, P, -beta, -alpha, s[0], s[1], s[2], parity, true, nodes);
 }
 
-inline int last4(uint64_t P, uint64_t O, int alpha, int beta,
-                 int sq1, int sq2, int sq3, int sq4,
-                 uint8_t parity, bool passed, uint64_t& nodes) noexcept {
-    ++nodes;
-    int raw[4] = {sq1, sq2, sq3, sq4};
-    int ord[4];
-    int n_odd = 0;
-    int n_even = 4;
-    for (int i = 0; i < 4; ++i) {
-        if (parity & QUADRANT_BIT[raw[i]]) {
-            ord[n_odd++] = raw[i];
-        } else {
-            ord[--n_even] = raw[i];
-        }
+// Alternating Min/Max last4 (returns O-perspective, minimizes in [alpha, beta]).
+inline int last4_min(uint64_t P, uint64_t O, int alpha, int beta,
+                     int sq1, int sq2, int sq3, int sq4,
+                     uint8_t parity, bool passed, uint64_t& nodes) noexcept {
+    int stab_sc = 0;
+    if (stability_cutoff(O, P, alpha, beta, 4, stab_sc)) {
+        return stab_sc;
     }
 
-    int best = -65;
+    ++nodes;
+    const int raw[4] = {sq1, sq2, sq3, sq4};
+    const int pm = ((parity & QUADRANT_BIT[sq1]) ? 1 : 0)
+                 | ((parity & QUADRANT_BIT[sq2]) ? 2 : 0)
+                 | ((parity & QUADRANT_BIT[sq3]) ? 4 : 0)
+                 | ((parity & QUADRANT_BIT[sq4]) ? 8 : 0);
+    const auto& perm = PARITY4_PERM[pm];
+    const int ord[4] = {raw[perm[0]], raw[perm[1]], raw[perm[2]], raw[perm[3]]};
+
+    int best = 65;
     for (int i = 0; i < 4; ++i) {
-        int sq = ord[i];
-        if ((O & NEIGHBOR_MASK[sq]) != 0ULL) {
+        const int sq = ord[i];
+        if ((O & FLIP_NEIGHBOR_MASK[sq]) != 0ULL) {
             uint64_t fl = bb::calc_flip(P, O, sq);
             if (fl != 0ULL) {
-                int r0 = ord[(i == 0) ? 1 : 0];
-                int r1 = ord[(i <= 1) ? 2 : 1];
-                int r2 = ord[(i <= 2) ? 3 : 2];
-                int sc = -last3(O ^ fl, P ^ fl ^ (1ULL << sq), -beta, -alpha, r0, r1, r2, false, nodes);
-                if (sc > best) {
+                const int r0 = ord[(i == 0) ? 1 : 0];
+                const int r1 = ord[(i <= 1) ? 2 : 1];
+                const int r2 = ord[(i <= 2) ? 3 : 2];
+                const int sc = last3_max(
+                    O ^ fl, P ^ fl ^ (1ULL << sq), alpha, beta, r0, r1, r2,
+                    static_cast<uint8_t>(parity ^ QUADRANT_BIT[sq]), false, nodes
+                );
+                if (sc < best) {
                     best = sc;
-                    if (best >= beta) return best;
-                    if (best > alpha) alpha = best;
+                    if (best <= alpha) return best;
+                    if (best < beta) beta = best;
                 }
             }
         }
     }
 
-    if (best > -65) {
+    if (best < 65) {
         return best;
     }
     if (passed) {
-        return final_disc_diff(P, O);
+        return final_disc_diff(O, P);
     }
-    return -last4(O, P, -beta, -alpha, sq1, sq2, sq3, sq4, parity, true, nodes);
+    return -last4_min(O, P, -beta, -alpha, sq1, sq2, sq3, sq4, parity, true, nodes);
 }
 
 inline int dispatch_last_le4(uint64_t P, uint64_t O, int alpha, int beta,
@@ -304,21 +447,21 @@ inline int dispatch_last_le4(uint64_t P, uint64_t O, int alpha, int beta,
         int s1 = bb::ctz(emp); emp &= (emp - 1);
         int s2 = bb::ctz(emp); emp &= (emp - 1);
         int s3 = bb::ctz(emp);
-        return last4(P, O, alpha, beta, s0, s1, s2, s3, parity, false, nodes);
+        return -last4_min(P, O, -beta, -alpha, s0, s1, s2, s3, parity, false, nodes);
     }
     if (empties == 3) {
         int s0 = bb::ctz(emp); emp &= (emp - 1);
         int s1 = bb::ctz(emp); emp &= (emp - 1);
         int s2 = bb::ctz(emp);
-        return last3(P, O, alpha, beta, s0, s1, s2, false, nodes);
+        return last3_max(P, O, alpha, beta, s0, s1, s2, parity, false, nodes);
     }
     if (empties == 2) {
         int s0 = bb::ctz(emp); emp &= (emp - 1);
         int s1 = bb::ctz(emp);
-        return last2(P, O, alpha, beta, s0, s1, false, nodes);
+        return -last2_min(P, O, -beta, -alpha, s0, s1, false, nodes);
     }
     if (empties == 1) {
-        return last1(P, O, bb::ctz(emp), nodes);
+        return solve_1_neon(P, alpha, bb::ctz(emp), nodes);
     }
     ++nodes;
     return final_disc_diff(P, O);
@@ -439,6 +582,11 @@ inline int solve_endgame_no_tt(uint64_t P, uint64_t O, int alpha, int beta,
         return -solve_endgame_no_tt(O, P, -beta, -alpha, parity, empties, nodes);
     }
 
+    int stab_score = 0;
+    if (stability_cutoff(P, O, alpha, beta, empties, stab_score)) {
+        return stab_score;
+    }
+
     // empties == 7..9: lightweight 1-ply Fastest-First (no TT writes!)
     if (empties >= 7 && (moves & (moves - 1)) != 0ULL) {
         struct Entry79 {
@@ -495,9 +643,9 @@ inline int solve_endgame_no_tt(uint64_t P, uint64_t O, int alpha, int beta,
         return best;
     }
 
-    // empties == 5..6 (or single move at 7): fast PARITY_MASK loop
+    // empties == 5..6 (or single move at 7..9): odd-quadrant parity x 3-tier static priority
     const uint64_t odd_mask = PARITY_MASK[parity];
-    uint64_t phases[2] = {moves & odd_mask, moves & ~odd_mask};
+    const uint64_t phases[2] = {moves & odd_mask, moves & ~odd_mask};
     int best = -65;
     for (int phase = 0; phase < 2; ++phase) {
         uint64_t m = phases[phase];
@@ -949,10 +1097,8 @@ inline int solve_endgame_root_window(uint64_t P, uint64_t O, int alpha, int beta
 
 } // namespace detail
 
-// -----------------------------------------------------------------------------
-// E2-2A: 10..13-empty Thread-Local Endgame TT (16,384 entries x 16 B = 256 KiB)
-// Avoids shared-TT atomic contention at high-throughput endgame leaves (10..13e).
-// -----------------------------------------------------------------------------
+// 2-way depth-preferred Thread-Local Endgame TT (8,192 buckets x 2 slots x 16 B = 256 KiB).
+// Keeps deep 10..13e entries protected from eviction by 7..9e entries in L2 cache.
 struct alignas(16) LocalTTEntry {
     uint64_t key       = 0ULL;
     int8_t   lo        = -65;
@@ -964,21 +1110,27 @@ struct alignas(16) LocalTTEntry {
 };
 static_assert(sizeof(LocalTTEntry) == 16, "LocalTTEntry must be 16 bytes");
 
+struct alignas(32) LocalTTBucket {
+    LocalTTEntry slot[2];
+};
+
 class alignas(64) LocalEndgameTT {
 public:
-    static constexpr size_t kEntries = 16384u;
-    static constexpr size_t kMask    = kEntries - 1u;
+    static constexpr size_t kBuckets = 8192u;
+    static constexpr size_t kMask    = kBuckets - 1u;
 
     LocalEndgameTT() noexcept { clear(); }
 
     void clear() noexcept {
-        for (auto& e : table_) {
-            e.key       = 0ULL;
-            e.lo        = -65;
-            e.hi        = 65;
-            e.depth     = 0u;
-            e.best_move = MOVE_NONE;
-            e.gen       = 0u;
+        for (auto& b : table_) {
+            for (int i = 0; i < 2; ++i) {
+                b.slot[i].key       = 0ULL;
+                b.slot[i].lo        = -65;
+                b.slot[i].hi        = 65;
+                b.slot[i].depth     = 0u;
+                b.slot[i].best_move = MOVE_NONE;
+                b.slot[i].gen       = 0u;
+            }
         }
     }
 
@@ -994,52 +1146,72 @@ public:
     }
 
     bool probe(uint64_t key, int empties, int& lo, int& hi, uint8_t& best_m) const noexcept {
-        const LocalTTEntry& e = table_[static_cast<size_t>((key >> 1) & kMask)];
-        if (e.key != key || e.gen != gen_) {
-            return false;
+        const LocalTTBucket& b = table_[static_cast<size_t>((key >> 1) & kMask)];
+        for (int i = 0; i < 2; ++i) {
+            const LocalTTEntry& e = b.slot[i];
+            if (e.key == key && e.gen == gen_) {
+                best_m = e.best_move;
+                if (e.depth >= static_cast<uint8_t>(empties)) {
+                    lo = static_cast<int>(e.lo);
+                    hi = static_cast<int>(e.hi);
+                    return true;
+                }
+                lo = -65;
+                hi = 65;
+                return false;
+            }
         }
-        best_m = e.best_move;
-        if (e.depth >= static_cast<uint8_t>(empties)) {
-            lo = static_cast<int>(e.lo);
-            hi = static_cast<int>(e.hi);
-            return true;
-        }
-        lo = -65;
-        hi = 65;
         return false;
     }
 
     void store(uint64_t key, int empties, int lo, int hi, uint8_t best_m) noexcept {
-        LocalTTEntry& e = table_[static_cast<size_t>((key >> 1) & kMask)];
+        LocalTTBucket& b = table_[static_cast<size_t>((key >> 1) & kMask)];
         const uint8_t d   = static_cast<uint8_t>(std::clamp(empties, 0, 64));
         const int8_t  lo8 = static_cast<int8_t>(std::clamp(lo, -65, 65));
         const int8_t  hi8 = static_cast<int8_t>(std::clamp(hi, -65, 65));
 
-        if (e.key == key && e.gen == gen_ && e.depth == d) {
-            int8_t nlo = std::max(e.lo, lo8);
-            int8_t nhi = std::min(e.hi, hi8);
-            if (nlo > nhi) {
-                nlo = lo8;
-                nhi = hi8;
+        for (int i = 0; i < 2; ++i) {
+            LocalTTEntry& e = b.slot[i];
+            if (e.key == key && e.gen == gen_) {
+                if (e.depth == d) {
+                    int8_t nlo = std::max(e.lo, lo8);
+                    int8_t nhi = std::min(e.hi, hi8);
+                    if (nlo > nhi) {
+                        nlo = lo8;
+                        nhi = hi8;
+                    }
+                    e.lo = nlo;
+                    e.hi = nhi;
+                    if (best_m < 64 && (e.best_move >= 64 || lo > -65)) {
+                        e.best_move = best_m;
+                    }
+                    return;
+                }
+                if (d < e.depth) return;
+                e.lo    = lo8;
+                e.hi    = hi8;
+                e.depth = d;
+                if (best_m < 64) e.best_move = best_m;
+                return;
             }
-            e.lo = nlo;
-            e.hi = nhi;
-            if (best_m < 64 && (e.best_move >= 64 || lo > -65)) {
-                e.best_move = best_m;
-            }
-            return;
         }
 
-        e.key       = key;
-        e.lo        = lo8;
-        e.hi        = hi8;
-        e.depth     = d;
-        e.best_move = (best_m < 64) ? best_m : MOVE_NONE;
-        e.gen       = gen_;
+        int dst_idx = 1;
+        if (b.slot[0].gen != gen_ || d >= b.slot[0].depth) {
+            b.slot[1] = b.slot[0];
+            dst_idx = 0;
+        }
+        LocalTTEntry& dst = b.slot[dst_idx];
+        dst.key       = key;
+        dst.lo        = lo8;
+        dst.hi        = hi8;
+        dst.depth     = d;
+        dst.best_move = (best_m < 64) ? best_m : MOVE_NONE;
+        dst.gen       = gen_;
     }
 
 private:
-    std::array<LocalTTEntry, kEntries> table_{};
+    std::array<LocalTTBucket, kBuckets> table_{};
     uint8_t gen_ = 1u;
 };
 
@@ -1067,25 +1239,34 @@ namespace detail {
 
 inline int solve_endgame_no_tt_abort(uint64_t P, uint64_t O, int alpha, int beta,
                                      uint8_t parity, int empties, uint64_t& nodes,
-                                     const AbortGuard& abort) noexcept {
+                                     const AbortGuard& abort,
+                                     uint64_t pre_moves = ~0ULL) noexcept {
     if (empties <= 4) {
         return dispatch_last_le4(P, O, alpha, beta, parity, empties, nodes);
     }
     if (abort.check(nodes)) return SCORE_ABORT;
 
     ++nodes;
-    uint64_t moves = bb::get_moves(P, O);
+    uint64_t moves = (pre_moves != ~0ULL) ? pre_moves : bb::get_moves(P, O);
     if (moves == 0ULL) {
         if (bb::get_moves(O, P) == 0ULL) {
             return final_disc_diff(P, O);
         }
-        return -solve_endgame_no_tt_abort(O, P, -beta, -alpha, parity, empties, nodes, abort);
+        return -solve_endgame_no_tt_abort(O, P, -beta, -alpha, parity, empties, nodes, abort, ~0ULL);
+    }
+
+    if (empties >= 5) {
+        int stab_score = 0;
+        if (stability_cutoff(P, O, alpha, beta, empties, stab_score)) {
+            return stab_score;
+        }
     }
 
     if (empties >= 7 && (moves & (moves - 1)) != 0ULL) {
         struct Entry79 {
             uint64_t cP;
             uint64_t cO;
+            uint64_t opp_moves;
             int key_score;
             uint8_t sq;
         };
@@ -1099,7 +1280,7 @@ inline int solve_endgame_no_tt_abort(uint64_t P, uint64_t O, int alpha, int beta
             uint64_t cP = O ^ fl;
             if (cP == 0ULL) {
                 if (64 >= beta) return 64;
-                list[n++] = Entry79{0ULL, P ^ fl ^ (1ULL << sq), -100000, static_cast<uint8_t>(sq)};
+                list[n++] = Entry79{0ULL, P ^ fl ^ (1ULL << sq), 0ULL, -100000, static_cast<uint8_t>(sq)};
                 continue;
             }
             uint64_t cO = P ^ fl ^ (1ULL << sq);
@@ -1111,7 +1292,7 @@ inline int solve_endgame_no_tt_abort(uint64_t P, uint64_t O, int alpha, int beta
             uint64_t sq_bit = 1ULL << sq;
             if (sq_bit & kCornerMask) key_score -= 24;
             else if (sq_bit & kXSquareMask) key_score += 8;
-            list[n++] = Entry79{cP, cO, key_score, static_cast<uint8_t>(sq)};
+            list[n++] = Entry79{cP, cO, opp_moves, key_score, static_cast<uint8_t>(sq)};
         }
 
         int best = -65;
@@ -1124,7 +1305,7 @@ inline int solve_endgame_no_tt_abort(uint64_t P, uint64_t O, int alpha, int beta
             int sc = (list[i].cP == 0ULL) ? 64 : -solve_endgame_no_tt_abort(
                 list[i].cP, list[i].cO, -beta, -alpha,
                 static_cast<uint8_t>(parity ^ QUADRANT_BIT[list[i].sq]),
-                empties - 1, nodes, abort
+                empties - 1, nodes, abort, list[i].opp_moves
             );
             if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
             if (sc > best) {
@@ -1139,7 +1320,7 @@ inline int solve_endgame_no_tt_abort(uint64_t P, uint64_t O, int alpha, int beta
     }
 
     const uint64_t odd_mask = PARITY_MASK[parity];
-    uint64_t phases[2] = {moves & odd_mask, moves & ~odd_mask};
+    const uint64_t phases[2] = {moves & odd_mask, moves & ~odd_mask};
     int best = -65;
     for (int phase = 0; phase < 2; ++phase) {
         uint64_t m = phases[phase];
@@ -1170,6 +1351,7 @@ inline int solve_endgame_no_tt_abort(uint64_t P, uint64_t O, int alpha, int beta
 struct EndgameMoveEntry {
     uint64_t cP;
     uint64_t cO;
+    uint64_t opp_moves;
     uint64_t key;
     int key_score;
     int etc_bonus;
@@ -1187,11 +1369,12 @@ inline void score_endgame_moves_abort(EndgameMoveEntry list[32], int n,
         const int sq = list[i].sq;
         const uint64_t sq_bit = 1ULL << sq;
         const uint64_t opp_moves = bb::get_moves(cP, cO);
+        list[i].opp_moves = opp_moves;
         const int opp_mob = bb::popcount(opp_moves) +
                             bb::popcount(opp_moves & kCornerMask);
 
         int key_score;
-        if (empties <= 15) {
+        if (empties < kMoEvalMinEmpties) {
             key_score = opp_mob * 24 - list[i].etc_bonus;
         } else if (mo_eval != nullptr) {
             int32_t opp_eval = 0;
@@ -1250,26 +1433,30 @@ inline int solve_endgame_tt_abort(uint64_t P, uint64_t O, int alpha, int beta,
                                   uint64_t& nodes, const AbortGuard& abort,
                                   int tid = 0,
                                   LocalEndgameTT* local_tt = nullptr,
-                                  const eval::EndgameMoEval* mo_eval = nullptr) noexcept {
-    if (empties < 10) {
-        return solve_endgame_no_tt_abort(P, O, alpha, beta, parity, empties, nodes, abort);
+                                  const eval::EndgameMoEval* mo_eval = nullptr,
+                                  uint64_t pre_moves = ~0ULL) noexcept {
+    const int tt_floor = (local_tt != nullptr && kLocalTTMinEmpties < kGlobalTTMinEmpties)
+        ? kLocalTTMinEmpties
+        : kGlobalTTMinEmpties;
+    if (empties < tt_floor) {
+        return solve_endgame_no_tt_abort(P, O, alpha, beta, parity, empties, nodes, abort, pre_moves);
     }
     if (abort.check(nodes)) return SCORE_ABORT;
 
     ++nodes;
-    uint64_t moves = bb::get_moves(P, O);
+    uint64_t moves = (pre_moves != ~0ULL) ? pre_moves : bb::get_moves(P, O);
     if (moves == 0ULL) {
         if (bb::get_moves(O, P) == 0ULL) {
             return final_disc_diff(P, O);
         }
         int sc = solve_endgame_tt_abort(O, P, -beta, -alpha, parity, empties, tt, gen,
-                                        nodes, abort, tid, local_tt, mo_eval);
+                                        nodes, abort, tid, local_tt, mo_eval, ~0ULL);
         if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
         return -sc;
     }
 
     const uint64_t key = hash_board(P, O);
-    const bool use_local = (local_tt != nullptr && empties <= 13);
+    const bool use_local = (local_tt != nullptr && empties >= kLocalTTMinEmpties && empties < kGlobalTTMinEmpties);
     uint8_t tt_m1 = MOVE_NONE;
     uint8_t tt_m2 = MOVE_NONE;
 
@@ -1302,7 +1489,7 @@ inline int solve_endgame_tt_abort(uint64_t P, uint64_t O, int alpha, int beta,
     }
 
     int stab_score = 0;
-    if (stability_cutoff(P, O, alpha, beta, stab_score)) {
+    if (stability_cutoff(P, O, alpha, beta, empties, stab_score)) {
         return stab_score;
     }
 
@@ -1314,9 +1501,9 @@ inline int solve_endgame_tt_abort(uint64_t P, uint64_t O, int alpha, int beta,
     const int child_emp = empties - 1;
 
     auto prefetch_child = [&](uint64_t c_key) noexcept {
-        if (local_tt != nullptr && child_emp >= 10 && child_emp <= 13) {
+        if (local_tt != nullptr && child_emp >= kLocalTTMinEmpties && child_emp < kGlobalTTMinEmpties) {
             local_tt->prefetch(c_key);
-        } else if (child_emp >= 10) {
+        } else if (child_emp >= kGlobalTTMinEmpties) {
             tt.prefetch(c_key);
         }
     };
@@ -1331,19 +1518,16 @@ inline int solve_endgame_tt_abort(uint64_t P, uint64_t O, int alpha, int beta,
         }
     };
 
-    auto try_child = [&](int sq, uint64_t cP, uint64_t cO) -> bool {
+    auto try_child = [&](int sq, uint64_t cP, uint64_t cO, uint64_t c_moves = ~0ULL) -> bool {
         if (cP == 0ULL) {
             best = 64;
             best_sq = static_cast<uint8_t>(sq);
             return (64 >= beta);
         }
-        if (child_emp >= 10) {
-            prefetch_child(hash_board(cP, cO));
-        }
         int sc = solve_endgame_tt_abort(
             cP, cO, -beta, -alpha,
             static_cast<uint8_t>(parity ^ QUADRANT_BIT[sq]),
-            child_emp, tt, gen, nodes, abort, tid, local_tt, mo_eval
+            child_emp, tt, gen, nodes, abort, tid, local_tt, mo_eval, c_moves
         );
         if (std::abs(sc) >= SCORE_ABORT) {
             aborted = true;
@@ -1405,21 +1589,21 @@ inline int solve_endgame_tt_abort(uint64_t P, uint64_t O, int alpha, int beta,
                 }
                 uint64_t cO = P ^ fl ^ (1ULL << sq);
                 uint64_t c_key = 0ULL;
-                if (empties >= 12) {
+                if (empties >= kEtcMinEmpties) {
                     c_key = hash_board(cP, cO);
                     prefetch_child(c_key);
                 }
-                list[n++] = EndgameMoveEntry{cP, cO, c_key, 0, 0, static_cast<uint8_t>(sq)};
+                list[n++] = EndgameMoveEntry{cP, cO, ~0ULL, c_key, 0, 0, static_cast<uint8_t>(sq)};
             }
 
-            if (empties >= 12) {
+            if (empties >= kEtcMinEmpties) {
                 for (int i = 0; i < n; ++i) {
                     int c_lo = -65, c_hi = 65;
                     bool c_exact = false;
-                    if (local_tt != nullptr && child_emp <= 13) {
+                    if (local_tt != nullptr && child_emp >= kLocalTTMinEmpties && child_emp < kGlobalTTMinEmpties) {
                         uint8_t dummy_m = MOVE_NONE;
                         c_exact = local_tt->probe(list[i].key, child_emp, c_lo, c_hi, dummy_m);
-                    } else {
+                    } else if (child_emp >= kGlobalTTMinEmpties) {
                         TTData c_td{};
                         if (tt.probe(list[i].key, c_td) &&
                             c_td.is_exact && c_td.mpc_level == 0 &&
@@ -1466,7 +1650,7 @@ inline int solve_endgame_tt_abort(uint64_t P, uint64_t O, int alpha, int beta,
                 if (best_idx != i) {
                     std::swap(list[i], list[best_idx]);
                 }
-                if (try_child(list[i].sq, list[i].cP, list[i].cO)) {
+                if (try_child(list[i].sq, list[i].cP, list[i].cO, list[i].opp_moves)) {
                     if (aborted) return SCORE_ABORT;
                     break;
                 }
@@ -1491,13 +1675,16 @@ inline int solve_endgame_root_window_abort(uint64_t P, uint64_t O, int alpha, in
     ++nodes;
     uint64_t moves = bb::get_moves(P, O);
     const uint64_t key = hash_board(P, O);
-    const bool use_local = (local_tt != nullptr && empties >= 10 && empties <= 13);
+    const int tt_floor = (local_tt != nullptr && kLocalTTMinEmpties < kGlobalTTMinEmpties)
+        ? kLocalTTMinEmpties
+        : kGlobalTTMinEmpties;
+    const bool use_local = (local_tt != nullptr && empties >= kLocalTTMinEmpties && empties < kGlobalTTMinEmpties);
     uint8_t tt_m1 = MOVE_NONE;
     uint8_t tt_m2 = MOVE_NONE;
     if (use_local) {
         int l_lo = -65, l_hi = 65;
         (void)local_tt->probe(key, empties, l_lo, l_hi, tt_m1);
-    } else if (empties >= 10) {
+    } else if (empties >= kGlobalTTMinEmpties) {
         TTData td{};
         if (tt.probe(key, td)) {
             tt_m1 = td.best_move;
@@ -1513,15 +1700,15 @@ inline int solve_endgame_root_window_abort(uint64_t P, uint64_t O, int alpha, in
     const int child_emp = empties - 1;
 
     auto prefetch_child = [&](uint64_t c_key) noexcept {
-        if (local_tt != nullptr && child_emp >= 10 && child_emp <= 13) {
+        if (local_tt != nullptr && child_emp >= kLocalTTMinEmpties && child_emp < kGlobalTTMinEmpties) {
             local_tt->prefetch(c_key);
-        } else if (child_emp >= 10) {
+        } else if (child_emp >= kGlobalTTMinEmpties) {
             tt.prefetch(c_key);
         }
     };
 
     auto store_here = [&](int lo_v, int hi_v, uint8_t mv) noexcept {
-        if (empties < 10) return;
+        if (empties < tt_floor) return;
         if (use_local) {
             local_tt->store(key, empties, lo_v, hi_v, mv);
         } else {
@@ -1531,19 +1718,16 @@ inline int solve_endgame_root_window_abort(uint64_t P, uint64_t O, int alpha, in
         }
     };
 
-    auto try_child = [&](int sq, uint64_t cP, uint64_t cO) -> bool {
+    auto try_child = [&](int sq, uint64_t cP, uint64_t cO, uint64_t c_moves = ~0ULL) -> bool {
         if (cP == 0ULL) {
             best = 64;
             best_sq = static_cast<uint8_t>(sq);
             return (64 >= beta);
         }
-        if (child_emp >= 10) {
-            prefetch_child(hash_board(cP, cO));
-        }
         int sc = solve_endgame_tt_abort(
             cP, cO, -beta, -alpha,
             static_cast<uint8_t>(parity ^ QUADRANT_BIT[sq]),
-            child_emp, tt, gen, nodes, abort, tid, local_tt, mo_eval
+            child_emp, tt, gen, nodes, abort, tid, local_tt, mo_eval, c_moves
         );
         if (std::abs(sc) >= SCORE_ABORT) {
             aborted = true;
@@ -1606,21 +1790,21 @@ inline int solve_endgame_root_window_abort(uint64_t P, uint64_t O, int alpha, in
                 }
                 uint64_t cO = P ^ fl ^ (1ULL << sq);
                 uint64_t c_key = 0ULL;
-                if (empties >= 12) {
+                if (empties >= kEtcMinEmpties) {
                     c_key = hash_board(cP, cO);
                     prefetch_child(c_key);
                 }
-                list[n++] = EndgameMoveEntry{cP, cO, c_key, 0, 0, static_cast<uint8_t>(sq)};
+                list[n++] = EndgameMoveEntry{cP, cO, ~0ULL, c_key, 0, 0, static_cast<uint8_t>(sq)};
             }
 
-            if (empties >= 12) {
+            if (empties >= kEtcMinEmpties) {
                 for (int i = 0; i < n; ++i) {
                     int c_lo = -65, c_hi = 65;
                     bool c_exact = false;
-                    if (local_tt != nullptr && child_emp <= 13) {
+                    if (local_tt != nullptr && child_emp >= kLocalTTMinEmpties && child_emp < kGlobalTTMinEmpties) {
                         uint8_t dummy_m = MOVE_NONE;
                         c_exact = local_tt->probe(list[i].key, child_emp, c_lo, c_hi, dummy_m);
-                    } else {
+                    } else if (child_emp >= kGlobalTTMinEmpties) {
                         TTData c_td{};
                         if (tt.probe(list[i].key, c_td) &&
                             c_td.is_exact && c_td.mpc_level == 0 &&
@@ -1668,7 +1852,7 @@ inline int solve_endgame_root_window_abort(uint64_t P, uint64_t O, int alpha, in
                 if (best_idx != i) {
                     std::swap(list[i], list[best_idx]);
                 }
-                if (try_child(list[i].sq, list[i].cP, list[i].cO)) {
+                if (try_child(list[i].sq, list[i].cP, list[i].cO, list[i].opp_moves)) {
                     if (aborted) return SCORE_ABORT;
                     break;
                 }
@@ -1683,13 +1867,143 @@ inline int solve_endgame_root_window_abort(uint64_t P, uint64_t O, int alpha, in
     return best;
 }
 
+// Shallow non-exact warmup to seed TT move ordering (mpc_level=5, is_exact=false only).
+inline int warmup_endgame_tt(uint64_t P, uint64_t O, int depth, int alpha, int beta,
+                             int empties, TranspositionTable& tt, uint8_t gen,
+                             uint64_t& nodes, const eval::EndgameMoEval* mo_eval) noexcept {
+    ++nodes;
+    if (empties == 0) {
+        return final_disc_diff(P, O) * SCORE_UNIT;
+    }
+    uint64_t moves = bb::get_moves(P, O);
+    if (moves == 0ULL) {
+        if (bb::get_moves(O, P) == 0ULL) {
+            return final_disc_diff(P, O) * SCORE_UNIT;
+        }
+        return -warmup_endgame_tt(O, P, depth, -beta, -alpha, empties, tt, gen, nodes, mo_eval);
+    }
+    if (depth <= 0) {
+        int sc = (mo_eval != nullptr) ? mo_eval->evaluate(P, O, empties)
+                                      : (fast_order_eval(P, O) * 8);
+        return std::clamp(sc, -SCORE_MAX, SCORE_MAX);
+    }
+
+    const uint64_t key = hash_board(P, O);
+    uint8_t tt_m1 = MOVE_NONE;
+    uint8_t tt_m2 = MOVE_NONE;
+    TTData td{};
+    if (tt.probe(key, td)) {
+        tt_m1 = td.best_move;
+        tt_m2 = td.second_move;
+        if (!td.is_exact && td.mpc_level == 5 && td.depth >= depth) {
+            if (td.score_lo >= beta) return td.score_lo;
+            if (td.score_hi <= alpha) return td.score_hi;
+            if (td.score_lo == td.score_hi) return td.score_lo;
+            if (td.score_lo > alpha) alpha = td.score_lo;
+            if (td.score_hi < beta) beta = td.score_hi;
+            if (alpha >= beta) return td.score_lo;
+        }
+    }
+
+    const int a0 = alpha;
+    const int b0 = beta;
+    int best = -SCORE_INF;
+    uint8_t best_sq = MOVE_NONE;
+    int searched = 0;
+
+    auto run_sq = [&](int sq) -> bool {
+        uint64_t fl = bb::calc_flip(P, O, sq);
+        uint64_t cP = O ^ fl;
+        int sc;
+        if (cP == 0ULL) {
+            sc = SCORE_MAX;
+        } else {
+            uint64_t cO = P ^ fl ^ (1ULL << sq);
+            if (searched == 0) {
+                sc = -warmup_endgame_tt(cP, cO, depth - 1, -beta, -alpha, empties - 1, tt, gen, nodes, mo_eval);
+            } else {
+                sc = -warmup_endgame_tt(cP, cO, depth - 1, -alpha - 1, -alpha, empties - 1, tt, gen, nodes, mo_eval);
+                if (sc > alpha && sc < beta) {
+                    sc = -warmup_endgame_tt(cP, cO, depth - 1, -beta, -alpha, empties - 1, tt, gen, nodes, mo_eval);
+                }
+            }
+        }
+        ++searched;
+        if (sc > best) {
+            best = sc;
+            best_sq = static_cast<uint8_t>(sq);
+            if (best > alpha) {
+                alpha = best;
+                if (alpha >= beta) return true;
+            }
+        }
+        return false;
+    };
+
+    bool cut = false;
+    if (tt_m1 < 64 && ((moves >> tt_m1) & 1ULL)) {
+        moves &= ~(1ULL << tt_m1);
+        cut = run_sq(tt_m1);
+    }
+    if (!cut && tt_m2 < 64 && ((moves >> tt_m2) & 1ULL)) {
+        moves &= ~(1ULL << tt_m2);
+        cut = run_sq(tt_m2);
+    }
+    if (!cut && moves != 0ULL) {
+        if ((moves & (moves - 1)) == 0ULL) {
+            (void)run_sq(bb::ctz(moves));
+        } else {
+            struct WMove {
+                int ord;
+                uint8_t sq;
+            };
+            WMove wlist[32];
+            int wn = 0;
+            uint64_t m = moves;
+            while (m) {
+                int sq = bb::ctz(m);
+                m &= (m - 1);
+                uint64_t fl = bb::calc_flip(P, O, sq);
+                uint64_t cP = O ^ fl;
+                int ord;
+                if (cP == 0ULL) {
+                    ord = -100000;
+                } else {
+                    uint64_t cO = P ^ fl ^ (1ULL << sq);
+                    uint64_t om = bb::get_moves(cP, cO);
+                    ord = (bb::popcount(om) + bb::popcount(om & kCornerMask)) * 24;
+                    if (mo_eval != nullptr && depth >= 2) {
+                        ord += (mo_eval->evaluate(cP, cO, empties - 1) >> 4);
+                    }
+                }
+                wlist[wn++] = WMove{ord, static_cast<uint8_t>(sq)};
+            }
+            for (int i = 0; i < wn; ++i) {
+                int bi = i;
+                for (int j = i + 1; j < wn; ++j) {
+                    if (wlist[j].ord < wlist[bi].ord) bi = j;
+                }
+                if (bi != i) std::swap(wlist[i], wlist[bi]);
+                if (run_sq(wlist[i].sq)) break;
+            }
+        }
+    }
+
+    int16_t lo16 = (best > a0) ? static_cast<int16_t>(std::clamp(best, -SCORE_MAX, SCORE_MAX))
+                               : static_cast<int16_t>(-SCORE_INF);
+    int16_t hi16 = (best < b0) ? static_cast<int16_t>(std::clamp(best, -SCORE_MAX, SCORE_MAX))
+                               : static_cast<int16_t>(SCORE_INF);
+    tt.store(key, static_cast<uint8_t>(std::min(depth, 63)), false, 5, lo16, hi16, best_sq, gen);
+    return best;
+}
+
 } // namespace detail
 
 // Root NWS (Null-Window Search) endgame driver returning exact disc diff [-64, +64].
 inline int solve_endgame_nws(uint64_t P, uint64_t O, TranspositionTable& tt, uint8_t gen,
                              int& best_move, uint64_t& nodes, int initial_guess = 0,
                              const eval::EndgameMoEval* mo_eval = nullptr,
-                             bool use_local_tt = false) {
+                             bool use_local_tt = true) {
     int empties = 64 - bb::popcount(P | O);
     if (empties == 0) {
         best_move = MOVE_NONE;
@@ -1708,46 +2022,72 @@ inline int solve_endgame_nws(uint64_t P, uint64_t O, TranspositionTable& tt, uin
     }
 
     const uint8_t parity = compute_parity(P, O);
-    std::unique_ptr<LocalEndgameTT> local_tt;
+    if (mo_eval != nullptr && empties >= 18) {
+        int w_sc = 0;
+        for (int wd = 2; wd <= 6; wd += 2) {
+            w_sc = detail::warmup_endgame_tt(
+                P, O, wd, -SCORE_INF, SCORE_INF, empties, tt, gen, nodes, mo_eval
+            );
+        }
+        if (initial_guess == 0) {
+            initial_guess = std::clamp(w_sc / SCORE_UNIT, -62, 62);
+        }
+    }
+    LocalEndgameTT* local_tt = nullptr;
     AbortGuard no_abort{nullptr, false, {}, false};
     if (use_local_tt) {
-        local_tt = std::make_unique<LocalEndgameTT>();
+        thread_local std::unique_ptr<LocalEndgameTT> tl_local_tt;
+        if (!tl_local_tt) {
+            tl_local_tt = std::make_unique<LocalEndgameTT>();
+        } else {
+            tl_local_tt->new_search();
+        }
+        local_tt = tl_local_tt.get();
     }
 
     int lo = -64;
     int hi = 64;
     best_move = MOVE_NONE;
+    bool have_lo = false;
+    bool have_hi = false;
+    int step = 2;
 
-    int test = (initial_guess + 1) & ~1;
-    if (test <= lo) test = lo + 2;
-    if (test > hi)  test = hi;
+    int test = std::clamp((initial_guess + 1) & ~1, -62, 64);
 
     while (lo < hi) {
         int step_move = MOVE_NONE;
         int sc = (mo_eval != nullptr || use_local_tt)
             ? detail::solve_endgame_root_window_abort(
                   P, O, test - 1, test, parity, empties, tt, gen, step_move, nodes,
-                  no_abort, 0, local_tt.get(), mo_eval)
+                  no_abort, 0, local_tt, mo_eval)
             : detail::solve_endgame_root_window(
                   P, O, test - 1, test, parity, empties, tt, gen, step_move, nodes);
 
         if (sc >= test) {
             best_move = step_move;
             int even_sc = (sc & 1) ? (sc + 1) : sc;
-            if (even_sc < test) even_sc = test;
-            if (even_sc > hi) even_sc = hi;
-            lo = even_sc;
+            lo = std::min(hi, std::max(lo, std::max(test, even_sc)));
+            have_lo = true;
         } else {
             int even_sc = (sc & 1) ? (sc - 1) : sc;
-            if (even_sc > test - 2) even_sc = test - 2;
-            if (even_sc < lo) even_sc = lo;
-            hi = even_sc;
+            hi = std::max(lo, std::min(hi, std::min(test - 2, even_sc)));
+            have_hi = true;
         }
 
         if (lo < hi) {
-            int half = (hi - lo) / 2;
-            test = lo + ((half + 1) & ~1);
-            if (test <= lo) test = lo + 2;
+            if (!have_hi) {
+                test = std::min(hi, lo + step);
+                step = std::min(step * 2, 32);
+            } else if (!have_lo) {
+                test = std::max(lo + 2, hi - step + 2);
+                step = std::min(step * 2, 32);
+            } else {
+                int half = (hi - lo) / 2;
+                test = lo + ((half + 1) & ~1);
+                if (test <= lo) test = lo + 2;
+            }
+            if ((test & 1) != 0) ++test;
+            test = std::clamp(test, lo + 2, hi);
         }
     }
 
@@ -1762,7 +2102,7 @@ inline int solve_endgame_nws_smp(uint64_t P, uint64_t O, TranspositionTable& tt,
                                  int num_threads, int& best_move, uint64_t& total_nodes,
                                  int initial_guess = 0,
                                  const eval::EndgameMoEval* mo_eval = nullptr,
-                                 bool use_local_tt = false) {
+                                 bool use_local_tt = true) {
     if (num_threads <= 1) {
         return solve_endgame_nws(P, O, tt, gen, best_move, total_nodes, initial_guess, mo_eval, use_local_tt);
     }
@@ -1787,6 +2127,17 @@ inline int solve_endgame_nws_smp(uint64_t P, uint64_t O, TranspositionTable& tt,
 
     std::atomic<bool> stop{false};
     const uint8_t parity = compute_parity(P, O);
+    if (mo_eval != nullptr && empties >= 18) {
+        int w_sc = 0;
+        for (int wd = 2; wd <= 6; wd += 2) {
+            w_sc = detail::warmup_endgame_tt(
+                P, O, wd, -SCORE_INF, SCORE_INF, empties, tt, gen, total_nodes, mo_eval
+            );
+        }
+        if (initial_guess == 0) {
+            initial_guess = std::clamp(w_sc / SCORE_UNIT, -62, 62);
+        }
+    }
     std::vector<uint64_t> helper_nodes(static_cast<size_t>(num_threads - 1), 0ULL);
     std::vector<std::thread> helpers;
     helpers.reserve(static_cast<size_t>(num_threads - 1));
@@ -1798,10 +2149,12 @@ inline int solve_endgame_nws_smp(uint64_t P, uint64_t O, TranspositionTable& tt,
             if (use_local_tt) h_ltt = std::make_unique<LocalEndgameTT>();
             uint64_t h_nodes = 0;
             int offset = (tid == 1) ? 2 : ((tid == 2) ? -2 : 4);
-            int test = ((initial_guess + offset + 1) & ~1);
-            test = std::clamp(test, -62, 64);
+            int test = std::clamp((initial_guess + offset + 1) & ~1, -62, 64);
             int h_lo = -64;
             int h_hi = 64;
+            bool h_have_lo = false;
+            bool h_have_hi = false;
+            int h_step = 2;
             while (!stop.load(std::memory_order_relaxed) && h_lo < h_hi) {
                 int dummy = MOVE_NONE;
                 int sc = detail::solve_endgame_root_window_abort(
@@ -1812,52 +2165,81 @@ inline int solve_endgame_nws_smp(uint64_t P, uint64_t O, TranspositionTable& tt,
                 if (sc >= test) {
                     int even_sc = (sc & 1) ? (sc + 1) : sc;
                     h_lo = std::min(h_hi, std::max(h_lo, std::max(test, even_sc)));
+                    h_have_lo = true;
                 } else {
                     int even_sc = (sc & 1) ? (sc - 1) : sc;
                     h_hi = std::max(h_lo, std::min(h_hi, std::min(test - 2, even_sc)));
+                    h_have_hi = true;
                 }
                 if (h_lo < h_hi) {
-                    int half = (h_hi - h_lo) / 2;
-                    test = h_lo + ((half + 1) & ~1);
-                    if (test <= h_lo) test = h_lo + 2;
+                    if (!h_have_hi) {
+                        test = std::min(h_hi, h_lo + h_step);
+                        h_step = std::min(h_step * 2, 32);
+                    } else if (!h_have_lo) {
+                        test = std::max(h_lo + 2, h_hi - h_step + 2);
+                        h_step = std::min(h_step * 2, 32);
+                    } else {
+                        int half = (h_hi - h_lo) / 2;
+                        test = h_lo + ((half + 1) & ~1);
+                        if (test <= h_lo) test = h_lo + 2;
+                    }
+                    if ((test & 1) != 0) ++test;
+                    test = std::clamp(test, h_lo + 2, h_hi);
                 }
             }
             helper_nodes[static_cast<size_t>(tid - 1)] = h_nodes;
         });
     }
 
-    std::unique_ptr<LocalEndgameTT> m_ltt;
-    if (use_local_tt) m_ltt = std::make_unique<LocalEndgameTT>();
+    LocalEndgameTT* m_ltt = nullptr;
+    if (use_local_tt) {
+        thread_local std::unique_ptr<LocalEndgameTT> tl_m_ltt;
+        if (!tl_m_ltt) {
+            tl_m_ltt = std::make_unique<LocalEndgameTT>();
+        } else {
+            tl_m_ltt->new_search();
+        }
+        m_ltt = tl_m_ltt.get();
+    }
     AbortGuard m_abort{&stop, false, {}, true};
     int lo = -64;
     int hi = 64;
     best_move = MOVE_NONE;
-    int test = (initial_guess + 1) & ~1;
-    if (test <= lo) test = lo + 2;
-    if (test > hi)  test = hi;
+    bool have_lo = false;
+    bool have_hi = false;
+    int step = 2;
+    int test = std::clamp((initial_guess + 1) & ~1, -62, 64);
 
     while (lo < hi) {
         int step_move = MOVE_NONE;
         int sc = detail::solve_endgame_root_window_abort(
             P, O, test - 1, test, parity, empties, tt, gen, step_move, total_nodes, m_abort,
-            0, m_ltt.get(), mo_eval
+            0, m_ltt, mo_eval
         );
         if (sc >= test) {
             best_move = step_move;
             int even_sc = (sc & 1) ? (sc + 1) : sc;
-            if (even_sc < test) even_sc = test;
-            if (even_sc > hi) even_sc = hi;
-            lo = even_sc;
+            lo = std::min(hi, std::max(lo, std::max(test, even_sc)));
+            have_lo = true;
         } else {
             int even_sc = (sc & 1) ? (sc - 1) : sc;
-            if (even_sc > test - 2) even_sc = test - 2;
-            if (even_sc < lo) even_sc = lo;
-            hi = even_sc;
+            hi = std::max(lo, std::min(hi, std::min(test - 2, even_sc)));
+            have_hi = true;
         }
         if (lo < hi) {
-            int half = (hi - lo) / 2;
-            test = lo + ((half + 1) & ~1);
-            if (test <= lo) test = lo + 2;
+            if (!have_hi) {
+                test = std::min(hi, lo + step);
+                step = std::min(step * 2, 32);
+            } else if (!have_lo) {
+                test = std::max(lo + 2, hi - step + 2);
+                step = std::min(step * 2, 32);
+            } else {
+                int half = (hi - lo) / 2;
+                test = lo + ((half + 1) & ~1);
+                if (test <= lo) test = lo + 2;
+            }
+            if ((test & 1) != 0) ++test;
+            test = std::clamp(test, lo + 2, hi);
         }
     }
 

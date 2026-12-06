@@ -40,7 +40,7 @@ struct SearchConfig {
     uint8_t mpc_level              = 1;
     bool    multi_stage_mpc        = false; // E2-1: multi-stage selectivity (lvl 4 -> 3 -> 2)
     bool    static_mpc             = false; // E2-1: d=2 -> d_shallow=0 static ProbCut
-    bool    use_local_tt           = false; // E2-2A: opt-in 10..13-empty thread-local endgame TT
+    bool    use_local_tt           = true;  // Thread-local endgame TT (enabled by default)
     bool    fast_gate              = false; // E1-3B: fused 24-pattern Fast Gate lazy eval at !is_pv depth<=0
     float   fast_gate_mult         = 2.5f;  // E1-3B: Fast Gate sigma multiplier
     bool    fast_move_order        = false; // E1-3B: use 24-pat / eg_mo in non-PV d=4..6 / eg move ordering
@@ -605,7 +605,7 @@ public:
         main_ts.nodes = 0;
         main_ts.abort = AbortGuard{&stop_flag_, has_deadline, deadline, true};
         main_ts.clear_heuristics();
-        if (cfg.use_local_tt && (exact_eg || wld_eg || sel_eg)) {
+        if (cfg.use_local_tt && (exact_eg || wld_eg || sel_eg || ladder_stages || empties <= MpcTable::kEgMpcMaxEmpties)) {
             if (!main_local_tt_) main_local_tt_ = std::make_unique<LocalEndgameTT>();
             main_local_tt_->new_search();
             main_ts.local_tt = main_local_tt_.get();
@@ -757,7 +757,7 @@ public:
                 bool ok = false;
                 if (st_lvl == 0) {
                     int iter_move = best_res.best_move;
-                    int sc = search_root(P, O, empties, ply, 0, exact_cfg, main_eval, main_ts, iter_move);
+                    int sc = search_root(P, O, empties, ply, 0, exact_cfg, main_eval, main_ts, iter_move, nullptr, best_res.score);
                     if (std::abs(sc) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
                         stop_flag_.store(true, std::memory_order_relaxed);
                         break;
@@ -844,7 +844,7 @@ public:
                 int iter_move = best_res.best_move;
                 SearchConfig exact_cfg = cfg;
                 exact_cfg.endgame_exact_empties = std::max(cfg.endgame_exact_empties, empties);
-                int sc = search_root(P, O, empties, ply, 0, exact_cfg, main_eval, main_ts, iter_move);
+                int sc = search_root(P, O, empties, ply, 0, exact_cfg, main_eval, main_ts, iter_move, nullptr, best_res.score);
                 if (std::abs(sc) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
                     stop_flag_.store(true, std::memory_order_relaxed);
                 } else {
@@ -1260,7 +1260,7 @@ private:
                                    cfg.endgame_mpc_empties > eff_exact_eg &&
                                    empties <= cfg.endgame_mpc_empties &&
                                    mpc_->has_eg_entries());
-            if (cfg.use_local_tt && (exact_eg || wld_eg || sel_eg)) {
+            if (cfg.use_local_tt && (exact_eg || wld_eg || sel_eg || cfg.endgame_ladder || empties <= MpcTable::kEgMpcMaxEmpties)) {
                 if (!local_tt) local_tt = std::make_unique<LocalEndgameTT>();
                 local_tt->new_search();
                 ts.local_tt = local_tt.get();
@@ -1365,15 +1365,17 @@ private:
 
     int search_root(uint64_t P, uint64_t O, int depth, int ply, uint8_t mpc_lvl,
                     const SearchConfig& cfg, Eval& eval, detail::ThreadState& ts,
-                    int& out_best_move, bool* out_easy_move = nullptr) noexcept {
+                    int& out_best_move, bool* out_easy_move = nullptr,
+                    int guess_score_hint = SCORE_INF) noexcept {
         return search_root_window(P, O, depth, -SCORE_INF, SCORE_INF, ply, mpc_lvl, cfg,
-                                  eval, ts, out_best_move, out_easy_move);
+                                  eval, ts, out_best_move, out_easy_move, guess_score_hint);
     }
 
     int search_root_window(uint64_t P, uint64_t O, int depth, int alpha_in, int beta_in,
                            int ply, uint8_t mpc_lvl,
                            const SearchConfig& cfg, Eval& eval, detail::ThreadState& ts,
-                           int& out_best_move, bool* out_easy_move = nullptr) noexcept {
+                           int& out_best_move, bool* out_easy_move = nullptr,
+                           int guess_score_hint = SCORE_INF) noexcept {
         const int empties = 64 - bb::popcount(P | O);
         if (empties <= cfg.endgame_exact_empties && depth >= empties) {
             const uint8_t parity = compute_parity(P, O);
@@ -1381,7 +1383,9 @@ private:
             int hi = 64;
             int best_m = out_best_move;
             int guess_disc = 0;
-            if (best_m >= 0 && best_m < 64) {
+            if (std::abs(guess_score_hint) <= SCORE_MAX) {
+                guess_disc = floor_div128(guess_score_hint);
+            } else if (best_m >= 0 && best_m < 64) {
                 TTData td{};
                 if (tt_.probe(hash_board(P, O), td)) {
                     if (td.is_exact && td.score_lo >= -64 && td.score_lo <= 64) {
@@ -1391,6 +1395,9 @@ private:
                     }
                 }
             }
+            bool have_lo = false;
+            bool have_hi = false;
+            int step = 2;
             int test = std::clamp((guess_disc + 1) & ~1, -62, 64);
             while (lo < hi) {
                 int step_move = MOVE_NONE;
@@ -1403,14 +1410,26 @@ private:
                     best_m = step_move;
                     int even_sc = (sc & 1) ? (sc + 1) : sc;
                     lo = std::min(hi, std::max(lo, std::max(test, even_sc)));
+                    have_lo = true;
                 } else {
                     int even_sc = (sc & 1) ? (sc - 1) : sc;
                     hi = std::max(lo, std::min(hi, std::min(test - 2, even_sc)));
+                    have_hi = true;
                 }
                 if (lo < hi) {
-                    int half = (hi - lo) / 2;
-                    test = lo + ((half + 1) & ~1);
-                    if (test <= lo) test = lo + 2;
+                    if (!have_hi) {
+                        test = std::min(hi, lo + step);
+                        step = std::min(step * 2, 32);
+                    } else if (!have_lo) {
+                        test = std::max(lo + 2, hi - step + 2);
+                        step = std::min(step * 2, 32);
+                    } else {
+                        int half = (hi - lo) / 2;
+                        test = lo + ((half + 1) & ~1);
+                        if (test <= lo) test = lo + 2;
+                    }
+                    if ((test & 1) != 0) ++test;
+                    test = std::clamp(test, lo + 2, hi);
                 }
             }
             if (best_m >= 0 && best_m < 64) out_best_move = best_m;
@@ -1732,7 +1751,8 @@ private:
     int pvs(uint64_t P, uint64_t O, int depth, int alpha, int beta,
             int ply, bool is_pv, uint8_t mpc_lvl,
             const SearchConfig& cfg, Eval& eval, detail::ThreadState& ts,
-            uint8_t prev_sq = MOVE_NONE, uint64_t pre_moves = ~0ULL) noexcept {
+            uint8_t prev_sq = MOVE_NONE, uint64_t pre_moves = ~0ULL,
+            uint8_t mpc_probe_depth = 0, float mpc_t_override = 0.0f) noexcept {
         ++ts.nodes;
         if (ts.abort.check(ts.nodes)) return SCORE_ABORT;
 
@@ -1791,7 +1811,8 @@ private:
             if constexpr (Eval::kIncremental) {
                 eval.make_pass();
             }
-            int sc = pvs(O, P, depth, -beta, -alpha, ply, is_pv, mpc_lvl, cfg, eval, ts);
+            int sc = pvs(O, P, depth, -beta, -alpha, ply, is_pv, mpc_lvl, cfg, eval, ts,
+                         MOVE_NONE, ~0ULL, mpc_probe_depth, mpc_t_override);
             if constexpr (Eval::kIncremental) {
                 eval.unmake_pass();
             }
@@ -1861,23 +1882,31 @@ private:
             int ds = 0;
             int margin = 0;
             bool mpc_ready = false;
+            bool is_eg_mpc = false;
+            float cur_eg_t = cfg.endgame_mpc_t;
+            float cur_mid_t = cfg.mpc_t_base;
+            uint16_t leaf_sig_used = 0;
 
             auto init_sigma_margin = [&](bool is_eg) {
+                is_eg_mpc = is_eg;
                 if constexpr (Eval::kHasSigma) {
                     static_eo = eval.evaluate_with_moves(P, O, ply, moves);
                     has_static_eval = true;
                 }
-                const uint16_t leaf_sig = Eval::kHasSigma ? static_eo.sigma : 0;
-                const float eg_t = cfg.multi_stage_mpc ? MpcTable::selectivity_t(mpc_lvl) : cfg.endgame_mpc_t;
-                float mid_t = cfg.mpc_t_base;
-                if (!is_eg && cfg.multi_stage_mpc && depth < empties && !is_pv && depth >= 7 &&
-                    has_static_eval &&
-                    std::abs(static_cast<int>(static_eo.score) - (alpha + beta) / 2) > 512) {
-                    mid_t = std::max(1.00f, cfg.mpc_t_base - 0.12f);
+                leaf_sig_used = Eval::kHasSigma ? static_eo.sigma : 0;
+                cur_eg_t = cfg.multi_stage_mpc ? MpcTable::selectivity_t(mpc_lvl) : cfg.endgame_mpc_t;
+                cur_mid_t = cfg.mpc_t_base;
+                if (mpc_t_override > 0.0f) {
+                    cur_eg_t  = std::max(cur_eg_t, mpc_t_override);
+                    cur_mid_t = std::max(cur_mid_t, mpc_t_override);
+                } else if (!is_eg && cfg.multi_stage_mpc && depth < empties && !is_pv && depth >= 7 &&
+                           has_static_eval &&
+                           std::abs(static_cast<int>(static_eo.score) - (alpha + beta) / 2) > 512) {
+                    cur_mid_t = std::max(1.00f, cfg.mpc_t_base - 0.12f);
                 }
                 margin = is_eg
-                    ? mpc_->calc_eg_margin(me, eg_t, ply, leaf_sig)
-                    : mpc_->calc_margin(me, mid_t, ply, empties, leaf_sig, cfg.mpc_dyn_t);
+                    ? mpc_->calc_eg_margin(me, cur_eg_t, ply, leaf_sig_used)
+                    : mpc_->calc_margin(me, cur_mid_t, ply, empties, leaf_sig_used, cfg.mpc_dyn_t);
             };
 
             if (depth >= empties && cfg.endgame_mpc_empties > 0 &&
@@ -1893,7 +1922,7 @@ private:
                     ds = eg_d2_shallow_depth(depth);
                     mpc_ready = (ds >= 1);
                 }
-            } else if (cfg.static_mpc && depth < empties && depth == 2) {
+            } else if (cfg.static_mpc && mpc_probe_depth == 0 && depth < empties && depth == 2) {
                 if (mpc_->get_entry(ply, 2, me)) {
                     if (!has_static_eval) {
                         static_eo = eval.evaluate_with_moves(P, O, ply, moves);
@@ -1916,11 +1945,47 @@ private:
             }
 
             if (mpc_ready) {
-                // Disable TreeStrap collector during shallow MPC probes; allow recursive MPC for ds >= 5
+                const uint8_t tt_d = static_cast<uint8_t>(std::min(depth, 63));
+                if (!is_eg_mpc && mpc_probe_depth == 0 && depth >= 8 && depth < empties && has_static_eval) {
+                    MpcEntry me2{};
+                    const float s_0_to_ds = mpc_->get_entry(ply, 2, me2)
+                        ? (me2.sigma * std::sqrt(static_cast<float>(ds) * 0.5f))
+                        : mpc_->mean_leaf_sigma(ply / 10);
+                    const float s_leaf = std::max(
+                        s_0_to_ds,
+                        (leaf_sig_used > 0) ? static_cast<float>(leaf_sig_used) : mpc_->mean_leaf_sigma(ply / 10)
+                    );
+                    const float sigma_0 = std::hypot(me.sigma, s_leaf);
+                    const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + 1.15f;
+                    const int margin0 = static_cast<int>(std::ceil(t0 * sigma_0));
+                    const int pred0 = MpcTable::predict_score(me, static_eo.score);
+                    if (beta + margin0 <= SCORE_MAX && pred0 >= beta + margin0) {
+                        const int16_t cb = static_cast<int16_t>(std::clamp(beta, -SCORE_MAX, SCORE_MAX));
+                        tt_.store(key, tt_d, false, mpc_lvl, cb, static_cast<int16_t>(SCORE_INF), MOVE_NONE, gen_);
+                        return beta;
+                    }
+                    if (alpha - margin0 >= -SCORE_MAX && pred0 <= alpha - margin0) {
+                        const int16_t ca = static_cast<int16_t>(std::clamp(alpha, -SCORE_MAX, SCORE_MAX));
+                        tt_.store(key, tt_d, false, mpc_lvl, static_cast<int16_t>(-SCORE_INF), ca, MOVE_NONE, gen_);
+                        return alpha;
+                    }
+                }
+
+                // Disable TreeStrap collector during shallow MPC probes; cap recursion to 1 strict level (eg: ds >= 7, mid: ds >= 5)
                 TreeStrapCollector* const saved_ts = ts.ts_collector;
                 ts.ts_collector = nullptr;
-                const uint8_t probe_mpc_lvl = (!cfg.mpc_no_recursive && ds >= 5) ? mpc_lvl : 0;
-                const uint8_t tt_d = static_cast<uint8_t>(std::min(depth, 63));
+                const bool allow_rec = (!cfg.mpc_no_recursive && mpc_probe_depth == 0 && (is_eg_mpc ? (ds >= 7) : (ds >= 5)));
+                float child_t = 0.0f;
+                uint8_t probe_mpc_lvl = 0;
+                if (allow_rec) {
+                    child_t = is_eg_mpc
+                        ? std::max(cur_eg_t + 0.65f, 2.20f)
+                        : std::min(cur_mid_t + 0.50f, 2.10f);
+                    probe_mpc_lvl = is_eg_mpc
+                        ? std::min<uint8_t>(mpc_lvl, (child_t >= 3.30f) ? 1u : ((child_t >= 2.60f) ? 2u : 3u))
+                        : mpc_lvl;
+                }
+                const uint8_t next_probe_depth = static_cast<uint8_t>(mpc_probe_depth + 1);
                 int mpc_ret = 0;
                 bool mpc_done = false;
 
@@ -1930,7 +1995,8 @@ private:
                     const int t_b = static_cast<int>(std::ceil((static_cast<float>(bound_b) - me.b) / me.a));
                     if (t_b > SCORE_MAX) return false;
                     const int probe_b = std::max(-SCORE_MAX + 1, t_b);
-                    const int sc = pvs(P, O, ds, probe_b - 1, probe_b, ply, false, probe_mpc_lvl, cfg, eval, ts);
+                    const int sc = pvs(P, O, ds, probe_b - 1, probe_b, ply, false, probe_mpc_lvl, cfg, eval, ts,
+                                       MOVE_NONE, ~0ULL, next_probe_depth, child_t);
                     if (std::abs(sc) >= SCORE_ABORT) {
                         mpc_ret = SCORE_ABORT;
                         mpc_done = true;
@@ -1952,7 +2018,8 @@ private:
                     const int t_a = static_cast<int>(std::floor((static_cast<float>(bound_a) - me.b) / me.a));
                     if (t_a < -SCORE_MAX) return false;
                     const int probe_a = std::min(SCORE_MAX - 1, t_a);
-                    const int sc = pvs(P, O, ds, probe_a, probe_a + 1, ply, false, probe_mpc_lvl, cfg, eval, ts);
+                    const int sc = pvs(P, O, ds, probe_a, probe_a + 1, ply, false, probe_mpc_lvl, cfg, eval, ts,
+                                       MOVE_NONE, ~0ULL, next_probe_depth, child_t);
                     if (std::abs(sc) >= SCORE_ABORT) {
                         mpc_ret = SCORE_ABORT;
                         mpc_done = true;
@@ -1989,7 +2056,7 @@ private:
 
         auto run_child_move = [&](int sq, uint64_t fl, uint64_t cP, uint64_t cO,
                                   uint64_t c_moves = ~0ULL) -> bool {
-            if (!cfg.disable_lmr && !is_pv && depth < empties && move_index >= 3 && depth >= 3 && !has_static_eval) {
+            if (!cfg.disable_lmr && mpc_probe_depth == 0 && !is_pv && depth < empties && move_index >= 3 && depth >= 3 && !has_static_eval) {
                 static_eo = eval.evaluate_with_moves(P, O, ply, moves);
                 has_static_eval = true;
             }
@@ -2002,7 +2069,8 @@ private:
             const uint8_t sq8 = static_cast<uint8_t>(sq);
             int sc;
             if (move_index == 0) {
-                sc = pvs(cP, cO, depth - 1, -beta, -alpha, ply + 1, is_pv, mpc_lvl, cfg, eval, ts, sq8, c_moves);
+                sc = pvs(cP, cO, depth - 1, -beta, -alpha, ply + 1, is_pv, mpc_lvl, cfg, eval, ts,
+                         sq8, c_moves, mpc_probe_depth, mpc_t_override);
                 if (std::abs(sc) >= SCORE_ABORT) {
                     aborted = true;
                 } else {
@@ -2010,7 +2078,7 @@ private:
                 }
             } else {
                 int red = 0;
-                if (!cfg.disable_lmr && !is_pv && depth < empties && move_index >= 3 && depth >= 3) {
+                if (!cfg.disable_lmr && mpc_probe_depth == 0 && !is_pv && depth < empties && move_index >= 3 && depth >= 3) {
                     const int gap = alpha - static_cast<int>(static_eo.score);
                     if (cfg.midgame_lmr_v2) {
                         if (move_index >= 10 && depth >= 7 && gap > 1024) {
@@ -2025,14 +2093,16 @@ private:
                     }
                 }
                 const int red_depth = (red > 0) ? std::max(1, depth - 1 - red) : (depth - 1);
-                sc = pvs(cP, cO, red_depth, -alpha - 1, -alpha, ply + 1, false, mpc_lvl, cfg, eval, ts, sq8, c_moves);
+                sc = pvs(cP, cO, red_depth, -alpha - 1, -alpha, ply + 1, false, mpc_lvl, cfg, eval, ts,
+                         sq8, c_moves, mpc_probe_depth, mpc_t_override);
                 if (std::abs(sc) >= SCORE_ABORT) {
                     aborted = true;
                 } else {
                     sc = -sc;
                     if (red > 0 && sc > alpha) {
                         // Mandatory full-depth re-search on LMR fail-high
-                        sc = pvs(cP, cO, depth - 1, -alpha - 1, -alpha, ply + 1, false, mpc_lvl, cfg, eval, ts, sq8, c_moves);
+                        sc = pvs(cP, cO, depth - 1, -alpha - 1, -alpha, ply + 1, false, mpc_lvl, cfg, eval, ts,
+                                 sq8, c_moves, mpc_probe_depth, mpc_t_override);
                         if (std::abs(sc) >= SCORE_ABORT) {
                             aborted = true;
                         } else {
@@ -2040,7 +2110,8 @@ private:
                         }
                     }
                     if (!aborted && is_pv && sc > alpha && sc < beta) {
-                        sc = pvs(cP, cO, depth - 1, -beta, -alpha, ply + 1, true, mpc_lvl, cfg, eval, ts, sq8, c_moves);
+                        sc = pvs(cP, cO, depth - 1, -beta, -alpha, ply + 1, true, mpc_lvl, cfg, eval, ts,
+                                 sq8, c_moves, mpc_probe_depth, mpc_t_override);
                         if (std::abs(sc) >= SCORE_ABORT) {
                             aborted = true;
                         } else {

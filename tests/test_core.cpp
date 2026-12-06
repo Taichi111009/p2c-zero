@@ -268,6 +268,7 @@ static void test_stability_soundness() {
     // 2. Exhaustive game-tree soundness on 300 random endgame positions (empties 1..8)
     int tested = 0;
     int non_zero_stable = 0;
+    int stab_cutoffs = 0;
     while (tested < 300) {
         Board b = Board::initial();
         int consec_pass = 0;
@@ -285,6 +286,17 @@ static void test_stability_soundness() {
                     assert((sO & b.O) == sO);
                     assert(check_never_flipped(b.P, b.O, sO, false));
                     ++non_zero_stable;
+                }
+                if (emp <= 6) {
+                    int exact = search::solve_minimax_naive(b.P, b.O);
+                    for (int t = -62; t <= 64; t += 4) {
+                        int cut_sc = 0;
+                        if (search::stability_cutoff(b.P, b.O, t - 1, t, emp, cut_sc)) {
+                            if (cut_sc >= t) assert(exact >= cut_sc && cut_sc >= t);
+                            else             assert(exact <= cut_sc && cut_sc <= t - 1);
+                            ++stab_cutoffs;
+                        }
+                    }
                 }
                 ++tested;
                 if (tested >= 300) break;
@@ -305,8 +317,8 @@ static void test_stability_soundness() {
         }
     }
     assert(non_zero_stable > 0);
-    std::printf("[PASS] stability soundness (100k full-lines + 300 exhaustive endgame trees, %d stable sets verified)\n",
-                non_zero_stable);
+    std::printf("[PASS] stability soundness (100k full-lines + 300 exhaustive endgame trees, %d stable sets, %d cutoffs verified)\n",
+                non_zero_stable, stab_cutoffs);
 }
 
 static void test_mpc_safety() {

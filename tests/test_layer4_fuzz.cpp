@@ -386,9 +386,61 @@ static void test_exact_endgame_trigger() {
     std::printf("[PASS] Exact endgame trigger regression (max_depth < empties <= endgame_exact_empties, 1T & 4T)\n");
 }
 
+static void test_shallow_endgame_and_local_tt_1000() {
+    SplitMix64 rng(0xE5C1000FULL);
+    TranspositionTable tt(4);
+    int checked = 0;
+
+    while (checked < 1000) {
+        Board b = Board::initial();
+        int consec_pass = 0;
+        while (true) {
+            int emp = b.empties();
+            if (emp >= 1 && emp <= 8) {
+                int exact = solve_minimax_naive(b.P, b.O);
+                uint64_t nodes = 0;
+                uint8_t parity = compute_parity(b.P, b.O);
+
+                if (emp <= 4) {
+                    int full_sc = detail::dispatch_last_le4(b.P, b.O, -65, 65, parity, emp, nodes);
+                    assert(full_sc == exact);
+                    int test = -62 + static_cast<int>((rng.next() % 64ULL) * 2ULL);
+                    int nw_sc = detail::dispatch_last_le4(b.P, b.O, test - 1, test, parity, emp, nodes);
+                    if (nw_sc >= test) assert(exact >= nw_sc);
+                    else               assert(exact <= nw_sc);
+                }
+
+                tt.clear();
+                int bm = MOVE_NONE;
+                uint64_t nws_nodes = 0;
+                int nws_sc = solve_endgame_nws(b.P, b.O, tt, 1, bm, nws_nodes, 0, nullptr, true);
+                assert(nws_sc == exact);
+
+                ++checked;
+                if (checked >= 1000) break;
+            }
+            if (emp == 0 || consec_pass >= 2) break;
+            uint64_t m = bb::get_moves(b.P, b.O);
+            if (m == 0ULL) {
+                b = apply_pass(b);
+                ++consec_pass;
+            } else {
+                consec_pass = 0;
+                int cnt = bb::popcount(m);
+                int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                for (int k = 0; k < pick; ++k) m &= (m - 1);
+                int sq = bb::ctz(m);
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+        }
+    }
+    std::printf("[PASS] shallow endgame & LocalEndgameTT 1,000-board exact minimax fuzz (1..8 empties)\n");
+}
+
 int main() {
     test_mpc_eg_d2_and_csv();
     test_exact_endgame_trigger();
+    test_shallow_endgame_and_local_tt_1000();
     test_abort_non_pollution();
     test_4thread_fuzz_10000();
     test_smp_ffo_40_47();
