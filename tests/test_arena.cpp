@@ -17,6 +17,7 @@
 #include "core/types.hpp"
 #include "eval/endgame_mo.hpp"
 #include "eval/eval_baseline.hpp"
+#include "eval/eval_eofm.hpp"
 #include "eval/eval_l2_hybrid.hpp"
 #include "search/mpc.hpp"
 #include "train/mpc_calibrator.hpp"
@@ -1508,6 +1509,106 @@ static void test_phase_e5c_mpc_and_local_tt_smoke(const std::vector<XotOpening>&
     std::printf("[PASS] Phase E5-C Part 1 surgical MPC + use_local_tt=true default smoke\n");
 }
 
+static void test_phase_e6a_eofm_search_smoke(const std::vector<XotOpening>& openings) {
+    CHECK(!openings.empty());
+    auto w = std::make_shared<eval::EoFmEval::Weights>();
+    w->randomize(0xE6A5EAC4ULL, false);
+    eval::EoFmEval ev(w);
+
+    const Board& b0 = openings[0].board;
+    const uint64_t leg = bb::get_moves(b0.P, b0.O);
+
+    // 1. Fixed d=6 search with FastGate OFF vs mpc_lvl=0 guard (must match identically!)
+    SearchResult r_off{};
+    {
+        TranspositionTable tt(16);
+        SearchEngine<eval::EoFmEval> eng(tt, nullptr, ev);
+        SearchConfig cfg{};
+        cfg.max_depth = 6;
+        cfg.num_threads = 1;
+        cfg.fast_gate = false;
+        cfg.mpc_enabled = false;
+        r_off = eng.search(b0.P, b0.O, openings[0].ply, cfg);
+        CHECK(r_off.best_move >= 0 && r_off.best_move < 64 && ((leg >> r_off.best_move) & 1ULL));
+        CHECK(std::abs(r_off.score) <= SCORE_MAX);
+        CHECK(r_off.completed_depth == 6);
+    }
+
+    {
+        // Guard test: even if cfg.fast_gate = true, mpc_lvl == 0 (mpc_enabled=false) must NOT trigger FastGate
+        TranspositionTable tt(16);
+        SearchEngine<eval::EoFmEval> eng(tt, nullptr, ev);
+        SearchConfig cfg{};
+        cfg.max_depth = 6;
+        cfg.num_threads = 1;
+        cfg.fast_gate = true;
+        cfg.mpc_enabled = false;
+        const auto r_guard = eng.search(b0.P, b0.O, openings[0].ply, cfg);
+        CHECK(r_guard.best_move == r_off.best_move);
+        CHECK(r_guard.score == r_off.score);
+        CHECK(r_guard.nodes == r_off.nodes);
+    }
+
+    // 2. Fixed d=6 search with FastGate ON (empty MpcTable + # eofm_fg override, mpc_enabled=true, mpc_level=1)
+    {
+        const std::string fg_mpc_csv = "/tmp/p2c_test_eofm_mpc_override.csv";
+        {
+            std::ofstream ofs(fg_mpc_csv);
+            CHECK(ofs.good());
+            ofs << "# eofm_fg: 1,0,384,384,256,256\n";
+            ofs << "# eofm_fg: 1,1,640,640,512,512\n";
+        }
+        MpcTable mpc_fg;
+        CHECK(mpc_fg.load_csv(fg_mpc_csv));
+        CHECK(mpc_fg.has_eofm_fg());
+        std::remove(fg_mpc_csv.c_str());
+
+        TranspositionTable tt(16);
+        SearchEngine<eval::EoFmEval> eng(tt, &mpc_fg, ev);
+        SearchConfig cfg{};
+        cfg.max_depth = 6;
+        cfg.num_threads = 1;
+        cfg.fast_gate = true;
+        cfg.fast_move_order = true;
+        cfg.mpc_enabled = true;
+        cfg.mpc_level = 1;
+        const auto r_fg = eng.search(b0.P, b0.O, openings[0].ply, cfg);
+        CHECK(r_fg.best_move >= 0 && r_fg.best_move < 64 && ((leg >> r_fg.best_move) & 1ULL));
+        CHECK(std::abs(r_fg.score) <= SCORE_MAX);
+        CHECK(r_fg.completed_depth == 6);
+    }
+
+    // 3. 1ms timeout safety + 4T SMP d=6 search smoke
+    {
+        TranspositionTable tt(16);
+        SearchEngine<eval::EoFmEval> eng(tt, nullptr, ev);
+
+        SearchConfig cfg_to{};
+        cfg_to.max_depth = 20;
+        cfg_to.time_limit_ms = 1;
+        cfg_to.num_threads = 1;
+        const auto r_to = eng.search(b0.P, b0.O, openings[0].ply, cfg_to);
+        CHECK(r_to.best_move >= 0 && r_to.best_move < 64 && ((leg >> r_to.best_move) & 1ULL));
+        CHECK(std::abs(r_to.score) <= SCORE_MAX);
+        CHECK(r_to.nodes > 0);
+
+        tt.clear();
+        SearchConfig cfg_smp{};
+        cfg_smp.max_depth = 6;
+        cfg_smp.num_threads = 4;
+        cfg_smp.fast_gate = true;
+        MpcTable empty_mpc;
+        eng.set_mpc(&empty_mpc);
+        cfg_smp.mpc_enabled = true;
+        cfg_smp.mpc_level = 1;
+        const auto r_smp = eng.search(b0.P, b0.O, openings[0].ply, cfg_smp);
+        CHECK(r_smp.best_move >= 0 && r_smp.best_move < 64 && ((leg >> r_smp.best_move) & 1ULL));
+        CHECK(std::abs(r_smp.score) <= SCORE_MAX);
+    }
+
+    std::printf("[PASS] Phase E6-A SearchEngine<EoFmEval> d=6 (Full, mpc_lvl=0 guard, Cascade FastGate ON, 1ms timeout, 4T SMP)\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -1528,6 +1629,7 @@ int main() {
     test_phase_e5a_d1_nws_and_etc(openings);
     test_phase_e5b_predictive_tm_and_eg_ladder(openings);
     test_phase_e5c_mpc_and_local_tt_smoke(openings);
+    test_phase_e6a_eofm_search_smoke(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);

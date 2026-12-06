@@ -7,6 +7,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace p2c::search {
 
@@ -31,6 +32,15 @@ struct MpcEntry {
     float b     = 0.0f;
     float sigma = 0.0f;
     bool  valid = false;
+};
+
+struct EofmFgCsvRow {
+    uint8_t  stage = 0;
+    uint8_t  mode  = 0;
+    uint16_t c1_q8 = 512;
+    int16_t  b1    = 512;
+    uint16_t c2_q8 = 384;
+    int16_t  b2    = 384;
 };
 
 class MpcTable {
@@ -67,6 +77,7 @@ public:
         std::array<MpcEntry, kEgMpcMaxEmpties + 1> eg_tmp{};
         std::array<float, kNumBuckets> fg_tmp{};
         fg_tmp.fill(640.0f);
+        std::vector<EofmFgCsvRow> eofm_fg_tmp;
 
         std::string line;
         int loaded = 0;
@@ -74,12 +85,13 @@ public:
         while (std::getline(ifs, line)) {
             if (line.empty()) continue;
 
-            // Check for # eg_mpc: comment directive before skipping comments
+            // Check for # eg_mpc: / # fast_gate_sigma: / # eofm_fg: comment directives
             const size_t first_ns = line.find_first_not_of(" \t");
             if (first_ns == std::string::npos) continue;
             if (line[first_ns] == '#') {
-                const std::string eg_prefix = "# eg_mpc:";
-                const std::string fg_prefix = "# fast_gate_sigma:";
+                const std::string eg_prefix      = "# eg_mpc:";
+                const std::string fg_prefix      = "# fast_gate_sigma:";
+                const std::string eofm_fg_prefix = "# eofm_fg:";
                 if (line.compare(first_ns, eg_prefix.size(), eg_prefix) == 0) {
                     std::string rest = line.substr(first_ns + eg_prefix.size());
                     for (char& ch : rest) {
@@ -103,6 +115,25 @@ public:
                         if (!(fiss >> val)) break;
                         if (val > 1.0f) fg_tmp[pb] = val;
                     }
+                } else if (line.compare(first_ns, eofm_fg_prefix.size(), eofm_fg_prefix) == 0) {
+                    std::string rest = line.substr(first_ns + eofm_fg_prefix.size());
+                    for (char& ch : rest) {
+                        if (ch == ',') ch = ' ';
+                    }
+                    std::istringstream ciss(rest);
+                    int st = -1, mode = -1, c1 = 0, b1 = 0, c2 = 0, b2 = 0;
+                    if (ciss >> st >> mode >> c1 >> b1 >> c2 >> b2) {
+                        if (st >= 0 && st < 22 && mode >= 0 && mode <= 1) {
+                            eofm_fg_tmp.push_back(EofmFgCsvRow{
+                                static_cast<uint8_t>(st),
+                                static_cast<uint8_t>(mode),
+                                static_cast<uint16_t>(std::clamp(c1, 0, 65535)),
+                                static_cast<int16_t>(std::clamp(b1, -32767, 32767)),
+                                static_cast<uint16_t>(std::clamp(c2, 0, 65535)),
+                                static_cast<int16_t>(std::clamp(b2, -32767, 32767))
+                            });
+                        }
+                    }
                 }
                 continue;
             }
@@ -122,11 +153,12 @@ public:
             tmp[pb][d] = MpcEntry{a, b, sig, true};
             ++loaded;
         }
-        if (loaded == 0 && eg_loaded == 0) return false;
+        if (loaded == 0 && eg_loaded == 0 && eofm_fg_tmp.empty()) return false;
 
         entries_ = tmp;
         eg_entries_ = eg_tmp;
         fast_gate_sigma_ = fg_tmp;
+        eofm_fg_rows_ = std::move(eofm_fg_tmp);
         extrapolate_high_depths();
         extrapolate_eg_entries();
         return true;
@@ -339,6 +371,9 @@ public:
         return static_cast<int>(std::ceil(eg_t * scale * e.sigma));
     }
 
+    bool has_eofm_fg() const noexcept { return !eofm_fg_rows_.empty(); }
+    const std::vector<EofmFgCsvRow>& eofm_fg_rows() const noexcept { return eofm_fg_rows_; }
+
     static int predict_score(const MpcEntry& e, int shallow_score) noexcept {
         return static_cast<int>(std::lround(e.a * static_cast<float>(shallow_score) + e.b));
     }
@@ -348,6 +383,7 @@ private:
     std::array<MpcEntry, kEgMpcMaxEmpties + 1> eg_entries_{};
     std::array<float, kNumBuckets> mean_leaf_sigma_{};
     std::array<float, kNumBuckets> fast_gate_sigma_{};
+    std::vector<EofmFgCsvRow> eofm_fg_rows_{};
 };
 
 } // namespace p2c::search

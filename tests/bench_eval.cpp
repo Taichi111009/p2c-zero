@@ -11,6 +11,7 @@
 #include "core/hash.hpp"
 #include "core/types.hpp"
 #include "eval/eval_baseline.hpp"
+#include "eval/eval_eofm.hpp"
 #include "eval/eval_l2_hybrid.hpp"
 #include "eval/eval_ntuple.hpp"
 #include "search/search.hpp"
@@ -141,7 +142,7 @@ template <typename Eval>
 static double run_leaf_worker(const Eval& base_eval, const std::vector<TraceOp>& ops,
                               int evals_per_pass, int passes, bool with_tt_sim, int tid,
                               std::atomic<int>& ready, std::atomic<bool>& go,
-                              int64_t& sink_out) {
+                              int64_t& sink_out, bool cascade_fg_leaf = false) {
     Eval ev = base_eval;
     std::vector<uint64_t> sim_tt;
     constexpr size_t kTtMask = (64u * 1024u * 1024u / 8u) - 1u; // 64 MiB per thread
@@ -181,10 +182,23 @@ static double run_leaf_worker(const Eval& base_eval, const std::vector<TraceOp>&
                     }
                     if constexpr (Eval::kIncremental) {
                         ev.make_move(0ULL, 0ULL, op.sq, op.fl);
-                        auto eo = ev.evaluate(op.P, op.O, op.ply);
+                        EvalOutput eo{};
+                        if constexpr (search::detail::has_cascade_fg_v<Eval>) {
+                            if (cascade_fg_leaf) {
+                                bool hit = false;
+                                const int a = static_cast<int>(((acc * 37LL + static_cast<int64_t>(op.sq) * 131LL) & 4095LL)) - 2048;
+                                eo = ev.evaluate_cascade_lazy(op.P, op.O, op.ply, ~0ULL, a, a + 1, 0, hit);
+                            } else {
+                                eo = ev.evaluate(op.P, op.O, op.ply);
+                            }
+                        } else {
+                            (void)cascade_fg_leaf;
+                            eo = ev.evaluate(op.P, op.O, op.ply);
+                        }
                         ev.unmake_move(0ULL, 0ULL, op.sq, op.fl);
                         acc += eo.score + static_cast<int64_t>(eo.sigma);
                     } else {
+                        (void)cascade_fg_leaf;
                         auto eo = ev.evaluate(op.P, op.O, op.ply);
                         acc += eo.score + static_cast<int64_t>(eo.sigma);
                     }
@@ -229,7 +243,8 @@ template <typename Eval>
 static BenchRow benchmark_evaluator(const char* name, double footprint_kib, const Eval& ev,
                                     const std::vector<TraceOp>& ops, int evals_per_pass,
                                     const std::vector<std::pair<Board, int>>& pos_d6,
-                                    const std::vector<std::pair<Board, int>>& pos_d8) {
+                                    const std::vector<std::pair<Board, int>>& pos_d8,
+                                    bool fast_gate_on = false) {
     BenchRow row{};
     row.name = name;
     row.footprint_kib = footprint_kib;
@@ -241,7 +256,7 @@ static BenchRow benchmark_evaluator(const char* name, double footprint_kib, cons
         std::atomic<int> ready{0};
         std::atomic<bool> go{true};
         int64_t sink = 0;
-        row.lat_1t_ns = run_leaf_worker(ev, ops, evals_per_pass, kPasses, false, 0, ready, go, sink);
+        row.lat_1t_ns = run_leaf_worker(ev, ops, evals_per_pass, kPasses, false, 0, ready, go, sink, fast_gate_on);
         if (sink == 123456789LL) std::printf("%lld\n", static_cast<long long>(sink));
     }
 
@@ -254,7 +269,7 @@ static BenchRow benchmark_evaluator(const char* name, double footprint_kib, cons
         std::thread ths[4];
         for (int t = 0; t < 4; ++t) {
             ths[t] = std::thread([&, t]() {
-                lats[t] = run_leaf_worker(ev, ops, evals_per_pass, kPasses, with_tt_sim, t, ready, go, sinks[t]);
+                lats[t] = run_leaf_worker(ev, ops, evals_per_pass, kPasses, with_tt_sim, t, ready, go, sinks[t], fast_gate_on);
             });
         }
         while (ready.load(std::memory_order_acquire) < 4) {
@@ -271,14 +286,17 @@ static BenchRow benchmark_evaluator(const char* name, double footprint_kib, cons
     row.lat_4t_tt_ns = run_4t_leaf(true);
 
     // 3. Real SearchEngine<Eval> NPS (1T vs 4T independent self-play)
+    MpcTable empty_mpc;
     auto measure_search_1t = [&](int depth, const std::vector<std::pair<Board, int>>& positions) -> double {
         TranspositionTable tt(64);
-        SearchEngine<Eval> engine(tt, nullptr, ev);
+        SearchEngine<Eval> engine(tt, fast_gate_on ? &empty_mpc : nullptr, ev);
         SearchConfig cfg{};
         cfg.max_depth = depth;
         cfg.endgame_exact_empties = 0;
         cfg.num_threads = 1;
-        cfg.mpc_enabled = false;
+        cfg.mpc_enabled = fast_gate_on;
+        cfg.mpc_level   = fast_gate_on ? 1 : 0;
+        cfg.fast_gate   = fast_gate_on;
 
         (void)engine.search(positions[0].first.P, positions[0].first.O, positions[0].second, cfg);
         tt.clear();
@@ -303,12 +321,14 @@ static BenchRow benchmark_evaluator(const char* name, double footprint_kib, cons
         for (int t = 0; t < 4; ++t) {
             ths[t] = std::thread([&, t]() {
                 TranspositionTable tt(64);
-                SearchEngine<Eval> engine(tt, nullptr, ev);
+                SearchEngine<Eval> engine(tt, fast_gate_on ? &empty_mpc : nullptr, ev);
                 SearchConfig cfg{};
                 cfg.max_depth = depth;
                 cfg.endgame_exact_empties = 0;
                 cfg.num_threads = 1;
-                cfg.mpc_enabled = false;
+                cfg.mpc_enabled = fast_gate_on;
+                cfg.mpc_level   = fast_gate_on ? 1 : 0;
+                cfg.fast_gate   = fast_gate_on;
 
                 (void)engine.search(positions[0].first.P, positions[0].first.O, positions[0].second, cfg);
                 tt.clear();
@@ -370,15 +390,28 @@ int main() {
     auto w_b16 = std::make_shared<L2HybridEval<16>::Weights>();
     w_b16->randomize(0xB16B16B1ULL, false);
 
+    auto w_eofm = std::make_shared<EoFmEval::Weights>();
+    w_eofm->randomize(0xE0F50050ULL, false);
+    // Use realistic residual sigma slot (~2.5-3.5 discs) for FastGate benchmarking
+    for (int st = 0; st < EoFmEval::kNumStages; ++st) {
+        auto& tab = w_eofm->stages[static_cast<size_t>(st)];
+        for (int i = 0; i < EoFmEval::kS1States; ++i) {
+            tab.s1[i].var = static_cast<uint16_t>(tab.s1[i].var % 96u);
+        }
+    }
+    w_eofm->symmetrize();
+
     MobilityEval mob_eval;
     FusedNTupleEval raw64_eval(w_a, false);
     FusedNTupleEval cand_a_eval(w_a, true);
     L2HybridEval<8> cand_b8_eval(w_b8);
     L2HybridEval<16> cand_b16_eval(w_b16);
+    EoFmEval eofm_eval(w_eofm);
 
     const double ca_kib   = static_cast<double>(w_a->memory_bytes()) / 1024.0;
     const double cb8_kib  = static_cast<double>(L2HybridEval<8>::Weights::memory_bytes()) / 1024.0;
     const double cb16_kib = static_cast<double>(L2HybridEval<16>::Weights::memory_bytes()) / 1024.0;
+    const double eofm_kib = static_cast<double>(w_eofm->memory_bytes()) / 1024.0;
 
     std::vector<BenchRow> rows;
     rows.push_back(benchmark_evaluator("MobilityEval",     0.0,      mob_eval,      leaf_ops, actual_evals, pos_d6, pos_d8));
@@ -386,6 +419,8 @@ int main() {
     rows.push_back(benchmark_evaluator("Cand A Full SDOT", ca_kib,   cand_a_eval,   leaf_ops, actual_evals, pos_d6, pos_d8));
     rows.push_back(benchmark_evaluator("Cand B (32->8)",   cb8_kib,  cand_b8_eval,  leaf_ops, actual_evals, pos_d6, pos_d8));
     rows.push_back(benchmark_evaluator("Cand B (32->16)",  cb16_kib, cand_b16_eval, leaf_ops, actual_evals, pos_d6, pos_d8));
+    rows.push_back(benchmark_evaluator("EO-FM 50 (Full)",  eofm_kib, eofm_eval,     leaf_ops, actual_evals, pos_d6, pos_d8, false));
+    rows.push_back(benchmark_evaluator("EO-FM 50 (FG ON)", eofm_kib, eofm_eval,     leaf_ops, actual_evals, pos_d6, pos_d8, true));
 
     std::printf("\n=========================================================================================================\n");
     std::printf("Model                   Size(KiB) | Leaf1T(ns)  Leaf4T(ns)  4T+TT(ns) (Deg) |  d6 1T/4T (kNPS)  |  d8 1T/4T (kNPS)\n");

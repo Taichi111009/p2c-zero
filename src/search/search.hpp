@@ -277,7 +277,7 @@ struct ThreadState {
     }
 };
 
-// SFINAE trait for zero-unmake NEON register-diff evaluation (FusedNTupleEval)
+// SFINAE trait for zero-unmake NEON register-diff evaluation (FusedNTupleEval / EoFmEval)
 template <typename T, typename = void>
 struct has_reg_diff : std::false_type {};
 template <typename T>
@@ -286,12 +286,50 @@ struct has_reg_diff<T, std::void_t<decltype(T::kHasRegDiff)>>
 template <typename T>
 inline constexpr bool has_reg_diff_v = has_reg_diff<T>::value;
 
+// SFINAE trait for 2-stage Sigma-Adaptive Cascade FastGate (EoFmEval)
+template <typename T, typename = void>
+struct has_cascade_fg : std::false_type {};
+template <typename T>
+struct has_cascade_fg<T, std::void_t<decltype(T::kHasCascadeFastGate)>>
+    : std::bool_constant<T::kHasCascadeFastGate> {};
+template <typename T>
+inline constexpr bool has_cascade_fg_v = has_cascade_fg<T>::value;
+
+// SFINAE trait for 7Q/8Q pure-linear MO delta evaluation
+template <typename T, typename = void>
+struct has_mo_delta : std::false_type {};
+template <typename T>
+struct has_mo_delta<T, std::void_t<decltype(T::kHasMoDelta)>>
+    : std::bool_constant<T::kHasMoDelta> {};
+template <typename T>
+inline constexpr bool has_mo_delta_v = has_mo_delta<T>::value;
+
 template <typename T, bool = has_reg_diff_v<T>>
 struct pre_inv_state_helper { using type = int; };
 template <typename T>
 struct pre_inv_state_helper<T, true> { using type = typename T::PreInvertedState; };
 template <typename T>
 using pre_inv_state_t = typename pre_inv_state_helper<T>::type;
+
+template <typename Eval>
+inline void apply_mpc_fg_overrides(Eval& ev, const MpcTable* mpc) noexcept {
+    if constexpr (has_cascade_fg_v<Eval>) {
+        if (mpc != nullptr && mpc->has_eofm_fg()) {
+            auto fg = ev.fast_gate_params();
+            for (const auto& r : mpc->eofm_fg_rows()) {
+                if (r.stage < Eval::kNumStages && r.mode < 2) {
+                    fg.params[r.stage][r.mode] = typename Eval::StageGateParams{
+                        r.c1_q8, r.b1, r.c2_q8, r.b2
+                    };
+                }
+            }
+            ev.set_fast_gate_params(fg);
+        }
+    } else {
+        (void)ev;
+        (void)mpc;
+    }
+}
 
 } // namespace detail
 
@@ -301,7 +339,9 @@ template <typename Eval>
 class SearchEngine {
 public:
     SearchEngine(TranspositionTable& tt, const MpcTable* mpc = nullptr, Eval eval = Eval{})
-        : tt_(tt), mpc_(mpc), base_eval_(eval) {}
+        : tt_(tt), mpc_(mpc), base_eval_(eval) {
+        detail::apply_mpc_fg_overrides(base_eval_, mpc_);
+    }
 
     ~SearchEngine() {
         shutdown_pool();
@@ -310,7 +350,10 @@ public:
     SearchEngine(const SearchEngine&) = delete;
     SearchEngine& operator=(const SearchEngine&) = delete;
 
-    void set_mpc(const MpcTable* mpc) noexcept { mpc_ = mpc; }
+    void set_mpc(const MpcTable* mpc) noexcept {
+        mpc_ = mpc;
+        detail::apply_mpc_fg_overrides(base_eval_, mpc_);
+    }
     void set_endgame_mo(std::shared_ptr<const eval::EndgameMoEval> mo) noexcept { mo_eval_ = std::move(mo); }
     const eval::EndgameMoEval* endgame_mo() const noexcept { return mo_eval_.get(); }
     void bump_generation() noexcept { gen_ = static_cast<uint8_t>((gen_ + 1) & 0x7F); }
@@ -1575,7 +1618,8 @@ private:
     int pvs_depth1_nws(uint64_t P, uint64_t O, int alpha, int ply, int empties,
                        uint8_t mpc_lvl, const SearchConfig& cfg, Eval& eval,
                        detail::ThreadState& ts,
-                       uint8_t prev_sq = MOVE_NONE, uint64_t pre_moves = ~0ULL) noexcept {
+                       uint8_t prev_sq = MOVE_NONE, uint64_t pre_moves = ~0ULL,
+                       uint8_t mpc_probe_depth = 0) noexcept {
         ++ts.nodes;
         if (ts.abort.check(ts.nodes)) return SCORE_ABORT;
 
@@ -1587,7 +1631,8 @@ private:
             }
             // Exact pass semantics: search opponent at depth==1
             if constexpr (Eval::kIncremental) eval.make_pass();
-            const int sc = pvs_depth1_nws(O, P, -alpha - 1, ply, empties, mpc_lvl, cfg, eval, ts, MOVE_NONE, opp_moves);
+            const int sc = pvs_depth1_nws(O, P, -alpha - 1, ply, empties, mpc_lvl, cfg, eval, ts,
+                                          MOVE_NONE, opp_moves, mpc_probe_depth);
             if constexpr (Eval::kIncremental) eval.unmake_pass();
             if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
             return -sc;
@@ -1619,9 +1664,11 @@ private:
             eval.prepare_d1_state(d1_st);
         }
 
-        const bool use_fg = Eval::kHasFastGate && cfg.fast_gate &&
-                            std::abs(alpha) < SCORE_MAX;
-        const int fg_margin = use_fg
+        const bool use_fg = detail::has_cascade_fg_v<Eval>
+            ? (cfg.fast_gate && (mpc_lvl > 0) && std::abs(alpha) < SCORE_MAX)
+            : (Eval::kHasFastGate && cfg.fast_gate && std::abs(alpha) < SCORE_MAX);
+        [[maybe_unused]] const int fg_mode = (mpc_probe_depth > 0) ? 1 : 0;
+        const int fg_margin = (!detail::has_cascade_fg_v<Eval> && use_fg)
             ? static_cast<int>(std::ceil(cfg.fast_gate_mult *
                   ((mpc_ != nullptr) ? mpc_->fast_gate_sigma((ply + 1) / 10) : 640.0f)))
             : 0;
@@ -1659,7 +1706,13 @@ private:
                     child_sc = -std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
                 }
             } else {
-                if constexpr (detail::has_reg_diff_v<Eval>) {
+                if constexpr (detail::has_cascade_fg_v<Eval>) {
+                    const eval::EvalOutput eo = eval.evaluate_d1_child(
+                        d1_st, sq, fl, cP, cO, ply + 1,
+                        -alpha - 1, -alpha, fg_mode, use_fg, c_moves
+                    );
+                    child_sc = std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
+                } else if constexpr (detail::has_reg_diff_v<Eval>) {
                     const eval::EvalOutput eo = eval.evaluate_d1_child(
                         d1_st, sq, fl, cP, cO, ply + 1,
                         -alpha - 1, -alpha, fg_margin, use_fg, c_moves
@@ -1800,7 +1853,8 @@ private:
         if (!is_pv && beta == alpha + 1 && depth == 1 && depth < empties &&
             empties > eg_handoff && ts.ts_collector == nullptr) {
             --ts.nodes; // pvs_depth1_nws increments ts.nodes itself
-            return pvs_depth1_nws(P, O, alpha, ply, empties, mpc_lvl, cfg, eval, ts, prev_sq, pre_moves);
+            return pvs_depth1_nws(P, O, alpha, ply, empties, mpc_lvl, cfg, eval, ts,
+                                  prev_sq, pre_moves, mpc_probe_depth);
         }
 
         uint64_t moves = (pre_moves != ~0ULL) ? pre_moves : bb::get_moves(P, O);
@@ -1821,7 +1875,17 @@ private:
         }
 
         if (depth <= 0) {
-            if constexpr (Eval::kHasFastGate) {
+            if constexpr (detail::has_cascade_fg_v<Eval>) {
+                if (!is_pv && beta == alpha + 1 && cfg.fast_gate && (mpc_lvl > 0) &&
+                    std::abs(alpha) < SCORE_MAX && std::abs(beta) < SCORE_MAX) {
+                    const int fg_mode = (mpc_probe_depth > 0) ? 1 : 0;
+                    bool lazy_hit = false;
+                    const eval::EvalOutput eo = eval.evaluate_cascade_lazy(
+                        P, O, ply, moves, alpha, beta, fg_mode, lazy_hit
+                    );
+                    return std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
+                }
+            } else if constexpr (Eval::kHasFastGate) {
                 if (!is_pv && cfg.fast_gate &&
                     std::abs(alpha) < SCORE_MAX && std::abs(beta) < SCORE_MAX) {
                     const float fg_sig = (mpc_ != nullptr) ? mpc_->fast_gate_sigma(ply / 10) : 640.0f;
@@ -2261,6 +2325,10 @@ private:
                         if (use_eval_mo) {
                             if (depth >= empties && mo_eval_ != nullptr && mo_eval_->loaded) {
                                 const int child_eval = mo_eval_->evaluate(list[i].cP, list[i].cO, empties - 1);
+                                ord = -child_eval + (base >> 2);
+                            } else if constexpr (detail::has_mo_delta_v<Eval>) {
+                                // E6-A: Zero-unmake 7Q pure-linear 50-pattern delta MO (no vmob / no FM)
+                                const int child_eval = eval.eval_mo_delta_neon(mo_st, sq, list[i].fl, ply + 1);
                                 ord = -child_eval + (base >> 2);
                             } else if constexpr (detail::has_reg_diff_v<Eval>) {
                                 // E5-A: Zero-unmake 64-pattern pure linear delta MO (no mobility/MLP)

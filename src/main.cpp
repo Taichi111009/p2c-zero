@@ -19,6 +19,7 @@
 #include "core/types.hpp"
 #include "eval/endgame_mo.hpp"
 #include "eval/eval_baseline.hpp"
+#include "eval/eval_eofm.hpp"
 #include "eval/eval_l2_hybrid.hpp"
 #include "eval/eval_ntuple.hpp"
 #include "search/mpc.hpp"
@@ -39,7 +40,8 @@ enum class ModelKind {
     CandAFull,
     CandAAuto,
     CandB8,
-    CandB16
+    CandB16,
+    EoFm50
 };
 
 inline bool parse_model_kind(const std::string& s, ModelKind& out) {
@@ -50,6 +52,7 @@ inline bool parse_model_kind(const std::string& s, ModelKind& out) {
     if (s == "cand_a_auto")     { out = ModelKind::CandAAuto; return true; }
     if (s == "cand_b8")         { out = ModelKind::CandB8; return true; }
     if (s == "cand_b16")        { out = ModelKind::CandB16; return true; }
+    if (s == "eofm_50" || s == "eofm") { out = ModelKind::EoFm50; return true; }
     return false;
 }
 
@@ -62,6 +65,7 @@ inline const char* model_kind_name(ModelKind mk) noexcept {
         case ModelKind::CandAAuto:   return "cand_a_auto";
         case ModelKind::CandB8:      return "cand_b8";
         case ModelKind::CandB16:     return "cand_b16";
+        case ModelKind::EoFm50:      return "eofm_50";
     }
     return "unknown";
 }
@@ -171,6 +175,16 @@ inline bool dispatch_eval(ModelKind mk, const std::string& weights_path, Fn&& fn
                 return false;
             }
             fn(L2HybridEval<16>(w));
+            return true;
+        }
+        case ModelKind::EoFm50: {
+            auto w = std::make_shared<EoFmEval::Weights>();
+            if (!weights_path.empty() && !w->load_p2z(weights_path)) {
+                std::fprintf(stderr, "Error: failed to load EO-FM 50 .p2z from '%s'\n", weights_path.c_str());
+                return false;
+            }
+            (void)pwl_csv;
+            fn(EoFmEval(w));
             return true;
         }
     }
@@ -571,6 +585,10 @@ inline int cmd_train(const ArgParser& ap) {
                 return p2c::train::verify_quantization_gate_cand_b(t, vals, p2z, 3.0, 12.0);
             }
         );
+    }
+    if (mk == ModelKind::EoFm50) {
+        std::fprintf(stderr, "eofm_50 training is planned for Phase E6-B.\n");
+        return 1;
     }
     std::fprintf(stderr, "Model '%s' is not trainable.\n", model_str.c_str());
     return 1;
@@ -2310,6 +2328,10 @@ inline int cmd_evolve(const ArgParser& ap) {
             },
             model_str, nonlin, is_auto, seed
         );
+    }
+    if (mk == ModelKind::EoFm50) {
+        std::fprintf(stderr, "eofm_50 evolve loop is planned for Phase E6-B.\n");
+        return 1;
     }
     std::fprintf(stderr, "Model '%s' is not supported for evolve.\n", model_str.c_str());
     return 1;

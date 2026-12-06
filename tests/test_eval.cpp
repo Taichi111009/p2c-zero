@@ -11,6 +11,7 @@
 #include "core/types.hpp"
 #include "eval/eval_baseline.hpp"
 #include "eval/eval_common.hpp"
+#include "eval/eval_eofm.hpp"
 #include "eval/eval_l2_hybrid.hpp"
 #include "eval/eval_ntuple.hpp"
 
@@ -254,6 +255,337 @@ static void test_extreme_weights(Eval& ev, const std::vector<SamplePos>& positio
         assert(ne.sigma <= 4096);
     }
     std::printf("[PASS] %s extreme saturated weights (1,000 positions): no overflow/UB, range OK\n", name);
+}
+
+static void test_eofm_all(const std::vector<SamplePos>& positions) {
+    // Compile-time checks: size, concept traits, 22-stage schedule, 164025 / 180063 counts
+    static_assert(sizeof(EoFmEval::FmEntry16_EO12_Sigma) == 16);
+    static_assert(sizeof(EoFmEval::EoFmHeader) == 64);
+    static_assert(EoFmEval::kIncremental);
+    static_assert(EoFmEval::kHasSigma);
+    static_assert(EoFmEval::kHasFastGate);
+    static_assert(EoFmEval::kHasRegDiff);
+    static_assert(EoFmEval::kHasCascadeFastGate);
+    static_assert(EoFmEval::kHasMoDelta);
+    static_assert(PLY_TO_STAGE[0] == 0 && PLY_TO_STAGE[1] == 1);
+    static_assert(PLY_TO_STAGE[34] == 10 && PLY_TO_STAGE[35] == 11);
+    static_assert(PLY_TO_STAGE[36] == 12 && PLY_TO_STAGE[37] == 13);
+    static_assert(PLY_TO_STAGE[38] == 14 && PLY_TO_STAGE[39] == 15);
+    static_assert(PLY_TO_STAGE[58] == 20 && PLY_TO_STAGE[59] == 21);
+
+    // 1. Zero-init -> score=0, sigma=0
+    {
+        EoFmEval ev_z;
+        test_zero_init_and_concepts(ev_z, "EoFmEval(50)");
+        for (size_t i = 0; i < 50; ++i) {
+            const auto& pos = positions[i];
+            const EvalOutput eo = ev_z.evaluate_stateless(pos.P, pos.O, pos.ply);
+            assert(eo.score == 0 && eo.sigma == 0);
+        }
+    }
+
+    // 2. Random symmetrized weights: 16 symmetries (D4 x Z2 color inversion + stm=1) & 100k NEON vs scalar
+    auto w = std::make_shared<EoFmEval::Weights>();
+    w->randomize(0xE0F50050A1B2C3D4ULL, false);
+    EoFmEval ev(w);
+    std::printf("[INFO] EoFmEval weights footprint: %.2f MiB (%d stages, S1=%d, S2=%d)\n",
+                static_cast<double>(ev.footprint_bytes()) / (1024.0 * 1024.0),
+                EoFmEval::kNumStages, EoFmEval::kS1States, EoFmEval::kS2States);
+
+    test_16_symmetries(ev, positions, "EoFmEval(50)");
+    for (size_t i = 0; i < 1000; ++i) {
+        const auto& pos = positions[i];
+        const EvalOutput fwd = ev.evaluate_stateless(pos.P, pos.O, pos.ply);
+        for (int sym = 0; sym < 8; ++sym) {
+            const uint64_t Ps = transform_bb(pos.P, sym);
+            const uint64_t Os = transform_bb(pos.O, sym);
+            const EvalOutput flip = ev.evaluate_stateless(Os, Ps, pos.ply);
+            assert(flip.score == -fwd.score && flip.sigma == fwd.sigma);
+        }
+    }
+    std::printf("[PASS] EoFmEval(50) strict color-inversion D4 x Z2 (1,000 pos x 16 = 16,000 checks): f(O,P)==-f(P,O), sigma==+sigma\n");
+
+    test_neon_vs_scalar(ev, positions, "EoFmEval(50)");
+
+    // 3. Incremental make_move / unmake_move / make_pass == stateless (200 games + depth=4 trees + pass)
+    {
+        auto verify_eofm_tree = [&](auto&& self, uint64_t P, uint64_t O, int depth, int ply, uint64_t& checked) -> void {
+            const EvalOutput inc_eo  = ev.evaluate(P, O, ply);
+            const EvalOutput stat_eo = ev.evaluate_stateless(P, O, ply);
+            const EvalOutput scal_eo = ev.evaluate_scalar_ref(P, O, ply);
+            assert(inc_eo.score == stat_eo.score && inc_eo.sigma == stat_eo.sigma);
+            assert(inc_eo.score == scal_eo.score && inc_eo.sigma == scal_eo.sigma);
+            ++checked;
+            if (depth <= 0) return;
+
+            uint64_t m = bb::get_moves(P, O);
+            if (m == 0ULL) {
+                if (bb::get_moves(O, P) == 0ULL) return;
+                ev.make_pass();
+                self(self, O, P, depth, ply, checked);
+                ev.unmake_pass();
+                return;
+            }
+            int branch = 0;
+            while (m && branch < 3) {
+                const int sq = bb::ctz(m);
+                m &= (m - 1);
+                const uint64_t fl = bb::calc_flip(P, O, sq);
+                ev.make_move(P, O, sq, fl);
+                self(self, O ^ fl, P ^ fl ^ (1ULL << sq), depth - 1, ply + 1, checked);
+                ev.unmake_move(P, O, sq, fl);
+                ++branch;
+            }
+        };
+
+        Rng64 rng(0xE0F512345678ULL);
+        uint64_t checked = 0;
+        for (int g = 0; g < 200; ++g) {
+            Board b = Board::initial();
+            ev.reset(b.P, b.O);
+            int ply = 0, consec_pass = 0;
+            while (ply < 60 && consec_pass < 2) {
+                const EvalOutput inc_eo  = ev.evaluate(b.P, b.O, ply);
+                const EvalOutput stat_eo = ev.evaluate_stateless(b.P, b.O, ply);
+                assert(inc_eo.score == stat_eo.score && inc_eo.sigma == stat_eo.sigma);
+                ++checked;
+
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (m == 0ULL) {
+                    ev.make_pass();
+                    b = apply_pass(b);
+                    ++consec_pass;
+                } else {
+                    consec_pass = 0;
+                    int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(bb::popcount(m)));
+                    for (int k = 0; k < pick; ++k) m &= (m - 1);
+                    const int sq = bb::ctz(m);
+                    const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+                    ev.make_move(b.P, b.O, sq, fl);
+                    b = apply_move(b, sq, fl);
+                    ++ply;
+                }
+            }
+        }
+
+        auto mid_pos = generate_positions(30, 0xE0F5CAFE11ULL);
+        for (const auto& pos : mid_pos) {
+            ev.reset(pos.P, pos.O);
+            verify_eofm_tree(verify_eofm_tree, pos.P, pos.O, 4, pos.ply, checked);
+            const EvalOutput after_eo = ev.evaluate(pos.P, pos.O, pos.ply);
+            const EvalOutput ref_eo   = ev.evaluate_stateless(pos.P, pos.O, pos.ply);
+            assert(after_eo.score == ref_eo.score && after_eo.sigma == ref_eo.sigma);
+        }
+        std::printf("[PASS] EoFmEval(50) incremental == stateless (%llu nodes across 200 games + trees + passes): 0 error\n",
+                    static_cast<unsigned long long>(checked));
+    }
+
+    // 4. 50,000 pos: 7Q prepare_d1_state + evaluate_d1_child (stm=0/1, FG OFF/ON) & eval_mo_delta_neon
+    {
+        auto eval_linear50_scalar_ref = [&](uint64_t P, uint64_t O, int ply) -> int16_t {
+            alignas(16) uint16_t lidx[EoFmEval::kPaddedLanes]{};
+            EoFmEval::compute_indices_rel(P, O, lidx);
+            const auto& tbl = EoFmEval::tables();
+            const int st = EoFmEval::stage_for_ply(ply);
+            const auto& tab = w->stages[static_cast<size_t>(st)];
+            int32_t lin_q4 = tab.linear_bias;
+            for (int p = 0; p < EoFmEval::kNumS1Inst; ++p) {
+                const uint32_t off = tbl.pats[static_cast<size_t>(p)].table_offset + lidx[p];
+                lin_q4 += static_cast<int32_t>(tab.s1[off].w_tilde);
+            }
+            for (int p = EoFmEval::kNumS1Inst; p < EoFmEval::kNumPatterns; ++p) {
+                const uint32_t off = tbl.pats[static_cast<size_t>(p)].table_offset + lidx[p];
+                lin_q4 += static_cast<int32_t>(tab.s2[off]);
+            }
+            return clamp_score_i64(sym_div_pow2_64<4>(static_cast<int64_t>(lin_q4)));
+        };
+
+        size_t checked_d1 = 0;
+        const size_t n_eval = std::min<size_t>(50000, positions.size());
+        for (size_t i = 0; i < n_eval; ++i) {
+            const auto& pos = positions[i];
+            const uint64_t mP = bb::get_moves(pos.P, pos.O);
+            if ((i & 1u) == 0u) {
+                ev.reset(pos.P, pos.O);
+            } else {
+                ev.reset(pos.O, pos.P);
+                ev.make_pass();
+            }
+            const EvalOutput e_base = ev.evaluate_with_moves(pos.P, pos.O, pos.ply, mP);
+            const EvalOutput e_ref  = ev.evaluate_scalar_ref(pos.P, pos.O, pos.ply, mP);
+            assert(e_base.score == e_ref.score && e_base.sigma == e_ref.sigma);
+
+            if (mP != 0ULL) {
+                EoFmEval::PreInvertedState d1_st{};
+                ev.prepare_d1_state(d1_st);
+                const int sq = bb::ctz(mP);
+                const uint64_t fl = bb::calc_flip(pos.P, pos.O, sq);
+                const uint64_t cP = pos.O ^ fl;
+                const uint64_t cO = pos.P ^ fl ^ (1ULL << sq);
+                const uint64_t c_moves = bb::get_moves(cP, cO);
+                const int cply = std::min(pos.ply + 1, 59);
+
+                const EvalOutput d1_full = ev.evaluate_d1_child(
+                    d1_st, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false, c_moves
+                );
+                const EvalOutput st_full = ev.evaluate_stateless(cP, cO, cply);
+                assert(d1_full.score == st_full.score && d1_full.sigma == st_full.sigma);
+
+                const int alpha = static_cast<int>(st_full.score) - 512;
+                const int fg_mode = static_cast<int>(i & 1u);
+                const EvalOutput d1_fg = ev.evaluate_d1_child(
+                    d1_st, sq, fl, cP, cO, cply, alpha, alpha + 1, fg_mode, true, c_moves
+                );
+                ev.make_move(pos.P, pos.O, sq, fl);
+                bool hit_ref = false;
+                const EvalOutput cas_ref = ev.evaluate_cascade_lazy(
+                    cP, cO, cply, c_moves, alpha, alpha + 1, fg_mode, hit_ref
+                );
+                ev.unmake_move(pos.P, pos.O, sq, fl);
+                assert(d1_fg.score == cas_ref.score && d1_fg.sigma == cas_ref.sigma);
+
+                const int16_t mo_sc  = ev.eval_mo_delta_neon(d1_st, sq, fl, cply);
+                const int16_t mo_ref = eval_linear50_scalar_ref(cP, cO, cply);
+                assert(mo_sc == mo_ref);
+                ++checked_d1;
+            }
+        }
+        assert(checked_d1 > 40000);
+        std::printf("[PASS] EoFmEval(50) 7Q d1_child (FG OFF/ON, stm=0/1) & eval_mo_delta_neon (%zu children): 0 error\n",
+                    checked_d1);
+    }
+
+    // 5. 2-stage Cascade FastGate verification (Gate 1 hit, Gate 2 hit, Stage 3 miss, empties<=20 bypass, MPC_PROBE stricter)
+    {
+        EoFmEval::FastGateParams fgp;
+        for (int st = 0; st < EoFmEval::kNumStages; ++st) {
+            fgp.params[static_cast<size_t>(st)][0] = EoFmEval::StageGateParams{256, 256, 128, 128}; // NORMAL_NW
+            fgp.params[static_cast<size_t>(st)][1] = EoFmEval::StageGateParams{768, 768, 640, 640}; // MPC_PROBE
+        }
+        EoFmEval ev_fg(w, fgp);
+
+        int g1_alpha = 0, g1_beta = 0, g2_alpha = 0, g2_beta = 0, s3_miss = 0, emp20_bypass = 0, probe_stricter = 0;
+        for (size_t i = 0; i < 600; ++i) {
+            const auto& pos = positions[i];
+            const int empties = 64 - bb::popcount(pos.P | pos.O);
+            ev_fg.reset(pos.P, pos.O);
+            const EvalOutput full = ev_fg.evaluate(pos.P, pos.O, pos.ply);
+
+            // Wide non-NWS window never activates FastGate
+            bool hit = true;
+            uint8_t stage_hit = 0;
+            const EvalOutput non_nws = ev_fg.evaluate_cascade_lazy(
+                pos.P, pos.O, pos.ply, ~0ULL, -SCORE_MAX, SCORE_MAX, 0, hit, &stage_hit
+            );
+            assert(!hit && stage_hit == 3u);
+            assert(non_nws.score == full.score && non_nws.sigma == full.sigma);
+
+            // Narrow impossible high/low windows probe Gate 1 (empties > 20) vs Gate 2 (empties <= 20 bypass!)
+            const int hi_a = 6500;
+            bool h_hi = false;
+            uint8_t st_hi = 0;
+            const EvalOutput r_hi = ev_fg.evaluate_cascade_lazy(
+                pos.P, pos.O, pos.ply, ~0ULL, hi_a, hi_a + 1, 0, h_hi, &st_hi
+            );
+            assert(h_hi && r_hi.score == hi_a);
+            if (empties > 20 && st_hi == 1u) ++g1_alpha;
+            if (empties <= 20) {
+                assert(st_hi != 1u);
+                ++emp20_bypass;
+            }
+
+            const int lo_a = -6501;
+            bool h_lo = false;
+            uint8_t st_lo = 0;
+            const EvalOutput r_lo = ev_fg.evaluate_cascade_lazy(
+                pos.P, pos.O, pos.ply, ~0ULL, lo_a, lo_a + 1, 0, h_lo, &st_lo
+            );
+            assert(h_lo && r_lo.score == lo_a + 1);
+            if (empties > 20 && st_lo == 1u) ++g1_beta;
+
+            // Search for windows hitting Gate 2 & Stage 3 miss & MPC_PROBE stricter divergence
+            const int center = static_cast<int>(full.score);
+            for (int delta = -2048; delta <= 2048; delta += 64) {
+                const int a = std::clamp(center + delta, -7000, 7000);
+                bool h0 = false, h1 = false, hs = false;
+                uint8_t st0 = 0, st1 = 0, sts = 0;
+                const EvalOutput c0 = ev_fg.evaluate_cascade_lazy(pos.P, pos.O, pos.ply, ~0ULL, a, a + 1, 0, h0, &st0);
+                const EvalOutput c1 = ev_fg.evaluate_cascade_lazy(pos.P, pos.O, pos.ply, ~0ULL, a, a + 1, 1, h1, &st1);
+                const EvalOutput cs = ev_fg.evaluate_cascade_scalar_ref(pos.P, pos.O, pos.ply, ~0ULL, a, a + 1, 0, hs, &sts);
+                assert(c1.sigma == full.sigma);
+                assert(h0 == hs && st0 == sts && c0.score == cs.score && c0.sigma == cs.sigma);
+                if (h0 && st0 == 2u && c0.score == a)     ++g2_alpha;
+                if (h0 && st0 == 2u && c0.score == a + 1) ++g2_beta;
+                if (!h0 && st0 == 3u) {
+                    assert(c0.score == full.score && c0.sigma == full.sigma);
+                    ++s3_miss;
+                }
+                if (h0 && !h1) ++probe_stricter;
+            }
+        }
+        assert(g1_alpha > 0 && g1_beta > 0 && g2_alpha > 0 && g2_beta > 0 &&
+               s3_miss > 0 && emp20_bypass > 0 && probe_stricter > 0);
+        std::printf("[PASS] EoFmEval(50) 2-stage Cascade FastGate (G1=%d/%d, G2=%d/%d, S3_miss=%d, emp<=20_bypass=%d, mpc_probe_stricter=%d)\n",
+                    g1_alpha, g1_beta, g2_alpha, g2_beta, s3_miss, emp20_bypass, probe_stricter);
+
+        // CSV round-trip
+        const std::string fg_csv = "/tmp/p2c_test_eofm_fg.csv";
+        assert(fgp.save_csv(fg_csv));
+        EoFmEval::FastGateParams fgp2;
+        assert(fgp2.load_csv(fg_csv));
+        assert(fgp == fgp2);
+        std::remove(fg_csv.c_str());
+    }
+
+    // 6. .p2z FNV-1a round-trip + corruption check
+    {
+        const std::string p2z_path = "/tmp/p2c_test_eofm_50.p2z";
+        assert(w->save_p2z(p2z_path));
+        auto w2 = std::make_shared<EoFmEval::Weights>();
+        assert(w2->load_p2z(p2z_path));
+        EoFmEval ev2(w2);
+        for (size_t i = 0; i < 500; ++i) {
+            const auto& pos = positions[i];
+            const EvalOutput a = ev.evaluate_stateless(pos.P, pos.O, pos.ply);
+            const EvalOutput b = ev2.evaluate_stateless(pos.P, pos.O, pos.ply);
+            assert(a.score == b.score && a.sigma == b.sigma);
+        }
+
+        // Flip one byte in payload -> FNV-1a must reject
+        {
+            std::fstream fs(p2z_path, std::ios::in | std::ios::out | std::ios::binary);
+            assert(fs.good());
+            fs.seekg(128, std::ios::beg);
+            char byte_val = 0;
+            fs.read(&byte_val, 1);
+            byte_val ^= 0x5A;
+            fs.seekp(128, std::ios::beg);
+            fs.write(&byte_val, 1);
+        }
+        auto w_bad = std::make_shared<EoFmEval::Weights>();
+        assert(!w_bad->load_p2z(p2z_path));
+        std::remove(p2z_path.c_str());
+        std::printf("[PASS] EoFmEval(50) .p2z FNV-1a round-trip & corruption rejection\n");
+    }
+
+    // 7. Extreme saturated weights (1,000 positions): no overflow/UB, NEON == scalar, 16-symmetry exact
+    {
+        auto w_ext = std::make_shared<EoFmEval::Weights>();
+        w_ext->randomize(0xEEEEEEEE50505050ULL, true);
+        EoFmEval ev_ext(w_ext);
+        for (size_t i = 0; i < 1000; ++i) {
+            const auto& pos = positions[i];
+            ev_ext.reset(pos.P, pos.O);
+            const EvalOutput eo = ev_ext.evaluate(pos.P, pos.O, pos.ply);
+            const EvalOutput sr = ev_ext.evaluate_scalar_ref(pos.P, pos.O, pos.ply);
+            const EvalOutput op = ev_ext.evaluate_stateless(pos.O, pos.P, pos.ply);
+            assert(eo.score == sr.score && eo.sigma == sr.sigma);
+            assert(eo.score >= -SCORE_MAX && eo.score <= SCORE_MAX);
+            assert(eo.sigma <= eofm_sqrt_lut()[255]);
+            assert(op.score == -eo.score && op.sigma == eo.sigma);
+        }
+        std::printf("[PASS] EoFmEval(50) extreme saturated weights (1,000 pos): 0 overflow / 0 UB / bit-exact\n");
+    }
 }
 
 } // namespace
@@ -700,6 +1032,8 @@ int main() {
         std::printf("[PASS] Phase E5-A mob16 (%zu pos) + chunked-PRFM eval, d1 pre-inv & linear64 delta MO (%zu children, stm=0/1 exact)\n",
                     n_mob, checked_d1);
     }
+
+    test_eofm_all(positions);
 
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;
