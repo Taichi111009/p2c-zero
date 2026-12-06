@@ -260,6 +260,80 @@ inline int cmd_selfplay(const ArgParser& ap) {
     return ok ? 0 : 1;
 }
 
+inline int cmd_selfplay_dcr(const ArgParser& ap) {
+    ModelKind mk = ModelKind::EoFm50;
+    const std::string model_str = ap.get_str("--model", "eofm_50");
+    if (!parse_model_kind(model_str, mk)) {
+        std::fprintf(stderr, "Unknown --model '%s'\n", model_str.c_str());
+        return 1;
+    }
+
+    const std::string ring_v2_path = ap.get_str("--ring-v2", "replay_v2.ring");
+    const uint64_t    ring_cap     = ap.get_u64("--ring-cap", 50000000ULL);
+    const bool        truncate     = ap.has_flag("--truncate");
+    const std::string weights      = ap.get_str("--weights", "");
+    const std::string mpc_csv      = ap.get_str("--mpc-csv", "");
+    const std::string pwl_csv      = ap.get_str("--pwl-csv", "");
+    const std::string fg_csv       = ap.get_str("--fg-csv", "");
+
+    if (fs::path(ring_v2_path).has_parent_path()) {
+        fs::create_directories(fs::path(ring_v2_path).parent_path());
+    }
+    const uint64_t open_cap = (fs::exists(ring_v2_path) && !truncate) ? 0ULL : ring_cap;
+    p2c::train::MmapRingBufferV2 ring_v2;
+    if (!ring_v2.open(ring_v2_path, open_cap, truncate, false)) {
+        std::fprintf(stderr, "Error: cannot open v2 ring buffer '%s'\n", ring_v2_path.c_str());
+        return 1;
+    }
+
+    p2c::search::MpcTable mpc;
+    const p2c::search::MpcTable* mpc_ptr = nullptr;
+    if (!mpc_csv.empty() && p2c::train::load_calibrated_mpc(mpc_csv, mpc)) {
+        mpc_ptr = &mpc;
+    }
+
+    p2c::train::DcrSelfPlayConfig dcfg{};
+    dcfg.num_threads       = ap.get_int("--threads", 4);
+    dcfg.num_games         = ap.get_int("--games", 1000);
+    dcfg.tt_mb_per_thread  = static_cast<size_t>(ap.get_int("--tt-mb", 64));
+    dcfg.d_fast            = ap.get_int("--d-fast", 5);
+    dcfg.d_deep            = ap.get_int("--d-deep", 12);
+    dcfg.d_deep_mpc        = ap.has_flag("--d-deep-mpc");
+    dcfg.d_deep_mpc_t      = static_cast<float>(ap.get_double("--d-deep-mpc-t", 2.2));
+    dcfg.mpc_t_base        = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
+    dcfg.mpc_dyn_t         = !ap.has_flag("--no-dyn-t");
+    dcfg.p_deep            = static_cast<float>(ap.get_double("--p-deep", 0.25));
+    dcfg.eg_anchor_empties = ap.get_int("--eg-anchor", 20);
+    dcfg.td_lambda         = static_cast<float>(ap.get_double("--td-lambda", 0.75));
+    dcfg.fork_prob         = static_cast<float>(ap.get_double("--fork-prob", 0.25));
+    dcfg.fast_gate         = ap.has_flag("--fast-gate");
+    dcfg.gen_id            = static_cast<uint16_t>(ap.get_int("--gen", 0));
+    dcfg.seed              = ap.get_u64("--seed", 0xD0C20001ULL);
+
+    p2c::train::ForkQueue fork_q;
+    bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
+        using EvalType = std::decay_t<decltype(ev)>;
+        std::vector<EvalType> empty_pool;
+        const auto st = p2c::train::run_selfplay_dcr(ev, empty_pool, mpc_ptr, ring_v2, &fork_q, dcfg);
+        ring_v2.sync();
+        const double mnps = (st.elapsed_sec > 0.0)
+            ? (static_cast<double>(st.total_nodes) / (st.elapsed_sec * 1.0e6)) : 0.0;
+        std::printf("SelfPlayDCR[%s]: games=%llu samples=%llu (deep_root=%llu leaf=%llu pairs=%llu exact=%llu fork=%llu) | ring_size=%llu | %.2f games/s, %.0f samples/s, %.2f MNPS (%.2fs)\n",
+                    model_kind_name(mk),
+                    static_cast<unsigned long long>(st.games_completed),
+                    static_cast<unsigned long long>(st.samples_written),
+                    static_cast<unsigned long long>(st.deep_root_samples),
+                    static_cast<unsigned long long>(st.leaf_samples),
+                    static_cast<unsigned long long>(st.pair_count),
+                    static_cast<unsigned long long>(st.exact_samples),
+                    static_cast<unsigned long long>(st.fork_starts),
+                    static_cast<unsigned long long>(ring_v2.size()),
+                    st.games_per_sec(), st.samples_per_sec(), mnps, st.elapsed_sec);
+    }, pwl_csv, fg_csv);
+    ring_v2.close();
+    return ok ? 0 : 1;
+}
+
 template <typename TrainerT, typename SaveFn, typename LoadFn, typename GateFn>
 inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
                           SaveFn&& save_fp, LoadFn&& load_fp, GateFn&& gate_fn) {
@@ -1164,14 +1238,16 @@ inline int cmd_train_eofm(const ArgParser& ap) {
     cfg.batch_size      = ap.get_int("--batch", 2048);
     cfg.pairs_per_step  = ap.get_int("--pairs-per-step", 256);
     cfg.phase1_epochs   = ap.get_int("--phase1-epochs", 3);
-    cfg.phase2_epochs   = ap.get_int("--phase2-epochs", 4);
+    cfg.phase2_epochs   = ap.get_int("--phase2-epochs", 6);
     cfg.sigma_epochs    = ap.get_int("--sigma-epochs", 8);
     cfg.p1_lr_start     = static_cast<float>(ap.get_double("--p1-lr", 0.030));
     cfg.p1_lr_end       = static_cast<float>(ap.get_double("--p1-lr-end", 0.005));
     cfg.p2_lr_start     = static_cast<float>(ap.get_double("--p2-lr", 0.015));
     cfg.p2_lr_end       = static_cast<float>(ap.get_double("--p2-lr-end", 0.001));
     cfg.p2_lin_lr_ratio = static_cast<float>(ap.get_double("--p2-lin-lr-ratio", 0.40));
-    cfg.min_fm_count    = ap.get_int("--min-fm-count", 15);
+    cfg.min_fm_count    = ap.get_int("--min-fm-count", 10);
+    cfg.recent_ratio    = static_cast<float>(ap.get_double("--recent-ratio", 0.0));
+    cfg.recent_window   = ap.get_u64("--recent-window", 0ULL);
     cfg.seed            = ap.get_u64("--seed", 0xE6B00001ULL);
 
     p2c::train::EoFmTrainer trainer(cfg.seed);
@@ -2471,8 +2547,9 @@ inline void print_usage() {
         "Usage: p2c_zero <subcommand> [options]\n\n"
         "Subcommands:\n"
         "  selfplay       Run 4-core independent self-play into mmap ring buffer (--treestrap, --opening-min/max)\n"
+        "  selfplay-dcr       Run DCR deep self-play & pair generation into MmapRingBufferV2 (--model eofm_50, --ring-v2, --fast-gate)\n"
         "  train              Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate (--ring-v2, --spatial-sub, --learn-alpha, --slope-reg, --eb-kf/ks, --fast-loss-weight)\n"
-        "  train-eofm         3-stage tabula-rasa trainer for eofm_50 (.p2z) with OOF Faithful sigma (--ring-v2, --out, --phase1-epochs, --phase2-epochs)\n"
+        "  train-eofm         3-stage tabula-rasa trainer for eofm_50 (.p2z) with OOF Faithful sigma (--ring-v2, --out, --phase1-epochs, --phase2-epochs, --recent-ratio)\n"
         "  calibrate-mpc      Calibrate eg_d2 MPC (d=2..16) & endgame MPC (15..30) to CSV (--ring-v2, --pwl-csv, --high-depth-samples, --eg-max, --eg-samples)\n"
         "  calibrate-fastgate Collect real NWS search leaves and binary-search 2-stage FastGate thresholds (--weights, --mpc-csv, --out, --merge-mpc)\n"
         "  calibrate-pwl  Fit odd-symmetric per-ply 2-segment PWL integer scaling (--ring-v2, --samples, --out)\n"
@@ -2495,6 +2572,7 @@ int main(int argc, char** argv) {
     const ArgParser ap{argc, argv};
     const std::string sub = argv[1];
     if (sub == "selfplay")           return cmd_selfplay(ap);
+    if (sub == "selfplay-dcr")       return cmd_selfplay_dcr(ap);
     if (sub == "train")              return cmd_train(ap);
     if (sub == "train-eofm")         return cmd_train_eofm(ap);
     if (sub == "calibrate-mpc")      return cmd_calibrate_mpc(ap);

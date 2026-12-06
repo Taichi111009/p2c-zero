@@ -116,7 +116,7 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
                                      int& out_soft_ms, int& out_hard_ms) noexcept {
     const int emp_c   = std::clamp(empties, 1, 60);
     const int rem     = std::max(5, remaining_ms);
-    const int reserve = std::min(40, std::max(0, rem / 10));
+    const int reserve = std::min(25, std::max(0, rem / 16));
     const int usable  = std::max(5, rem - reserve);
 
     if (emp_c <= 16) {
@@ -137,7 +137,7 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
         return 1.80;
     };
 
-    double w_sum = 0.40; // reserve for empties <= 16
+    double w_sum = 0.22; // reserve for empties <= 16 (surplus recovery)
     for (int e = emp_c; e >= 17; e -= 2) {
         w_sum += weight_for(e);
     }
@@ -817,7 +817,7 @@ public:
                     eff_soft_ms = cur_soft_ms * 0.50;
                 }
                 if (elapsed_ms >= eff_soft_ms ||
-                    (d >= 4 && (elapsed_ms + 0.58 * (ebf * iter_ms) > eff_soft_ms))) {
+                    (d >= 4 && (elapsed_ms + 0.50 * (ebf * iter_ms) > eff_soft_ms))) {
                     break;
                 }
             }

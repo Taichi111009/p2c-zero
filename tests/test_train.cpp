@@ -2744,8 +2744,8 @@ static void test_eofm_trainer_all() {
     EoFmTrainer tr1(0xE6B3333ULL);
     tr1.set_uniform_counts(100u);
     const auto fc_probe = tr1.forward_fp32(batch[0].P, batch[0].O, static_cast<int>(batch[0].ply), cfg, 0ULL);
-    tr1.set_cnt_s1_gz2(fc_probe.st, fc_probe.s1_gz2[0], 14u); // strictly < 15
-    tr1.init_fm_factors(0xE6B4444ULL, 15, 0.15);
+    tr1.set_cnt_s1_gz2(fc_probe.st, fc_probe.s1_gz2[0], static_cast<uint32_t>(cfg.min_fm_count - 1)); // strictly < min_fm_count
+    tr1.init_fm_factors(0xE6B4444ULL, cfg.min_fm_count, 0.15);
     const size_t cold_off = (static_cast<size_t>(fc_probe.st) * tr1.num_s1_gz2() + fc_probe.s1_gz2[0]) * 6u;
     for (int d = 0; d < 6; ++d) {
         assert(tr1.e()[cold_off + static_cast<size_t>(d)] == 0.0f);

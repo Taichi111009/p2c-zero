@@ -1730,6 +1730,73 @@ static void test_phase_e6c_mpc_level_tag_regression(const std::vector<XotOpening
     std::printf("[PASS] Phase E6-C mpc_level false-tag regression (t=1.45->lvl4, t=2.60->lvl2, t=3.30->lvl1 TT isolation OK)\n");
 }
 
+static void test_phase_e7a_eofm_selfplay_dcr_smoke() {
+    auto w = std::make_shared<eval::EoFmEval::Weights>();
+    w->randomize(0xE7AD0C21ULL, false);
+    eval::EoFmEval ev(w);
+
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+
+    const std::string ring_p = "/tmp/p2c_test_e7a_dcr.ring";
+    std::remove(ring_p.c_str());
+
+    train::DcrSelfPlayConfig dcfg{};
+    dcfg.num_threads       = 4;
+    dcfg.num_games         = 20;
+    dcfg.tt_mb_per_thread  = 8;
+    dcfg.d_fast            = 3;
+    dcfg.d_deep            = 5;
+    dcfg.d_deep_mpc        = true;
+    dcfg.d_deep_mpc_t      = 2.2f;
+    dcfg.p_deep            = 0.35f;
+    dcfg.eg_anchor_empties = 12;
+    dcfg.fast_gate         = true;
+    dcfg.gen_id            = 7u;
+    dcfg.seed              = 0xE7AD0C22ULL;
+
+    train::DcrSelfPlayStats st{};
+    {
+        train::MmapRingBufferV2 rv2;
+        CHECK(rv2.open(ring_p, 65536ULL, true, false));
+        train::ForkQueue fq;
+        std::vector<eval::EoFmEval> empty_pool;
+        st = train::run_selfplay_dcr(ev, empty_pool, &mpc, rv2, &fq, dcfg);
+        rv2.sync();
+        rv2.close();
+    }
+
+    CHECK(st.games_completed == 20u);
+    CHECK(st.samples_written > 0u);
+    CHECK(st.pair_count >= 1u);
+
+    {
+        train::MmapRingBufferV2 rv2_ro;
+        CHECK(rv2_ro.open(ring_p, 0ULL, false, true));
+        const uint64_t n = rv2_ro.size();
+        CHECK(n == st.samples_written);
+        bool saw_single = false;
+        bool saw_pair = false;
+        for (uint64_t i = 0; i < n; ++i) {
+            const train::Sample32& s = rv2_ro.at(i);
+            if (s.weight_q8 > 0u) saw_single = true;
+            if ((i & 1ULL) == 0ULL && i + 1ULL < n && (s.flags & S32_PAIR_FIRST) != 0u) {
+                const train::Sample32& s2 = rv2_ro.at(i + 1ULL);
+                if ((s2.flags & S32_PAIR_SECOND) != 0u && s.pair_salt != 0u && s.pair_salt == s2.pair_salt) {
+                    saw_pair = true;
+                }
+            }
+        }
+        CHECK(saw_single && saw_pair);
+        rv2_ro.close();
+    }
+    std::remove(ring_p.c_str());
+    std::printf("[PASS] Phase E7-A selfplay-dcr eofm_50 smoke (games=%llu, samples=%llu, pairs=%llu, FastGate=ON)\n",
+                static_cast<unsigned long long>(st.games_completed),
+                static_cast<unsigned long long>(st.samples_written),
+                static_cast<unsigned long long>(st.pair_count));
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -1753,6 +1820,7 @@ int main() {
     test_phase_e6a_eofm_search_smoke(openings);
     test_phase_e6b_calibrate_fastgate_smoke(openings);
     test_phase_e6c_mpc_level_tag_regression(openings);
+    test_phase_e7a_eofm_selfplay_dcr_smoke();
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);

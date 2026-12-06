@@ -39,7 +39,7 @@ struct EoFmTrainConfig {
     int      pairs_per_step   = 256;
     int      num_threads      = 4;
     int      phase1_epochs    = 3;
-    int      phase2_epochs    = 4;
+    int      phase2_epochs    = 6;
     int      sigma_epochs     = 8;
     float    p1_lr_start      = 0.030f;
     float    p1_lr_end        = 0.005f;
@@ -49,7 +49,7 @@ struct EoFmTrainConfig {
     float    beta1            = 0.9f;
     float    beta2            = 0.999f;
     float    eps              = 1e-8f;
-    int      min_fm_count     = 15;
+    int      min_fm_count     = 10;
     float    pat_dropout      = 0.08f;
     float    dim_dropout      = 0.15f;
     float    smooth_alpha_lin = 0.02f;
@@ -57,6 +57,8 @@ struct EoFmTrainConfig {
     float    aux_s1_loss_w    = 0.15f;
     float    aux_g2_loss_w    = 0.08f;
     float    pair_loss_w      = 0.80f;
+    float    recent_ratio     = 0.0f;
+    uint64_t recent_window    = 0ULL;
     bool     fm_enabled       = false;
     bool     apply_dropout    = false;
     float    lr               = 0.030f;
@@ -1404,8 +1406,16 @@ public:
         std::vector<uint64_t> val_indices;
         std::vector<uint64_t> train_pair_indices;
         std::vector<uint64_t> val_pair_indices;
+        std::vector<uint64_t> recent_train_indices;
+        std::vector<uint64_t> recent_train_pair_indices;
         train_indices.reserve(static_cast<size_t>(total_sz));
         val_indices.reserve(static_cast<size_t>(total_sz / 25ULL));
+
+        const uint64_t wp  = ring.write_pos();
+        const uint64_t cap = ring.capacity();
+        const uint64_t eff_recent_win = (cfg.recent_ratio > 0.0f && total_sz >= 4ULL)
+            ? ((cfg.recent_window > 0ULL) ? std::min(total_sz, cfg.recent_window) : std::max<uint64_t>(2ULL, total_sz / 5ULL))
+            : 0ULL;
 
         auto split_is_val = [](uint64_t pair_id) noexcept -> bool {
             uint64_t z = pair_id * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL;
@@ -1418,8 +1428,14 @@ public:
             const Sample32& s = ring.at(i);
             if (s.weight_q8 == 0u) continue;
             const bool is_val = split_is_val(i >> 1);
-            if (is_val) val_indices.push_back(i);
-            else        train_indices.push_back(i);
+            const uint64_t age = (i < wp) ? (wp - i) : (wp + cap - i);
+            const bool is_recent = (eff_recent_win > 0ULL) && !is_val && (age >= 1ULL) && (age <= eff_recent_win);
+            if (is_val) {
+                val_indices.push_back(i);
+            } else {
+                train_indices.push_back(i);
+                if (is_recent) recent_train_indices.push_back(i);
+            }
 
             if ((i & 1ULL) == 0ULL && i + 1ULL < total_sz && (s.flags & S32_PAIR_FIRST) != 0u) {
                 const Sample32& s2 = ring.at(i + 1ULL);
@@ -1427,19 +1443,31 @@ public:
                     s.pair_salt == s2.pair_salt && s2.weight_q8 > 0u) {
                     const double dy = std::abs(q8_to_discs(s.root_q_q8) - q8_to_discs(s2.root_q_q8));
                     if (dy >= 0.5 && dy <= 8.0) {
-                        if (is_val) val_pair_indices.push_back(i);
-                        else        train_pair_indices.push_back(i);
+                        if (is_val) {
+                            val_pair_indices.push_back(i);
+                        } else {
+                            train_pair_indices.push_back(i);
+                            if (is_recent) recent_train_pair_indices.push_back(i);
+                        }
                     }
                 }
             }
         }
         rep.train_count = train_indices.size();
         rep.val_count   = val_indices.size();
-        std::printf("[EoFmTrainer] Split: Train=%llu (pairs=%llu), Val=%llu (pairs=%llu)\n",
+        std::printf("[EoFmTrainer] Split: Train=%llu (pairs=%llu), Val=%llu (pairs=%llu)",
                     static_cast<unsigned long long>(rep.train_count),
                     static_cast<unsigned long long>(train_pair_indices.size()),
                     static_cast<unsigned long long>(rep.val_count),
                     static_cast<unsigned long long>(val_pair_indices.size()));
+        if (cfg.recent_ratio > 0.0f && eff_recent_win > 0ULL) {
+            std::printf(" | Recent(ratio=%.2f, win=%llu): Train=%llu (pairs=%llu)",
+                        cfg.recent_ratio,
+                        static_cast<unsigned long long>(eff_recent_win),
+                        static_cast<unsigned long long>(recent_train_indices.size()),
+                        static_cast<unsigned long long>(recent_train_pair_indices.size()));
+        }
+        std::printf("\n");
         std::fflush(stdout);
 
         // 2. 1-pass 4T parallel scan to count exact train occurrences per (stage, canon_state)
@@ -1522,6 +1550,10 @@ public:
             return z ^ (z >> 31);
         };
 
+        const uint64_t recent_thresh = (cfg.recent_ratio > 0.0f)
+            ? static_cast<uint64_t>(std::clamp(cfg.recent_ratio, 0.0f, 1.0f) * 10000.0f)
+            : 0ULL;
+
         auto run_epoch_steps = [&](size_t num_steps, size_t step_offset, size_t total_phase_steps,
                                    const EoFmTrainConfig& base_cfg, float lr0, float lr1,
                                    const char* tag) {
@@ -1534,14 +1566,20 @@ public:
                 batch_buf.clear();
                 batch_buf.reserve(bs);
                 for (size_t k = 0; k < bs; ++k) {
-                    const uint64_t ridx = train_indices[static_cast<size_t>(next_u64() % train_indices.size())];
+                    const bool pick_recent = (recent_thresh > 0ULL && !recent_train_indices.empty() &&
+                                              (next_u64() % 10000ULL) < recent_thresh);
+                    const auto& pool = pick_recent ? recent_train_indices : train_indices;
+                    const uint64_t ridx = pool[static_cast<size_t>(next_u64() % pool.size())];
                     batch_buf.push_back(ring.at(ridx));
                 }
                 pair_buf.clear();
                 if (ps_bs > 0u && !train_pair_indices.empty()) {
                     pair_buf.reserve(ps_bs);
                     for (size_t k = 0; k < ps_bs; ++k) {
-                        const uint64_t pidx = train_pair_indices[static_cast<size_t>(next_u64() % train_pair_indices.size())];
+                        const bool pick_recent = (recent_thresh > 0ULL && !recent_train_pair_indices.empty() &&
+                                                  (next_u64() % 10000ULL) < recent_thresh);
+                        const auto& ppool = pick_recent ? recent_train_pair_indices : train_pair_indices;
+                        const uint64_t pidx = ppool[static_cast<size_t>(next_u64() % ppool.size())];
                         Sample32 s1 = ring.at(pidx);
                         Sample32 s2 = ring.at(pidx + 1ULL);
                         if (q8_to_discs(s1.root_q_q8) < q8_to_discs(s2.root_q_q8)) std::swap(s1, s2);
@@ -1647,15 +1685,28 @@ public:
             }
         }
 
-        // 5. Phase 3: Unit-slope IRLS recalibration + lossless FM gauge balance + Out-of-Fold Faithful sigma + .p2z export
+        // 5. Phase 3: Unit-slope IRLS recalibration (with non-regression guard) + lossless FM gauge balance + Out-of-Fold Faithful sigma + .p2z export
+        MeanSnapshot pre_recal_snap;
+        take_snapshot(pre_recal_snap);
         recalibrate_unit_slopes(ring, val_indices, p2_cfg);
+        EoFmValReport post_cal_val = evaluate_val_indices(ring, val_indices, val_pair_indices, p2_cfg);
+        if (cfg.phase2_epochs > 0 && !best_snap.w.empty() &&
+            rep.phase2_best_val.mean_slope_err < 0.03 &&
+            (post_cal_val.composite_score > rep.phase2_best_val.composite_score ||
+             post_cal_val.mid20_30_mae > rep.phase2_best_val.mid20_30_mae + 0.02)) {
+            restore_snapshot(pre_recal_snap);
+            std::printf("[Phase3 Unit-Slope Recal] SKIPPED (restored Phase2 Best: Comp %.4f vs %.4f, mid20_30 %.3f vs %.3f, MeanSlopeErr=%.4f)\n",
+                        rep.phase2_best_val.composite_score, post_cal_val.composite_score,
+                        rep.phase2_best_val.mid20_30_mae, post_cal_val.mid20_30_mae,
+                        rep.phase2_best_val.mean_slope_err);
+        } else {
+            std::printf("[Phase3 Unit-Slope Recal Val] MAE=%.3f mid20_30=%.3f MaxSlopeErr=%.4f MeanSlopeErr=%.4f Slopes=[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f]\n",
+                        post_cal_val.overall_mae_discs, post_cal_val.mid20_30_mae,
+                        post_cal_val.max_slope_err, post_cal_val.mean_slope_err,
+                        post_cal_val.bucket_slopes[0], post_cal_val.bucket_slopes[1], post_cal_val.bucket_slopes[2],
+                        post_cal_val.bucket_slopes[3], post_cal_val.bucket_slopes[4], post_cal_val.bucket_slopes[5]);
+        }
         balance_fm_gauges(cfg.min_fm_count, true);
-        const EoFmValReport post_cal_val = evaluate_val_indices(ring, val_indices, val_pair_indices, p2_cfg);
-        std::printf("[Phase3 Unit-Slope Recal Val] MAE=%.3f mid20_30=%.3f MaxSlopeErr=%.4f MeanSlopeErr=%.4f Slopes=[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f]\n",
-                    post_cal_val.overall_mae_discs, post_cal_val.mid20_30_mae,
-                    post_cal_val.max_slope_err, post_cal_val.mean_slope_err,
-                    post_cal_val.bucket_slopes[0], post_cal_val.bucket_slopes[1], post_cal_val.bucket_slopes[2],
-                    post_cal_val.bucket_slopes[3], post_cal_val.bucket_slopes[4], post_cal_val.bucket_slopes[5]);
 
         const auto [nll0, nll1] = train_faithful_sigma_oof(ring, val_indices, p2_cfg);
         std::printf("[Phase3 Frozen-Trunk OOF Sigma] Val Gaussian NLL: %.4f -> %.4f\n", nll0, nll1);

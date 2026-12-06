@@ -667,6 +667,7 @@ struct DcrSelfPlayConfig {
     float    fork_prob         = 0.25f;
     float    pool_prob         = 0.20f;
     bool     leaf_research     = true;
+    bool     fast_gate         = false;
     int      fast_tie_margin   = 19;   // ~0.15 disc tie-break on d_fast moves
     float    sigma_p90_mult    = 1.35f;
     float    sigma_p90_thresh  = 0.0f; // >0 overrides mpc mean_leaf_sigma * sigma_p90_mult
@@ -795,6 +796,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     fast_cfg.mpc_dyn_t             = cfg.mpc_dyn_t;
     fast_cfg.mpc_t_base            = cfg.mpc_t_base;
     fast_cfg.mpc_level             = (mpc != nullptr) ? 1u : 0u;
+    fast_cfg.fast_gate             = cfg.fast_gate;
 
     search::SearchConfig deep_cfg{};
     deep_cfg.max_depth             = cfg.d_deep;
@@ -805,6 +807,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     deep_cfg.mpc_dyn_t             = cfg.mpc_dyn_t;
     deep_cfg.mpc_t_base            = cfg.d_deep_mpc_t;
     deep_cfg.mpc_level             = deep_cfg.mpc_enabled ? 1u : 0u;
+    deep_cfg.fast_gate             = cfg.fast_gate;
 
     Eval local_ev = champ_eval;
     bool has_eg_anchor = false;
