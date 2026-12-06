@@ -88,13 +88,17 @@ inline constexpr std::array<uint8_t, 60> PLY_TO_STAGE = {
     20, 21, 20, 21, 20, 21, 20, 21, 20, 21, 20, 21
 };
 
-// L1D-resident 256-entry integer sqrt LUT: sigma_q = SQRT_LUT[min(var_sum >> 8, 255)] (1 disc = 128).
+// L1D-resident 256-entry integer sqrt LUT:
+// var_sum unit = 2048 units/disc^2; idx = min(var_sum >> 8, 255) spans 0.00..5.65 discs
+// with 8x higher resolution across 0.5..2.0 discs (sigma_q = 128 per disc).
 inline const std::array<uint16_t, 256>& eofm_sqrt_lut() noexcept {
     alignas(64) static const std::array<uint16_t, 256> lut = []() {
         std::array<uint16_t, 256> t{};
         t[0] = 0;
         for (int i = 1; i < 256; ++i) {
-            t[static_cast<size_t>(i)] = static_cast<uint16_t>(std::lround(128.0 * std::sqrt(static_cast<double>(i))));
+            t[static_cast<size_t>(i)] = static_cast<uint16_t>(
+                std::lround(128.0 * std::sqrt(static_cast<double>(i) / 8.0))
+            );
         }
         return t;
     }();
@@ -307,8 +311,10 @@ public:
             return stages.size() * sizeof(StageTable);
         }
 
-        // Combined G x Z2 canonicalization across stabilizer D4 permutations and color inversion:
-        // guarantees f(t(P), t(O)) == +f(P, O) and f(t(O), t(P)) == -f(P, O), sigma == +sigma.
+        // Symmetrization preserving free tempo / parity / zugzwang (matching FusedNTupleEval):
+        //   - D4 stabilizer orbit only: w_tilde, s2 (color inversion kept independent)
+        //   - G x Z2 combined orbit  : e[6], o[6], var (even/odd/even under color inversion)
+        //   - Free linear_bias & vmob tables (no forced antisymmetry)
         void symmetrize() {
             const auto& tbl = tables();
             uint32_t pow3_arr[11];
@@ -339,21 +345,28 @@ public:
                     return canon;
                 };
 
-                // Precompute canonical orbit decision once across stages for this type
-                std::vector<uint32_t> canon_idx(sc);
-                std::vector<uint8_t>  canon_mode(sc); // 0=copy+, 1=copy-, 2=self-inverse (zero odd terms)
+                std::vector<uint32_t> d4_canon(sc);
+                std::vector<uint32_t> gz2_canon;
+                std::vector<uint8_t>  gz2_mode;
+                if (ts.stage_group == 0) {
+                    gz2_canon.resize(sc);
+                    gz2_mode.resize(sc);
+                }
                 for (uint32_t s = 0; s < sc; ++s) {
                     const uint32_t cp = min_orbit(s);
-                    const uint32_t cn = min_orbit(max_i - s);
-                    if (cp == cn) {
-                        canon_idx[s]  = cp;
-                        canon_mode[s] = 2u;
-                    } else if (cp < cn) {
-                        canon_idx[s]  = cp;
-                        canon_mode[s] = 0u;
-                    } else {
-                        canon_idx[s]  = cn;
-                        canon_mode[s] = 1u;
+                    d4_canon[s] = cp;
+                    if (ts.stage_group == 0) {
+                        const uint32_t cn = min_orbit(max_i - s);
+                        if (cp == cn) {
+                            gz2_canon[s] = cp;
+                            gz2_mode[s]  = 2u;
+                        } else if (cp < cn) {
+                            gz2_canon[s] = cp;
+                            gz2_mode[s]  = 0u;
+                        } else {
+                            gz2_canon[s] = cn;
+                            gz2_mode[s]  = 1u;
+                        }
                     }
                 }
 
@@ -361,36 +374,29 @@ public:
                     auto& tab = stages[static_cast<size_t>(st)];
                     if (ts.stage_group == 0) {
                         FmEntry16_EO12_Sigma* ptr = tab.s1 + ts.table_offset;
-                        // Two-pass-safe because canon <= s always precedes s!
                         for (uint32_t s = 0; s < sc; ++s) {
-                            const uint32_t c = canon_idx[s];
-                            const uint8_t  m = canon_mode[s];
-                            FmEntry16_EO12_Sigma src = ptr[c];
-                            src.w_tilde = clamp_s16_sym(src.w_tilde);
+                            const int16_t w_src = clamp_s16_sym(ptr[d4_canon[s]].w_tilde);
+                            const uint32_t gc   = gz2_canon[s];
+                            const uint8_t  gm   = gz2_mode[s];
+                            FmEntry16_EO12_Sigma dst = ptr[gc];
+                            dst.w_tilde = w_src;
                             for (int d = 0; d < 6; ++d) {
-                                src.e[d] = clamp_s8_sym(src.e[d]);
-                                src.o[d] = clamp_s8_sym(src.o[d]);
+                                dst.e[d] = clamp_s8_sym(dst.e[d]);
+                                dst.o[d] = clamp_s8_sym(dst.o[d]);
                             }
-                            if (m == 2u) {
-                                src.w_tilde = 0;
-                                for (int d = 0; d < 6; ++d) src.o[d] = 0;
-                            } else if (m == 1u) {
-                                src.w_tilde = static_cast<int16_t>(-src.w_tilde);
+                            if (gm == 2u) {
+                                for (int d = 0; d < 6; ++d) dst.o[d] = 0;
+                            } else if (gm == 1u) {
                                 for (int d = 0; d < 6; ++d) {
-                                    src.o[d] = static_cast<int8_t>(-src.o[d]);
+                                    dst.o[d] = static_cast<int8_t>(-dst.o[d]);
                                 }
                             }
-                            ptr[s] = src;
+                            ptr[s] = dst;
                         }
                     } else {
                         int16_t* ptr = tab.s2 + ts.table_offset;
                         for (uint32_t s = 0; s < sc; ++s) {
-                            const uint32_t c = canon_idx[s];
-                            const uint8_t  m = canon_mode[s];
-                            int16_t v = clamp_s16_sym(ptr[c]);
-                            if (m == 2u)      v = 0;
-                            else if (m == 1u) v = static_cast<int16_t>(-v);
-                            ptr[s] = v;
+                            ptr[s] = clamp_s16_sym(ptr[d4_canon[s]]);
                         }
                     }
                 }
@@ -399,19 +405,12 @@ public:
             for (int st = 0; st < kNumStages; ++st) {
                 auto& tab = stages[static_cast<size_t>(st)];
                 tab.s2_pad       = 0;
-                tab.linear_bias  = 0; // Strict color antisymmetry f(O, P) == -f(P, O)
                 tab.reserved_pad = 0;
                 std::memset(tab.tail_pad, 0, sizeof(tab.tail_pad));
                 for (int a = 0; a < kVmobBins; ++a) {
-                    tab.vmob_mob[a][a] = 0;
-                    tab.vmob_pot[a][a] = 0;
-                    for (int b = a + 1; b < kVmobBins; ++b) {
-                        const int16_t mm = clamp_s16_sym(tab.vmob_mob[a][b]);
-                        const int16_t mp = clamp_s16_sym(tab.vmob_pot[a][b]);
-                        tab.vmob_mob[a][b] = mm;
-                        tab.vmob_mob[b][a] = static_cast<int16_t>(-mm);
-                        tab.vmob_pot[a][b] = mp;
-                        tab.vmob_pot[b][a] = static_cast<int16_t>(-mp);
+                    for (int b = 0; b < kVmobBins; ++b) {
+                        tab.vmob_mob[a][b] = clamp_s16_sym(tab.vmob_mob[a][b]);
+                        tab.vmob_pot[a][b] = clamp_s16_sym(tab.vmob_pot[a][b]);
                     }
                 }
             }
@@ -469,7 +468,10 @@ public:
                             : static_cast<int16_t>(static_cast<int>(r2 % 1025ULL) - 512);
                     }
                 }
-                tab.linear_bias = 0;
+                const uint64_t rb = next_rng(rng);
+                tab.linear_bias = extreme
+                    ? ((rb & 1ULL) ? 2047 : -2047)
+                    : static_cast<int32_t>(static_cast<int>(rb % 2049ULL) - 1024);
                 tab.fm_scale    = extreme ? static_cast<int16_t>(32767) : kDefaultFmScale;
             }
             symmetrize();
@@ -537,8 +539,16 @@ public:
 
     const std::shared_ptr<const Weights>& weights() const noexcept { return weights_; }
     const FastGateParams& fast_gate_params() const noexcept { return fg_params_; }
-    void set_fast_gate_params(const FastGateParams& fg) noexcept { fg_params_ = fg; }
-    bool load_fast_gate_csv(const std::string& path) { return fg_params_.load_csv(path); }
+    bool has_explicit_fg_params() const noexcept { return fg_explicit_; }
+    void set_fast_gate_params(const FastGateParams& fg, bool is_explicit = true) noexcept {
+        fg_params_   = fg;
+        fg_explicit_ = is_explicit;
+    }
+    bool load_fast_gate_csv(const std::string& path) {
+        if (!fg_params_.load_csv(path)) return false;
+        fg_explicit_ = true;
+        return true;
+    }
 
     size_t footprint_bytes() const noexcept {
         return weights_ ? weights_->memory_bytes() : 0u;
@@ -589,9 +599,46 @@ public:
     EvalOutput evaluate_stateless_fast(uint64_t P, uint64_t O, int ply) const noexcept {
         alignas(16) uint16_t local_idx[kPaddedLanes]{};
         compute_indices_rel(P, O, local_idx);
-        bool hit = false;
-        return evaluate_cascade_with_indices_neon(P, O, ply, local_idx, 0u, ~0ULL,
-                                                  -SCORE_MAX, SCORE_MAX, 0, false, hit, nullptr);
+        const int stage = stage_for_ply(ply);
+        const auto& tab = weights_->stages[static_cast<size_t>(stage)];
+        int64_t y_s1_q4 = 0;
+        uint16_t sigma_q = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        uint16x8_t eff_v[7];
+        load_eff_v(local_idx, 0u, eff_v);
+        eval_stage1_neon(tab, eff_v, y_s1_q4, sigma_q);
+#else
+        (void)P; (void)O;
+        eval_stage1_scalar(tab, local_idx, 0u, y_s1_q4, sigma_q);
+#endif
+        return EvalOutput{clamp_score_i64(sym_div_pow2_64<4>(y_s1_q4)), sigma_q};
+    }
+
+    void evaluate_components(uint64_t P, uint64_t O, int ply, uint64_t mP_known,
+                             int16_t& out_y_s1, int16_t& out_y_g2,
+                             int16_t& out_y_full, uint16_t& out_sigma_q) const noexcept {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        uint16x8_t eff_v[7];
+        load_eff_v(idx_, stm_, eff_v);
+        eval_components_eff_v_neon(P, O, ply, eff_v, mP_known, out_y_s1, out_y_g2, out_y_full, out_sigma_q);
+#else
+        eval_components_scalar(P, O, ply, idx_, stm_, mP_known, out_y_s1, out_y_g2, out_y_full, out_sigma_q);
+#endif
+    }
+
+    void evaluate_d1_child_components(const PreInvertedState& st, int sq, uint64_t flipped,
+                                      uint64_t cP, uint64_t cO, int child_ply, uint64_t c_moves,
+                                      int16_t& out_y_s1, int16_t& out_y_g2,
+                                      int16_t& out_y_full, uint16_t& out_sigma_q) const noexcept {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        uint16x8_t eff_v[7];
+        compute_d1_eff_neon(st, sq, flipped, eff_v);
+        eval_components_eff_v_neon(cP, cO, child_ply, eff_v, c_moves, out_y_s1, out_y_g2, out_y_full, out_sigma_q);
+#else
+        alignas(16) uint16_t eff_buf[kPaddedLanes]{};
+        compute_d1_eff_scalar(st, sq, flipped, eff_buf);
+        eval_components_scalar(cP, cO, child_ply, eff_buf, 0u, c_moves, out_y_s1, out_y_g2, out_y_full, out_sigma_q);
+#endif
     }
 
     EvalOutput evaluate_cascade_lazy(uint64_t P, uint64_t O, int ply, uint64_t mP_known,
@@ -1297,7 +1344,73 @@ private:
             }
         }
     }
+
+    inline void eval_components_eff_v_neon(uint64_t P, uint64_t O, int ply,
+                                           const uint16x8_t eff_v[7], uint64_t mP_known,
+                                           int16_t& out_y_s1, int16_t& out_y_g2,
+                                           int16_t& out_y_full, uint16_t& out_sigma_q) const noexcept {
+        const int stage = stage_for_ply(ply);
+        const auto& tab = weights_->stages[static_cast<size_t>(stage)];
+        int64_t y_s1_q4 = 0;
+        eval_stage1_neon(tab, eff_v, y_s1_q4, out_sigma_q);
+        const int64_t y_g2_q4 = y_s1_q4 + static_cast<int64_t>(eval_vmob_q4(P, O, mP_known, tab));
+        const int64_t y_full_q4 = y_g2_q4 + static_cast<int64_t>(eval_stage2_neon(tab, eff_v));
+        out_y_s1   = clamp_score_i64(sym_div_pow2_64<4>(y_s1_q4));
+        out_y_g2   = clamp_score_i64(sym_div_pow2_64<4>(y_g2_q4));
+        out_y_full = clamp_score_i64(sym_div_pow2_64<4>(y_full_q4));
+    }
 #endif
+
+    static inline void eval_stage1_scalar(const StageTable& tab,
+                                          const uint16_t pat_idx[kPaddedLanes],
+                                          uint8_t stm,
+                                          int64_t& out_y_s1_q4,
+                                          uint16_t& out_sigma_q) noexcept {
+        const auto& tbl = tables();
+        int32_t  lin_sum_q4 = tab.linear_bias;
+        uint32_t var_sum    = 0;
+        int32_t  acc_e[6]{};
+        int32_t  acc_o[6]{};
+        for (int p = 0; p < kNumS1Inst; ++p) {
+            const auto& ps   = tbl.pats[static_cast<size_t>(p)];
+            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
+            const FmEntry16_EO12_Sigma& e = tab.s1[ps.table_offset + i];
+            lin_sum_q4 += static_cast<int32_t>(e.w_tilde);
+            var_sum    += static_cast<uint32_t>(e.var);
+            for (int d = 0; d < 6; ++d) {
+                acc_e[d] += static_cast<int32_t>(e.e[d]);
+                acc_o[d] += static_cast<int32_t>(e.o[d]);
+            }
+        }
+        int32_t fm_dot = 0;
+        for (int d = 0; d < 6; ++d) fm_dot += acc_e[d] * acc_o[d];
+        const int64_t fm_q4 = sym_div_pow2_64<12>(static_cast<int64_t>(fm_dot) * static_cast<int64_t>(tab.fm_scale));
+        out_y_s1_q4         = static_cast<int64_t>(lin_sum_q4) + fm_q4;
+        out_sigma_q         = eofm_sqrt_lut()[std::min<uint32_t>(var_sum >> 8, 255u)];
+    }
+
+    inline void eval_components_scalar(uint64_t P, uint64_t O, int ply,
+                                       const uint16_t pat_idx[kPaddedLanes],
+                                       uint8_t stm, uint64_t mP_known,
+                                       int16_t& out_y_s1, int16_t& out_y_g2,
+                                       int16_t& out_y_full, uint16_t& out_sigma_q) const noexcept {
+        const auto& tbl = tables();
+        const int stage = stage_for_ply(ply);
+        const auto& tab = weights_->stages[static_cast<size_t>(stage)];
+        int64_t y_s1_q4 = 0;
+        eval_stage1_scalar(tab, pat_idx, stm, y_s1_q4, out_sigma_q);
+        const int64_t y_g2_q4 = y_s1_q4 + static_cast<int64_t>(eval_vmob_q4(P, O, mP_known, tab));
+        int32_t s2_sum_q4 = 0;
+        for (int p = kNumS1Inst; p < kNumPatterns; ++p) {
+            const auto& ps   = tbl.pats[static_cast<size_t>(p)];
+            const uint32_t i = stm ? (ps.max_idx - pat_idx[p]) : pat_idx[p];
+            s2_sum_q4 += static_cast<int32_t>(tab.s2[ps.table_offset + i]);
+        }
+        const int64_t y_full_q4 = y_g2_q4 + static_cast<int64_t>(s2_sum_q4);
+        out_y_s1   = clamp_score_i64(sym_div_pow2_64<4>(y_s1_q4));
+        out_y_g2   = clamp_score_i64(sym_div_pow2_64<4>(y_g2_q4));
+        out_y_full = clamp_score_i64(sym_div_pow2_64<4>(y_full_q4));
+    }
 
     EvalOutput evaluate_with_indices_neon(uint64_t P, uint64_t O, int ply,
                                           const uint16_t pat_idx[kPaddedLanes],
@@ -1544,6 +1657,7 @@ private:
 
     std::shared_ptr<const Weights> weights_;
     FastGateParams fg_params_{};
+    bool fg_explicit_ = false;
     alignas(16) uint16_t idx_[kPaddedLanes]{};
     uint8_t stm_ = 0u;
 };

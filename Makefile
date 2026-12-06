@@ -60,8 +60,10 @@ TRAIN_HDRS := \
 	src/train/ring_buffer.hpp \
 	src/train/selfplay.hpp \
 	src/train/trainer.hpp \
+	src/train/trainer_eofm.hpp \
 	src/train/quantize.hpp \
-	src/train/mpc_calibrator.hpp
+	src/train/mpc_calibrator.hpp \
+	src/train/fastgate_calibrator.hpp
 
 ARENA_HDRS := \
 	src/arena/xot.hpp \

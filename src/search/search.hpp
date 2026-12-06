@@ -225,6 +225,39 @@ struct TreeStrapCollector {
     }
 };
 
+struct FastGateLeafSample {
+    uint8_t  stage        = 0;
+    uint8_t  in_mpc_probe = 0; // 0 = NORMAL_NW, 1 = MPC_PROBE
+    uint8_t  empties      = 0;
+    uint8_t  pad          = 0;
+    int16_t  alpha        = 0;
+    int16_t  y_s1         = 0;
+    int16_t  y_g2         = 0;
+    int16_t  y_full       = 0;
+    uint16_t sigma_q      = 0;
+};
+
+struct FastGateTraceCollector {
+    size_t   max_samples = 65536;
+    uint64_t stride_mask = 7ULL;
+    uint64_t seen        = 0;
+    std::vector<FastGateLeafSample> samples;
+
+    template <typename Eval>
+    void record_leaf(uint8_t stage, uint8_t in_mpc_probe, uint8_t empties, int alpha,
+                     int16_t y_s1, int16_t y_g2, int16_t y_full, uint16_t sigma_q) noexcept {
+        (void)sizeof(Eval);
+        if (samples.size() >= max_samples) return;
+        const uint64_t s = seen++;
+        if ((s & stride_mask) != 0ULL) return;
+        samples.push_back(FastGateLeafSample{
+            stage, in_mpc_probe, empties, 0,
+            static_cast<int16_t>(std::clamp(alpha, -SCORE_MAX, SCORE_MAX)),
+            y_s1, y_g2, y_full, sigma_q
+        });
+    }
+};
+
 namespace detail {
 
 // Static square priority table for B4_HYBRID move ordering (higher = better)
@@ -244,6 +277,7 @@ struct ThreadState {
     uint64_t nodes = 0;
     AbortGuard abort{};
     TreeStrapCollector* ts_collector = nullptr;
+    FastGateTraceCollector* fg_collector = nullptr;
     LocalEndgameTT* local_tt = nullptr;
     std::array<std::array<uint8_t, 2>, 64> killers{};
     std::array<std::array<int, 64>, 2> history{};
@@ -314,7 +348,7 @@ using pre_inv_state_t = typename pre_inv_state_helper<T>::type;
 template <typename Eval>
 inline void apply_mpc_fg_overrides(Eval& ev, const MpcTable* mpc) noexcept {
     if constexpr (has_cascade_fg_v<Eval>) {
-        if (mpc != nullptr && mpc->has_eofm_fg()) {
+        if (mpc != nullptr && mpc->has_eofm_fg() && !ev.has_explicit_fg_params()) {
             auto fg = ev.fast_gate_params();
             for (const auto& r : mpc->eofm_fg_rows()) {
                 if (r.stage < Eval::kNumStages && r.mode < 2) {
@@ -323,7 +357,7 @@ inline void apply_mpc_fg_overrides(Eval& ev, const MpcTable* mpc) noexcept {
                     };
                 }
             }
-            ev.set_fast_gate_params(fg);
+            ev.set_fast_gate_params(fg, false);
         }
     } else {
         (void)ev;
@@ -539,7 +573,8 @@ public:
     }
 
     SearchResult search(uint64_t P, uint64_t O, int ply, const SearchConfig& cfg,
-                        TreeStrapCollector* ts_collector = nullptr) {
+                        TreeStrapCollector* ts_collector = nullptr,
+                        FastGateTraceCollector* fg_collector = nullptr) {
         bump_generation();
         stop_flag_.store(false, std::memory_order_relaxed);
         if (ts_collector != nullptr) ts_collector->clear_move();
@@ -562,7 +597,7 @@ public:
                 return SearchResult{MOVE_NONE, sc, 0, 1, true};
             }
             // Forced pass: search opponent and negate result
-            SearchResult opp = search(O, P, ply, cfg, ts_collector);
+            SearchResult opp = search(O, P, ply, cfg, ts_collector, fg_collector);
             opp.best_move = MOVE_PASS;
             opp.score = -opp.score;
             return opp;
@@ -647,6 +682,7 @@ public:
         main_ts.tid = 0;
         main_ts.nodes = 0;
         main_ts.abort = AbortGuard{&stop_flag_, has_deadline, deadline, true};
+        main_ts.fg_collector = fg_collector;
         main_ts.clear_heuristics();
         if (cfg.use_local_tt && (exact_eg || wld_eg || sel_eg || ladder_stages || empties <= MpcTable::kEgMpcMaxEmpties)) {
             if (!main_local_tt_) main_local_tt_ = std::make_unique<LocalEndgameTT>();
@@ -1707,11 +1743,30 @@ private:
                 }
             } else {
                 if constexpr (detail::has_cascade_fg_v<Eval>) {
-                    const eval::EvalOutput eo = eval.evaluate_d1_child(
-                        d1_st, sq, fl, cP, cO, ply + 1,
-                        -alpha - 1, -alpha, fg_mode, use_fg, c_moves
-                    );
-                    child_sc = std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
+                    if (__builtin_expect(ts.fg_collector != nullptr, 0) &&
+                        empties - 1 > 18 && std::abs(-alpha - 1) < SCORE_MAX) {
+                        int16_t ys1 = 0, yg2 = 0, yfull = 0;
+                        uint16_t sig = 0;
+                        eval.evaluate_d1_child_components(d1_st, sq, fl, cP, cO, ply + 1, c_moves,
+                                                          ys1, yg2, yfull, sig);
+                        ts.fg_collector->template record_leaf<Eval>(
+                            static_cast<uint8_t>(Eval::stage_for_ply(ply + 1)),
+                            static_cast<uint8_t>(fg_mode),
+                            static_cast<uint8_t>(empties - 1),
+                            -alpha - 1, ys1, yg2, yfull, sig
+                        );
+                        child_sc = use_fg
+                            ? std::clamp<int>(eval.evaluate_d1_child(d1_st, sq, fl, cP, cO, ply + 1,
+                                                                     -alpha - 1, -alpha, fg_mode, true, c_moves).score,
+                                              -SCORE_MAX, SCORE_MAX)
+                            : std::clamp<int>(yfull, -SCORE_MAX, SCORE_MAX);
+                    } else {
+                        const eval::EvalOutput eo = eval.evaluate_d1_child(
+                            d1_st, sq, fl, cP, cO, ply + 1,
+                            -alpha - 1, -alpha, fg_mode, use_fg, c_moves
+                        );
+                        child_sc = std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
+                    }
                 } else if constexpr (detail::has_reg_diff_v<Eval>) {
                     const eval::EvalOutput eo = eval.evaluate_d1_child(
                         d1_st, sq, fl, cP, cO, ply + 1,
@@ -1876,6 +1931,21 @@ private:
 
         if (depth <= 0) {
             if constexpr (detail::has_cascade_fg_v<Eval>) {
+                if (__builtin_expect(ts.fg_collector != nullptr, 0) &&
+                    !is_pv && beta == alpha + 1 && empties > 18 && std::abs(alpha) < SCORE_MAX) {
+                    int16_t ys1 = 0, yg2 = 0, yfull = 0;
+                    uint16_t sig = 0;
+                    eval.evaluate_components(P, O, ply, moves, ys1, yg2, yfull, sig);
+                    ts.fg_collector->template record_leaf<Eval>(
+                        static_cast<uint8_t>(Eval::stage_for_ply(ply)),
+                        static_cast<uint8_t>(mpc_probe_depth > 0 ? 1 : 0),
+                        static_cast<uint8_t>(empties),
+                        alpha, ys1, yg2, yfull, sig
+                    );
+                    if (!cfg.fast_gate || mpc_lvl == 0) {
+                        return std::clamp<int>(yfull, -SCORE_MAX, SCORE_MAX);
+                    }
+                }
                 if (!is_pv && beta == alpha + 1 && cfg.fast_gate && (mpc_lvl > 0) &&
                     std::abs(alpha) < SCORE_MAX && std::abs(beta) < SCORE_MAX) {
                     const int fg_mode = (mpc_probe_depth > 0) ? 1 : 0;

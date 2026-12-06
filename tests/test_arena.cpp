@@ -20,6 +20,7 @@
 #include "eval/eval_eofm.hpp"
 #include "eval/eval_l2_hybrid.hpp"
 #include "search/mpc.hpp"
+#include "train/fastgate_calibrator.hpp"
 #include "train/mpc_calibrator.hpp"
 #include "train/quantize.hpp"
 #include "train/ring_buffer.hpp"
@@ -1609,6 +1610,62 @@ static void test_phase_e6a_eofm_search_smoke(const std::vector<XotOpening>& open
     std::printf("[PASS] Phase E6-A SearchEngine<EoFmEval> d=6 (Full, mpc_lvl=0 guard, Cascade FastGate ON, 1ms timeout, 4T SMP)\n");
 }
 
+static void test_phase_e6b_calibrate_fastgate_smoke(const std::vector<XotOpening>& openings) {
+    auto w = std::make_shared<eval::EoFmEval::Weights>();
+    w->randomize(0xE6B0F601ULL, false);
+    for (int st = 0; st < eval::EoFmEval::kNumStages; ++st) {
+        auto& tab = w->stages[static_cast<size_t>(st)];
+        for (int i = 0; i < eval::EoFmEval::kS1States; ++i) {
+            tab.s1[i].var = static_cast<uint16_t>(tab.s1[i].var % 64u);
+        }
+    }
+    w->symmetrize();
+    eval::EoFmEval ev(w);
+
+    const std::string mpc_path = "/tmp/p2c_test_e6b_mpc.csv";
+    const std::string fg_path  = "/tmp/p2c_test_e6b_fg.csv";
+    {
+        std::ofstream ofs(mpc_path);
+        CHECK(ofs.good());
+        ofs << "ply_bucket,depth,d_shallow,a,b,sigma\n";
+        for (int pb = 0; pb < 6; ++pb) {
+            ofs << pb << ",4,2,1.0,0.0,320.0\n";
+            ofs << pb << ",6,4,1.0,0.0,320.0\n";
+        }
+    }
+    MpcTable mpc;
+    CHECK(mpc.load_csv(mpc_path));
+
+    FastGateCalibConfig fcfg{};
+    fcfg.depth          = 5;
+    fcfg.target_samples = 4000;
+    fcfg.num_threads    = 4;
+    const auto res = calibrate_fastgate(ev, &mpc, openings, fg_path, mpc_path, fcfg);
+    CHECK(res.saved);
+    CHECK(res.merged);
+    CHECK(res.total_collected >= 2000);
+
+    MpcTable mpc_merged;
+    CHECK(mpc_merged.load_csv(mpc_path));
+    CHECK(mpc_merged.has_eofm_fg());
+    CHECK(mpc_merged.eofm_fg_rows().size() == 44u);
+
+    // Verify explicit --fg-csv priority over # eofm_fg: in MpcTable
+    eval::EoFmEval::FastGateParams custom_fg;
+    custom_fg.params[0][0] = eval::EoFmEval::StageGateParams{777, 123, 666, 99};
+    CHECK(custom_fg.save_csv(fg_path));
+    eval::EoFmEval ev_pri(w);
+    CHECK(ev_pri.load_fast_gate_csv(fg_path));
+    CHECK(ev_pri.has_explicit_fg_params());
+    search::detail::apply_mpc_fg_overrides(ev_pri, &mpc_merged);
+    CHECK(ev_pri.fast_gate_params().params[0][0].c1_q8 == 777);
+
+    std::remove(mpc_path.c_str());
+    std::remove(fg_path.c_str());
+    std::printf("[PASS] Phase E6-B calibrate_fastgate smoke (collected=%llu, merged=44 rows, --fg-csv override OK)\n",
+                static_cast<unsigned long long>(res.total_collected));
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -1630,6 +1687,7 @@ int main() {
     test_phase_e5b_predictive_tm_and_eg_ladder(openings);
     test_phase_e5c_mpc_and_local_tt_smoke(openings);
     test_phase_e6a_eofm_search_smoke(openings);
+    test_phase_e6b_calibrate_fastgate_smoke(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);

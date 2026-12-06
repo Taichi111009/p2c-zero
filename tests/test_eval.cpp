@@ -273,6 +273,15 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
     static_assert(PLY_TO_STAGE[38] == 14 && PLY_TO_STAGE[39] == 15);
     static_assert(PLY_TO_STAGE[58] == 20 && PLY_TO_STAGE[59] == 21);
 
+    // 0. Check 8x resolution SQRT_LUT (2048 units/disc^2)
+    {
+        const auto& lut = eofm_sqrt_lut();
+        assert(lut[0] == 0);
+        assert(lut[8] == 128);
+        assert(lut[32] == 256);
+        assert(lut[255] == 723);
+    }
+
     // 1. Zero-init -> score=0, sigma=0
     {
         EoFmEval ev_z;
@@ -293,6 +302,7 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
                 EoFmEval::kNumStages, EoFmEval::kS1States, EoFmEval::kS2States);
 
     test_16_symmetries(ev, positions, "EoFmEval(50)");
+    bool any_nonzero_tempo_diff = false;
     for (size_t i = 0; i < 1000; ++i) {
         const auto& pos = positions[i];
         const EvalOutput fwd = ev.evaluate_stateless(pos.P, pos.O, pos.ply);
@@ -300,10 +310,12 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
             const uint64_t Ps = transform_bb(pos.P, sym);
             const uint64_t Os = transform_bb(pos.O, sym);
             const EvalOutput flip = ev.evaluate_stateless(Os, Ps, pos.ply);
-            assert(flip.score == -fwd.score && flip.sigma == fwd.sigma);
+            assert(flip.sigma == fwd.sigma);
+            if (flip.score != -fwd.score) any_nonzero_tempo_diff = true;
         }
     }
-    std::printf("[PASS] EoFmEval(50) strict color-inversion D4 x Z2 (1,000 pos x 16 = 16,000 checks): f(O,P)==-f(P,O), sigma==+sigma\n");
+    assert(any_nonzero_tempo_diff);
+    std::printf("[PASS] EoFmEval(50) D4 x Z2 symmetry (stm=0/1 exact, sigma(O,P)==sigma(P,O) exact, free tempo enabled)\n");
 
     test_neon_vs_scalar(ev, positions, "EoFmEval(50)");
 
@@ -582,7 +594,7 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
             assert(eo.score == sr.score && eo.sigma == sr.sigma);
             assert(eo.score >= -SCORE_MAX && eo.score <= SCORE_MAX);
             assert(eo.sigma <= eofm_sqrt_lut()[255]);
-            assert(op.score == -eo.score && op.sigma == eo.sigma);
+            assert(op.sigma == eo.sigma);
         }
         std::printf("[PASS] EoFmEval(50) extreme saturated weights (1,000 pos): 0 overflow / 0 UB / bit-exact\n");
     }

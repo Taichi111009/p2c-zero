@@ -374,7 +374,14 @@ static BenchRow benchmark_evaluator(const char* name, double footprint_kib, cons
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::string eofm_weights_path;
+    std::string eofm_fg_path;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--eofm-weights") == 0) eofm_weights_path = argv[i + 1];
+        if (std::strcmp(argv[i], "--eofm-fg") == 0)      eofm_fg_path      = argv[i + 1];
+    }
+
     std::printf("Preparing Neoverse N1 Eval Microbenchmark...\n");
     int actual_evals = 0;
     const auto leaf_ops = make_leaf_trace(100000, actual_evals, 0xBE11C0DEULL);
@@ -391,15 +398,21 @@ int main() {
     w_b16->randomize(0xB16B16B1ULL, false);
 
     auto w_eofm = std::make_shared<EoFmEval::Weights>();
-    w_eofm->randomize(0xE0F50050ULL, false);
-    // Use realistic residual sigma slot (~2.5-3.5 discs) for FastGate benchmarking
-    for (int st = 0; st < EoFmEval::kNumStages; ++st) {
-        auto& tab = w_eofm->stages[static_cast<size_t>(st)];
-        for (int i = 0; i < EoFmEval::kS1States; ++i) {
-            tab.s1[i].var = static_cast<uint16_t>(tab.s1[i].var % 96u);
+    if (!eofm_weights_path.empty()) {
+        if (!w_eofm->load_p2z(eofm_weights_path)) {
+            std::fprintf(stderr, "Failed to load --eofm-weights '%s'\n", eofm_weights_path.c_str());
+            return 1;
         }
+    } else {
+        w_eofm->randomize(0xE0F50050ULL, false);
+        for (int st = 0; st < EoFmEval::kNumStages; ++st) {
+            auto& tab = w_eofm->stages[static_cast<size_t>(st)];
+            for (int i = 0; i < EoFmEval::kS1States; ++i) {
+                tab.s1[i].var = static_cast<uint16_t>(tab.s1[i].var % 64u);
+            }
+        }
+        w_eofm->symmetrize();
     }
-    w_eofm->symmetrize();
 
     MobilityEval mob_eval;
     FusedNTupleEval raw64_eval(w_a, false);
@@ -407,6 +420,46 @@ int main() {
     L2HybridEval<8> cand_b8_eval(w_b8);
     L2HybridEval<16> cand_b16_eval(w_b16);
     EoFmEval eofm_eval(w_eofm);
+    if (!eofm_fg_path.empty() && !eofm_eval.load_fast_gate_csv(eofm_fg_path)) {
+        std::fprintf(stderr, "Failed to load --eofm-fg '%s'\n", eofm_fg_path.c_str());
+        return 1;
+    }
+
+    // Measure empirical Gate-1 / Gate-2 / Stage-3 breakdown across the leaf trace for EO-FM 50 (FG ON)
+    {
+        EoFmEval probe = eofm_eval;
+        int64_t acc = 0;
+        uint64_t g1 = 0, g2 = 0, s3 = 0;
+        for (const auto& op : leaf_ops) {
+            switch (op.kind) {
+                case TraceOp::RESET:      probe.reset(op.P, op.O); break;
+                case TraceOp::PUSH_MOVE:  probe.make_move(op.P, op.O, op.sq, op.fl); break;
+                case TraceOp::POP_MOVE:   probe.unmake_move(op.P, op.O, op.sq, op.fl); break;
+                case TraceOp::PUSH_PASS:  probe.make_pass(); break;
+                case TraceOp::POP_PASS:   probe.unmake_pass(); break;
+                case TraceOp::LEAF_MOVE_EVAL: {
+                    probe.make_move(0ULL, 0ULL, op.sq, op.fl);
+                    bool hit = false;
+                    uint8_t stg = 0;
+                    const int a = static_cast<int>(((acc * 37LL + static_cast<int64_t>(op.sq) * 131LL) & 4095LL)) - 2048;
+                    const auto eo = probe.evaluate_cascade_lazy(op.P, op.O, op.ply, ~0ULL, a, a + 1, 0, hit, &stg);
+                    probe.unmake_move(0ULL, 0ULL, op.sq, op.fl);
+                    acc += eo.score + static_cast<int64_t>(eo.sigma);
+                    if (stg == 1u) ++g1;
+                    else if (stg == 2u) ++g2;
+                    else ++s3;
+                    break;
+                }
+            }
+        }
+        const double tot = static_cast<double>(std::max<uint64_t>(1, g1 + g2 + s3));
+        std::printf("EO-FM FG Trace Skip Breakdown (n=%llu): G1=%.1f%% G2=%.1f%% TotalSkip=%.1f%% S3_Full=%.1f%%\n",
+                    static_cast<unsigned long long>(g1 + g2 + s3),
+                    100.0 * static_cast<double>(g1) / tot,
+                    100.0 * static_cast<double>(g2) / tot,
+                    100.0 * static_cast<double>(g1 + g2) / tot,
+                    100.0 * static_cast<double>(s3) / tot);
+    }
 
     const double ca_kib   = static_cast<double>(w_a->memory_bytes()) / 1024.0;
     const double cb8_kib  = static_cast<double>(L2HybridEval<8>::Weights::memory_bytes()) / 1024.0;

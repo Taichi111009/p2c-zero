@@ -23,11 +23,13 @@
 #include "eval/eval_l2_hybrid.hpp"
 #include "eval/eval_ntuple.hpp"
 #include "search/mpc.hpp"
+#include "train/fastgate_calibrator.hpp"
 #include "train/mpc_calibrator.hpp"
 #include "train/quantize.hpp"
 #include "train/ring_buffer.hpp"
 #include "train/selfplay.hpp"
 #include "train/trainer.hpp"
+#include "train/trainer_eofm.hpp"
 
 namespace fs = std::filesystem;
 
@@ -112,7 +114,8 @@ inline bool parse_loss_mode(const std::string& s, p2c::train::LossMode& out) noe
 
 template <typename Fn>
 inline bool dispatch_eval(ModelKind mk, const std::string& weights_path, Fn&& fn,
-                          const std::string& pwl_csv = "") {
+                          const std::string& pwl_csv = "",
+                          const std::string& fg_csv = "") {
     using namespace p2c::eval;
     switch (mk) {
         case ModelKind::Null: {
@@ -184,7 +187,12 @@ inline bool dispatch_eval(ModelKind mk, const std::string& weights_path, Fn&& fn
                 return false;
             }
             (void)pwl_csv;
-            fn(EoFmEval(w));
+            EoFmEval ev(w);
+            if (!fg_csv.empty() && !ev.load_fast_gate_csv(fg_csv)) {
+                std::fprintf(stderr, "Error: failed to load FastGate CSV from '%s'\n", fg_csv.c_str());
+                return false;
+            }
+            fn(ev);
             return true;
         }
     }
@@ -1134,6 +1142,110 @@ inline int cmd_train_eg_mo(const ArgParser& ap) {
     return 0;
 }
 
+inline int cmd_train_eofm(const ArgParser& ap) {
+    const std::string ring_v2_p = ap.get_str("--ring-v2", "");
+    const std::string out_p2z   = ap.get_str("--out", "eofm_v1.p2z");
+    const uint64_t    ring_cap  = ap.get_u64("--ring-cap", 0ULL);
+    if (ring_v2_p.empty()) {
+        std::fprintf(stderr, "Error: train-eofm requires --ring-v2 <path>\n");
+        return 1;
+    }
+    p2c::train::MmapRingBufferV2 ring_v2;
+    if (!ring_v2.open(ring_v2_p, ring_cap, false, true) || ring_v2.size() == 0) {
+        std::fprintf(stderr, "Error: failed to open v2 ring buffer '%s'\n", ring_v2_p.c_str());
+        return 1;
+    }
+    if (fs::path(out_p2z).has_parent_path()) {
+        fs::create_directories(fs::path(out_p2z).parent_path());
+    }
+
+    p2c::train::EoFmTrainConfig cfg{};
+    cfg.num_threads    = ap.get_int("--threads", 4);
+    cfg.batch_size     = ap.get_int("--batch", 2048);
+    cfg.pairs_per_step = ap.get_int("--pairs-per-step", 256);
+    cfg.phase1_epochs  = ap.get_int("--phase1-epochs", 2);
+    cfg.phase2_epochs  = ap.get_int("--phase2-epochs", 3);
+    cfg.sigma_epochs   = ap.get_int("--sigma-epochs", 8);
+    cfg.p1_lr_start    = static_cast<float>(ap.get_double("--p1-lr", 0.025));
+    cfg.p1_lr_end      = static_cast<float>(ap.get_double("--p1-lr-end", 0.008));
+    cfg.p2_lr_start    = static_cast<float>(ap.get_double("--p2-lr", 0.015));
+    cfg.p2_lr_end      = static_cast<float>(ap.get_double("--p2-lr-end", 0.0015));
+    cfg.min_fm_count   = ap.get_int("--min-fm-count", 15);
+    cfg.seed           = ap.get_u64("--seed", 0xE6B00001ULL);
+
+    p2c::train::EoFmTrainer trainer(cfg.seed);
+    const auto rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg);
+    std::printf("TrainEoFm: Train=%llu Val=%llu | P1_MAE=%.3f -> P2Best(MAE=%.3f mid20_30=%.3f ForkLeafRMSE=%.3f PairAcc=%.4f) | QuantRMS=%.4f (%s) saved=%d (%.1fs)\n",
+                static_cast<unsigned long long>(rep.train_count),
+                static_cast<unsigned long long>(rep.val_count),
+                rep.phase1_val.overall_mae_discs,
+                rep.phase2_best_val.overall_mae_discs,
+                rep.phase2_best_val.mid20_30_mae,
+                rep.phase2_best_val.fork_leaf_rmse,
+                rep.phase2_best_val.pair_acc,
+                rep.quant_rms_discs,
+                rep.quant_passed ? "PASS" : "WARN",
+                rep.saved ? 1 : 0,
+                rep.elapsed_sec);
+    return rep.saved ? 0 : 1;
+}
+
+inline int cmd_calibrate_fastgate(const ArgParser& ap) {
+    const std::string weights   = ap.get_str("--weights", "");
+    const std::string mpc_p     = ap.get_str("--mpc-csv", "");
+    const std::string xot_p     = ap.get_str("--xot", "data/xot_openings.txt");
+    const std::string out_fg    = ap.get_str("--out", "eofm_fg.csv");
+    const std::string merge_mpc = ap.get_str("--merge-mpc", "");
+
+    auto w = std::make_shared<p2c::eval::EoFmEval::Weights>();
+    if (!weights.empty() && !w->load_p2z(weights)) {
+        std::fprintf(stderr, "Error: failed to load EO-FM .p2z from '%s'\n", weights.c_str());
+        return 1;
+    }
+    p2c::eval::EoFmEval ev(w);
+
+    p2c::search::MpcTable mpc;
+    const p2c::search::MpcTable* mpc_ptr = nullptr;
+    if (!mpc_p.empty() && p2c::train::load_calibrated_mpc(mpc_p, mpc)) {
+        mpc_ptr = &mpc;
+    }
+
+    auto openings = p2c::arena::load_xot_openings(xot_p);
+    if (openings.empty()) openings = p2c::arena::generate_xot_openings(300);
+
+    if (fs::path(out_fg).has_parent_path()) {
+        fs::create_directories(fs::path(out_fg).parent_path());
+    }
+
+    p2c::train::FastGateCalibConfig cfg{};
+    cfg.depth          = ap.get_int("--depth", 8);
+    cfg.target_samples = ap.get_int("--target-samples", 250000);
+    cfg.num_threads    = ap.get_int("--threads", 4);
+    cfg.mpc_t_base     = static_cast<float>(ap.get_double("--mpc-t-base", 1.45));
+    cfg.seed           = ap.get_u64("--seed", 0xF6CA11B001ULL);
+
+    const auto res = p2c::train::calibrate_fastgate(ev, mpc_ptr, openings, out_fg, merge_mpc, cfg);
+    std::printf("CalibrateFastGate: collected=%llu (%.2fs) saved=%d merged=%d\n",
+                static_cast<unsigned long long>(res.total_collected),
+                res.elapsed_sec, res.saved ? 1 : 0, res.merged ? 1 : 0);
+    const char* mode_names[2] = {"NORMAL_NW", "MPC_PROBE"};
+    for (int m = 0; m < 2; ++m) {
+        const auto& ms = res.mode_stats[static_cast<size_t>(m)];
+        const double n = static_cast<double>(std::max<uint64_t>(1, ms.total_leaves));
+        const double g1_pct   = 100.0 * static_cast<double>(ms.g1_skips) / n;
+        const double g2_pct   = 100.0 * static_cast<double>(ms.g2_skips) / n;
+        const double tot_pct  = g1_pct + g2_pct;
+        const double mis_pct  = 100.0 * static_cast<double>(ms.miscuts) / n;
+        const double vq4_pct  = ms.volq4_leaves
+            ? (100.0 * static_cast<double>(ms.volq4_miscuts) / static_cast<double>(ms.volq4_leaves))
+            : 0.0;
+        std::printf("  Mode %-9s (leaves=%llu): G1_Skip=%.2f%% G2_Skip=%.2f%% Total_Skip=%.2f%% | Miscut=%.3f%% VolQ4_Miscut=%.3f%% ExpLoss=%.4f discs\n",
+                    mode_names[m], static_cast<unsigned long long>(ms.total_leaves),
+                    g1_pct, g2_pct, tot_pct, mis_pct, vq4_pct, ms.exp_disc_loss);
+    }
+    return res.saved ? 0 : 1;
+}
+
 inline std::shared_ptr<const p2c::eval::EndgameMoEval> load_eg_mo_file(const std::string& path, bool& ok) {
     ok = true;
     if (path.empty()) return nullptr;
@@ -1161,6 +1273,9 @@ inline int cmd_arena(const ArgParser& ap) {
     const std::string pwl_shared = ap.get_str("--pwl-csv", "");
     const std::string cand_pwl_p = ap.get_str("--cand-pwl-csv", pwl_shared);
     const std::string base_pwl_p = ap.get_str("--base-pwl-csv", pwl_shared);
+    const std::string fg_shared  = ap.get_str("--fg-csv", "");
+    const std::string cand_fg_p  = ap.get_str("--cand-fg-csv", fg_shared);
+    const std::string base_fg_p  = ap.get_str("--base-fg-csv", fg_shared);
     const std::string mo_shared  = ap.get_str("--eg-mo", "");
     const std::string cand_mo_p  = ap.get_str("--cand-eg-mo", mo_shared);
     const std::string base_mo_p  = ap.get_str("--base-eg-mo", mo_shared);
@@ -1263,8 +1378,8 @@ inline int cmd_arena(const ArgParser& ap) {
             std::printf("SideStats[Cand: nodes=%llu (%.1fkNPS, avg_d=%.2f, %.2fs) vs Base: nodes=%llu (%.1fkNPS, avg_d=%.2f, %.2fs)]\n",
                         static_cast<unsigned long long>(res.cand_stats.nodes), c_knps, c_avgd, res.cand_stats.sec,
                         static_cast<unsigned long long>(res.base_stats.nodes), b_knps, b_avgd, res.base_stats.sec);
-        }, base_pwl_p);
-    }, cand_pwl_p);
+        }, base_pwl_p, base_fg_p);
+    }, cand_pwl_p, cand_fg_p);
     return (ok && ok2) ? 0 : 1;
 }
 
@@ -1275,6 +1390,7 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     const std::string xot_p   = ap.get_str("--xot", "data/xot_openings.txt");
     const std::string mpc_p   = ap.get_str("--mpc-csv", "");
     const std::string pwl_p   = ap.get_str("--pwl-csv", "");
+    const std::string fg_p    = ap.get_str("--fg-csv", "");
     const std::string mo_p    = ap.get_str("--eg-mo", "");
 
     bool mo_ok = true;
@@ -1359,7 +1475,7 @@ inline int cmd_bench_edax(const ArgParser& ap) {
         if (res.protocol_errors > 0) {
             std::fprintf(stderr, "Warning: EdaxBench protocol_errors=%d\n", res.protocol_errors);
         }
-    }, pwl_p);
+    }, pwl_p, fg_p);
     return ok ? 0 : 1;
 }
 
@@ -1370,6 +1486,7 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     const std::string ffo_p   = ap.get_str("--ffo", "data/ffo40_59.pos");
     const std::string mpc_p   = ap.get_str("--mpc-csv", "");
     const std::string pwl_p   = ap.get_str("--pwl-csv", "");
+    const std::string fg_p    = ap.get_str("--fg-csv", "");
     const std::string mo_p    = ap.get_str("--eg-mo", "");
     const int limit           = std::clamp(ap.get_int("--limit", 20), 1, 20);
     const int eval_depth        = ap.get_int("--eval-depth", 10);
@@ -1515,7 +1632,7 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             }
             std::fflush(stdout);
         }
-    }, pwl_p);
+    }, pwl_p, fg_p);
     if (!ok) return 1;
     std::printf("--------------------------------------------------------------------\n");
     std::printf("Eval Summary: MAE=%.2f discs | Top1_Move=%d/%zu | EvalNodes=%llu (%.2fs)\n",
@@ -2343,8 +2460,10 @@ inline void print_usage() {
         "Usage: p2c_zero <subcommand> [options]\n\n"
         "Subcommands:\n"
         "  selfplay       Run 4-core independent self-play into mmap ring buffer (--treestrap, --opening-min/max)\n"
-        "  train          Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate (--ring-v2, --spatial-sub, --learn-alpha, --slope-reg, --eb-kf/ks, --fast-loss-weight)\n"
-        "  calibrate-mpc  Calibrate eg_d2 MPC (d=2..16) & endgame MPC (15..30) to CSV (--ring-v2, --pwl-csv, --high-depth-samples, --eg-max, --eg-samples)\n"
+        "  train              Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate (--ring-v2, --spatial-sub, --learn-alpha, --slope-reg, --eb-kf/ks, --fast-loss-weight)\n"
+        "  train-eofm         3-stage tabula-rasa trainer for eofm_50 (.p2z) with OOF Faithful sigma (--ring-v2, --out, --phase1-epochs, --phase2-epochs)\n"
+        "  calibrate-mpc      Calibrate eg_d2 MPC (d=2..16) & endgame MPC (15..30) to CSV (--ring-v2, --pwl-csv, --high-depth-samples, --eg-max, --eg-samples)\n"
+        "  calibrate-fastgate Collect real NWS search leaves and binary-search 2-stage FastGate thresholds (--weights, --mpc-csv, --out, --merge-mpc)\n"
         "  calibrate-pwl  Fit odd-symmetric per-ply 2-segment PWL integer scaling (--ring-v2, --samples, --out)\n"
         "  train-eg-mo    Train L2-resident 4-pattern EndgameMoEval (.egmo) from v2 ring buffer (--ring-v2, --out, --steps)\n"
         "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv, --game-time-ms, --pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc, --fast-gate, --fast-mo, --mid-lmr)\n"
@@ -2364,9 +2483,11 @@ int main(int argc, char** argv) {
 
     const ArgParser ap{argc, argv};
     const std::string sub = argv[1];
-    if (sub == "selfplay")      return cmd_selfplay(ap);
-    if (sub == "train")         return cmd_train(ap);
-    if (sub == "calibrate-mpc") return cmd_calibrate_mpc(ap);
+    if (sub == "selfplay")           return cmd_selfplay(ap);
+    if (sub == "train")              return cmd_train(ap);
+    if (sub == "train-eofm")         return cmd_train_eofm(ap);
+    if (sub == "calibrate-mpc")      return cmd_calibrate_mpc(ap);
+    if (sub == "calibrate-fastgate") return cmd_calibrate_fastgate(ap);
     if (sub == "calibrate-pwl") return cmd_calibrate_pwl(ap);
     if (sub == "train-eg-mo")   return cmd_train_eg_mo(ap);
     if (sub == "arena")         return cmd_arena(ap);
