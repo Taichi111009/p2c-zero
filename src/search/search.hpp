@@ -403,7 +403,7 @@ public:
     }
     void set_endgame_mo(std::shared_ptr<const eval::EndgameMoEval> mo) noexcept { mo_eval_ = std::move(mo); }
     const eval::EndgameMoEval* endgame_mo() const noexcept { return mo_eval_.get(); }
-    void bump_generation() noexcept { gen_ = static_cast<uint8_t>((gen_ + 1) & 0x7F); }
+    void bump_generation() noexcept { gen_ = static_cast<uint8_t>((gen_ + 1) & 0x0F); }
     uint8_t generation() const noexcept { return gen_; }
 
     uint8_t resolve_midgame_mpc_level(const SearchConfig& cfg) const noexcept {
@@ -977,10 +977,13 @@ public:
                     const uint8_t parity = compute_parity(P, O);
                     if (best_res.score >= 0) {
                         int mv1 = best_res.best_move;
-                        int sc1 = detail::solve_endgame_root_window_abort(
-                            P, O, 0, 1, parity, empties, tt_, gen_, mv1,
-                            main_ts.nodes, main_ts.abort, 0, main_ts.local_tt, mo_eval_.get()
-                        );
+                        int sc1 = (cfg.num_threads <= 1)
+                            ? detail::solve_endgame_root_window_abort<true>(
+                                  P, O, 0, 1, parity, empties, tt_, gen_, mv1,
+                                  main_ts.nodes, main_ts.abort, 0, main_ts.local_tt, mo_eval_.get())
+                            : detail::solve_endgame_root_window_abort<false>(
+                                  P, O, 0, 1, parity, empties, tt_, gen_, mv1,
+                                  main_ts.nodes, main_ts.abort, 0, main_ts.local_tt, mo_eval_.get());
                         if (std::abs(sc1) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
                             stop_flag_.store(true, std::memory_order_relaxed);
                         } else if (sc1 >= 1) {
@@ -991,10 +994,13 @@ public:
                             wld_resolved = true;
                         } else {
                             int mv2 = best_res.best_move;
-                            int sc2 = detail::solve_endgame_root_window_abort(
-                                P, O, -1, 0, parity, empties, tt_, gen_, mv2,
-                                main_ts.nodes, main_ts.abort, 0, main_ts.local_tt, mo_eval_.get()
-                            );
+                            int sc2 = (cfg.num_threads <= 1)
+                                ? detail::solve_endgame_root_window_abort<true>(
+                                      P, O, -1, 0, parity, empties, tt_, gen_, mv2,
+                                      main_ts.nodes, main_ts.abort, 0, main_ts.local_tt, mo_eval_.get())
+                                : detail::solve_endgame_root_window_abort<false>(
+                                      P, O, -1, 0, parity, empties, tt_, gen_, mv2,
+                                      main_ts.nodes, main_ts.abort, 0, main_ts.local_tt, mo_eval_.get());
                             if (std::abs(sc2) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
                                 stop_flag_.store(true, std::memory_order_relaxed);
                             } else if (sc2 >= 0) {
@@ -1007,18 +1013,24 @@ public:
                         }
                     } else {
                         int mv1 = best_res.best_move;
-                        int sc1 = detail::solve_endgame_root_window_abort(
-                            P, O, -1, 0, parity, empties, tt_, gen_, mv1,
-                            main_ts.nodes, main_ts.abort, 0, main_ts.local_tt, mo_eval_.get()
-                        );
+                        int sc1 = (cfg.num_threads <= 1)
+                            ? detail::solve_endgame_root_window_abort<true>(
+                                  P, O, -1, 0, parity, empties, tt_, gen_, mv1,
+                                  main_ts.nodes, main_ts.abort, 0, main_ts.local_tt, mo_eval_.get())
+                            : detail::solve_endgame_root_window_abort<false>(
+                                  P, O, -1, 0, parity, empties, tt_, gen_, mv1,
+                                  main_ts.nodes, main_ts.abort, 0, main_ts.local_tt, mo_eval_.get());
                         if (std::abs(sc1) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
                             stop_flag_.store(true, std::memory_order_relaxed);
                         } else if (sc1 >= 0) {
                             int mv2 = best_res.best_move;
-                            int sc2 = detail::solve_endgame_root_window_abort(
-                                P, O, 0, 1, parity, empties, tt_, gen_, mv2,
-                                main_ts.nodes, main_ts.abort, 0, main_ts.local_tt, mo_eval_.get()
-                            );
+                            int sc2 = (cfg.num_threads <= 1)
+                                ? detail::solve_endgame_root_window_abort<true>(
+                                      P, O, 0, 1, parity, empties, tt_, gen_, mv2,
+                                      main_ts.nodes, main_ts.abort, 0, main_ts.local_tt, mo_eval_.get())
+                                : detail::solve_endgame_root_window_abort<false>(
+                                      P, O, 0, 1, parity, empties, tt_, gen_, mv2,
+                                      main_ts.nodes, main_ts.abort, 0, main_ts.local_tt, mo_eval_.get());
                             if (std::abs(sc2) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
                                 stop_flag_.store(true, std::memory_order_relaxed);
                             } else if (sc2 >= 1) {
@@ -1574,10 +1586,13 @@ private:
             int test = std::clamp((guess_disc + 1) & ~1, -62, 64);
             while (lo < hi) {
                 int step_move = MOVE_NONE;
-                int sc = detail::solve_endgame_root_window_abort(
-                    P, O, test - 1, test, parity, empties, tt_, gen_, step_move,
-                    ts.nodes, ts.abort, ts.tid, ts.local_tt, mo_eval_.get()
-                );
+                int sc = (cfg.num_threads <= 1)
+                    ? detail::solve_endgame_root_window_abort<true>(
+                          P, O, test - 1, test, parity, empties, tt_, gen_, step_move,
+                          ts.nodes, ts.abort, ts.tid, ts.local_tt, mo_eval_.get())
+                    : detail::solve_endgame_root_window_abort<false>(
+                          P, O, test - 1, test, parity, empties, tt_, gen_, step_move,
+                          ts.nodes, ts.abort, ts.tid, ts.local_tt, mo_eval_.get());
                 if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
                 if (sc >= test) {
                     best_m = step_move;
@@ -1613,6 +1628,7 @@ private:
             return lo * SCORE_UNIT;
         }
 
+        const uint64_t nodes_before = ts.nodes;
         uint64_t moves = bb::get_moves(P, O);
         const uint64_t key = hash_board(P, O);
         TTData td{};
@@ -1742,7 +1758,7 @@ private:
         const int16_t store_lo = (best > a0) ? clamped : static_cast<int16_t>(-SCORE_INF);
         const int16_t store_hi = (best < b0) ? clamped : static_cast<int16_t>( SCORE_INF);
         tt_.store(key, static_cast<uint8_t>(std::min(depth, 63)), false, mpc_lvl,
-                  store_lo, store_hi, best_sq, gen_);
+                  store_lo, store_hi, best_sq, gen_, encode_tt_cost(ts.nodes - nodes_before));
         return best;
     }
 
@@ -1961,6 +1977,7 @@ private:
             const SearchConfig& cfg, Eval& eval, detail::ThreadState& ts,
             uint8_t prev_sq = MOVE_NONE, uint64_t pre_moves = ~0ULL,
             uint8_t mpc_probe_depth = 0, float mpc_t_override = 0.0f) noexcept {
+        const uint64_t nodes_before = ts.nodes;
         ++ts.nodes;
         if (ts.abort.check(ts.nodes)) return SCORE_ABORT;
 
@@ -1985,10 +2002,13 @@ private:
             int b_eg = std::clamp(ceil_div128(beta), -64, 64);
             if (a_eg >= b_eg) b_eg = a_eg + 1;
             const uint8_t parity = compute_parity(P, O);
-            int eg = detail::solve_endgame_tt_abort(
-                P, O, a_eg, b_eg, parity, empties, tt_, gen_, ts.nodes, ts.abort, ts.tid,
-                ts.local_tt, mo_eval_.get(), pre_moves
-            );
+            int eg = (cfg.num_threads <= 1)
+                ? detail::solve_endgame_tt_abort<true>(
+                      P, O, a_eg, b_eg, parity, empties, tt_, gen_, ts.nodes, ts.abort, ts.tid,
+                      ts.local_tt, mo_eval_.get(), pre_moves)
+                : detail::solve_endgame_tt_abort<false>(
+                      P, O, a_eg, b_eg, parity, empties, tt_, gen_, ts.nodes, ts.abort, ts.tid,
+                      ts.local_tt, mo_eval_.get(), pre_moves);
             if (std::abs(eg) >= SCORE_ABORT) return SCORE_ABORT;
             return eg * SCORE_UNIT;
         }
@@ -2547,7 +2567,7 @@ private:
                                ? static_cast<int16_t>(std::clamp(best, -SCORE_MAX, SCORE_MAX))
                                : static_cast<int16_t>(SCORE_INF);
         tt_.store(key, static_cast<uint8_t>(std::min(depth, 63)), false, mpc_lvl,
-                  store_lo, store_hi, best_sq, gen_);
+                  store_lo, store_hi, best_sq, gen_, encode_tt_cost(ts.nodes - nodes_before));
         return best;
     }
 

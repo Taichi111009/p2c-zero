@@ -112,8 +112,20 @@ int main() {
         for (const auto& s : samples) acc += bb::neon::calc_flip_rbit_hq(s.P, s.O, s.sq);
         return acc;
     });
-    std::printf("  -> Faster ARM64 calc_flip: %s\n",
-                (ns_hq <= ns_ks) ? "neon::calc_flip_rbit_hq" : "neon::calc_flip_neon_ks");
+    double ns_sq = run_bench_ns("neon::calc_flip_unchecked", kRounds, kSamples, [&](int) {
+        uint64_t acc = 0;
+        for (const auto& s : samples) acc += bb::neon::calc_flip_unchecked(s.P, s.O, s.sq);
+        return acc;
+    });
+    run_bench_ns("neon::calc_flip", kRounds, kSamples, [&](int) {
+        uint64_t acc = 0;
+        for (const auto& s : samples) acc += bb::neon::calc_flip(s.P, s.O, s.sq);
+        return acc;
+    });
+    std::printf("  -> Faster ARM64 calc_flip: %s (ks=%.3f hq=%.3f unchk=%.3f)\n",
+                (ns_sq <= ns_hq && ns_sq <= ns_ks) ? "neon::calc_flip_unchecked" :
+                ((ns_hq <= ns_ks) ? "neon::calc_flip_rbit_hq" : "neon::calc_flip_neon_ks"),
+                ns_ks, ns_hq, ns_sq);
 #elif defined(__AVX2__)
     run_bench_ns("avx2::calc_flip", kRounds, kSamples, [&](int) {
         uint64_t acc = 0;

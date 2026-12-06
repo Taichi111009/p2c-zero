@@ -1,23 +1,24 @@
 #pragma once
 
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "core/types.hpp"
 
 namespace p2c::search {
 
-struct TTEntry {
-    std::atomic<uint64_t> key_xor_data;
-    std::atomic<uint64_t> data;
-};
-static_assert(sizeof(TTEntry) == 16, "TTEntry must be 16 bytes");
-
+// 64B SoA 4-way TT bucket: separates 4x keys from 4x data within a single cache line.
+// Enables branchless 4-way NEON key comparison in 1T mode while preserving lock-free
+// atomic XOR integrity in 4T SMP mode.
 struct alignas(64) TTBucket {
-    TTEntry entries[4];
+    uint64_t key_xor_data[4];
+    uint64_t data[4];
 };
 static_assert(sizeof(TTBucket) == 64, "TTBucket must be 64 bytes");
 
@@ -30,7 +31,13 @@ struct TTData {
     uint8_t best_move;
     uint8_t second_move;
     uint8_t gen;
+    uint8_t cost;
 };
+
+// Encode subtree node cost into 5 bits [0..31] as floor(log2(delta_nodes | 1)).
+inline uint8_t encode_tt_cost(uint64_t delta_nodes) noexcept {
+    return static_cast<uint8_t>(std::min<int>(31, 63 - __builtin_clzll(delta_nodes | 1ULL)));
+}
 
 class TranspositionTable {
 public:
@@ -57,8 +64,8 @@ public:
     void clear() noexcept {
         for (size_t i = 0; i < num_buckets_; ++i) {
             for (int w = 0; w < 4; ++w) {
-                buckets_[i].entries[w].key_xor_data.store(0ULL, std::memory_order_relaxed);
-                buckets_[i].entries[w].data.store(0ULL, std::memory_order_relaxed);
+                __atomic_store_n(&buckets_[i].key_xor_data[w], 0ULL, __ATOMIC_RELAXED);
+                __atomic_store_n(&buckets_[i].data[w], 0ULL, __ATOMIC_RELAXED);
             }
         }
     }
@@ -71,11 +78,40 @@ public:
         __builtin_prefetch(&buckets_[bucket_index(key)], 0, 1);
     }
 
+    // Lock-free 4T SMP probe
     bool probe(uint64_t key, TTData& out) const noexcept {
         const TTBucket& b = buckets_[bucket_index(key)];
         for (int w = 0; w < 4; ++w) {
-            uint64_t d = b.entries[w].data.load(std::memory_order_relaxed);
-            uint64_t k = b.entries[w].key_xor_data.load(std::memory_order_relaxed);
+            const uint64_t d = __atomic_load_n(&b.data[w], __ATOMIC_RELAXED);
+            const uint64_t k = __atomic_load_n(&b.key_xor_data[w], __ATOMIC_RELAXED);
+            if (((k ^ d) == key) && ((d >> 63) != 0ULL)) {
+                out = unpack(d);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Single-thread fast path probe (non-atomic, NEON 4-way key compare)
+    bool probe_st(uint64_t key, TTData& out) const noexcept {
+        const TTBucket& b = buckets_[bucket_index(key)];
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const uint64x2_t d01  = vld1q_u64(&b.data[0]);
+        const uint64x2_t k01  = vld1q_u64(&b.key_xor_data[0]);
+        const uint64x2_t d23  = vld1q_u64(&b.data[2]);
+        const uint64x2_t k23  = vld1q_u64(&b.key_xor_data[2]);
+        const uint64x2_t vkey = vdupq_n_u64(key);
+        const uint64x2_t eq01 = vceqq_u64(veorq_u64(k01, d01), vkey);
+        const uint64x2_t eq23 = vceqq_u64(veorq_u64(k23, d23), vkey);
+        const uint32x4_t eq4  = vuzp1q_u32(vreinterpretq_u32_u64(eq01),
+                                           vreinterpretq_u32_u64(eq23));
+        if (vmaxvq_u32(eq4) == 0u) {
+            return false;
+        }
+#endif
+        for (int w = 0; w < 4; ++w) {
+            const uint64_t d = b.data[w];
+            const uint64_t k = b.key_xor_data[w];
             if (((k ^ d) == key) && ((d >> 63) != 0ULL)) {
                 out = unpack(d);
                 return true;
@@ -85,19 +121,65 @@ public:
     }
 
     void store(uint64_t key, uint8_t depth, bool is_exact, uint8_t mpc_level,
-               int16_t lo, int16_t hi, uint8_t move, uint8_t gen) noexcept {
+               int16_t lo, int16_t hi, uint8_t move, uint8_t gen,
+               uint8_t cost = 0) noexcept {
+        store_impl<true>(key, depth, is_exact, mpc_level, lo, hi, move, gen, cost);
+    }
+
+    void store_st(uint64_t key, uint8_t depth, bool is_exact, uint8_t mpc_level,
+                  int16_t lo, int16_t hi, uint8_t move, uint8_t gen,
+                  uint8_t cost = 0) noexcept {
+        store_impl<false>(key, depth, is_exact, mpc_level, lo, hi, move, gen, cost);
+    }
+
+    size_t num_buckets() const noexcept { return num_buckets_; }
+    const TTBucket* data_ptr() const noexcept { return buckets_.data(); }
+    static TTData unpack_raw(uint64_t d) noexcept { return unpack(d); }
+
+private:
+    void init_buckets(size_t pow2_buckets) {
+        num_buckets_ = (pow2_buckets == 0) ? 1 : pow2_buckets;
+        mask_ = num_buckets_ - 1;
+        buckets_.clear();
+        buckets_.resize(num_buckets_);
+        clear();
+    }
+
+    template <bool Atomic>
+    static uint64_t load_u64(const uint64_t* ptr) noexcept {
+        if constexpr (Atomic) {
+            return __atomic_load_n(ptr, __ATOMIC_RELAXED);
+        } else {
+            return *ptr;
+        }
+    }
+
+    template <bool Atomic>
+    static void store_u64(uint64_t* ptr, uint64_t val) noexcept {
+        if constexpr (Atomic) {
+            __atomic_store_n(ptr, val, __ATOMIC_RELAXED);
+        } else {
+            *ptr = val;
+        }
+    }
+
+    template <bool Atomic>
+    void store_impl(uint64_t key, uint8_t depth, bool is_exact, uint8_t mpc_level,
+                    int16_t lo, int16_t hi, uint8_t move, uint8_t gen,
+                    uint8_t cost) noexcept {
         TTBucket& b = buckets_[bucket_index(key)];
-        const uint8_t g = static_cast<uint8_t>(gen & 0x7FU);
-        const uint8_t d_clamped = static_cast<uint8_t>(depth & 0x3FU);
-        const uint8_t mpc_clamped = static_cast<uint8_t>(mpc_level & 0x7U);
+        const uint8_t g            = static_cast<uint8_t>(gen & 0x0FU);
+        const uint8_t d_clamped    = static_cast<uint8_t>(depth & 0x3FU);
+        const uint8_t mpc_clamped  = static_cast<uint8_t>(mpc_level & 0x7U);
+        const uint8_t cost_clamped = static_cast<uint8_t>(std::min<uint8_t>(cost, 31u));
         const bool is_lower_proved = (lo > -SCORE_INF);
 
         // 1. Check for existing slot with matching key
         for (int w = 0; w < 4; ++w) {
-            uint64_t raw_d = b.entries[w].data.load(std::memory_order_relaxed);
-            uint64_t raw_k = b.entries[w].key_xor_data.load(std::memory_order_relaxed);
+            const uint64_t raw_d = load_u64<Atomic>(&b.data[w]);
+            const uint64_t raw_k = load_u64<Atomic>(&b.key_xor_data[w]);
             if (((raw_k ^ raw_d) == key) && ((raw_d >> 63) != 0ULL)) {
-                TTData old = unpack(raw_d);
+                const TTData old = unpack(raw_d);
                 const bool same_cond = (old.depth == d_clamped) &&
                                        (old.is_exact == is_exact) &&
                                        (old.mpc_level == mpc_clamped);
@@ -118,17 +200,30 @@ public:
                             new_best = move;
                         }
                     }
-                    uint64_t packed = pack(new_lo, new_hi, d_clamped, is_exact,
-                                           mpc_clamped, new_best, new_sec, g);
-                    b.entries[w].data.store(packed, std::memory_order_relaxed);
-                    b.entries[w].key_xor_data.store(key ^ packed, std::memory_order_relaxed);
+                    const uint8_t new_cost = std::max(old.cost, cost_clamped);
+                    const uint64_t packed = pack(new_lo, new_hi, d_clamped, is_exact,
+                                                 mpc_clamped, new_best, new_sec, g, new_cost);
+                    store_u64<Atomic>(&b.data[w], packed);
+                    store_u64<Atomic>(&b.key_xor_data[w], key ^ packed);
                     return;
                 }
 
-                // Different condition: overwrite only if higher priority or stale gen
+                // Cross-generation Exact protection: NEVER overwrite an exact entry with
+                // a non-exact or shallower exact entry, regardless of generation change.
+                if (old.is_exact && !is_exact) {
+                    return;
+                }
+                if (old.is_exact && is_exact && old.depth > d_clamped) {
+                    return;
+                }
+                if (old.is_exact && is_exact && old.depth == d_clamped && old.mpc_level < mpc_clamped) {
+                    return;
+                }
+
+                // Different condition: overwrite only if higher priority or stale gen (for non-exact)
                 const bool overwrite =
-                    (old.gen != g) ||
                     (is_exact && !old.is_exact) ||
+                    (old.gen != g) ||
                     (is_exact == old.is_exact &&
                      (d_clamped > old.depth ||
                       (d_clamped == old.depth && mpc_clamped <= old.mpc_level)));
@@ -149,10 +244,11 @@ public:
                         new_best = move;
                     }
                 }
-                uint64_t packed = pack(lo, hi, d_clamped, is_exact,
-                                       mpc_clamped, new_best, new_sec, g);
-                b.entries[w].data.store(packed, std::memory_order_relaxed);
-                b.entries[w].key_xor_data.store(key ^ packed, std::memory_order_relaxed);
+                const uint8_t new_cost = std::max(old.cost, cost_clamped);
+                const uint64_t packed = pack(lo, hi, d_clamped, is_exact,
+                                             mpc_clamped, new_best, new_sec, g, new_cost);
+                store_u64<Atomic>(&b.data[w], packed);
+                store_u64<Atomic>(&b.key_xor_data[w], key ^ packed);
                 return;
             }
         }
@@ -161,65 +257,77 @@ public:
         int victim = 0;
         int min_prio = 0x7FFFFFFF;
         for (int w = 0; w < 4; ++w) {
-            uint64_t raw_d = b.entries[w].data.load(std::memory_order_relaxed);
+            const uint64_t raw_d = load_u64<Atomic>(&b.data[w]);
             if ((raw_d >> 63) == 0ULL) {
                 victim = w;
                 break;
             }
-            TTData old = unpack(raw_d);
-            int prio = ((old.gen == g) ? 1024 : 0) +
-                       (old.is_exact ? 512 : 0) +
-                       static_cast<int>(old.depth) * 4 -
-                       static_cast<int>(old.mpc_level);
+            const bool    v_exact = ((raw_d >> 36) & 1ULL) != 0ULL;
+            const uint8_t v_gen   = static_cast<uint8_t>((raw_d >> 54) & 0xFULL);
+            const int     v_depth = static_cast<int>((raw_d >> 30) & 0x3FULL);
+            const int     v_cost  = static_cast<int>((raw_d >> 58) & 0x1FULL);
+            const int     v_mpc   = static_cast<int>((raw_d >> 37) & 0x7ULL);
+            const int prio = (v_exact ? 2048 : 0) +
+                             ((v_gen == g) ? 512 : 0) +
+                             v_depth * 8 +
+                             v_cost * 6 -
+                             v_mpc * 4;
             if (prio < min_prio) {
                 min_prio = prio;
                 victim = w;
             }
         }
 
-        uint8_t new_best = (move < 64) ? move : MOVE_NONE;
-        uint64_t packed = pack(lo, hi, d_clamped, is_exact,
-                               mpc_clamped, new_best, MOVE_NONE, g);
-        b.entries[victim].data.store(packed, std::memory_order_relaxed);
-        b.entries[victim].key_xor_data.store(key ^ packed, std::memory_order_relaxed);
+        const uint8_t new_best = (move < 64) ? move : MOVE_NONE;
+        const uint64_t packed = pack(lo, hi, d_clamped, is_exact,
+                                     mpc_clamped, new_best, MOVE_NONE, g, cost_clamped);
+        store_u64<Atomic>(&b.data[victim], packed);
+        store_u64<Atomic>(&b.key_xor_data[victim], key ^ packed);
     }
 
-    size_t num_buckets() const noexcept { return num_buckets_; }
-    const TTBucket* data_ptr() const noexcept { return buckets_.data(); }
+    static uint64_t encode_score15(int16_t s) noexcept {
+        int32_t v;
+        if (s <= -SCORE_INF)      v = -16383;
+        else if (s >= SCORE_INF)  v = 16383;
+        else                      v = std::clamp<int32_t>(s, -16382, 16382);
+        return static_cast<uint64_t>(static_cast<uint32_t>(v) & 0x7FFFu);
+    }
 
-private:
-    void init_buckets(size_t pow2_buckets) {
-        num_buckets_ = (pow2_buckets == 0) ? 1 : pow2_buckets;
-        mask_ = num_buckets_ - 1;
-        buckets_.clear();
-        buckets_.resize(num_buckets_);
-        clear();
+    static int16_t decode_score15(uint32_t u15) noexcept {
+        const int16_t v = (u15 & 0x4000u)
+            ? static_cast<int16_t>(static_cast<uint16_t>(u15 | 0x8000u))
+            : static_cast<int16_t>(u15);
+        if (v <= -16383) return static_cast<int16_t>(-SCORE_INF);
+        if (v >= 16383)  return static_cast<int16_t>(SCORE_INF);
+        return v;
     }
 
     static uint64_t pack(int16_t lo, int16_t hi, uint8_t depth, bool is_exact,
                          uint8_t mpc_level, uint8_t best_move, uint8_t second_move,
-                         uint8_t gen) noexcept {
-        return (static_cast<uint64_t>(static_cast<uint16_t>(lo))) |
-               (static_cast<uint64_t>(static_cast<uint16_t>(hi)) << 16) |
-               (static_cast<uint64_t>(depth & 0x3FU) << 32) |
-               (static_cast<uint64_t>(is_exact ? 1ULL : 0ULL) << 38) |
-               (static_cast<uint64_t>(mpc_level & 0x7U) << 39) |
-               (static_cast<uint64_t>(best_move & 0x7FU) << 42) |
-               (static_cast<uint64_t>(second_move & 0x7FU) << 49) |
-               (static_cast<uint64_t>(gen & 0x7FU) << 56) |
+                         uint8_t gen, uint8_t cost) noexcept {
+        return encode_score15(lo) |
+               (encode_score15(hi) << 15) |
+               (static_cast<uint64_t>(depth & 0x3FU) << 30) |
+               (static_cast<uint64_t>(is_exact ? 1ULL : 0ULL) << 36) |
+               (static_cast<uint64_t>(mpc_level & 0x7U) << 37) |
+               (static_cast<uint64_t>(best_move & 0x7FU) << 40) |
+               (static_cast<uint64_t>(second_move & 0x7FU) << 47) |
+               (static_cast<uint64_t>(gen & 0x0FU) << 54) |
+               (static_cast<uint64_t>(cost & 0x1FU) << 58) |
                (1ULL << 63);
     }
 
     static TTData unpack(uint64_t d) noexcept {
         TTData out;
-        out.score_lo    = static_cast<int16_t>(static_cast<uint16_t>(d & 0xFFFFULL));
-        out.score_hi    = static_cast<int16_t>(static_cast<uint16_t>((d >> 16) & 0xFFFFULL));
-        out.depth       = static_cast<uint8_t>((d >> 32) & 0x3FULL);
-        out.is_exact    = ((d >> 38) & 1ULL) != 0ULL;
-        out.mpc_level   = static_cast<uint8_t>((d >> 39) & 0x7ULL);
-        out.best_move   = static_cast<uint8_t>((d >> 42) & 0x7FULL);
-        out.second_move = static_cast<uint8_t>((d >> 49) & 0x7FULL);
-        out.gen         = static_cast<uint8_t>((d >> 56) & 0x7FULL);
+        out.score_lo    = decode_score15(static_cast<uint32_t>(d & 0x7FFFULL));
+        out.score_hi    = decode_score15(static_cast<uint32_t>((d >> 15) & 0x7FFFULL));
+        out.depth       = static_cast<uint8_t>((d >> 30) & 0x3FULL);
+        out.is_exact    = ((d >> 36) & 1ULL) != 0ULL;
+        out.mpc_level   = static_cast<uint8_t>((d >> 37) & 0x7ULL);
+        out.best_move   = static_cast<uint8_t>((d >> 40) & 0x7FULL);
+        out.second_move = static_cast<uint8_t>((d >> 47) & 0x7FULL);
+        out.gen         = static_cast<uint8_t>((d >> 54) & 0x0FULL);
+        out.cost        = static_cast<uint8_t>((d >> 58) & 0x1FULL);
         return out;
     }
 

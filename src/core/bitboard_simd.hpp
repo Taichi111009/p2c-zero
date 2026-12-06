@@ -66,6 +66,54 @@ constexpr RayTables make_ray_tables() noexcept {
 
 inline constexpr RayTables RAY_TABLES = make_ray_tables();
 
+constexpr int ce_popcount64(uint64_t x) noexcept {
+    int cnt = 0;
+    while (x) {
+        x &= (x - 1);
+        ++cnt;
+    }
+    return cnt;
+}
+
+struct alignas(64) DirectRayMasks {
+    uint64_t hi[4]{};
+    uint64_t lo[4]{};
+};
+
+constexpr std::array<DirectRayMasks, 64> make_direct_ray_masks() noexcept {
+    std::array<DirectRayMasks, 64> arr{};
+    constexpr int dr[4] = {0, 1, 1, 1};
+    constexpr int dc[4] = {1, 0, -1, 1};
+    for (int sq = 0; sq < 64; ++sq) {
+        const int r0 = sq >> 3;
+        const int c0 = sq & 7;
+        for (int d = 0; d < 4; ++d) {
+            uint64_t hi = 0;
+            int r = r0 + dr[d];
+            int c = c0 + dc[d];
+            while (r >= 0 && r < 8 && c >= 0 && c < 8) {
+                hi |= (1ULL << (r * 8 + c));
+                r += dr[d];
+                c += dc[d];
+            }
+            arr[sq].hi[d] = (ce_popcount64(hi) >= 2) ? hi : 0ULL;
+
+            uint64_t lo = 0;
+            r = r0 - dr[d];
+            c = c0 - dc[d];
+            while (r >= 0 && r < 8 && c >= 0 && c < 8) {
+                lo |= (1ULL << (r * 8 + c));
+                r -= dr[d];
+                c -= dc[d];
+            }
+            arr[sq].lo[d] = (ce_popcount64(lo) >= 2) ? lo : 0ULL;
+        }
+    }
+    return arr;
+}
+
+inline constexpr std::array<DirectRayMasks, 64> DIRECT_RAY_MASKS = make_direct_ray_masks();
+
 } // namespace detail
 
 // -----------------------------------------------------------------------------
@@ -184,6 +232,42 @@ inline uint64_t get_moves(uint64_t P, uint64_t O) noexcept {
     return raw & ~(P | O);
 }
 
+inline uint64_t get_moves_and_potential(uint64_t P, uint64_t O, uint64_t& out_pot) noexcept {
+    constexpr uint64_t kMaskH = 0x7E7E7E7E7E7E7E7EULL;
+    const uint64x2_t vP = vdupq_n_u64(P);
+    const uint64x2_t vO_h = vdupq_n_u64(O & kMaskH);
+    const uint64x2_t vO_v = vdupq_n_u64(O);
+
+    const int64x2_t s1_h  = { 1, -1};
+    const int64x2_t s2_h  = { 2, -2};
+    const int64x2_t s1_v  = { 8, -8};
+    const int64x2_t s2_v  = {16, -16};
+    const int64x2_t s1_d1 = { 7, -7};
+    const int64x2_t s2_d1 = {14, -14};
+    const int64x2_t s1_d2 = { 9, -9};
+    const int64x2_t s2_d2 = {18, -18};
+
+    uint64x2_t pot_acc = vdupq_n_u64(0ULL);
+    auto dir2_moves = [&](uint64x2_t mO, int64x2_t s1, int64x2_t s2) -> uint64x2_t {
+        uint64x2_t fl = vandq_u64(mO, vshlq_u64(vP, s1));
+        fl = vorrq_u64(fl, vandq_u64(mO, vshlq_u64(fl, s1)));
+        const uint64x2_t sh_mO = vshlq_u64(mO, s1);
+        pot_acc = vorrq_u64(pot_acc, sh_mO);
+        uint64x2_t adj = vandq_u64(mO, sh_mO);
+        fl = vorrq_u64(fl, vandq_u64(adj, vshlq_u64(fl, s2)));
+        fl = vorrq_u64(fl, vandq_u64(adj, vshlq_u64(fl, s2)));
+        return vshlq_u64(fl, s1);
+    };
+
+    uint64x2_t acc = vorrq_u64(
+        vorrq_u64(dir2_moves(vO_h, s1_h, s2_h), dir2_moves(vO_v, s1_v, s2_v)),
+        vorrq_u64(dir2_moves(vO_h, s1_d1, s2_d1), dir2_moves(vO_h, s1_d2, s2_d2))
+    );
+    const uint64_t empty = ~(P | O);
+    out_pot = (vgetq_lane_u64(pot_acc, 0) | vgetq_lane_u64(pot_acc, 1)) & empty;
+    return (vgetq_lane_u64(acc, 0) | vgetq_lane_u64(acc, 1)) & empty;
+}
+
 inline uint64_t calc_flip_neon_ks(uint64_t P, uint64_t O, int sq) noexcept {
     if (((P | O) >> sq) & 1ULL) return 0ULL;
     constexpr uint64_t kMaskH = 0x7E7E7E7E7E7E7E7EULL;
@@ -243,9 +327,35 @@ inline uint64_t calc_flip_rbit_hq(uint64_t P, uint64_t O, int sq) noexcept {
     return flips_hi | rbit64(r_flips_lo);
 }
 
+inline uint64_t calc_flip_unchecked(uint64_t P, uint64_t O, int sq) noexcept {
+    const detail::DirectRayMasks& rm = detail::DIRECT_RAY_MASKS[static_cast<size_t>(sq)];
+    const uint64x2_t vP = vdupq_n_u64(P);
+    const uint64x2_t vO = vdupq_n_u64(O);
+    const uint64x2_t one = vdupq_n_u64(1ULL);
+
+    const uint64x2_t m01 = vld1q_u64(&rm.hi[0]);
+    const uint64x2_t m23 = vld1q_u64(&rm.hi[2]);
+    uint64x2_t o01 = vbicq_u64(m01, vO);
+    uint64x2_t o23 = vbicq_u64(m23, vO);
+    o01 = vandq_u64(vbicq_u64(o01, vsubq_u64(o01, one)), vP);
+    o23 = vandq_u64(vbicq_u64(o23, vsubq_u64(o23, one)), vP);
+    const uint64x2_t f01 = vandq_u64(m01, vqsubq_u64(o01, one));
+    const uint64x2_t f23 = vandq_u64(m23, vqsubq_u64(o23, one));
+    const uint64x2_t f_hi = vorrq_u64(f01, f23);
+
+    const uint64_t notO = ~O;
+    auto lo_step = [&](uint64_t m) noexcept -> uint64_t {
+        const uint64_t out = (0x8000000000000000ULL >> __builtin_clzll((notO & m) | 1ULL)) & m & P;
+        return m & (0ULL - (out << 1));
+    };
+    const uint64_t f_lo = lo_step(rm.lo[0]) | lo_step(rm.lo[1]) | lo_step(rm.lo[2]) | lo_step(rm.lo[3]);
+    return f_lo | vgetq_lane_u64(f_hi, 0) | vgetq_lane_u64(f_hi, 1);
+}
+
 // Default selected after Neoverse N1 benchmark (verified in bench_bitboard)
 inline uint64_t calc_flip(uint64_t P, uint64_t O, int sq) noexcept {
-    return calc_flip_rbit_hq(P, O, sq);
+    if (((P | O) >> sq) & 1ULL) return 0ULL;
+    return calc_flip_unchecked(P, O, sq);
 }
 
 } // namespace neon
@@ -356,6 +466,29 @@ inline uint64_t calc_flip(uint64_t P, uint64_t O, int sq) noexcept {
     return avx2::calc_flip(P, O, sq);
 #else
     return scalar::calc_flip(P, O, sq);
+#endif
+}
+
+inline uint64_t calc_flip_unchecked(uint64_t P, uint64_t O, int sq) noexcept {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    return neon::calc_flip_unchecked(P, O, sq);
+#else
+    return calc_flip(P, O, sq);
+#endif
+}
+
+inline uint64_t get_moves_and_potential(uint64_t P, uint64_t O, uint64_t& out_pot) noexcept {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    return neon::get_moves_and_potential(P, O, out_pot);
+#else
+    const uint64_t no_a = O & 0xFEFEFEFEFEFEFEFEULL;
+    const uint64_t no_h = O & 0x7F7F7F7F7F7F7F7FULL;
+    const uint64_t adj = (no_h << 1) | (no_a >> 1) |
+                         (O << 8) | (O >> 8) |
+                         (no_a << 7) | (no_h >> 7) |
+                         (no_h << 9) | (no_a >> 9);
+    out_pot = adj & ~(P | O);
+    return get_moves(P, O);
 #endif
 }
 

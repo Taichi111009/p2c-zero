@@ -348,9 +348,33 @@ static void test_mpc_safety() {
     std::printf("[PASS] MPC slope guard (a > 0.1) & independent mean_leaf_sigma\n");
 }
 
+static void test_calc_flip_exact() {
+    SplitMix64Core rng(0xCAFEBABE12345678ULL);
+    for (int iter = 0; iter < 50000; ++iter) {
+        const uint64_t r1 = rng.next();
+        const uint64_t r2 = rng.next();
+        const uint64_t occ = r1 | (rng.next() & 0x00FF00FF00FF00FFULL);
+        const uint64_t P = occ & r2;
+        const uint64_t O = occ & ~P;
+        const uint64_t empty = ~occ;
+        if (empty == 0ULL) continue;
+        for (int sq = 0; sq < 64; ++sq) {
+            const uint64_t ref = bb::scalar::calc_flip(P, O, sq);
+            const uint64_t got = bb::calc_flip(P, O, sq);
+            assert(got == ref);
+            if (((empty >> sq) & 1ULL) != 0ULL) {
+                const uint64_t unchk = bb::calc_flip_unchecked(P, O, sq);
+                assert(unchk == ref);
+            }
+        }
+    }
+    std::printf("[PASS] calc_flip & calc_flip_unchecked exact across 50k random boards x 64 squares\n");
+}
+
 int main() {
     test_div128();
     test_final_disc_diff();
+    test_calc_flip_exact();
     test_pass_and_terminal_signs();
     test_stability_soundness();
     test_mpc_safety();

@@ -13,15 +13,25 @@ inline constexpr bool kUseEdgeStabilityLut = false;
 // Minimum |alpha| / |-beta| threshold by empty count before invoking stability_cutoff.
 // Avoids wasting stability computation on emp 4..9 when target bound is unreachable.
 inline constexpr std::array<int8_t, 65> STABILITY_THRESHOLD = {{
-    99, 99, 99, 99,  // 0..3 (handled by last1..3)
-     6,  6,  8, 10, 12, 14, // 4..9
-    -64,-64,-64,-64,-64,-64,-64,-64,-64,-64, // 10..19
-    -64,-64,-64,-64,-64,-64,-64,-64,-64,-64, // 20..29
-    -64,-64,-64,-64,-64,-64,-64,-64,-64,-64, // 30..39
-    -64,-64,-64,-64,-64,-64,-64,-64,-64,-64, // 40..49
-    -64,-64,-64,-64,-64,-64,-64,-64,-64,-64, // 50..59
-    -64,-64,-64,-64,-64                     // 60..64
+    99, 99, 99, 99,  6,  8, 10, 12,
+    14, 16, 20, 22, 24, 26, 28, 30,
+    32, 34, 36, 38, 40, 42, 44, 46,
+    48, 48, 50, 50, 52, 52, 54, 54,
+    56, 56, 58, 58, 60, 60, 62, 62,
+    64, 64, 64, 64, 64, 64, 64, 64,
+    99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99
 }};
+
+// Fast pure-bitboard 4-corner + adjacent-edge stability count (Edax 4-op branchless formula).
+inline int get_corner_stability(uint64_t C) noexcept {
+    const uint64_t stable = ((((0x0100000000000001ULL & C) << 1) |
+                              ((0x8000000000000080ULL & C) >> 1) |
+                              ((0x0000000000000081ULL & C) << 8) |
+                              ((0x8100000000000000ULL & C) >> 8) |
+                              0x8100000000000081ULL) & C);
+    return bb::popcount(stable);
+}
 
 struct EdgeStabilityLut {
     // Indexed by (static_cast<uint32_t>(p_byte) << 8) | o_byte -> 64 KiB
@@ -157,39 +167,26 @@ struct FullLines {
 
 // Tableless bit-parallel full-line detection on occupied bitboard occ = P | O.
 inline FullLines compute_full_lines(uint64_t occ) noexcept {
-    // Horizontal (bytes == 0xFF)
-    uint64_t ht = ((occ & 0x7F7F7F7F7F7F7F7FULL) + 0x0101010101010101ULL) &
-                  occ & 0x8080808080808080ULL;
-    uint64_t full_h = (ht >> 7) * 0xFFULL;
+    uint64_t h = occ, v = occ, l7 = occ, l9 = occ, r7 = occ, r9 = occ;
 
-    // Vertical (columns == 0x0101010101010101)
-    uint64_t vt = occ & (occ >> 8);
-    vt &= (vt >> 16);
-    vt &= (vt >> 32);
-    uint64_t full_v = (vt & 0xFFULL) * 0x0101010101010101ULL;
+    h &= h >> 1;
+    h &= h >> 2;
+    h &= h >> 4;
+    const uint64_t full_h = (h & 0x0101010101010101ULL) * 0xFFULL;
 
-    // Diagonal +7 and +9 via empty-square propagation
-    const uint64_t empty = ~occ;
+    v &= (v >> 8)  | (v << 56);
+    v &= (v >> 16) | (v << 48);
+    v &= (v >> 32) | (v << 32);
+    const uint64_t full_v = v;
 
-    uint64_t ep7 = empty;
-    ep7 |= (ep7 >> 7)  & 0xFEFEFEFEFEFEFEFEULL;
-    ep7 |= (ep7 >> 14) & 0xFCFCFCFCFCFCFCFCULL;
-    ep7 |= (ep7 >> 28) & 0xF0F0F0F0F0F0F0F0ULL;
-    uint64_t em7 = empty;
-    em7 |= (em7 << 7)  & 0x7F7F7F7F7F7F7F7FULL;
-    em7 |= (em7 << 14) & 0x3F3F3F3F3F3F3F3FULL;
-    em7 |= (em7 << 28) & 0x0F0F0F0F0F0F0F0FULL;
-    uint64_t full_d7 = ~(ep7 | em7);
+    l7 &= 0xFF01010101010101ULL | (l7 >> 7);  r7 &= 0x80808080808080FFULL | (r7 << 7);
+    l7 &= 0xFFFF030303030303ULL | (l7 >> 14); r7 &= 0xC0C0C0C0C0C0FFFFULL | (r7 << 14);
+    l7 &= 0xFFFFFFFF0F0F0F0FULL | (l7 >> 28); r7 &= 0xF0F0F0F0FFFFFFFFULL | (r7 << 28);
+    const uint64_t full_d7 = l7 & r7;
 
-    uint64_t ep9 = empty;
-    ep9 |= (ep9 >> 9)  & 0x7F7F7F7F7F7F7F7FULL;
-    ep9 |= (ep9 >> 18) & 0x3F3F3F3F3F3F3F3FULL;
-    ep9 |= (ep9 >> 36) & 0x0F0F0F0F0F0F0F0FULL;
-    uint64_t em9 = empty;
-    em9 |= (em9 << 9)  & 0xFEFEFEFEFEFEFEFEULL;
-    em9 |= (em9 << 18) & 0xFCFCFCFCFCFCFCFCULL;
-    em9 |= (em9 << 36) & 0xF0F0F0F0F0F0F0F0ULL;
-    uint64_t full_d9 = ~(ep9 | em9);
+    l9 &= 0xFF80808080808080ULL | (l9 >> 9);  r9 &= 0x01010101010101FFULL | (r9 << 9);
+    l9 &= 0xFFFFC0C0C0C0C0C0ULL | (l9 >> 18); r9 &= 0x030303030303FFFFULL | (r9 << 18);
+    const uint64_t full_d9 = l9 & r9 & (0x0F0F0F0FF0F0F0F0ULL | (l9 >> 36) | (r9 << 36));
 
     return FullLines{full_h, full_v, full_d7, full_d9};
 }
@@ -246,25 +243,21 @@ inline bool stability_cutoff(uint64_t P, uint64_t O, int alpha, int beta,
     if (alpha < thr && -beta < thr) {
         return false;
     }
+    constexpr uint64_t kCorners = 0x8100000000000081ULL;
+    const uint64_t occ = P | O;
+    if ((occ & kCorners) == 0ULL) {
+        return false;
+    }
     const int cnt_O = bb::popcount(O);
-    const bool can_cut_alpha = (alpha >= thr) && (64 - 2 * cnt_O <= alpha);
-    const int cnt_P = bb::popcount(P);
-    const bool can_cut_beta  = (-beta >= thr) && (2 * cnt_P - 64 >= beta);
+    const int cnt_P = 64 - empties - cnt_O;
+    const bool can_cut_alpha = (alpha >= thr) && ((O & kCorners) != 0ULL) && (64 - 2 * cnt_O <= alpha);
+    const bool can_cut_beta  = (-beta >= thr) && ((P & kCorners) != 0ULL) && (2 * cnt_P - 64 >= beta);
     if (!can_cut_alpha && !can_cut_beta) {
         return false;
     }
 
-    constexpr uint64_t kCorners = 0x8100000000000081ULL;
-    const uint64_t occ = P | O;
-    if (empties <= 9 && (occ & kCorners) == 0ULL) {
-        return false;
-    }
     const FullLines fl = compute_full_lines(occ);
-    if ((occ & kCorners) == 0ULL && (fl.h & fl.v & fl.d7 & fl.d9) == 0ULL) {
-        return false;
-    }
-
-    if (can_cut_alpha && ((O & kCorners) != 0ULL || empties >= 10)) {
+    if (can_cut_alpha) {
         uint64_t sO = get_stable_discs(O, fl, P);
         int upper = 64 - 2 * bb::popcount(sO);
         if (upper <= alpha) {
@@ -272,13 +265,37 @@ inline bool stability_cutoff(uint64_t P, uint64_t O, int alpha, int beta,
             return true;
         }
     }
-    if (can_cut_beta && ((P & kCorners) != 0ULL || empties >= 10)) {
+    if (can_cut_beta) {
         uint64_t sP = get_stable_discs(P, fl, O);
         int lower = 2 * bb::popcount(sP) - 64;
         if (lower >= beta) {
             out_score = lower;
             return true;
         }
+    }
+    return false;
+}
+
+// Fast single-sided stability cutoff for Null-Window Search (beta == alpha + 1).
+inline bool stability_cutoff_nws(uint64_t P, uint64_t O, int alpha,
+                                 int empties, int& out_score) noexcept {
+    const int thr = (empties >= 0 && empties <= 64) ? STABILITY_THRESHOLD[empties] : 99;
+    if (alpha < thr) {
+        return false;
+    }
+    constexpr uint64_t kCorners = 0x8100000000000081ULL;
+    if ((O & kCorners) == 0ULL) {
+        return false;
+    }
+    const int cnt_O = bb::popcount(O);
+    if (64 - 2 * cnt_O > alpha) {
+        return false;
+    }
+    const uint64_t sO = get_stable_discs(O, compute_full_lines(P | O), P);
+    const int upper = 64 - 2 * bb::popcount(sO);
+    if (upper <= alpha) {
+        out_score = upper;
+        return true;
     }
     return false;
 }

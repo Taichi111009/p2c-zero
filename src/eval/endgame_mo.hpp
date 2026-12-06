@@ -10,6 +10,10 @@
 #include <string>
 #include <vector>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include "core/bitboard_simd.hpp"
 #include "core/board.hpp"
 #include "core/types.hpp"
@@ -18,24 +22,34 @@
 namespace p2c::eval {
 
 // -----------------------------------------------------------------------------
-// E2-2B: L2-Resident 4-Pattern Endgame Move-Ordering Evaluator (~358.8 KiB)
-// - Same 4 Key-14 pattern types (14 instances, 91,854 states) as FusedNTupleEval:
-//     edge+2X (10c), 3x3_corner (9c), diag8 (8c), hv2 (8c)
-// - Split by parity (empties & 1) -> 2 * 91,854 * 2 B = 367,416 B (~358.8 KiB)
-// - Weight scale: 4 * SCORE_UNIT (512 per disc); evaluate() returns SCORE_UNIT (128/disc)
+// EndgameMoEval (v1: P2CEGMO 358.8 KiB | v2: EGMO2 410.1 KiB w/ NEON 0-unmake delta)
+//   - v1 (backward compat): 4-type 14-pattern (91,854 states) x 2 parities, int16_t
+//   - v2 (EGMO2): 6-type 22-pattern (Edge+2X, Corner3x3, Diag8, Line2, Line3, Line4)
+//       * 104,976 states/stage x 4 stages (Band A <= 18e / Band B >= 19e x parity)
+//       * int8_t weights (scale = 12 units/disc -> +-10.58 discs/pat), 410.1 KiB total
+//       * 3-Q (24-lane) NEON 0-unmake D1State + delta_pow3 (~15-25 ns/child)
 // -----------------------------------------------------------------------------
 class EndgameMoEval {
 public:
+    // --- v1 constants ---
     static constexpr int kNumTypes    = 4;
     static constexpr int kNumPatterns = 14;
     static constexpr int kNumStates   = 91854; // 59049 + 19683 + 6561 + 6561
     static constexpr int kNumParities = 2;
 
+    // --- v2 constants ---
+    static constexpr int kV2NumTypes    = 6;
+    static constexpr int kV2NumPatterns = 22;
+    static constexpr int kV2PaddedLanes = 24;     // 3 x uint16x8_t NEON registers
+    static constexpr int kV2NumStates   = 104976; // 59049 + 19683 + 4 * 6561
+    static constexpr int kV2NumStages   = 4;      // (empties >= 19 ? 2 : 0) | (empties & 1)
+    static constexpr int kV2Scale       = 12;     // 12 units per disc (SCORE_UNIT = 128)
+
     struct alignas(8) EgMoHeader {
-        char     magic[8];        // "P2CEGMO\0"
-        uint32_t version;         // 1
-        uint32_t num_states;      // 91854
-        uint64_t payload_bytes;   // sizeof(weights) + sizeof(bias)
+        char     magic[8];        // "P2CEGMO\0" (v1) or "EGMO2\0\0\0" (v2)
+        uint32_t version;         // 1 or 2
+        uint32_t num_states;      // 91854 (v1) or 104976 (v2)
+        uint64_t payload_bytes;
         uint64_t checksum_fnv1a64;
     };
     static_assert(sizeof(EgMoHeader) == 32, "EgMoHeader must be 32 bytes");
@@ -54,24 +68,102 @@ public:
         std::array<uint32_t, kNumStates>  canon_map{};
     };
 
+    struct alignas(64) V2Tables {
+        std::array<PatSpec, kV2NumPatterns>                 pats{};
+        std::array<uint32_t, kV2NumStates>                  canon_map{};
+        alignas(64) std::array<std::array<uint16_t, kV2PaddedLanes>, 64> delta_pow3{};
+        alignas(16) std::array<uint16_t, kV2PaddedLanes>    max_idx_pad{};
+        alignas(16) std::array<uint32_t, kV2PaddedLanes>    pat_offset{};
+    };
+
+    struct alignas(16) D1State {
+        alignas(16) uint16_t base[kV2PaddedLanes]{};
+    };
+
     static const MoTables& tables() {
         static const MoTables tbl = build_tables();
         return tbl;
     }
 
+    static const V2Tables& tables_v2() {
+        static const V2Tables tbl = build_tables_v2();
+        return tbl;
+    }
+
+    // v1 storage (preserved for full backward compatibility)
     alignas(64) int16_t weights[kNumParities][kNumStates]{};
     int32_t bias[kNumParities]{};
-    bool    loaded = false;
+
+    // v2 storage (410.1 KiB total, 205.0 KiB active band)
+    int version = 1;
+    HugePageBuffer<int8_t> weights_v2{};
+    int32_t bias_v2[kV2NumStages]{};
+
+    bool loaded = false;
 
     EndgameMoEval() = default;
 
-    static void compute_offsets(uint64_t P, uint64_t O, uint32_t out_off[kNumPatterns]) noexcept {
-        const auto& tbl = tables();
-        uint8_t trit[64];
+    void init_v2() {
+        version = 2;
+        weights_v2.assign(static_cast<size_t>(kV2NumStages) * static_cast<size_t>(kV2NumStates), int8_t{0});
+        for (int s = 0; s < kV2NumStages; ++s) {
+            bias_v2[s] = 0;
+        }
+    }
+
+    bool is_v2() const noexcept {
+        return version == 2 &&
+               weights_v2.size() == static_cast<size_t>(kV2NumStages) * static_cast<size_t>(kV2NumStates);
+    }
+
+    static constexpr int v2_stage(int empties) noexcept {
+        return ((empties >= 19) ? 2 : 0) | (empties & 1);
+    }
+
+    static int32_t v2_to_score_unit(int32_t raw_sum_q12) noexcept {
+        // Exact odd-symmetric conversion from kV2Scale (=12) to SCORE_UNIT (=128): 128/12 = 32/3.
+        return std::clamp<int32_t>((raw_sum_q12 * 32) / 3, -SCORE_MAX, SCORE_MAX);
+    }
+
+    // Fast NEON board -> 64 trits (0 = P, 1 = empty, 2 = O)
+    static void board_to_trits(uint64_t P, uint64_t O, uint8_t trits[64]) noexcept {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        alignas(16) static constexpr uint8_t kBitMask[16] = {
+            1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128
+        };
+        alignas(16) static constexpr uint8_t kShuffleIdx[4][16] = {
+            {0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1},
+            {2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3},
+            {4,4,4,4,4,4,4,4, 5,5,5,5,5,5,5,5},
+            {6,6,6,6,6,6,6,6, 7,7,7,7,7,7,7,7}
+        };
+        const uint8x16_t p_bytes = vreinterpretq_u8_u64(vdupq_n_u64(P));
+        const uint8x16_t o_bytes = vreinterpretq_u8_u64(vdupq_n_u64(O));
+        const uint8x16_t ones    = vdupq_n_u8(1);
+        const uint8x16_t mask    = vld1q_u8(kBitMask);
+
+        for (int k = 0; k < 4; ++k) {
+            const uint8x16_t sh    = vld1q_u8(kShuffleIdx[k]);
+            const uint8x16_t pd    = vqtbl1q_u8(p_bytes, sh);
+            const uint8x16_t od    = vqtbl1q_u8(o_bytes, sh);
+            const uint8x16_t p_tst = vtstq_u8(pd, mask);
+            const uint8x16_t o_tst = vtstq_u8(od, mask);
+            // 1 - o_tst + p_tst mod 256: O->2, Empty->1, P->0
+            const uint8x16_t res   = vaddq_u8(vsubq_u8(ones, o_tst), p_tst);
+            vst1q_u8(trits + k * 16, res);
+        }
+#else
         for (int sq = 0; sq < 64; ++sq) {
             const uint64_t bit = 1ULL << sq;
-            trit[sq] = (O & bit) ? 2u : ((P & bit) ? 0u : 1u);
+            trits[sq] = (O & bit) ? 2u : ((P & bit) ? 0u : 1u);
         }
+#endif
+    }
+
+    static void compute_offsets(uint64_t P, uint64_t O, uint32_t out_off[kNumPatterns]) noexcept {
+        const auto& tbl = tables();
+        alignas(16) uint8_t trit[64];
+        board_to_trits(P, O, trit);
         for (int p = 0; p < kNumPatterns; ++p) {
             const auto& ps = tbl.pats[p];
             uint32_t idx = 0;
@@ -84,8 +176,148 @@ public:
         }
     }
 
+    static void compute_indices_v2(uint64_t P, uint64_t O, uint16_t out_idx[kV2PaddedLanes]) noexcept {
+        const auto& tbl = tables_v2();
+        alignas(16) uint8_t trit[64];
+        board_to_trits(P, O, trit);
+        for (int p = 0; p < kV2NumPatterns; ++p) {
+            const auto& ps = tbl.pats[static_cast<size_t>(p)];
+            uint32_t idx = 0;
+            uint32_t mul = 1;
+            for (int i = 0; i < ps.num_cells; ++i) {
+                idx += static_cast<uint32_t>(trit[ps.cells[i]]) * mul;
+                mul *= 3u;
+            }
+            out_idx[p] = static_cast<uint16_t>(idx);
+        }
+        out_idx[22] = 0u;
+        out_idx[23] = 0u;
+    }
+
+    static void compute_offsets_v2(uint64_t P, uint64_t O, uint32_t out_off[kV2NumPatterns]) noexcept {
+        const auto& tbl = tables_v2();
+        alignas(16) uint16_t idx[kV2PaddedLanes];
+        compute_indices_v2(P, O, idx);
+        for (int p = 0; p < kV2NumPatterns; ++p) {
+            out_off[p] = tbl.pat_offset[static_cast<size_t>(p)] + static_cast<uint32_t>(idx[p]);
+        }
+    }
+
+    // Prepare parent D1State for 0-unmake child evaluation: st.base = idx(O, P)
+    static void prepare_d1_state(uint64_t P, uint64_t O, D1State& st) noexcept {
+        compute_indices_v2(O, P, st.base);
+    }
+
+    // Advance D1State by 1 move (sq, flipped) for 2-ply MO alpha-beta
+    static void step_d1_state(const D1State& parent_st, int sq, uint64_t flipped,
+                              D1State& child_st) noexcept {
+        const auto& tbl = tables_v2();
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        uint16x8_t f0 = vdupq_n_u16(0), f1 = vdupq_n_u16(0), f2 = vdupq_n_u16(0);
+        uint64_t f = flipped;
+        while (f) {
+            const int fsq = bb::ctz(f);
+            f &= (f - 1);
+            const uint16_t* fp = tbl.delta_pow3[static_cast<size_t>(fsq)].data();
+            f0 = vaddq_u16(f0, vld1q_u16(fp + 0));
+            f1 = vaddq_u16(f1, vld1q_u16(fp + 8));
+            f2 = vaddq_u16(f2, vld1q_u16(fp + 16));
+        }
+        const uint16_t* sp = tbl.delta_pow3[static_cast<size_t>(sq)].data();
+        const uint16x8_t c0 = vaddq_u16(vld1q_u16(parent_st.base + 0),
+                                        vaddq_u16(vld1q_u16(sp + 0),  vshlq_n_u16(f0, 1)));
+        const uint16x8_t c1 = vaddq_u16(vld1q_u16(parent_st.base + 8),
+                                        vaddq_u16(vld1q_u16(sp + 8),  vshlq_n_u16(f1, 1)));
+        const uint16x8_t c2 = vaddq_u16(vld1q_u16(parent_st.base + 16),
+                                        vaddq_u16(vld1q_u16(sp + 16), vshlq_n_u16(f2, 1)));
+        const uint16_t* mp = tbl.max_idx_pad.data();
+        vst1q_u16(child_st.base + 0,  vsubq_u16(vld1q_u16(mp + 0),  c0));
+        vst1q_u16(child_st.base + 8,  vsubq_u16(vld1q_u16(mp + 8),  c1));
+        vst1q_u16(child_st.base + 16, vsubq_u16(vld1q_u16(mp + 16), c2));
+#else
+        alignas(16) uint16_t c_idx[kV2PaddedLanes]{};
+        compute_d1_eff_scalar(parent_st, sq, flipped, c_idx);
+        for (int p = 0; p < kV2NumPatterns; ++p) {
+            child_st.base[p] = static_cast<uint16_t>(tbl.max_idx_pad[static_cast<size_t>(p)] - c_idx[p]);
+        }
+        child_st.base[22] = 0u;
+        child_st.base[23] = 0u;
+#endif
+    }
+
+    // 3-Q NEON 0-unmake child evaluation (cP, cO perspective in SCORE_UNIT)
+    int32_t evaluate_d1_child(const D1State& st, int sq, uint64_t flipped,
+                              int child_empties) const noexcept {
+        if (!is_v2()) {
+            return 0;
+        }
+        const auto& tbl = tables_v2();
+        const int stage = v2_stage(child_empties);
+        const int8_t* w = weights_v2.data() + static_cast<size_t>(stage) * static_cast<size_t>(kV2NumStates);
+
+        alignas(16) uint16_t eff[kV2PaddedLanes];
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        uint16x8_t f0 = vdupq_n_u16(0), f1 = vdupq_n_u16(0), f2 = vdupq_n_u16(0);
+        uint64_t f = flipped;
+        while (f) {
+            const int fsq = bb::ctz(f);
+            f &= (f - 1);
+            const uint16_t* fp = tbl.delta_pow3[static_cast<size_t>(fsq)].data();
+            f0 = vaddq_u16(f0, vld1q_u16(fp + 0));
+            f1 = vaddq_u16(f1, vld1q_u16(fp + 8));
+            f2 = vaddq_u16(f2, vld1q_u16(fp + 16));
+        }
+        const uint16_t* sp = tbl.delta_pow3[static_cast<size_t>(sq)].data();
+        const uint16x8_t e0 = vaddq_u16(vld1q_u16(st.base + 0),
+                                        vaddq_u16(vld1q_u16(sp + 0),  vshlq_n_u16(f0, 1)));
+        const uint16x8_t e1 = vaddq_u16(vld1q_u16(st.base + 8),
+                                        vaddq_u16(vld1q_u16(sp + 8),  vshlq_n_u16(f1, 1)));
+        const uint16x8_t e2 = vaddq_u16(vld1q_u16(st.base + 16),
+                                        vaddq_u16(vld1q_u16(sp + 16), vshlq_n_u16(f2, 1)));
+        vst1q_u16(eff + 0,  e0);
+        vst1q_u16(eff + 8,  e1);
+        vst1q_u16(eff + 16, e2);
+#else
+        compute_d1_eff_scalar(st, sq, flipped, eff);
+#endif
+
+        static_assert(kV2NumPatterns == 22, "Unrolled accumulator expects 22 patterns");
+        const uint32_t* po = tbl.pat_offset.data();
+        int32_t s0 = bias_v2[stage], s1 = 0, s2 = 0, s3 = 0;
+        for (int p = 0; p < 20; p += 4) {
+            s0 += static_cast<int32_t>(w[po[p + 0] + eff[p + 0]]);
+            s1 += static_cast<int32_t>(w[po[p + 1] + eff[p + 1]]);
+            s2 += static_cast<int32_t>(w[po[p + 2] + eff[p + 2]]);
+            s3 += static_cast<int32_t>(w[po[p + 3] + eff[p + 3]]);
+        }
+        s0 += static_cast<int32_t>(w[po[20] + eff[20]]);
+        s1 += static_cast<int32_t>(w[po[21] + eff[21]]);
+        return v2_to_score_unit(s0 + s1 + s2 + s3);
+    }
+
     // Fast L2-resident STM score in SCORE_UNIT (128 = 1 disc)
     int32_t evaluate(uint64_t P, uint64_t O, int empties) const noexcept {
+        if (is_v2()) {
+            const auto& tbl = tables_v2();
+            const int stage = v2_stage(empties);
+            const int8_t* w = weights_v2.data() + static_cast<size_t>(stage) * static_cast<size_t>(kV2NumStates);
+
+            alignas(16) uint16_t idx[kV2PaddedLanes];
+            compute_indices_v2(P, O, idx);
+            const uint32_t* po = tbl.pat_offset.data();
+
+            int32_t s0 = bias_v2[stage], s1 = 0, s2 = 0, s3 = 0;
+            for (int p = 0; p < 20; p += 4) {
+                s0 += static_cast<int32_t>(w[po[p + 0] + idx[p + 0]]);
+                s1 += static_cast<int32_t>(w[po[p + 1] + idx[p + 1]]);
+                s2 += static_cast<int32_t>(w[po[p + 2] + idx[p + 2]]);
+                s3 += static_cast<int32_t>(w[po[p + 3] + idx[p + 3]]);
+            }
+            s0 += static_cast<int32_t>(w[po[20] + idx[20]]);
+            s1 += static_cast<int32_t>(w[po[21] + idx[21]]);
+            return v2_to_score_unit(s0 + s1 + s2 + s3);
+        }
+
         const int par = empties & 1;
         const int16_t* tbl_p = weights[par];
 
@@ -103,7 +335,60 @@ public:
         return std::clamp<int32_t>(asr32<2>(sum), -SCORE_MAX, SCORE_MAX);
     }
 
+    // Pure scalar reference for CI bit-exact verification
+    int32_t evaluate_scalar_ref(uint64_t P, uint64_t O, int empties) const noexcept {
+        uint8_t trit[64];
+        for (int sq = 0; sq < 64; ++sq) {
+            const uint64_t bit = 1ULL << sq;
+            trit[sq] = (O & bit) ? 2u : ((P & bit) ? 0u : 1u);
+        }
+        if (is_v2()) {
+            const auto& tbl = tables_v2();
+            const int stage = v2_stage(empties);
+            const int8_t* w = weights_v2.data() + static_cast<size_t>(stage) * static_cast<size_t>(kV2NumStates);
+            int32_t sum = bias_v2[stage];
+            for (int p = 0; p < kV2NumPatterns; ++p) {
+                const auto& ps = tbl.pats[static_cast<size_t>(p)];
+                uint32_t idx = 0;
+                uint32_t mul = 1;
+                for (int i = 0; i < ps.num_cells; ++i) {
+                    idx += static_cast<uint32_t>(trit[ps.cells[i]]) * mul;
+                    mul *= 3u;
+                }
+                sum += static_cast<int32_t>(w[ps.table_offset + idx]);
+            }
+            return v2_to_score_unit(sum);
+        }
+        const auto& tbl = tables();
+        const int par = empties & 1;
+        int32_t sum = bias[par];
+        for (int p = 0; p < kNumPatterns; ++p) {
+            const auto& ps = tbl.pats[static_cast<size_t>(p)];
+            uint32_t idx = 0;
+            uint32_t mul = 1;
+            for (int i = 0; i < ps.num_cells; ++i) {
+                idx += static_cast<uint32_t>(trit[ps.cells[i]]) * mul;
+                mul *= 3u;
+            }
+            sum += static_cast<int32_t>(weights[par][ps.table_offset + idx]);
+        }
+        return std::clamp<int32_t>(asr32<2>(sum), -SCORE_MAX, SCORE_MAX);
+    }
+
     void symmetrize() noexcept {
+        if (is_v2()) {
+            const auto& cmap = tables_v2().canon_map;
+            for (int st = 0; st < kV2NumStages; ++st) {
+                int8_t* w = weights_v2.data() + static_cast<size_t>(st) * static_cast<size_t>(kV2NumStates);
+                for (int s = 0; s < kV2NumStates; ++s) {
+                    const uint32_t c = cmap[static_cast<size_t>(s)];
+                    if (c != static_cast<uint32_t>(s)) {
+                        w[s] = w[c];
+                    }
+                }
+            }
+            return;
+        }
         const auto& cmap = tables().canon_map;
         for (int par = 0; par < kNumParities; ++par) {
             for (int s = 0; s < kNumStates; ++s) {
@@ -119,6 +404,30 @@ public:
         std::ofstream ofs(path, std::ios::binary);
         if (!ofs) return false;
 
+        if (is_v2()) {
+            const uint64_t w_bytes = static_cast<uint64_t>(weights_v2.byte_size());
+            const uint64_t b_bytes = sizeof(bias_v2);
+            uint64_t ck = fnv1a64(weights_v2.data(), static_cast<size_t>(w_bytes));
+            const auto* bp = reinterpret_cast<const uint8_t*>(bias_v2);
+            for (size_t i = 0; i < b_bytes; ++i) {
+                ck ^= static_cast<uint64_t>(bp[i]);
+                ck *= 0x100000001B3ULL;
+            }
+
+            EgMoHeader hdr{};
+            std::memcpy(hdr.magic, "EGMO2\0\0\0", 8);
+            hdr.version          = 2u;
+            hdr.num_states       = static_cast<uint32_t>(kV2NumStates);
+            hdr.payload_bytes    = w_bytes + b_bytes;
+            hdr.checksum_fnv1a64 = ck;
+
+            ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+            ofs.write(reinterpret_cast<const char*>(weights_v2.data()), static_cast<std::streamsize>(w_bytes));
+            ofs.write(reinterpret_cast<const char*>(bias_v2), static_cast<std::streamsize>(b_bytes));
+            ofs.flush();
+            return static_cast<bool>(ofs);
+        }
+
         const uint64_t w_bytes = sizeof(weights);
         const uint64_t b_bytes = sizeof(bias);
         uint64_t ck = fnv1a64(weights, static_cast<size_t>(w_bytes));
@@ -130,9 +439,9 @@ public:
 
         EgMoHeader hdr{};
         std::memcpy(hdr.magic, "P2CEGMO\0", 8);
-        hdr.version         = 1u;
-        hdr.num_states      = static_cast<uint32_t>(kNumStates);
-        hdr.payload_bytes   = w_bytes + b_bytes;
+        hdr.version          = 1u;
+        hdr.num_states       = static_cast<uint32_t>(kNumStates);
+        hdr.payload_bytes    = w_bytes + b_bytes;
         hdr.checksum_fnv1a64 = ck;
 
         ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
@@ -148,6 +457,33 @@ public:
 
         EgMoHeader hdr{};
         if (!ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) return false;
+
+        if (std::memcmp(hdr.magic, "EGMO2\0\0\0", 8) == 0 && hdr.version == 2u) {
+            constexpr uint64_t w_bytes = static_cast<uint64_t>(kV2NumStages) * static_cast<uint64_t>(kV2NumStates);
+            constexpr uint64_t b_bytes = sizeof(bias_v2);
+            if (hdr.num_states != static_cast<uint32_t>(kV2NumStates)) return false;
+            if (hdr.payload_bytes != w_bytes + b_bytes) return false;
+
+            auto tmp = std::make_unique<EndgameMoEval>();
+            tmp->init_v2();
+            if (!ifs.read(reinterpret_cast<char*>(tmp->weights_v2.data()), static_cast<std::streamsize>(w_bytes))) {
+                return false;
+            }
+            if (!ifs.read(reinterpret_cast<char*>(tmp->bias_v2), static_cast<std::streamsize>(b_bytes))) {
+                return false;
+            }
+            uint64_t ck = fnv1a64(tmp->weights_v2.data(), static_cast<size_t>(w_bytes));
+            const auto* bp = reinterpret_cast<const uint8_t*>(tmp->bias_v2);
+            for (size_t i = 0; i < b_bytes; ++i) {
+                ck ^= static_cast<uint64_t>(bp[i]);
+                ck *= 0x100000001B3ULL;
+            }
+            if (ck != hdr.checksum_fnv1a64) return false;
+
+            tmp->loaded = true;
+            *this = std::move(*tmp);
+            return true;
+        }
 
         const uint64_t w_bytes = sizeof(weights);
         const uint64_t b_bytes = sizeof(bias);
@@ -172,13 +508,13 @@ public:
         }
         if (ck != hdr.checksum_fnv1a64) return false;
 
-        tmp->loaded = true;
+        tmp->version = 1;
+        tmp->loaded  = true;
         *this = *tmp;
         return true;
     }
 
-    // Zero-config fallback extractor from FusedNTupleEval::Weights (averages Key-14 linear
-    // weights over endgame plies 36..52 per parity and converts from 16*SCORE_UNIT to 4*SCORE_UNIT).
+    // Zero-config fallback extractor from FusedNTupleEval::Weights (v1).
     template <typename NTupleWeights>
     static std::shared_ptr<EndgameMoEval> extract_from_ntuple(const NTupleWeights& w) {
         auto out = std::make_shared<EndgameMoEval>();
@@ -222,6 +558,24 @@ public:
     }
 
 private:
+    static void compute_d1_eff_scalar(const D1State& st, int sq, uint64_t flipped,
+                                      uint16_t eff_buf[kV2PaddedLanes]) noexcept {
+        const auto& tbl = tables_v2();
+        std::memcpy(eff_buf, st.base, sizeof(uint16_t) * kV2PaddedLanes);
+        for (int p = 0; p < kV2NumPatterns; ++p) {
+            eff_buf[p] = static_cast<uint16_t>(eff_buf[p] + tbl.delta_pow3[static_cast<size_t>(sq)][static_cast<size_t>(p)]);
+        }
+        uint64_t f = flipped;
+        while (f) {
+            const int fsq = bb::ctz(f);
+            f &= (f - 1);
+            const auto& fd = tbl.delta_pow3[static_cast<size_t>(fsq)];
+            for (int p = 0; p < kV2NumPatterns; ++p) {
+                eff_buf[p] = static_cast<uint16_t>(eff_buf[p] + 2u * fd[static_cast<size_t>(p)]);
+            }
+        }
+    }
+
     static MoTables build_tables() {
         struct BaseDef {
             uint8_t num_cells;
@@ -288,6 +642,106 @@ private:
                     ps.max_idx      = sc - 1u;
                     ps.table_offset = off;
                     for (int i = 0; i < k; ++i) ps.cells[i] = transformed[i];
+                }
+            }
+
+            uint8_t digits[10]{};
+            for (uint32_t s = 0; s < sc; ++s) {
+                uint32_t tmp = s;
+                for (int i = 0; i < k; ++i) {
+                    digits[i] = static_cast<uint8_t>(tmp % 3u);
+                    tmp /= 3u;
+                }
+                uint32_t canon = s;
+                for (uint8_t si = 1; si < num_stab; ++si) {
+                    uint32_t ps = 0;
+                    for (int i = 0; i < k; ++i) {
+                        ps += static_cast<uint32_t>(digits[stab_perms[si][i]]) * pow3_arr[i];
+                    }
+                    if (ps < canon) canon = ps;
+                }
+                tbl.canon_map[off + s] = off + canon;
+            }
+            off += sc;
+        }
+        return tbl;
+    }
+
+    static V2Tables build_tables_v2() {
+        struct BaseDef {
+            uint8_t num_cells;
+            uint8_t cells[10];
+        };
+        auto c = [](int r, int col) constexpr -> uint8_t {
+            return static_cast<uint8_t>(r * 8 + col);
+        };
+        const std::array<BaseDef, kV2NumTypes> bases = {{
+            {10, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(0,5),c(0,6),c(0,7),c(1,1),c(1,6)}}, // Edge+2X   (4 x 59,049)
+            { 9, {c(0,0),c(0,1),c(0,2),c(1,0),c(1,1),c(1,2),c(2,0),c(2,1),c(2,2),0}},      // Corner3x3 (4 x 19,683)
+            { 8, {c(0,0),c(1,1),c(2,2),c(3,3),c(4,4),c(5,5),c(6,6),c(7,7),0,0}},           // Diag8     (2 x 6,561)
+            { 8, {c(1,0),c(1,1),c(1,2),c(1,3),c(1,4),c(1,5),c(1,6),c(1,7),0,0}},           // Line2     (4 x 6,561)
+            { 8, {c(2,0),c(2,1),c(2,2),c(2,3),c(2,4),c(2,5),c(2,6),c(2,7),0,0}},           // Line3     (4 x 6,561)
+            { 8, {c(3,0),c(3,1),c(3,2),c(3,3),c(3,4),c(3,5),c(3,6),c(3,7),0,0}}            // Line4     (4 x 6,561)
+        }};
+
+        uint32_t pow3_arr[11];
+        pow3_arr[0] = 1u;
+        for (int i = 1; i <= 10; ++i) pow3_arr[i] = pow3_arr[i - 1] * 3u;
+
+        V2Tables tbl{};
+        int pat_idx = 0;
+        uint32_t off = 0;
+
+        for (int tid = 0; tid < kV2NumTypes; ++tid) {
+            const auto& bd    = bases[static_cast<size_t>(tid)];
+            const int k       = bd.num_cells;
+            const uint32_t sc = pow3_arr[k];
+
+            uint64_t base_mask = 0ULL;
+            for (int i = 0; i < k; ++i) base_mask |= (1ULL << bd.cells[i]);
+
+            uint8_t num_stab = 0;
+            uint8_t stab_perms[8][10]{};
+            std::vector<uint64_t> seen_masks;
+
+            for (int sym = 0; sym < 8; ++sym) {
+                uint64_t m = 0ULL;
+                uint8_t transformed[10]{};
+                for (int i = 0; i < k; ++i) {
+                    transformed[i] = static_cast<uint8_t>(d4_sq(bd.cells[i], sym));
+                    m |= (1ULL << transformed[i]);
+                }
+                if (m == base_mask) {
+                    const uint8_t si = num_stab++;
+                    for (int i = 0; i < k; ++i) {
+                        for (int j = 0; j < k; ++j) {
+                            if (transformed[i] == bd.cells[j]) {
+                                stab_perms[si][i] = static_cast<uint8_t>(j);
+                                break;
+                            }
+                        }
+                    }
+                }
+                bool dup = false;
+                for (uint64_t sm : seen_masks) {
+                    if (sm == m) { dup = true; break; }
+                }
+                if (!dup) {
+                    seen_masks.push_back(m);
+                    auto& ps        = tbl.pats[static_cast<size_t>(pat_idx)];
+                    ps.type_id      = static_cast<uint8_t>(tid);
+                    ps.num_cells    = bd.num_cells;
+                    ps.state_count  = sc;
+                    ps.max_idx      = sc - 1u;
+                    ps.table_offset = off;
+                    tbl.max_idx_pad[static_cast<size_t>(pat_idx)] = static_cast<uint16_t>(sc - 1u);
+                    tbl.pat_offset[static_cast<size_t>(pat_idx)]  = off;
+                    for (int i = 0; i < k; ++i) {
+                        ps.cells[i] = transformed[i];
+                        tbl.delta_pow3[transformed[i]][static_cast<size_t>(pat_idx)] =
+                            static_cast<uint16_t>(pow3_arr[i]);
+                    }
+                    ++pat_idx;
                 }
             }
 

@@ -11,6 +11,7 @@
 #include "core/types.hpp"
 #include "eval/eval_baseline.hpp"
 #include "eval/eval_common.hpp"
+#include "eval/endgame_mo.hpp"
 #include "eval/eval_eofm.hpp"
 #include "eval/eval_l2_hybrid.hpp"
 #include "eval/eval_ntuple.hpp"
@@ -605,6 +606,144 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
     }
 }
 
+void test_egmo_v2(const std::vector<SamplePos>& positions) {
+    static_assert(EndgameMoEval::kV2NumTypes == 6);
+    static_assert(EndgameMoEval::kV2NumPatterns == 22);
+    static_assert(EndgameMoEval::kV2NumStates == 104976);
+    static_assert(EndgameMoEval::kV2NumStages == 4);
+
+    EndgameMoEval mo;
+    mo.init_v2();
+    assert(mo.is_v2());
+    assert(mo.weights_v2.byte_size() == 4u * 104976u);
+
+    const auto& cmap = EndgameMoEval::tables_v2().canon_map;
+    uint64_t rng = 0xE6302026ULL;
+    auto next_u64 = [&]() -> uint64_t {
+        uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+    for (int st = 0; st < EndgameMoEval::kV2NumStages; ++st) {
+        mo.bias_v2[st] = static_cast<int32_t>((next_u64() % 25u)) - 12;
+        int8_t* wp = mo.weights_v2.data() + static_cast<size_t>(st) * EndgameMoEval::kV2NumStates;
+        for (int s = 0; s < EndgameMoEval::kV2NumStates; ++s) {
+            if (cmap[static_cast<size_t>(s)] == static_cast<uint32_t>(s)) {
+                wp[s] = static_cast<int8_t>(static_cast<int>(next_u64() % 255u) - 127);
+            }
+        }
+    }
+    mo.symmetrize();
+    mo.loaded = true;
+
+    // 1. 16-symmetry invariance: 8 D4 on (P, O) and 8 D4 on (O, P) across 1,000 positions
+    for (size_t i = 0; i < 1000u; ++i) {
+        const auto& pos = positions[i];
+        const int emp = 60 - pos.ply;
+        const int32_t ref_p = mo.evaluate(pos.P, pos.O, emp);
+        const int32_t ref_o = mo.evaluate(pos.O, pos.P, emp);
+        for (int sym = 0; sym < 8; ++sym) {
+            const uint64_t Ps = transform_bb(pos.P, sym);
+            const uint64_t Os = transform_bb(pos.O, sym);
+            assert(mo.evaluate(Ps, Os, emp) == ref_p);
+            assert(mo.evaluate(Os, Ps, emp) == ref_o);
+        }
+    }
+
+    // 2. NEON evaluate() == scalar evaluate_scalar_ref() on 10,000 positions
+    for (size_t i = 0; i < 10000u; ++i) {
+        const auto& pos = positions[i];
+        const int emp = 60 - pos.ply;
+        assert(mo.evaluate(pos.P, pos.O, emp) == mo.evaluate_scalar_ref(pos.P, pos.O, emp));
+    }
+
+    // 3. 1-ply evaluate_d1_child + 2-ply step_d1_state vs stateless evaluate() (0 error)
+    size_t d1_checked = 0, d2_checked = 0;
+    for (size_t i = 0; i < 3000u; ++i) {
+        const auto& pos = positions[i];
+        const int emp = 60 - pos.ply;
+        if (emp < 3) continue;
+        EndgameMoEval::D1State st1{};
+        EndgameMoEval::prepare_d1_state(pos.P, pos.O, st1);
+        uint64_t m1 = bb::get_moves(pos.P, pos.O);
+        while (m1) {
+            const int sq1 = bb::ctz(m1);
+            m1 &= (m1 - 1);
+            const uint64_t fl1 = bb::calc_flip(pos.P, pos.O, sq1);
+            const uint64_t cP1 = pos.O ^ fl1;
+            const uint64_t cO1 = pos.P ^ fl1 ^ (1ULL << sq1);
+            const int32_t got1 = mo.evaluate_d1_child(st1, sq1, fl1, emp - 1);
+            const int32_t ref1 = mo.evaluate(cP1, cO1, emp - 1);
+            assert(got1 == ref1);
+            ++d1_checked;
+
+            if (d1_checked % 4u == 0u && cP1 != 0ULL) {
+                EndgameMoEval::D1State st2{};
+                EndgameMoEval::step_d1_state(st1, sq1, fl1, st2);
+                uint64_t m2 = bb::get_moves(cP1, cO1);
+                while (m2) {
+                    const int sq2 = bb::ctz(m2);
+                    m2 &= (m2 - 1);
+                    const uint64_t fl2 = bb::calc_flip(cP1, cO1, sq2);
+                    const uint64_t cP2 = cO1 ^ fl2;
+                    const uint64_t cO2 = cP1 ^ fl2 ^ (1ULL << sq2);
+                    const int32_t got2 = mo.evaluate_d1_child(st2, sq2, fl2, emp - 2);
+                    const int32_t ref2 = mo.evaluate(cP2, cO2, emp - 2);
+                    assert(got2 == ref2);
+                    ++d2_checked;
+                }
+            }
+        }
+    }
+    assert(d1_checked > 5000u && d2_checked > 5000u);
+
+    // 4. EGMO2 save/load round-trip, corruption rejection & v1 P2CEGMO backward compat
+    const std::string v2_p = "/tmp/p2c_test_egmo_v2.egmo";
+    assert(mo.save(v2_p));
+    EndgameMoEval mo_reload;
+    assert(mo_reload.load(v2_p) && mo_reload.is_v2() && mo_reload.loaded);
+    for (size_t i = 0; i < 200u; ++i) {
+        const auto& pos = positions[i];
+        const int emp = 60 - pos.ply;
+        assert(mo_reload.evaluate(pos.P, pos.O, emp) == mo.evaluate(pos.P, pos.O, emp));
+    }
+    {
+        std::fstream fs(v2_p, std::ios::in | std::ios::out | std::ios::binary);
+        assert(static_cast<bool>(fs));
+        fs.seekg(64);
+        char c = 0;
+        fs.read(&c, 1);
+        c ^= 0x3C;
+        fs.seekp(64);
+        fs.write(&c, 1);
+        fs.flush();
+    }
+    EndgameMoEval mo_bad;
+    assert(!mo_bad.load(v2_p));
+    std::remove(v2_p.c_str());
+
+    {
+        auto mo_v1 = std::make_unique<EndgameMoEval>();
+        mo_v1->bias[0] = 64;
+        mo_v1->bias[1] = -64;
+        mo_v1->weights[0][100] = 512;
+        mo_v1->weights[1][200] = -512;
+        mo_v1->symmetrize();
+        mo_v1->loaded = true;
+        const std::string v1_p = "/tmp/p2c_test_egmo_v1.egmo";
+        assert(mo_v1->save(v1_p));
+        auto mo_v1_rel = std::make_unique<EndgameMoEval>();
+        assert(mo_v1_rel->load(v1_p) && !mo_v1_rel->is_v2() && mo_v1_rel->loaded);
+        assert(mo_v1_rel->evaluate(positions[0].P, positions[0].O, 20) ==
+               mo_v1->evaluate(positions[0].P, positions[0].O, 20));
+        std::remove(v1_p.c_str());
+    }
+
+    std::printf("[PASS] EndgameMoEval v2 (EGMO2 410.1 KiB, 16-sym, NEON delta 1-ply=%zu 2-ply=%zu, v1+v2 compat)\n",
+                d1_checked, d2_checked);
+}
+
 } // namespace
 
 int main() {
@@ -1051,6 +1190,7 @@ int main() {
     }
 
     test_eofm_all(positions);
+    test_egmo_v2(positions);
 
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;

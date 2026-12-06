@@ -42,13 +42,14 @@ static void verify_tt_integrity(const TranspositionTable& tt) {
 
     for (size_t i = 0; i < n_buckets; ++i) {
         for (int w = 0; w < 4; ++w) {
-            uint64_t d = buckets[i].entries[w].data.load(std::memory_order_relaxed);
+            const uint64_t d = __atomic_load_n(&buckets[i].data[w], __ATOMIC_RELAXED);
             if ((d >> 63) == 0ULL) continue;
             ++populated;
 
-            int16_t lo = static_cast<int16_t>(static_cast<uint16_t>(d & 0xFFFFULL));
-            int16_t hi = static_cast<int16_t>(static_cast<uint16_t>((d >> 16) & 0xFFFFULL));
-            bool is_exact = ((d >> 38) & 1ULL) != 0ULL;
+            const TTData td = TranspositionTable::unpack_raw(d);
+            const int16_t lo = td.score_lo;
+            const int16_t hi = td.score_hi;
+            const bool is_exact = td.is_exact;
 
             assert(std::abs(lo) < SCORE_ABORT);
             assert(std::abs(hi) < SCORE_ABORT);
@@ -117,7 +118,7 @@ static void test_abort_non_pollution() {
         const TTBucket* buckets = empty_tt.data_ptr();
         for (size_t i = 0; i < empty_tt.num_buckets(); ++i) {
             for (int w = 0; w < 4; ++w) {
-                assert((buckets[i].entries[w].data.load(std::memory_order_relaxed) >> 63) == 0ULL);
+                assert((__atomic_load_n(&buckets[i].data[w], __ATOMIC_RELAXED) >> 63) == 0ULL);
             }
         }
     }

@@ -158,7 +158,75 @@ static void test_tt_semantics() {
     assert(!tt.probe(k1, out));
     assert(!tt.probe(k2, out));
 
-    std::printf("[PASS] TranspositionTable lock-free 64B bucket, narrowing, reset & second_move tests\n");
+    // 8. 15-bit signed boundaries (+/-SCORE_INF, +/-SCORE_MAX, +/-64, +/-1, 0) & cost=0..31 & gen wrap
+    {
+        TranspositionTable btt = TranspositionTable::with_buckets(64);
+        const int16_t vals[] = {
+            static_cast<int16_t>(-SCORE_INF),
+            static_cast<int16_t>(-SCORE_MAX),
+            -64, -1, 0, 1, 64,
+            static_cast<int16_t>(SCORE_MAX),
+            static_cast<int16_t>(SCORE_INF)
+        };
+        for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); ++i) {
+            const uint64_t hk = hash_board(0x100000000ULL + i * 17ULL, 0x200000000ULL + i * 31ULL);
+            const uint8_t c = static_cast<uint8_t>(i * 3u);
+            const uint8_t g = static_cast<uint8_t>((14u + i) & 0x0Fu);
+            btt.store(hk, 20, true, 0, vals[i], vals[i], 19, g, c);
+            TTData got{};
+            assert(btt.probe(hk, got));
+            assert(got.score_lo == vals[i] && got.score_hi == vals[i]);
+            assert(got.cost == c && got.gen == g && got.is_exact && got.depth == 20);
+        }
+        // Exhaustive cost 0..31 & encode_tt_cost check
+        for (uint8_t c = 0; c <= 31; ++c) {
+            const uint64_t hk = hash_board(0xAA0000ULL + c, 0xBB0000ULL + c);
+            btt.store(hk, 15, false, 1, -128, 128, 26, static_cast<uint8_t>(c & 0x0F), c);
+            TTData got{};
+            assert(btt.probe(hk, got));
+            assert(got.cost == c && got.gen == (c & 0x0Fu));
+        }
+        assert(encode_tt_cost(0) == 0);
+        assert(encode_tt_cost(1) == 0);
+        assert(encode_tt_cost(2) == 1);
+        assert(encode_tt_cost(1ULL << 31) == 31);
+        assert(encode_tt_cost(1ULL << 40) == 31);
+    }
+
+    // 9. Cross-generation Exact protection (same key + bucket victim selection) + probe_st/store_st equivalence
+    {
+        TranspositionTable ett = TranspositionTable::with_buckets(16);
+        const uint64_t k_ex = hash_board(0x0008100000001000ULL, 0x0010080000002000ULL);
+
+        // Exact depth=20 stored in gen=15 -> gen wraps to 0..2
+        ett.store(k_ex, 20, true, 0, -4, 4, 19, 15, 18);
+        // Non-exact depth=6 warmup in gen=0 must NOT overwrite Exact!
+        ett.store(k_ex, 6, false, 5, -500, 500, 26, 0, 2);
+        // Shallower Exact depth=14 in gen=1 must NOT overwrite depth=20 Exact!
+        ett.store(k_ex, 14, true, 0, -64, 10, 37, 1, 5);
+        TTData got{};
+        assert(ett.probe_st(k_ex, got));
+        assert(got.is_exact && got.depth == 20 && got.score_lo == -4 && got.score_hi == 4 && got.best_move == 19);
+
+        // Bucket eviction test: fill all 4 ways in same bucket (1 Exact old gen=15, 3 non-exact current gen=1)
+        const size_t target_bkt = ett.bucket_index(k_ex);
+        std::vector<uint64_t> fillers;
+        for (uint64_t x = 1; fillers.size() < 4; ++x) {
+            const uint64_t hk = hash_board(x * 0x10001ULL, ~x & 0xFFFF0000ULL);
+            if (hk != k_ex && ett.bucket_index(hk) == target_bkt) {
+                fillers.push_back(hk);
+            }
+        }
+        ett.store_st(fillers[0], 6, false, 2, -200, 200, 10, 1, 2);
+        ett.store_st(fillers[1], 6, false, 2, -200, 200, 11, 1, 3);
+        ett.store_st(fillers[2], 6, false, 2, -200, 200, 12, 1, 4);
+        // 5th key in same bucket MUST evict a low-priority non-exact entry, NOT k_ex!
+        ett.store_st(fillers[3], 8, false, 1, -300, 300, 13, 1, 5);
+        assert(ett.probe(k_ex, got));
+        assert(got.is_exact && got.depth == 20 && got.score_lo == -4 && got.score_hi == 4);
+    }
+
+    std::printf("[PASS] TranspositionTable lock-free 64B SoA bucket, ST NEON probe, cost5, gen4, Exact protection\n");
 }
 
 int main() {

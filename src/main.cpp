@@ -10,6 +10,7 @@
 #include <sstream>
 #include <string>
 #include <type_traits>
+#include <unordered_set>
 #include <vector>
 
 #include "arena/arena.hpp"
@@ -935,7 +936,7 @@ inline int cmd_calibrate_pwl(const ArgParser& ap) {
     return ok ? 0 : 1;
 }
 
-inline int cmd_train_eg_mo(const ArgParser& ap) {
+inline int cmd_train_eg_mo_v1(const ArgParser& ap) {
     const std::string ring_v2_p = ap.get_str("--ring-v2", "");
     const uint64_t    ring_cap  = ap.get_u64("--ring-cap", 50000000ULL);
     const std::string out_path  = ap.get_str("--out", "eg_mo.egmo");
@@ -1213,6 +1214,607 @@ inline int cmd_train_eg_mo(const ArgParser& ap) {
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("TrainEgMo: pool=%zu val=%zu steps=%d | ValMAE: %.3f -> %.3f (RMSE %.3f, QuantMAE=%.3f) | %.2fs -> %s\n",
                 pool.size(), val.size(), steps, mae0, mae1, rmse1, q_mae, sec, out_path.c_str());
+    return 0;
+}
+
+inline int cmd_train_eg_mo(const ArgParser& ap) {
+    if (ap.has_flag("--v1")) {
+        return cmd_train_eg_mo_v1(ap);
+    }
+
+    const std::string ring_v2_p   = ap.get_str("--ring-v2", "");
+    const uint64_t    ring_cap    = ap.get_u64("--ring-cap", 50000000ULL);
+    const std::string teacher_p   = ap.get_str("--teacher", "");
+    const std::string out_path    = ap.get_str("--out", "eg_mo_v2.egmo");
+    const int         steps       = std::max(100, ap.get_int("--steps", 8000));
+    const int         batch_sz    = std::clamp(ap.get_int("--batch", 1024), 64, 8192);
+    const double      base_lr     = std::clamp(ap.get_double("--lr", 0.04), 1e-4, 1.0);
+    const double      pair_weight = std::clamp(ap.get_double("--pair-weight", 0.50), 0.0, 5.0);
+    const double      huber_delta = std::clamp(ap.get_double("--huber-delta", 4.0), 0.5, 32.0);
+    const int         nthreads    = std::max(1, ap.get_int("--threads", 4));
+
+    if (ring_v2_p.empty()) {
+        std::fprintf(stderr, "Error: train-eg-mo requires --ring-v2 <path>\n");
+        return 1;
+    }
+    p2c::train::MmapRingBufferV2 ring_v2;
+    const uint64_t v2_cap = ap.has_flag("--ring-cap") ? ring_cap : 0ULL;
+    if (!ring_v2.open(ring_v2_p, v2_cap, false, true) || ring_v2.size() == 0) {
+        std::fprintf(stderr, "Error: v2 ring buffer '%s' missing or empty\n", ring_v2_p.c_str());
+        return 1;
+    }
+
+    std::shared_ptr<p2c::eval::EoFmEval::Weights> teacher_w;
+    bool has_teacher = false;
+    if (!teacher_p.empty()) {
+        teacher_w = std::make_shared<p2c::eval::EoFmEval::Weights>();
+        if (!teacher_w->load_p2z(teacher_p)) {
+            std::fprintf(stderr, "Error: failed to load EoFm teacher '%s'\n", teacher_p.c_str());
+            return 1;
+        }
+        has_teacher = true;
+    }
+
+    struct ExactSample {
+        uint64_t P;
+        uint64_t O;
+        float    y;
+        uint8_t  empties;
+        uint8_t  stage;
+    };
+    struct ParentPos {
+        uint64_t P;
+        uint64_t O;
+        uint8_t  empties;
+    };
+
+    const size_t target_exact_train = 600000u;
+    const size_t target_exact_val   = 10000u;
+    const size_t target_par_train   = 180000u;
+    const size_t target_par_val     = 3000u;
+
+    std::vector<ExactSample> exact_train;
+    std::vector<ExactSample> exact_val;
+    std::vector<ParentPos>   par_train;
+    std::vector<ParentPos>   par_val;
+    exact_train.reserve(target_exact_train);
+    exact_val.reserve(target_exact_val);
+    par_train.reserve(target_par_train);
+    par_val.reserve(target_par_val);
+
+    std::unordered_set<uint64_t> seen_exact_keys;
+    std::unordered_set<uint64_t> seen_par_keys;
+    seen_exact_keys.reserve(target_exact_train + target_exact_val + 16384u);
+    seen_par_keys.reserve(target_par_train + target_par_val + 16384u);
+
+    const uint64_t rsz = ring_v2.size();
+    const uint64_t stride = (rsz > 1000000ULL) ? 1ULL : 1ULL;
+    // Scan from tail backward or strided across entire valid ring
+    const uint64_t step_sz = (rsz > 4000000ULL) ? 3ULL : 1ULL;
+    uint64_t scanned = 0u;
+    for (uint64_t pass = 0; pass < step_sz; ++pass) {
+        if (exact_train.size() >= target_exact_train && exact_val.size() >= target_exact_val &&
+            par_train.size() >= target_par_train && par_val.size() >= target_par_val) {
+            break;
+        }
+        for (uint64_t idx = pass; idx < rsz; idx += step_sz) {
+            ++scanned;
+            const auto& s = ring_v2.at(idx);
+            if ((s.flags & p2c::S32_IS_LEAF_RESEARCH) != 0u || s.weight_q8 == 0u) continue;
+            const int emp = 64 - p2c::bb::popcount(s.P | s.O);
+            // Strictly restrict to empties in [14..26] (never empties < 14)
+            if (emp < 14 || emp > 26) continue;
+
+            const uint64_t key = p2c::hash_board(s.P, s.O);
+            const bool is_exact = (s.flags & p2c::S32_ENDGAME_EXACT) != 0u;
+
+            // Stream A: Exact solutions in 14..20e
+            if (is_exact && emp <= 20 &&
+                (exact_train.size() < target_exact_train || exact_val.size() < target_exact_val)) {
+                if (seen_exact_keys.insert(key).second) {
+                    const float y = static_cast<float>(std::clamp(p2c::q8_to_discs(s.td_anchor_q8), -64.0, 64.0));
+                    const uint8_t stg = static_cast<uint8_t>(p2c::eval::EndgameMoEval::v2_stage(emp));
+                    ExactSample es{s.P, s.O, y, static_cast<uint8_t>(emp), stg};
+                    if (exact_val.size() < target_exact_val && (scanned % 37ULL) == 0ULL) {
+                        exact_val.push_back(es);
+                    } else if (exact_train.size() < target_exact_train) {
+                        exact_train.push_back(es);
+                    }
+                }
+            }
+
+            // Stream B: Parents in 15..26e for child expansion + teacher distillation
+            if (has_teacher && emp >= 15 &&
+                (par_train.size() < target_par_train || par_val.size() < target_par_val)) {
+                const uint64_t m = p2c::bb::get_moves(s.P, s.O);
+                if (m != 0ULL && (m & (m - 1)) != 0ULL && seen_par_keys.insert(key).second) {
+                    ParentPos pp{s.P, s.O, static_cast<uint8_t>(emp)};
+                    if (par_val.size() < target_par_val && (scanned % 41ULL) == 0ULL) {
+                        par_val.push_back(pp);
+                    } else if (par_train.size() < target_par_train) {
+                        par_train.push_back(pp);
+                    }
+                }
+            }
+
+            if (exact_train.size() >= target_exact_train && exact_val.size() >= target_exact_val &&
+                (!has_teacher || (par_train.size() >= target_par_train && par_val.size() >= target_par_val))) {
+                break;
+            }
+        }
+    }
+    (void)stride;
+
+    if (exact_train.size() < 256u && par_train.size() < 64u) {
+        std::fprintf(stderr, "Error: insufficient endgame [14..26] samples in '%s' (exact=%zu, parents=%zu)\n",
+                     ring_v2_p.c_str(), exact_train.size(), par_train.size());
+        return 1;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    struct SiblingChild {
+        uint64_t P;
+        uint64_t O;
+        float    y;
+        uint8_t  empties;
+        uint8_t  stage;
+    };
+    struct SiblingGroup {
+        uint32_t start;
+        uint16_t count;
+        uint8_t  stage;
+    };
+
+    auto expand_parents = [&](const std::vector<ParentPos>& parents,
+                              std::vector<SiblingChild>& out_children,
+                              std::vector<SiblingGroup>& out_groups) {
+        out_children.clear();
+        out_groups.clear();
+        if (!has_teacher || parents.empty()) return;
+
+        const int tw = std::min<int>(nthreads, static_cast<int>(parents.size()));
+        std::vector<std::vector<SiblingChild>> tc(static_cast<size_t>(tw));
+        std::vector<std::vector<SiblingGroup>> tg(static_cast<size_t>(tw));
+
+        auto worker = [&](int tid) {
+            p2c::eval::EoFmEval ev(teacher_w);
+            const size_t i0 = (parents.size() * static_cast<size_t>(tid)) / static_cast<size_t>(tw);
+            const size_t i1 = (parents.size() * static_cast<size_t>(tid + 1)) / static_cast<size_t>(tw);
+            tc[static_cast<size_t>(tid)].reserve((i1 - i0) * 10u);
+            tg[static_cast<size_t>(tid)].reserve(i1 - i0);
+
+            for (size_t i = i0; i < i1; ++i) {
+                const auto& par = parents[i];
+                const int c_emp = static_cast<int>(par.empties) - 1;
+                if (c_emp < 14) continue;
+                const int c_ply = std::clamp(60 - c_emp, 0, 59);
+                const uint8_t c_stage = static_cast<uint8_t>(p2c::eval::EndgameMoEval::v2_stage(c_emp));
+                uint64_t moves = p2c::bb::get_moves(par.P, par.O);
+                const uint32_t start_idx = static_cast<uint32_t>(tc[static_cast<size_t>(tid)].size());
+                uint16_t cnt = 0;
+
+                while (moves) {
+                    const int sq = p2c::bb::ctz(moves);
+                    moves &= (moves - 1);
+                    const uint64_t fl = p2c::bb::calc_flip(par.P, par.O, sq);
+                    const uint64_t cP = par.O ^ fl;
+                    const uint64_t cO = par.P ^ fl ^ (1ULL << sq);
+                    float y_c = 0.0f;
+                    if (cP == 0ULL) {
+                        y_c = -64.0f;
+                    } else if (p2c::bb::get_moves(cP, cO) == 0ULL && p2c::bb::get_moves(cO, cP) == 0ULL) {
+                        y_c = static_cast<float>(p2c::final_disc_diff(cP, cO));
+                    } else {
+                        const auto eo = ev.evaluate_stateless(cP, cO, c_ply);
+                        y_c = static_cast<float>(eo.score) / static_cast<float>(p2c::SCORE_UNIT);
+                    }
+                    tc[static_cast<size_t>(tid)].push_back(SiblingChild{cP, cO, y_c, static_cast<uint8_t>(c_emp), c_stage});
+                    ++cnt;
+                }
+                if (cnt >= 2u) {
+                    tg[static_cast<size_t>(tid)].push_back(SiblingGroup{start_idx, cnt, c_stage});
+                } else {
+                    tc[static_cast<size_t>(tid)].resize(start_idx);
+                }
+            }
+        };
+
+        if (tw <= 1) {
+            worker(0);
+        } else {
+            std::vector<std::thread> ths;
+            ths.reserve(static_cast<size_t>(tw - 1));
+            for (int t = 1; t < tw; ++t) ths.emplace_back(worker, t);
+            worker(0);
+            for (auto& th : ths) th.join();
+        }
+
+        for (int t = 0; t < tw; ++t) {
+            const uint32_t base = static_cast<uint32_t>(out_children.size());
+            out_children.insert(out_children.end(), tc[static_cast<size_t>(t)].begin(), tc[static_cast<size_t>(t)].end());
+            for (auto g : tg[static_cast<size_t>(t)]) {
+                g.start += base;
+                out_groups.push_back(g);
+            }
+        }
+    };
+
+    std::vector<SiblingChild> sib_children_train, sib_children_val;
+    std::vector<SiblingGroup> sib_groups_train, sib_groups_val;
+    expand_parents(par_train, sib_children_train, sib_groups_train);
+    expand_parents(par_val, sib_children_val, sib_groups_val);
+
+    std::printf("TrainEgMo v2 data: exact_train=%zu (val=%zu) | par_groups=%zu children=%zu (val_groups=%zu, teacher=%s)\n",
+                exact_train.size(), exact_val.size(), sib_groups_train.size(), sib_children_train.size(),
+                sib_groups_val.size(), has_teacher ? teacher_p.c_str() : "NONE");
+
+    constexpr int kStates = p2c::eval::EndgameMoEval::kV2NumStates;
+    constexpr int kPats   = p2c::eval::EndgameMoEval::kV2NumPatterns;
+    constexpr int kStages = p2c::eval::EndgameMoEval::kV2NumStages;
+    constexpr int kTotalW = kStages * kStates;
+    const auto& cmap = p2c::eval::EndgameMoEval::tables_v2().canon_map;
+
+    std::vector<float> w_fp(static_cast<size_t>(kTotalW), 0.0f);
+    std::vector<float> m_w(static_cast<size_t>(kTotalW), 0.0f);
+    std::vector<float> v_w(static_cast<size_t>(kTotalW), 0.0f);
+    std::vector<float> grad_acc(static_cast<size_t>(kTotalW), 0.0f);
+    std::vector<int>   seen_step(static_cast<size_t>(kTotalW), 0);
+    std::vector<int>   touched;
+    touched.reserve(static_cast<size_t>(batch_sz) * static_cast<size_t>(kPats) * 2u);
+
+    float b_fp[kStages]{};
+    float m_b[kStages]{};
+    float v_b[kStages]{};
+
+    auto eval_exact_fp = [&](const std::vector<ExactSample>& vs, double& out_mae, double& out_rmse) {
+        if (vs.empty()) { out_mae = 0.0; out_rmse = 0.0; return; }
+        double abs_s = 0.0, sq_s = 0.0;
+        for (const auto& s : vs) {
+            uint32_t off[kPats];
+            p2c::eval::EndgameMoEval::compute_offsets_v2(s.P, s.O, off);
+            const size_t base = static_cast<size_t>(s.stage) * static_cast<size_t>(kStates);
+            float pred = b_fp[s.stage];
+            for (int p = 0; p < kPats; ++p) {
+                pred += w_fp[base + cmap[off[p]]];
+            }
+            const double d = static_cast<double>(pred - s.y);
+            abs_s += std::abs(d);
+            sq_s  += d * d;
+        }
+        const double inv = 1.0 / static_cast<double>(vs.size());
+        out_mae  = abs_s * inv;
+        out_rmse = std::sqrt(sq_s * inv);
+    };
+
+    auto eval_sib_fp = [&](double& out_mae, double& out_top1, double& out_conc) {
+        if (sib_groups_val.empty()) { out_mae = 0.0; out_top1 = 0.0; out_conc = 0.0; return; }
+        double abs_s = 0.0;
+        size_t n_child = 0, top1_ok = 0, pair_ok = 0, pair_tot = 0;
+        for (const auto& g : sib_groups_val) {
+            float preds[32];
+            int best_y = 0, best_p = 0;
+            const uint32_t base = static_cast<uint32_t>(g.stage) * static_cast<uint32_t>(kStates);
+            for (int i = 0; i < g.count; ++i) {
+                const auto& c = sib_children_val[g.start + static_cast<size_t>(i)];
+                uint32_t off[kPats];
+                p2c::eval::EndgameMoEval::compute_offsets_v2(c.P, c.O, off);
+                float pr = b_fp[g.stage];
+                for (int p = 0; p < kPats; ++p) pr += w_fp[base + cmap[off[p]]];
+                preds[i] = pr;
+                abs_s += std::abs(static_cast<double>(pr - c.y));
+                ++n_child;
+                if (c.y < sib_children_val[g.start + static_cast<size_t>(best_y)].y) best_y = i;
+                if (pr < preds[best_p]) best_p = i;
+            }
+            if (best_p == best_y) ++top1_ok;
+            for (int a = 0; a < g.count; ++a) {
+                const float ya = sib_children_val[g.start + static_cast<size_t>(a)].y;
+                for (int b = a + 1; b < g.count; ++b) {
+                    const float yb = sib_children_val[g.start + static_cast<size_t>(b)].y;
+                    if (std::abs(ya - yb) < 0.5f) continue;
+                    ++pair_tot;
+                    if ((preds[a] - preds[b]) * (ya - yb) > 0.0f) ++pair_ok;
+                }
+            }
+        }
+        out_mae  = (n_child > 0) ? (abs_s / static_cast<double>(n_child)) : 0.0;
+        out_top1 = static_cast<double>(top1_ok) / static_cast<double>(sib_groups_val.size());
+        out_conc = (pair_tot > 0) ? (static_cast<double>(pair_ok) / static_cast<double>(pair_tot)) : 1.0;
+    };
+
+    double mae0 = 0.0, rmse0 = 0.0;
+    eval_exact_fp(exact_val, mae0, rmse0);
+
+    struct ThreadGradBuf {
+        std::vector<uint32_t> idx;
+        std::vector<float>    val;
+    };
+    const int n_work = std::min(nthreads, batch_sz / 16);
+    std::vector<ThreadGradBuf> tbufs(static_cast<size_t>(std::max(1, n_work)));
+    for (auto& tb : tbufs) {
+        tb.idx.reserve(static_cast<size_t>(batch_sz) * static_cast<size_t>(kPats) * 2u / static_cast<size_t>(tbufs.size()) + 128u);
+        tb.val.reserve(tb.idx.capacity());
+    }
+
+    uint64_t rng = 0x51A7E7B0ULL;
+    auto next_u64 = [&]() noexcept -> uint64_t {
+        uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+
+    constexpr float kBeta1 = 0.9f;
+    constexpr float kBeta2 = 0.999f;
+    constexpr float kEps   = 1e-8f;
+    constexpr float kWd    = 1e-4f;
+    const float kHuber     = static_cast<float>(huber_delta);
+    const float kPairW     = static_cast<float>(pair_weight);
+    constexpr double kPi   = 3.14159265358979323846;
+
+    const int exact_bs = (!exact_train.empty() && !sib_groups_train.empty()) ? (batch_sz / 2)
+                       : (!exact_train.empty() ? batch_sz : 0);
+    const int par_gs   = sib_groups_train.empty() ? 0 : std::max(16, (batch_sz - exact_bs) / 4);
+
+    std::vector<uint32_t> exact_bidx(static_cast<size_t>(exact_bs));
+    std::vector<uint32_t> group_bidx(static_cast<size_t>(par_gs));
+    float b1_pow = 1.0f;
+    float b2_pow = 1.0f;
+
+    for (int st = 1; st <= steps; ++st) {
+        for (int i = 0; i < exact_bs; ++i) {
+            exact_bidx[static_cast<size_t>(i)] = static_cast<uint32_t>(next_u64() % exact_train.size());
+        }
+        for (int i = 0; i < par_gs; ++i) {
+            group_bidx[static_cast<size_t>(i)] = static_cast<uint32_t>(next_u64() % sib_groups_train.size());
+        }
+
+        const int tw = static_cast<int>(tbufs.size());
+        std::vector<float> bgrad_t(static_cast<size_t>(tw) * static_cast<size_t>(kStages), 0.0f);
+
+        auto run_slice = [&](int tid) {
+            auto& tb = tbufs[static_cast<size_t>(tid)];
+            tb.idx.clear();
+            tb.val.clear();
+            float gb[kStages]{};
+
+            // 1. Stream A Exact samples (Huber loss)
+            if (exact_bs > 0) {
+                const int i0 = (exact_bs * tid) / tw;
+                const int i1 = (exact_bs * (tid + 1)) / tw;
+                const float inv_e = 1.0f / static_cast<float>(exact_bs + par_gs * 8);
+                for (int i = i0; i < i1; ++i) {
+                    const auto& s = exact_train[exact_bidx[static_cast<size_t>(i)]];
+                    uint32_t off[kPats];
+                    p2c::eval::EndgameMoEval::compute_offsets_v2(s.P, s.O, off);
+                    const uint32_t base = static_cast<uint32_t>(s.stage) * static_cast<uint32_t>(kStates);
+                    float pred = b_fp[s.stage];
+                    uint32_t coff[kPats];
+                    for (int p = 0; p < kPats; ++p) {
+                        const uint32_t ci = base + cmap[off[p]];
+                        coff[p] = ci;
+                        pred += w_fp[ci];
+                    }
+                    const float err = pred - s.y;
+                    const float g   = std::clamp(err, -kHuber, kHuber) * inv_e;
+                    gb[s.stage] += g;
+                    for (int p = 0; p < kPats; ++p) {
+                        tb.idx.push_back(coff[p]);
+                        tb.val.push_back(g);
+                    }
+                }
+            }
+
+            // 2. Stream B Sibling Groups (Huber + Pairwise Ranking)
+            if (par_gs > 0) {
+                const int g0 = (par_gs * tid) / tw;
+                const int g1 = (par_gs * (tid + 1)) / tw;
+                const float inv_g = 1.0f / static_cast<float>(exact_bs + par_gs * 8);
+                uint32_t coff_buf[32][kPats];
+                float    pred_buf[32];
+                float    grad_buf[32];
+
+                for (int gi = g0; gi < g1; ++gi) {
+                    const auto& grp = sib_groups_train[group_bidx[static_cast<size_t>(gi)]];
+                    const int m = std::min<int>(grp.count, 32);
+                    const uint32_t base = static_cast<uint32_t>(grp.stage) * static_cast<uint32_t>(kStates);
+
+                    int best_y_idx = 0;
+                    for (int a = 0; a < m; ++a) {
+                        const auto& c = sib_children_train[grp.start + static_cast<size_t>(a)];
+                        if (c.y < sib_children_train[grp.start + static_cast<size_t>(best_y_idx)].y) {
+                            best_y_idx = a;
+                        }
+                        uint32_t off[kPats];
+                        p2c::eval::EndgameMoEval::compute_offsets_v2(c.P, c.O, off);
+                        float pr = b_fp[grp.stage];
+                        for (int p = 0; p < kPats; ++p) {
+                            const uint32_t ci = base + cmap[off[p]];
+                            coff_buf[a][p] = ci;
+                            pr += w_fp[ci];
+                        }
+                        pred_buf[a] = pr;
+                        // Child Huber gradient
+                        grad_buf[a] = std::clamp(pr - c.y, -kHuber, kHuber) * inv_g;
+                    }
+
+                    // Sibling Pairwise Ranking gradient (Huber-scale normalized, 2x Top-1 emphasis)
+                    if (kPairW > 0.0f && m >= 2) {
+                        const float pair_norm = (kPairW * 4.0f / static_cast<float>(std::max(1, m - 1))) * inv_g;
+                        for (int a = 0; a < m; ++a) {
+                            const float ya = sib_children_train[grp.start + static_cast<size_t>(a)].y;
+                            for (int b = a + 1; b < m; ++b) {
+                                const float yb = sib_children_train[grp.start + static_cast<size_t>(b)].y;
+                                const float raw_dy = ya - yb;
+                                const float ady = std::abs(raw_dy);
+                                if (ady < 0.5f) continue;
+                                const float sign_ab = (raw_dy > 0.0f) ? 1.0f : -1.0f;
+                                const float top1_mult = (a == best_y_idx || b == best_y_idx) ? 2.0f : 1.0f;
+                                const float w_ab = std::min(ady / 4.0f, 2.0f) * pair_norm * top1_mult;
+                                const float margin = sign_ab * (pred_buf[a] - pred_buf[b]) * 0.5f;
+                                const float p_wrong = 1.0f / (1.0f + std::exp(std::clamp(margin, -20.0f, 20.0f)));
+                                const float pg = sign_ab * 0.5f * w_ab * p_wrong;
+                                grad_buf[a] -= pg;
+                                grad_buf[b] += pg;
+                            }
+                        }
+                    }
+
+                    for (int a = 0; a < m; ++a) {
+                        const float g = grad_buf[a];
+                        gb[grp.stage] += g;
+                        for (int p = 0; p < kPats; ++p) {
+                            tb.idx.push_back(coff_buf[a][p]);
+                            tb.val.push_back(g);
+                        }
+                    }
+                }
+            }
+
+            for (int s = 0; s < kStages; ++s) {
+                bgrad_t[static_cast<size_t>(tid) * static_cast<size_t>(kStages) + static_cast<size_t>(s)] = gb[s];
+            }
+        };
+
+        if (tw <= 1) {
+            run_slice(0);
+        } else {
+            std::vector<std::thread> ths;
+            ths.reserve(static_cast<size_t>(tw - 1));
+            for (int t = 1; t < tw; ++t) ths.emplace_back(run_slice, t);
+            run_slice(0);
+            for (auto& th : ths) th.join();
+        }
+
+        float bg[kStages]{};
+        for (int t = 0; t < tw; ++t) {
+            for (int s = 0; s < kStages; ++s) {
+                bg[s] += bgrad_t[static_cast<size_t>(t) * static_cast<size_t>(kStages) + static_cast<size_t>(s)];
+            }
+        }
+
+        touched.clear();
+        for (const auto& tb : tbufs) {
+            const size_t m = tb.idx.size();
+            for (size_t k = 0; k < m; ++k) {
+                const uint32_t idx = tb.idx[k];
+                if (seen_step[idx] != st) {
+                    seen_step[idx] = st;
+                    grad_acc[idx]  = tb.val[k];
+                    touched.push_back(static_cast<int>(idx));
+                } else {
+                    grad_acc[idx] += tb.val[k];
+                }
+            }
+        }
+
+        const double warmup = (st <= 200) ? (0.1 + 0.9 * static_cast<double>(st) / 200.0) : 1.0;
+        const double prog = static_cast<double>(st) / static_cast<double>(steps);
+        const double cos_d = 0.05 + 0.95 * 0.5 * (1.0 + std::cos(kPi * prog));
+        const float lr = static_cast<float>(base_lr * warmup * cos_d);
+
+        b1_pow *= kBeta1;
+        b2_pow *= kBeta2;
+        const float inv_bc1 = 1.0f / (1.0f - b1_pow);
+        const float inv_bc2 = 1.0f / (1.0f - b2_pow);
+
+        for (int s = 0; s < kStages; ++s) {
+            m_b[s] = kBeta1 * m_b[s] + (1.0f - kBeta1) * bg[s];
+            v_b[s] = kBeta2 * v_b[s] + (1.0f - kBeta2) * (bg[s] * bg[s]);
+            const float mh = m_b[s] * inv_bc1;
+            const float vh = v_b[s] * inv_bc2;
+            b_fp[s] -= lr * mh / (std::sqrt(vh) + kEps);
+        }
+
+        for (int idx : touched) {
+            const float g = grad_acc[static_cast<size_t>(idx)];
+            const float m = kBeta1 * m_w[static_cast<size_t>(idx)] + (1.0f - kBeta1) * g;
+            const float v = kBeta2 * v_w[static_cast<size_t>(idx)] + (1.0f - kBeta2) * (g * g);
+            m_w[static_cast<size_t>(idx)] = m;
+            v_w[static_cast<size_t>(idx)] = v;
+            const float mh = m * inv_bc1;
+            const float vh = v * inv_bc2;
+            const float wi = w_fp[static_cast<size_t>(idx)];
+            w_fp[static_cast<size_t>(idx)] = wi * (1.0f - lr * kWd) - lr * mh / (std::sqrt(vh) + kEps);
+        }
+    }
+
+    double mae1 = 0.0, rmse1 = 0.0;
+    eval_exact_fp(exact_val, mae1, rmse1);
+    double sib_mae_fp = 0.0, sib_top1_fp = 0.0, sib_conc_fp = 0.0;
+    eval_sib_fp(sib_mae_fp, sib_top1_fp, sib_conc_fp);
+
+    auto mo = std::make_shared<p2c::eval::EndgameMoEval>();
+    mo->init_v2();
+    constexpr double kScale = static_cast<double>(p2c::eval::EndgameMoEval::kV2Scale);
+    for (int s = 0; s < kStages; ++s) {
+        const long bq = std::lround(static_cast<double>(b_fp[s]) * kScale);
+        mo->bias_v2[s] = static_cast<int32_t>(std::clamp<long>(bq, -200000L, 200000L));
+        const size_t base = static_cast<size_t>(s) * static_cast<size_t>(kStates);
+        int8_t* dst = mo->weights_v2.data() + base;
+        for (int idx = 0; idx < kStates; ++idx) {
+            const float wf = w_fp[base + cmap[static_cast<size_t>(idx)]];
+            const long wq = std::lround(static_cast<double>(wf) * kScale);
+            dst[idx] = static_cast<int8_t>(std::clamp<long>(wq, -127L, 127L));
+        }
+    }
+    mo->symmetrize();
+    mo->loaded = true;
+
+    double q_mae = 0.0;
+    if (!exact_val.empty()) {
+        double q_abs = 0.0;
+        for (const auto& s : exact_val) {
+            const double pred = static_cast<double>(mo->evaluate(s.P, s.O, s.empties))
+                              / static_cast<double>(p2c::SCORE_UNIT);
+            q_abs += std::abs(pred - static_cast<double>(s.y));
+        }
+        q_mae = q_abs / static_cast<double>(exact_val.size());
+    }
+
+    double q_sib_top1 = 0.0, q_sib_conc = 0.0;
+    if (!sib_groups_val.empty()) {
+        size_t top1_ok = 0, pair_ok = 0, pair_tot = 0;
+        for (const auto& g : sib_groups_val) {
+            int32_t preds[32];
+            int best_y = 0, best_p = 0;
+            for (int i = 0; i < g.count; ++i) {
+                const auto& c = sib_children_val[g.start + static_cast<size_t>(i)];
+                preds[i] = mo->evaluate(c.P, c.O, c.empties);
+                if (c.y < sib_children_val[g.start + static_cast<size_t>(best_y)].y) best_y = i;
+                if (preds[i] < preds[best_p]) best_p = i;
+            }
+            if (best_p == best_y) ++top1_ok;
+            for (int a = 0; a < g.count; ++a) {
+                const float ya = sib_children_val[g.start + static_cast<size_t>(a)].y;
+                for (int b = a + 1; b < g.count; ++b) {
+                    const float yb = sib_children_val[g.start + static_cast<size_t>(b)].y;
+                    if (std::abs(ya - yb) < 0.5f) continue;
+                    ++pair_tot;
+                    if ((static_cast<float>(preds[a] - preds[b])) * (ya - yb) > 0.0f) ++pair_ok;
+                }
+            }
+        }
+        q_sib_top1 = static_cast<double>(top1_ok) / static_cast<double>(sib_groups_val.size());
+        q_sib_conc = (pair_tot > 0) ? (static_cast<double>(pair_ok) / static_cast<double>(pair_tot)) : 1.0;
+    }
+
+    if (fs::path(out_path).has_parent_path()) {
+        fs::create_directories(fs::path(out_path).parent_path());
+    }
+    if (!mo->save(out_path)) {
+        std::fprintf(stderr, "Error: failed to save EndgameMoEval v2 to '%s'\n", out_path.c_str());
+        return 1;
+    }
+
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("TrainEgMo v2: exact=%zu par_groups=%zu steps=%d | ExactValMAE: %.3f -> %.3f (RMSE %.3f, QuantMAE=%.3f) | SibValMAE=%.3f Top1=%.2f%%->%.2f%% Conc=%.2f%%->%.2f%% | %.2fs -> %s\n",
+                exact_train.size(), sib_groups_train.size(), steps,
+                mae0, mae1, rmse1, q_mae,
+                sib_mae_fp, sib_top1_fp * 100.0, q_sib_top1 * 100.0,
+                sib_conc_fp * 100.0, q_sib_conc * 100.0,
+                sec, out_path.c_str());
     return 0;
 }
 
