@@ -644,11 +644,13 @@ public:
     EvalOutput evaluate_cascade_lazy(uint64_t P, uint64_t O, int ply, uint64_t mP_known,
                                      int alpha, int beta, int fg_mode,
                                      bool& out_lazy_hit,
-                                     uint8_t* out_gate_stage = nullptr) const noexcept {
+                                     uint8_t* out_gate_stage = nullptr,
+                                     int empties_known = -1) const noexcept {
         const bool use_fg = (beta == alpha + 1);
         return evaluate_cascade_with_indices_neon(P, O, ply, idx_, stm_, mP_known,
                                                   alpha, beta, fg_mode, use_fg,
-                                                  out_lazy_hit, out_gate_stage);
+                                                  out_lazy_hit, out_gate_stage,
+                                                  empties_known);
     }
 
     EvalOutput evaluate_lazy_with_moves(uint64_t P, uint64_t O, int ply, uint64_t mP_known,
@@ -695,14 +697,16 @@ public:
                                  int alpha, int beta, int fg_mode,
                                  bool use_fg, uint64_t c_moves = ~0ULL,
                                  bool* out_lazy_hit = nullptr,
-                                 uint8_t* out_gate_stage = nullptr) const noexcept {
+                                 uint8_t* out_gate_stage = nullptr,
+                                 int empties_known = -1) const noexcept {
 #if defined(__ARM_NEON) || defined(__aarch64__)
         uint16x8_t eff_v[7];
         compute_d1_eff_neon(st, sq, flipped, eff_v);
         if (use_fg && (beta == alpha + 1)) {
             bool hit = false;
             const EvalOutput eo = evaluate_cascade_eff_v_neon(
-                cP, cO, child_ply, eff_v, c_moves, alpha, beta, fg_mode, true, hit, out_gate_stage
+                cP, cO, child_ply, eff_v, c_moves, alpha, beta, fg_mode, true, hit, out_gate_stage,
+                empties_known
             );
             if (out_lazy_hit) *out_lazy_hit = hit;
             return eo;
@@ -716,7 +720,7 @@ public:
         bool hit = false;
         const EvalOutput eo = evaluate_cascade_with_indices_scalar(
             cP, cO, child_ply, eff_buf, 0u, c_moves, alpha, beta, fg_mode,
-            use_fg && (beta == alpha + 1), hit, out_gate_stage
+            use_fg && (beta == alpha + 1), hit, out_gate_stage, empties_known
         );
         if (out_lazy_hit) *out_lazy_hit = hit;
         return eo;
@@ -900,17 +904,33 @@ private:
             vorrq_u64(hOP, vorrq_u64(vshlq_n_u64(hOP, 8), vshrq_n_u64(hOP, 8))),
             vOP
         );
-        const uint64x2_t vPot = vandq_u64(dilOP, vdupq_n_u64(E));
-        const uint64_t potP   = vgetq_lane_u64(vPot, 0);
-        const uint64_t potO   = vgetq_lane_u64(vPot, 1);
+        const uint64x2_t vPot    = vandq_u64(dilOP, vdupq_n_u64(E));
+        const uint64x2_t vMoves  = {mP, mO};
+        const uint64x2_t vCorn   = vandq_u64(vMoves, vdupq_n_u64(kCornerMask));
+        auto pop2 = [](uint64x2_t v) noexcept -> uint64x2_t {
+            const uint8x16_t c = vcntq_u8(vreinterpretq_u8_u64(v));
+            return vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(c)));
+        };
+        const uint64x2_t pMoves  = pop2(vMoves);
+        const uint64x2_t pPotAdj = vaddq_u64(pop2(vPot), vshlq_n_u64(pop2(vCorn), 1));
+        const uint32x4_t packed  = vminq_u32(
+            vuzp1q_u32(vreinterpretq_u32_u64(pMoves), vreinterpretq_u32_u64(pPotAdj)),
+            vdupq_n_u32(31u)
+        );
+        const uint64_t lo_pair = vgetq_lane_u64(vreinterpretq_u64_u32(packed), 0);
+        const uint64_t hi_pair = vgetq_lane_u64(vreinterpretq_u64_u32(packed), 1);
+        const int idx_mP = static_cast<int>(lo_pair & 0xFFFFFFFFULL);
+        const int idx_mO = static_cast<int>(lo_pair >> 32);
+        const int idx_pP = static_cast<int>(hi_pair & 0xFFFFFFFFULL);
+        const int idx_pO = static_cast<int>(hi_pair >> 32);
 #else
         const uint64_t potP = dilate8(O) & E;
         const uint64_t potO = dilate8(P) & E;
-#endif
         const int idx_mP = std::min(bb::popcount(mP), 31);
         const int idx_mO = std::min(bb::popcount(mO), 31);
         const int idx_pP = std::min(bb::popcount(potP) + bb::popcount(mP & kCornerMask) * 2, 31);
         const int idx_pO = std::min(bb::popcount(potO) + bb::popcount(mO & kCornerMask) * 2, 31);
+#endif
 
         return static_cast<int32_t>(tab.vmob_mob[idx_mP][idx_mO])
              + static_cast<int32_t>(tab.vmob_pot[idx_pP][idx_pO]);
@@ -1268,10 +1288,11 @@ private:
                                            uint64_t mP_known,
                                            int alpha, int beta, int fg_mode, bool use_fg,
                                            bool& out_lazy_hit,
-                                           uint8_t* out_gate_stage) const noexcept {
+                                           uint8_t* out_gate_stage,
+                                           int empties_known = -1) const noexcept {
         const int stage   = stage_for_ply(ply);
         const auto& tab   = weights_->stages[static_cast<size_t>(stage)];
-        const int empties = 64 - bb::popcount(P | O);
+        const int empties = (empties_known >= 0) ? empties_known : (64 - bb::popcount(P | O));
 
         if (!use_fg || (beta != alpha + 1) || (empties <= 20)) {
             out_lazy_hit = false;
@@ -1437,17 +1458,20 @@ private:
                                                   uint8_t stm, uint64_t mP_known,
                                                   int alpha, int beta, int fg_mode, bool use_fg,
                                                   bool& out_lazy_hit,
-                                                  uint8_t* out_gate_stage) const noexcept {
+                                                  uint8_t* out_gate_stage,
+                                                  int empties_known = -1) const noexcept {
 #if defined(__ARM_NEON) || defined(__aarch64__)
         uint16x8_t eff_v[7];
         load_eff_v(pat_idx, stm, eff_v);
         return evaluate_cascade_eff_v_neon(P, O, ply, eff_v, mP_known,
                                            alpha, beta, fg_mode, use_fg,
-                                           out_lazy_hit, out_gate_stage);
+                                           out_lazy_hit, out_gate_stage,
+                                           empties_known);
 #else
         return evaluate_cascade_with_indices_scalar(P, O, ply, pat_idx, stm, mP_known,
                                                     alpha, beta, fg_mode, use_fg,
-                                                    out_lazy_hit, out_gate_stage);
+                                                    out_lazy_hit, out_gate_stage,
+                                                    empties_known);
 #endif
     }
 
@@ -1456,7 +1480,8 @@ private:
                                                     uint8_t stm, uint64_t mP_known,
                                                     int alpha, int beta, int fg_mode, bool use_fg,
                                                     bool& out_lazy_hit,
-                                                    uint8_t* out_gate_stage) const noexcept {
+                                                    uint8_t* out_gate_stage,
+                                                    int empties_known = -1) const noexcept {
         const auto& tbl = tables();
         const int stage = stage_for_ply(ply);
         const auto& tab = weights_->stages[static_cast<size_t>(stage)];
@@ -1491,7 +1516,7 @@ private:
         const int64_t y_s1_q4 = static_cast<int64_t>(lin_sum_q4) + fm_q4;
         const uint16_t sigma_q = eofm_sqrt_lut()[std::min<uint32_t>(var_sum >> 8, 255u)];
 
-        const int empties      = 64 - bb::popcount(P | O);
+        const int empties      = (empties_known >= 0) ? empties_known : (64 - bb::popcount(P | O));
         const bool gate_active = use_fg && (beta == alpha + 1) && (empties > 20);
         const auto& gp         = fg_params_.params[static_cast<size_t>(stage)][static_cast<size_t>(fg_mode & 1)];
 

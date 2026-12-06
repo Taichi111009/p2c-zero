@@ -11,6 +11,7 @@
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -62,7 +63,9 @@ inline bool merge_eofm_fg_into_mpc_csv(const std::string& mpc_csv_path,
         std::string line;
         while (std::getline(ifs, line)) {
             const size_t ns = line.find_first_not_of(" \t");
-            if (ns != std::string::npos && line.compare(ns, 9, "# eofm_fg:") == 0) {
+            constexpr std::string_view kFgPrefix = "# eofm_fg:";
+            if (ns != std::string::npos &&
+                line.compare(ns, kFgPrefix.size(), kFgPrefix.data(), kFgPrefix.size()) == 0) {
                 continue; // replace old # eofm_fg: directives
             }
             kept_lines.push_back(std::move(line));
@@ -214,9 +217,16 @@ inline FastGateCalibResult calibrate_fastgate(const eval::EoFmEval& base_eval,
             const bool true_low  = (static_cast<int>(s.y_full) <= alpha);
             const bool true_high = (static_cast<int>(s.y_full) >= beta);
 
-            if (s.empties > 20) {
+            // Runtime (eval_eofm.hpp) bypasses both Gate-1 and Gate-2 when empties <= 20.
+            if (s.empties <= 20) continue;
+
+            {
                 int m1 = ((static_cast<int>(c1_q8) * static_cast<int>(s.sigma_q)) >> 8) + static_cast<int>(b1);
-                if (s.empties <= 28) m1 += (29 - static_cast<int>(s.empties)) * 64;
+                if (s.empties <= 24) {
+                    m1 += (29 - static_cast<int>(s.empties)) * 96;
+                } else if (s.empties <= 28) {
+                    m1 += (29 - static_cast<int>(s.empties)) * 64;
+                }
                 const bool c_lo = (static_cast<int>(s.y_s1) + m1 <= alpha);
                 const bool c_hi = (static_cast<int>(s.y_s1) - m1 >= beta);
                 if (c_lo || c_hi) {
@@ -235,7 +245,11 @@ inline FastGateCalibResult calibrate_fastgate(const eval::EoFmEval& base_eval,
             }
             if (eval_g2) {
                 int m2 = ((static_cast<int>(c2_q8) * static_cast<int>(s.sigma_q)) >> 8) + static_cast<int>(b2);
-                if (s.empties <= 28) m2 += std::max(0, 29 - static_cast<int>(s.empties)) * 32;
+                if (s.empties <= 24) {
+                    m2 += (29 - static_cast<int>(s.empties)) * 48;
+                } else if (s.empties <= 28) {
+                    m2 += (29 - static_cast<int>(s.empties)) * 32;
+                }
                 const bool c_lo = (static_cast<int>(s.y_g2) + m2 <= alpha);
                 const bool c_hi = (static_cast<int>(s.y_g2) - m2 >= beta);
                 if (c_lo || c_hi) {

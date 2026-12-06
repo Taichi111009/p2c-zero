@@ -1175,7 +1175,6 @@ public:
 
         std::vector<SparseKV> grad_kv;
         grad_kv.reserve(bs * kNumS1Inst);
-        std::vector<uint32_t> uniq_keys;
 
         for (int ep = 0; ep < epochs; ++ep) {
             for (size_t i = samples.size() - 1; i > 0; --i) {
@@ -1331,8 +1330,8 @@ public:
                 }
                 dst.w_tilde = eval::clamp_s16_sym(static_cast<int32_t>(std::lround(w_fp * 2048.0 - self_q4)));
 
-                const double v_q = std::lround(static_cast<double>(var_fp_[gz_base + gzc]) * 2048.0);
-                dst.var = static_cast<uint16_t>(std::clamp(v_q, 0.0, 65535.0));
+                const long v_q = std::lround(static_cast<double>(var_fp_[gz_base + gzc]) * 2048.0);
+                dst.var = static_cast<uint16_t>(std::clamp<long>(v_q, 0L, 65535L));
             }
 
             // Quantize Stage-2 Rest (180,063 states)
@@ -2007,34 +2006,6 @@ private:
         if (static_cast<int>(pair_work_.size()) < active_threads) {
             pair_work_.resize(static_cast<size_t>(active_threads));
         }
-    }
-
-    template <typename Vec>
-    static void collect_shard_kv(const std::vector<ThreadGrad>& wlist,
-                                 const std::vector<ThreadGrad>& plist,
-                                 bool has_pairs, int active_threads,
-                                 Vec ThreadGrad::* member,
-                                 uint32_t stride_per_canon,
-                                 int shard_id,
-                                 std::vector<SparseKV>& out) {
-        out.clear();
-        for (int t = 0; t < active_threads; ++t) {
-            for (const auto& kv : (wlist[static_cast<size_t>(t)].*member)) {
-                if (static_cast<int>((kv.key / stride_per_canon) & 3u) == shard_id) {
-                    out.push_back(kv);
-                }
-            }
-            if (has_pairs) {
-                for (const auto& kv : (plist[static_cast<size_t>(t)].*member)) {
-                    if (static_cast<int>((kv.key / stride_per_canon) & 3u) == shard_id) {
-                        out.push_back(kv);
-                    }
-                }
-            }
-        }
-        std::sort(out.begin(), out.end(), [](const SparseKV& a, const SparseKV& b) {
-            return a.key < b.key;
-        });
     }
 
     void apply_sharded_updates(int active_threads, const EoFmTrainConfig& cfg, bool has_pairs) {
