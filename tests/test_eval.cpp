@@ -1,3 +1,4 @@
+#include <random>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +14,7 @@
 #include "eval/eval_common.hpp"
 #include "eval/endgame_mo.hpp"
 #include "eval/eval_eofm.hpp"
+#include "eval/eval_p2core.hpp"
 #include "eval/eval_l2_hybrid.hpp"
 #include "eval/eval_ntuple.hpp"
 
@@ -746,6 +748,121 @@ void test_egmo_v2(const std::vector<SamplePos>& positions) {
 
 } // namespace
 
+
+static void test_p2core_eval(const std::vector<SamplePos>& positions) {
+    using p2c::eval::P2CoreEval;
+    using p2c::eval::EvalOutput;
+
+    static_assert(sizeof(P2CoreEval::StageTable) < 1024u * 1024u, "StageTable must fit in 1 MiB L2");
+    static_assert(offsetof(P2CoreEval::StageTable, var) < 750u * 1024u, "Hot linear+NL block must fit in 750 KiB");
+
+    auto w = std::make_shared<P2CoreEval::Weights>();
+    std::mt19937 rng(0x52C06401u);
+    std::uniform_int_distribution<int> wdist(-800, 800);
+    std::uniform_int_distribution<int> vdist(0, 120);
+    std::uniform_int_distribution<int> w1dist(-160, 160);
+    std::uniform_int_distribution<int> w2dist(-40, 40);
+
+    for (int st = 0; st < P2CoreEval::kNumStages; ++st) {
+        auto& tab = w->stages[static_cast<size_t>(st)];
+        tab.linear_bias = wdist(rng);
+        for (int i = 0; i < P2CoreEval::kTotalStates; ++i) {
+            tab.w[i] = static_cast<int16_t>(wdist(rng));
+        }
+        for (int i = 0; i < P2CoreEval::kVarStates; ++i) {
+            tab.var[i] = static_cast<uint8_t>(vdist(rng));
+        }
+        tab.nl_enabled = 1u;
+        for (int j = 0; j < P2CoreEval::kNlHidden; ++j) {
+            tab.nl_b1[j] = wdist(rng);
+            tab.nl_w2[j] = static_cast<int16_t>(w2dist(rng));
+            for (int k = 0; k < P2CoreEval::kNumGroups; ++k) {
+                tab.nl_w1[j][k] = static_cast<int16_t>(w1dist(rng));
+            }
+        }
+    }
+    w->symmetrize();
+
+    // Save / load round-trip with FNV-1a64 checksum verification
+    const std::string tmp_path = "/tmp/test_p2core_weights.p2z";
+    assert(w->save(tmp_path));
+    auto w2 = std::make_shared<P2CoreEval::Weights>();
+    assert(w2->load(tmp_path));
+    std::remove(tmp_path.c_str());
+
+    P2CoreEval ev_full(w2, true, true);
+    P2CoreEval ev_lin(w2, false, false);
+    size_t checked = 0;
+    size_t nl_diff_cnt = 0;
+    size_t sig_nz_cnt = 0;
+
+    const size_t limit = std::min<size_t>(positions.size(), 400u);
+    for (size_t idx = 0; idx < limit; ++idx) {
+        const auto& pos = positions[idx];
+        const uint64_t mP = p2c::bb::get_moves(pos.P, pos.O);
+        if (!mP) continue;
+
+        for (int pass_toggle = 0; pass_toggle < 2; ++pass_toggle) {
+            ev_full.reset(pos.P, pos.O);
+            ev_lin.reset(pos.P, pos.O);
+            if (pass_toggle == 1) {
+                // Exercise stm=1 path via make_pass / unmake_pass around a virtual parent
+                ev_full.reset(pos.O, pos.P);
+                ev_full.make_pass();
+                ev_lin.reset(pos.O, pos.P);
+                ev_lin.make_pass();
+            }
+
+            const EvalOutput e_full = ev_full.evaluate(pos.P, pos.O, pos.ply);
+            const EvalOutput e_stat = ev_full.evaluate_stateless(pos.P, pos.O, pos.ply);
+            assert(e_full.score == e_stat.score && e_full.sigma == e_stat.sigma);
+            if (e_full.sigma > 0u) ++sig_nz_cnt;
+
+            const EvalOutput e_lin = ev_lin.evaluate(pos.P, pos.O, pos.ply);
+            assert(e_lin.sigma == 0u);
+            if (e_full.score != e_lin.score) ++nl_diff_cnt;
+
+            P2CoreEval::PreInvertedState d1_st{};
+            ev_full.prepare_d1_state(d1_st);
+
+            const int sq = p2c::bb::ctz(mP);
+            const uint64_t fl = p2c::bb::calc_flip_unchecked(pos.P, pos.O, sq);
+            const uint64_t cP = pos.O ^ fl;
+            const uint64_t cO = pos.P ^ fl ^ (1ULL << sq);
+            const int cply = std::min(pos.ply + 1, 59);
+
+            const EvalOutput e_d1 = ev_full.evaluate_d1_child(
+                d1_st, sq, fl, cP, cO, cply, -p2c::SCORE_MAX, p2c::SCORE_MAX, 0, false, ~0ULL
+            );
+            const int16_t mo_sc = ev_full.eval_mo_delta_neon(d1_st, sq, fl, cply);
+
+            ev_full.make_move(pos.P, pos.O, sq, fl);
+            const EvalOutput e_child_inc = ev_full.evaluate(cP, cO, cply);
+            ev_full.unmake_move(pos.P, pos.O, sq, fl);
+
+            ev_lin.make_move(pos.P, pos.O, sq, fl);
+            const EvalOutput e_child_lin = ev_lin.evaluate(cP, cO, cply);
+            ev_lin.unmake_move(pos.P, pos.O, sq, fl);
+
+            assert(e_d1.score == e_child_inc.score);
+            assert(e_d1.sigma == 0u); // d=1 leaf MUST NOT touch cold var[]
+            assert(mo_sc == e_child_lin.score);
+
+            // Verify unmake restored exact parent evaluation
+            const EvalOutput e_after = ev_full.evaluate(pos.P, pos.O, pos.ply);
+            assert(e_after.score == e_full.score && e_after.sigma == e_full.sigma);
+            ++checked;
+        }
+    }
+    assert(checked > 400);
+    assert(nl_diff_cnt > 0);
+    assert(sig_nz_cnt == checked);
+    std::printf("[PASS] P2CoreEval L2-resident (%.1f KiB/stage, hot=%.1f KiB): inc/d1/MO/NL/sigma/save-load exact (%zu checks)\n",
+                static_cast<double>(sizeof(P2CoreEval::StageTable)) / 1024.0,
+                static_cast<double>(offsetof(P2CoreEval::StageTable, var)) / 1024.0,
+                checked);
+}
+
 int main() {
     // Verify Candidate A pattern state breakdown invariants
     static_assert(FusedNTupleEval::kNumTypes == 16);
@@ -1191,6 +1308,7 @@ int main() {
 
     test_eofm_all(positions);
     test_egmo_v2(positions);
+    test_p2core_eval(positions);
 
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;

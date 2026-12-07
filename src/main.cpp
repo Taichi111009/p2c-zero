@@ -21,6 +21,7 @@
 #include "eval/endgame_mo.hpp"
 #include "eval/eval_baseline.hpp"
 #include "eval/eval_eofm.hpp"
+#include "eval/eval_p2core.hpp"
 #include "eval/eval_l2_hybrid.hpp"
 #include "eval/eval_ntuple.hpp"
 #include "search/mpc.hpp"
@@ -31,6 +32,7 @@
 #include "train/selfplay.hpp"
 #include "train/trainer.hpp"
 #include "train/trainer_eofm.hpp"
+#include "train/trainer_p2core.hpp"
 
 namespace fs = std::filesystem;
 
@@ -44,7 +46,11 @@ enum class ModelKind {
     CandAAuto,
     CandB8,
     CandB16,
-    EoFm50
+    EoFm50,
+    P2Core,
+    P2CoreLin,
+    P2CoreNl,
+    P2CoreSig
 };
 
 inline bool parse_model_kind(const std::string& s, ModelKind& out) {
@@ -56,6 +62,10 @@ inline bool parse_model_kind(const std::string& s, ModelKind& out) {
     if (s == "cand_b8")         { out = ModelKind::CandB8; return true; }
     if (s == "cand_b16")        { out = ModelKind::CandB16; return true; }
     if (s == "eofm_50" || s == "eofm") { out = ModelKind::EoFm50; return true; }
+    if (s == "p2core")                 { out = ModelKind::P2Core; return true; }
+    if (s == "p2core_lin")             { out = ModelKind::P2CoreLin; return true; }
+    if (s == "p2core_nl")              { out = ModelKind::P2CoreNl; return true; }
+    if (s == "p2core_sig")             { out = ModelKind::P2CoreSig; return true; }
     return false;
 }
 
@@ -69,6 +79,10 @@ inline const char* model_kind_name(ModelKind mk) noexcept {
         case ModelKind::CandB8:      return "cand_b8";
         case ModelKind::CandB16:     return "cand_b16";
         case ModelKind::EoFm50:      return "eofm_50";
+        case ModelKind::P2Core:      return "p2core";
+        case ModelKind::P2CoreLin:   return "p2core_lin";
+        case ModelKind::P2CoreNl:    return "p2core_nl";
+        case ModelKind::P2CoreSig:   return "p2core_sig";
     }
     return "unknown";
 }
@@ -194,6 +208,22 @@ inline bool dispatch_eval(ModelKind mk, const std::string& weights_path, Fn&& fn
                 return false;
             }
             fn(ev);
+            return true;
+        }
+        case ModelKind::P2Core:
+        case ModelKind::P2CoreLin:
+        case ModelKind::P2CoreNl:
+        case ModelKind::P2CoreSig: {
+            auto w = std::make_shared<P2CoreEval::Weights>();
+            if (!weights_path.empty() && !w->load(weights_path)) {
+                std::fprintf(stderr, "Error: failed to load P2Core .p2z from '%s'\n", weights_path.c_str());
+                return false;
+            }
+            (void)pwl_csv;
+            (void)fg_csv;
+            const bool use_nl  = (mk == ModelKind::P2Core || mk == ModelKind::P2CoreNl);
+            const bool use_sig = (mk == ModelKind::P2Core || mk == ModelKind::P2CoreSig);
+            fn(P2CoreEval(w, use_nl, use_sig));
             return true;
         }
     }
@@ -1886,6 +1916,86 @@ inline int cmd_train_eofm(const ArgParser& ap) {
     return rep.saved ? 0 : 1;
 }
 
+
+inline int cmd_train_p2core(const ArgParser& ap) {
+    const std::string ring_v2_p = ap.get_str("--ring-v2", "");
+    const std::string out_p2z   = ap.get_str("--out", "p2core_v1.p2z");
+    const uint64_t    ring_cap  = ap.get_u64("--ring-cap", 0ULL);
+    if (ring_v2_p.empty()) {
+        std::fprintf(stderr, "Error: train-p2core requires --ring-v2 <path>\n");
+        return 1;
+    }
+    p2c::train::MmapRingBufferV2 ring_v2;
+    if (!ring_v2.open(ring_v2_p, ring_cap, false, true) || ring_v2.size() == 0) {
+        std::fprintf(stderr, "Error: failed to open v2 ring buffer '%s'\n", ring_v2_p.c_str());
+        return 1;
+    }
+    if (fs::path(out_p2z).has_parent_path()) {
+        fs::create_directories(fs::path(out_p2z).parent_path());
+    }
+
+    p2c::train::P2CoreTrainConfig cfg{};
+    cfg.num_threads   = ap.get_int("--threads", 4);
+    cfg.batch_size    = ap.get_int("--batch", 4096);
+    cfg.phase1_epochs = ap.get_int("--phase1-epochs", 4);
+    cfg.phase2_epochs = ap.get_int("--phase2-epochs", 4);
+    cfg.sigma_epochs  = ap.get_int("--sigma-epochs", 6);
+    cfg.p1_lr_start   = static_cast<float>(ap.get_double("--p1-lr", 0.035));
+    cfg.p1_lr_end     = static_cast<float>(ap.get_double("--p1-lr-end", 0.005));
+    cfg.p2_lr_start   = static_cast<float>(ap.get_double("--p2-lr", 0.010));
+    cfg.p2_lr_end     = static_cast<float>(ap.get_double("--p2-lr-end", 0.001));
+    cfg.sigma_lr      = static_cast<float>(ap.get_double("--sigma-lr", 0.025));
+    cfg.recent_ratio  = static_cast<float>(ap.get_double("--recent-ratio", 0.0));
+    cfg.recent_window = ap.get_u64("--recent-window", 0ULL);
+    cfg.train_nl_head = !ap.has_flag("--no-nl-head");
+    cfg.train_sigma   = !ap.has_flag("--no-sigma");
+    cfg.seed          = ap.get_u64("--seed", 0xC0DE6401ULL);
+
+    p2c::train::P2CoreTrainer trainer(cfg.seed);
+    const auto rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg);
+    std::printf("TrainP2Core: Train=%llu Val=%llu | P1(MAE=%.3f mid20_30=%.3f) -> P2(MAE=%.3f mid20_30=%.3f nl_stages=%d/%d) | SigRMSE=%.3f | QuantRMS=%.4f (%s) saved=%d (%.1fs)\n",
+                static_cast<unsigned long long>(rep.train_count),
+                static_cast<unsigned long long>(rep.val_count),
+                rep.phase1_val.overall_mae_discs,
+                rep.phase1_val.mid20_30_mae,
+                rep.phase2_val.overall_mae_discs,
+                rep.phase2_val.mid20_30_mae,
+                rep.nl_stages_enabled, p2c::eval::P2CoreEval::kNumStages,
+                rep.sigma_rmse_discs,
+                rep.quant_rms_discs,
+                rep.quant_passed ? "PASS" : "WARN",
+                rep.saved ? 1 : 0,
+                rep.elapsed_sec);
+    return rep.saved ? 0 : 1;
+}
+
+inline int cmd_convert_eofm_to_p2core(const ArgParser& ap) {
+    const std::string in_p2z  = ap.get_str("--in", "");
+    const std::string out_p2z = ap.get_str("--out", "");
+    if (in_p2z.empty() || out_p2z.empty()) {
+        std::fprintf(stderr, "Error: convert-eofm-to-p2core requires --in <eofm.p2z> --out <p2core.p2z>\n");
+        return 1;
+    }
+    auto src = std::make_shared<p2c::eval::EoFmEval::Weights>();
+    if (!src->load_p2z(in_p2z)) {
+        std::fprintf(stderr, "Error: failed to load EoFm weights from '%s'\n", in_p2z.c_str());
+        return 1;
+    }
+    auto dst = p2c::eval::P2CoreEval::convert_from_eofm(*src);
+    if (fs::path(out_p2z).has_parent_path()) {
+        fs::create_directories(fs::path(out_p2z).parent_path());
+    }
+    if (!dst->save(out_p2z)) {
+        std::fprintf(stderr, "Error: failed to save P2Core weights to '%s'\n", out_p2z.c_str());
+        return 1;
+    }
+    std::printf("Converted EoFm '%s' (%.2f MiB) -> P2Core '%s' (%.2f MiB, %.1f KiB/stage)\n",
+                in_p2z.c_str(), static_cast<double>(src->memory_bytes()) / (1024.0 * 1024.0),
+                out_p2z.c_str(), static_cast<double>(dst->memory_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(sizeof(p2c::eval::P2CoreEval::StageTable)) / 1024.0);
+    return 0;
+}
+
 inline int cmd_calibrate_fastgate(const ArgParser& ap) {
     const std::string weights   = ap.get_str("--weights", "");
     const std::string mpc_p     = ap.get_str("--mpc-csv", "");
@@ -3170,6 +3280,8 @@ inline void print_usage() {
         "  selfplay-dcr       Run DCR deep self-play & pair generation into MmapRingBufferV2 (--model eofm_50, --ring-v2, --fast-gate)\n"
         "  train              Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate (--ring-v2, --spatial-sub, --learn-alpha, --slope-reg, --eb-kf/ks, --fast-loss-weight)\n"
         "  train-eofm         3-stage tabula-rasa trainer for eofm_50 (.p2z) with OOF Faithful sigma (--ring-v2, --out, --phase1-epochs, --phase2-epochs, --recent-ratio)\n"
+        "  train-p2core       3-stage trainer for L2-resident p2core (64-pat linear + L1 NL head + split uint8 sigma) (--ring-v2, --out, --no-nl-head, --no-sigma)\n"
+        "  convert-eofm-to-p2core  Convert existing eofm_50 .p2z weights into p2core .p2z warm-start (--in, --out)\n"
         "  calibrate-mpc      Calibrate eg_d2 MPC (d=2..16) & endgame MPC (15..30) to CSV (--ring-v2, --pwl-csv, --high-depth-samples, --eg-max, --eg-samples)\n"
         "  calibrate-fastgate Collect real NWS search leaves and binary-search 2-stage FastGate thresholds (--weights, --mpc-csv, --out, --merge-mpc)\n"
         "  calibrate-pwl  Fit odd-symmetric per-ply 2-segment PWL integer scaling (--ring-v2, --samples, --out)\n"
@@ -3195,6 +3307,8 @@ int main(int argc, char** argv) {
     if (sub == "selfplay-dcr")       return cmd_selfplay_dcr(ap);
     if (sub == "train")              return cmd_train(ap);
     if (sub == "train-eofm")         return cmd_train_eofm(ap);
+    if (sub == "train-p2core")       return cmd_train_p2core(ap);
+    if (sub == "convert-eofm-to-p2core") return cmd_convert_eofm_to_p2core(ap);
     if (sub == "calibrate-mpc")      return cmd_calibrate_mpc(ap);
     if (sub == "calibrate-fastgate") return cmd_calibrate_fastgate(ap);
     if (sub == "calibrate-pwl") return cmd_calibrate_pwl(ap);

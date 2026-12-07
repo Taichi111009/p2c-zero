@@ -44,7 +44,8 @@ EVAL_HDRS := \
 	src/eval/endgame_mo.hpp \
 	src/eval/eval_ntuple.hpp \
 	src/eval/eval_l2_hybrid.hpp \
-	src/eval/eval_eofm.hpp
+	src/eval/eval_eofm.hpp \
+	src/eval/eval_p2core.hpp
 
 SEARCH_HDRS := \
 	src/eval/eval_common.hpp \
@@ -61,6 +62,7 @@ TRAIN_HDRS := \
 	src/train/selfplay.hpp \
 	src/train/trainer.hpp \
 	src/train/trainer_eofm.hpp \
+	src/train/trainer_p2core.hpp \
 	src/train/quantize.hpp \
 	src/train/mpc_calibrator.hpp \
 	src/train/fastgate_calibrator.hpp
