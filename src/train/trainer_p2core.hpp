@@ -24,10 +24,10 @@ struct P2CoreTrainConfig {
     int      phase1_epochs  = 4;
     int      phase2_epochs  = 4;
     int      sigma_epochs   = 6;
-    float    p1_lr_start    = 0.035f;
-    float    p1_lr_end      = 0.005f;
-    float    p2_lr_start    = 0.010f;
-    float    p2_lr_end      = 0.001f;
+    float    p1_lr_start    = 0.15f;
+    float    p1_lr_end      = 0.02f;
+    float    p2_lr_start    = 0.020f;
+    float    p2_lr_end      = 0.002f;
     float    sigma_lr       = 0.025f;
     float    l2_reg         = 1.0e-5f;
     float    huber_delta    = 6.0f;
@@ -114,7 +114,7 @@ public:
             std::vector<float> w;
             std::vector<float> w_g2;
             float bias    = 0.0f;
-            float bias_g2 = 1.0f;
+            float bias_g2 = 1.0e-4f;
 
             float nl_w1[kNlHidden][kNumGroups]{};
             float nl_w1_g2[kNlHidden][kNumGroups]{};
@@ -133,9 +133,9 @@ public:
                   var(kVarStates, 0.0f),
                   var_g2(kVarStates, 1.0f) {
                 for (int j = 0; j < kNlHidden; ++j) {
-                    nl_b1_g2[j] = 1.0f;
-                    nl_w2_g2[j] = 1.0f;
-                    for (int k = 0; k < kNumGroups; ++k) nl_w1_g2[j][k] = 1.0f;
+                    nl_b1_g2[j] = 1.0e-4f;
+                    nl_w2_g2[j] = 1.0e-4f;
+                    for (int k = 0; k < kNumGroups; ++k) nl_w1_g2[j][k] = 1.0e-4f;
                 }
             }
         };
@@ -303,7 +303,7 @@ public:
                         const float diff = pred - static_cast<float>(target_d);
                         const float hgrad = (std::abs(diff) <= cfg.huber_delta)
                             ? diff : (diff > 0.0f ? cfg.huber_delta : -cfg.huber_delta);
-                        const float g_scaled = (wt * hgrad) / static_cast<float>(bn);
+                        const float g_scaled = (wt * hgrad) / static_cast<float>(kNumPatterns);
                         bg[static_cast<size_t>(st_id)] += g_scaled;
                         for (int p = 0; p < kNumPatterns; ++p) {
                             out.push_back(GradEntry{
@@ -328,6 +328,7 @@ public:
                 for (int st = 0; st < kNumStages; ++st) {
                     float gb = 0.0f;
                     for (int t = 0; t < n_threads; ++t) gb += t_bias[static_cast<size_t>(t)][static_cast<size_t>(st)];
+                    gb /= static_cast<float>(bn);
                     if (gb != 0.0f) {
                         stages[static_cast<size_t>(st)].bias_g2 += gb * gb;
                         stages[static_cast<size_t>(st)].bias -= lr * gb / std::sqrt(stages[static_cast<size_t>(st)].bias_g2);

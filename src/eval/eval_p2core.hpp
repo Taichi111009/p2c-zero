@@ -726,10 +726,10 @@ private:
             prod           = vmlal_high_s16(prod, vw, vx);
             const int32_t z = tab.nl_b1[j] + vaddvq_s32(prod);
             const int32_t a = std::clamp<int32_t>(asr32<8>(z), 0, 127);
-            const int32_t s = (a * a) >> 7;
+            const int32_t s = (a * a) >> 3;
             nl_q3 += static_cast<int32_t>(tab.nl_w2[j]) * s;
         }
-        return nl_q3;
+        return asr32<4>(nl_q3 + 8);
 #else
         int32_t nl_q3 = 0;
         for (int j = 0; j < kNlHidden; ++j) {
@@ -738,10 +738,10 @@ private:
                 z += static_cast<int32_t>(tab.nl_w1[j][k]) * static_cast<int32_t>(x[k]);
             }
             const int32_t a = std::clamp<int32_t>(asr32<8>(z), 0, 127);
-            const int32_t s = (a * a) >> 7;
+            const int32_t s = (a * a) >> 3;
             nl_q3 += static_cast<int32_t>(tab.nl_w2[j]) * s;
         }
-        return nl_q3;
+        return asr32<4>(nl_q3 + 8);
 #endif
     }
 
