@@ -671,9 +671,9 @@ public:
                    : cfg.endgame_wld_empties);
 
         const bool exact_eg = (empties <= eff_exact_eg);
-        const bool wld_eg   = (!use_eg_ladder && !exact_eg && eff_wld_eg > eff_exact_eg &&
+        const bool wld_eg   = (!ladder_timed && !exact_eg && eff_wld_eg > eff_exact_eg &&
                                empties <= eff_wld_eg);
-        const bool sel_eg   = (!use_eg_ladder && !exact_eg && cfg.mpc_enabled && mpc_ != nullptr &&
+        const bool sel_eg   = (!ladder_timed && !exact_eg && cfg.mpc_enabled && mpc_ != nullptr &&
                                cfg.endgame_mpc_empties > eff_exact_eg &&
                                empties <= cfg.endgame_mpc_empties &&
                                mpc_->has_eg_entries());
@@ -1472,9 +1472,9 @@ private:
                        ? std::min(cfg.endgame_wld_empties, 21)
                        : cfg.endgame_wld_empties);
             const bool exact_eg = (empties <= eff_exact_eg);
-            const bool wld_eg   = (!use_eg_ladder && !exact_eg && eff_wld_eg > eff_exact_eg &&
+            const bool wld_eg   = (!ladder_timed && !exact_eg && eff_wld_eg > eff_exact_eg &&
                                    empties <= eff_wld_eg);
-            const bool sel_eg   = (!use_eg_ladder && !exact_eg && cfg.mpc_enabled && mpc_ != nullptr &&
+            const bool sel_eg   = (!ladder_timed && !exact_eg && cfg.mpc_enabled && mpc_ != nullptr &&
                                    cfg.endgame_mpc_empties > eff_exact_eg &&
                                    empties <= cfg.endgame_mpc_empties &&
                                    mpc_->has_eg_entries());
@@ -2371,25 +2371,16 @@ private:
                     return false;
                 };
 
-                // Edax-style static eval gate: avoid wasted opposite-side shallow probe
-                const float t_gate = is_eg_mpc
-                    ? cur_eg_t
-                    : mpc_->effective_t(cur_mid_t, empties, cfg.mpc_dyn_t);
-                const float scale_gate = mpc_->neural_scale(leaf_sig_used, ply);
-                const int eval_error = static_cast<int>(std::ceil(
-                    t_gate * scale_gate * 0.5f * (sigma_0 + me.sigma)
-                ));
+                // One-sided MPC probe with 1.5*s_leaf bound gate (zero opposite-side fallback)
+                const int gate_pad = static_cast<int>(std::ceil(1.5f * s_leaf));
                 const int eval_sc = static_cast<int>(static_eo.score);
-                const bool can_beta  = (eval_sc >= beta - eval_error);
-                const bool can_alpha = (eval_sc < alpha + eval_error);
-                const bool beta_first = (eval_sc >= (alpha + beta) / 2);
-                if (beta_first) {
-                    if (!(can_beta && try_beta_probe())) {
-                        if (can_alpha) (void)try_alpha_probe();
+                if (eval_sc >= (alpha + beta) / 2) {
+                    if (eval_sc >= beta + margin - gate_pad) {
+                        (void)try_beta_probe();
                     }
                 } else {
-                    if (!(can_alpha && try_alpha_probe())) {
-                        if (can_beta) (void)try_beta_probe();
+                    if (eval_sc <= alpha - margin + gate_pad) {
+                        (void)try_alpha_probe();
                     }
                 }
 
