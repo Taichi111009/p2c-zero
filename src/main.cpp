@@ -769,7 +769,7 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
     }
 
     p2c::train::MpcCalibConfig mcfg{};
-    const int def_mpc_d       = (mk == ModelKind::EoFm50) ? 16 : 8;
+    const int def_mpc_d       = (mk == ModelKind::EoFm50 || mk == ModelKind::P2Core || mk == ModelKind::P2CoreLin || mk == ModelKind::P2CoreNl || mk == ModelKind::P2CoreSig) ? 16 : 8;
     mcfg.max_depth            = ap.get_int("--max-depth", def_mpc_d);
     mcfg.samples_per_bucket   = ap.get_int("--samples-per-bucket", 128);
     mcfg.high_depth_samples   = ap.get_int("--high-depth-samples", 32);
@@ -1945,9 +1945,14 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.p2_lr_start   = static_cast<float>(ap.get_double("--p2-lr", 0.010));
     cfg.p2_lr_end     = static_cast<float>(ap.get_double("--p2-lr-end", 0.001));
     cfg.sigma_lr      = static_cast<float>(ap.get_double("--sigma-lr", 0.025));
-    cfg.recent_ratio  = static_cast<float>(ap.get_double("--recent-ratio", 0.0));
-    cfg.recent_window = ap.get_u64("--recent-window", 0ULL);
-    cfg.train_nl_head = !ap.has_flag("--no-nl-head");
+    cfg.l2_reg         = static_cast<float>(ap.get_double("--l2-reg", 2.0e-4));
+    cfg.pair_weight    = static_cast<float>(ap.get_double("--pair-weight", 0.25));
+    cfg.gen_half_life  = static_cast<float>(ap.get_double("--gen-half-life", 75.0));
+    cfg.gen_min_weight = static_cast<float>(ap.get_double("--gen-min-weight", 0.20));
+    cfg.use_wdl_loss   = !ap.has_flag("--no-wdl-loss");
+    cfg.recent_ratio   = static_cast<float>(ap.get_double("--recent-ratio", 0.0));
+    cfg.recent_window  = ap.get_u64("--recent-window", 0ULL);
+    cfg.train_nl_head  = !ap.has_flag("--no-nl-head");
     cfg.train_sigma   = !ap.has_flag("--no-sigma");
     cfg.seed          = ap.get_u64("--seed", 0xC0DE6401ULL);
 

@@ -33,6 +33,9 @@ struct P2CoreTrainConfig {
     float    parent_l2_reg  = 2.0e-5f; // Mild L2 on P2-HPF parent sub-tuples
     float    pair_weight    = 0.25f;   // PairRank logistic loss weight on Sample32 pairs
     float    huber_delta    = 6.0f;
+    float    gen_half_life  = 75.0f;   // Exponential decay half-life (generations) for non-exact targets (0 = disabled)
+    float    gen_min_weight = 0.20f;   // Floor weight for oldest non-exact generations
+    bool     use_wdl_loss   = true;    // Band-scheduled Huber + WDL sigmoid cross-entropy hybrid loss
     float    recent_ratio   = 0.0f;
     uint64_t recent_window  = 0ULL;
     bool     train_nl_head  = true;
@@ -171,6 +174,43 @@ public:
         train_idx.reserve(static_cast<size_t>(total_n));
         val_idx.reserve(static_cast<size_t>(total_n / 18 + 64));
 
+        uint16_t max_gen = 0u;
+        for (uint64_t i = 0; i < total_n; ++i) {
+            const Sample32& s = ring.at(i);
+            if (s.weight_q8 == 0u || (s.P == 0ULL && s.O == 0ULL)) continue;
+            if (s.gen_id > max_gen) max_gen = s.gen_id;
+        }
+        const uint16_t hi_gen_thresh = static_cast<uint16_t>(max_gen / 2u);
+
+        auto gen_weight = [&](uint16_t gid, bool is_exact) noexcept -> float {
+            if (cfg.gen_half_life <= 0.0f || max_gen == 0u) return 1.0f;
+            const float age = static_cast<float>((max_gen > gid) ? (max_gen - gid) : 0u);
+            if (is_exact) {
+                const float hl = cfg.gen_half_life * 3.0f;
+                return std::max(0.65f, std::exp(-0.69314718f * age / hl));
+            }
+            return std::max(cfg.gen_min_weight, std::exp(-0.69314718f * age / cfg.gen_half_life));
+        };
+
+        auto loss_grad_scalar = [&](int st_id, float pred, float target) noexcept -> float {
+            if (!cfg.use_wdl_loss) {
+                const float diff = pred - target;
+                return (std::abs(diff) <= cfg.huber_delta)
+                    ? diff : (diff > 0.0f ? cfg.huber_delta : -cfg.huber_delta);
+            }
+            const auto bs = EoFmTrainer::band_schedule(st_id >> 1);
+            const float diff = pred - target;
+            const float d_hub = (std::abs(diff) <= static_cast<float>(bs.huber_delta))
+                ? diff : (diff > 0.0f ? static_cast<float>(bs.huber_delta) : -static_cast<float>(bs.huber_delta));
+            const float tau = static_cast<float>(bs.wdl_tau);
+            const float av  = std::clamp(pred / tau, -16.0f, 16.0f);
+            const float bv  = std::clamp(target / tau, -16.0f, 16.0f);
+            const float pv  = 1.0f / (1.0f + std::exp(-av));
+            const float py  = 1.0f / (1.0f + std::exp(-bv));
+            const float d_wdl = tau * (pv - py);
+            return static_cast<float>(bs.hub_ratio) * d_hub + static_cast<float>(bs.wdl_ratio) * d_wdl;
+        };
+
         const uint64_t recent_start = (cfg.recent_window > 0 && total_n > cfg.recent_window)
             ? (total_n - cfg.recent_window) : 0ULL;
 
@@ -184,9 +224,14 @@ public:
                 val_idx.push_back(i);
             } else {
                 train_idx.push_back(i);
-                if (s.ply >= 12u && s.ply <= 39u) {
+                const bool hi_gen = (max_gen == 0u) || (s.gen_id >= hi_gen_thresh);
+                if (hi_gen && s.ply <= 39u) {
                     train_idx.push_back(i);
-                    if (s.ply >= 34u && s.ply <= 39u) train_idx.push_back(i);
+                    if (s.ply >= 20u && s.ply <= 39u && s.depth_eff >= 8u) {
+                        train_idx.push_back(i);
+                    }
+                } else if (!hi_gen && s.ply >= 24u && s.ply <= 39u && s.depth_eff >= 10u) {
+                    train_idx.push_back(i);
                 } else if (cfg.recent_ratio > 0.0f && i >= recent_start &&
                     ((h >> 8) % 100ULL) < static_cast<uint64_t>(cfg.recent_ratio * 100.0f)) {
                     train_idx.push_back(i);
@@ -436,17 +481,16 @@ public:
                     for (size_t i = s0; i < s1; ++i) {
                         const Sample32& s = ring.at(order[i]);
                         double target_d = 0.0;
-                        const float wt = static_cast<float>(EoFmTrainer::compute_sample_weight_and_target(s, target_d));
+                        const bool is_exact = ((s.flags & S32_ENDGAME_EXACT) != 0u) || (s.depth_eff >= 64u);
+                        const float wt = static_cast<float>(EoFmTrainer::compute_sample_weight_and_target(s, target_d))
+                                       * gen_weight(s.gen_id, is_exact);
                         const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
                         const int st_id = EvalT::stage_for_ply(ply);
                         uint16_t eff[kNumPatterns];
                         EvalT::extract_indices(s.P, s.O, eff);
                         float g[kNumGroups];
                         const float pred = forward_hpf_linear(stages[static_cast<size_t>(st_id)], eff, g);
-                        const float diff = pred - static_cast<float>(target_d);
-                        const float hgrad = (std::abs(diff) <= cfg.huber_delta)
-                            ? diff : (diff > 0.0f ? cfg.huber_delta : -cfg.huber_delta);
-                        const float g_val = wt * hgrad;
+                        const float g_val = wt * loss_grad_scalar(st_id, pred, static_cast<float>(target_d));
                         bg[static_cast<size_t>(st_id)] += g_val;
                         bc[static_cast<size_t>(st_id)] += 1u;
                         for (int p = 0; p < kNumPatterns; ++p) {
@@ -493,9 +537,10 @@ public:
                         const float y_sign = (s1.root_q_q8 > s2.root_q_q8) ? 1.0f : -1.0f;
                         const float margin = y_sign * (sg1 * p1 - sg2 * p2) * 0.5f;
                         const float prob_err = 1.0f / (1.0f + std::exp(std::clamp(margin, -12.0f, 12.0f)));
+                        const float gw_pair = 0.5f * (gen_weight(s1.gen_id, false) + gen_weight(s2.gen_id, false));
                         // dL/dp1 = -0.5 * y_sign * sg1 * prob_err, dL/dp2 = +0.5 * y_sign * sg2 * prob_err
-                        const float gp1 = -0.5f * cfg.pair_weight * y_sign * sg1 * prob_err;
-                        const float gp2 =  0.5f * cfg.pair_weight * y_sign * sg2 * prob_err;
+                        const float gp1 = -0.5f * cfg.pair_weight * gw_pair * y_sign * sg1 * prob_err;
+                        const float gp2 =  0.5f * cfg.pair_weight * gw_pair * y_sign * sg2 * prob_err;
                         for (int p = 0; p < kNumPatterns; ++p) {
                             if (e1[p] == e2[p] && sg1 == sg2) continue;
                             out0.push_back(GradRec{static_cast<uint8_t>(st_id), 0u, tbl.w_off[static_cast<size_t>(p)] + e1[p], gp1});
@@ -640,7 +685,7 @@ public:
 
         // Per-stage unit-slope & bias recalibration on validation set
         {
-            struct SlStat { double sy=0, sp=0, spp=0, syp=0; int n=0; };
+            struct SlStat { double sy=0, sp=0, spp=0, syp=0, n=0; };
             std::array<SlStat, kNumStages> ss{};
             for (uint64_t idx : val_idx) {
                 const Sample32& s = ring.at(idx);
@@ -652,12 +697,14 @@ public:
                 EvalT::extract_indices(s.P, s.O, eff);
                 float g[kNumGroups];
                 const double p = static_cast<double>(forward_hpf_linear(stages[static_cast<size_t>(st_id)], eff, g));
+                const bool is_exact = ((s.flags & S32_ENDGAME_EXACT) != 0u) || (s.depth_eff >= 64u);
+                const double wg = static_cast<double>(gen_weight(s.gen_id, is_exact));
                 auto& a = ss[static_cast<size_t>(st_id)];
-                a.sy += y; a.sp += p; a.spp += p * p; a.syp += y * p; a.n++;
+                a.sy += wg * y; a.sp += wg * p; a.spp += wg * p * p; a.syp += wg * y * p; a.n += wg;
             }
             for (int st_id = 0; st_id < kNumStages; ++st_id) {
                 const auto& a = ss[static_cast<size_t>(st_id)];
-                if (a.n < 64) continue;
+                if (a.n < 32.0) continue;
                 const double my = a.sy / a.n, mp = a.sp / a.n;
                 const double vp = a.spp / a.n - mp * mp;
                 if (vp < 1.0) continue;
@@ -714,7 +761,9 @@ public:
                         for (size_t i = s0; i < s1; ++i) {
                             const Sample32& s = ring.at(order[i]);
                             double target_d = 0.0;
-                            const float wt = static_cast<float>(EoFmTrainer::compute_sample_weight_and_target(s, target_d));
+                            const bool is_exact = ((s.flags & S32_ENDGAME_EXACT) != 0u) || (s.depth_eff >= 64u);
+                            const float wt = static_cast<float>(EoFmTrainer::compute_sample_weight_and_target(s, target_d))
+                                           * gen_weight(s.gen_id, is_exact);
                             const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
                             const int st_id = EvalT::stage_for_ply(ply);
                             uint16_t eff[kNumPatterns];
@@ -722,10 +771,7 @@ public:
                             float g[kNumGroups], a[kNlHidden], sv[kNlHidden];
                             const float lin = forward_hpf_linear(stages[static_cast<size_t>(st_id)], eff, g);
                             const float nl  = forward_nl(stages[static_cast<size_t>(st_id)], g, a, sv);
-                            const float diff = (lin + nl) - static_cast<float>(target_d);
-                            const float hgrad = (std::abs(diff) <= cfg.huber_delta)
-                                ? diff : (diff > 0.0f ? cfg.huber_delta : -cfg.huber_delta);
-                            const float dL_dy = wt * hgrad;
+                            const float dL_dy = wt * loss_grad_scalar(st_id, lin + nl, static_cast<float>(target_d));
 
                             float x[kNumGroups];
                             for (int k = 0; k < kNumGroups; ++k) x[k] = std::clamp(g[k], -31.875f, 31.875f);
