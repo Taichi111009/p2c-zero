@@ -115,8 +115,8 @@ inline bool can_borrow_exact(int empties, int rem_ms) noexcept {
     if (empties <= 18) return rem_ms >= 150;
     if (empties == 19) return rem_ms >= 220;
     if (empties == 20) return rem_ms >= 320;
-    if (empties == 21) return rem_ms >= 550;
-    if (empties == 22) return rem_ms >= 900;
+    if (empties == 21) return rem_ms >= 450;
+    if (empties == 22) return rem_ms >= 720;
     return false;
 }
 
@@ -149,7 +149,7 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
     }
 
     auto weight_for = [](int e) constexpr noexcept -> double {
-        if (e >= 44) return 0.35;
+        if (e >= 44) return 0.55;
         if (e >= 30) return 1.00;
         if (e >= 26) return 1.40;
         if (e >= 24) return 2.10;
@@ -909,9 +909,9 @@ public:
                             break;
                         }
                         if (d >= 4) {
-                            if (elapsed_ms + 0.45 * (ebf_2ply * iter_ms) > eff_soft_ms) {
+                            if (elapsed_ms + 0.35 * (ebf_2ply * iter_ms) > eff_soft_ms) {
                                 const double pred_1ply = std::sqrt(ebf_2ply) * iter_ms;
-                                if (d + 1 <= warmup_depth && (elapsed_ms + 0.55 * pred_1ply <= eff_soft_ms)) {
+                                if (d + 1 <= warmup_depth && (elapsed_ms + 0.45 * pred_1ply <= eff_soft_ms)) {
                                     next_d = d + 1;
                                     did_plus1_tail = true;
                                 } else {
@@ -1055,7 +1055,7 @@ public:
                     const bool borrow_ok = can_borrow_exact(empties, rem_for_sd);
                     if (nxt_lvl == 0) {
                         // Direct jump to 100% Exact: disable 0.72 shrinkage and permit entry when borrow-solvable
-                        if (can_borrow_exact(empties, static_cast<int>(rem_after))) {
+                        if (borrow_ok && rem_after >= 260.0) {
                             continue;
                         }
                         const double t_soft_eg = borrow_ok

@@ -2695,27 +2695,39 @@ static void test_eofm_trainer_all() {
         }
     }
 
-    // 1. Finite-difference gradient check (Phase 2 EO-FM + self-interaction + vmob + 6-bucket slope + pair_rank)
+    // 1. Finite-difference gradient check across ALL 5 hierarchy levels (glob/c6/fine/sub_glob/sub_c6)
     EoFmTrainer tr_fd(0xE6B1111ULL);
     tr_fd.set_uniform_counts(100u);
-    tr_fd.init_fm_factors(0xE6B2222ULL, 15, 0.25);
-    for (float& x : tr_fd.mut_w())        x = static_cast<float>(static_cast<int>(rng.next() % 200) - 100) * 0.005f;
-    for (float& x : tr_fd.mut_s2())       x = static_cast<float>(static_cast<int>(rng.next() % 200) - 100) * 0.005f;
-    for (float& x : tr_fd.mut_vmob_mob()) x = static_cast<float>(static_cast<int>(rng.next() % 200) - 100) * 0.003f;
-    for (float& x : tr_fd.mut_vmob_pot()) x = static_cast<float>(static_cast<int>(rng.next() % 200) - 100) * 0.003f;
-    for (float& x : tr_fd.mut_bias())     x = 0.25f;
+    tr_fd.init_fm_factors(0xE6B2222ULL, 0, 0.25, true);
+    auto fill_rand = [&](std::vector<float>& v, float scale) {
+        for (float& x : v) x = static_cast<float>(static_cast<int>(rng.next() % 200) - 100) * scale;
+    };
+    fill_rand(tr_fd.mut_w_glob(),     0.005f);
+    fill_rand(tr_fd.mut_w_c6(),       0.004f);
+    fill_rand(tr_fd.mut_w_fine(),     0.003f);
+    fill_rand(tr_fd.mut_w_sub_glob(), 0.004f);
+    fill_rand(tr_fd.mut_w_sub_c6(),   0.003f);
+    fill_rand(tr_fd.mut_s2_glob(),     0.005f);
+    fill_rand(tr_fd.mut_s2_c6(),       0.004f);
+    fill_rand(tr_fd.mut_s2_fine(),     0.003f);
+    fill_rand(tr_fd.mut_s2_sub_glob(), 0.004f);
+    fill_rand(tr_fd.mut_s2_sub_c6(),   0.003f);
+    fill_rand(tr_fd.mut_vmob_mob(), 0.003f);
+    fill_rand(tr_fd.mut_vmob_pot(), 0.003f);
+    for (float& x : tr_fd.mut_bias()) x = 0.25f;
 
     EoFmTrainConfig cfg{};
-    cfg.fm_enabled = true;
-    cfg.apply_dropout = true;
-    cfg.num_threads = 1;
+    cfg.fm_enabled      = true;
+    cfg.fm_fine_enabled = true;
+    cfg.apply_dropout   = true;
+    cfg.num_threads     = 1;
     const uint64_t fseed = 0x55AA1122ULL;
     const auto fg = tr_fd.compute_analytical_gradients(batch, cfg, &pairs, fseed);
 
     double max_rel = 0.0;
     auto check_fd = [&](std::vector<float>& pvec, const std::vector<double>& gvec) {
         int checked = 0;
-        for (size_t idx = 0; idx < pvec.size() && checked < 6; ++idx) {
+        for (size_t idx = 0; idx < pvec.size() && checked < 4; ++idx) {
             if (std::abs(gvec[idx]) < 1e-4) continue;
             const float orig = pvec[idx];
             const double eps = 1e-4;
@@ -2730,49 +2742,110 @@ static void test_eofm_trainer_all() {
             assert(rel < 1e-3);
             ++checked;
         }
-        assert(checked >= 3);
+        assert(checked >= 2);
     };
-    check_fd(tr_fd.mut_w(),        fg.w);
-    check_fd(tr_fd.mut_e(),        fg.e);
-    check_fd(tr_fd.mut_o(),        fg.o);
-    check_fd(tr_fd.mut_s2(),       fg.s2);
+    check_fd(tr_fd.mut_w_glob(),     fg.w_glob);
+    check_fd(tr_fd.mut_w_c6(),       fg.w_c6);
+    check_fd(tr_fd.mut_w_fine(),     fg.w_fine);
+    check_fd(tr_fd.mut_w_sub_glob(), fg.w_sub_glob);
+    check_fd(tr_fd.mut_w_sub_c6(),   fg.w_sub_c6);
+    check_fd(tr_fd.mut_e_glob(),     fg.e_glob);
+    check_fd(tr_fd.mut_e_c6(),       fg.e_c6);
+    check_fd(tr_fd.mut_e_fine(),     fg.e_fine);
+    check_fd(tr_fd.mut_e_sub_glob(), fg.e_sub_glob);
+    check_fd(tr_fd.mut_e_sub_c6(),   fg.e_sub_c6);
+    check_fd(tr_fd.mut_o_glob(),     fg.o_glob);
+    check_fd(tr_fd.mut_o_c6(),       fg.o_c6);
+    check_fd(tr_fd.mut_o_fine(),     fg.o_fine);
+    check_fd(tr_fd.mut_o_sub_glob(), fg.o_sub_glob);
+    check_fd(tr_fd.mut_o_sub_c6(),   fg.o_sub_c6);
+    check_fd(tr_fd.mut_s2_glob(),     fg.s2_glob);
+    check_fd(tr_fd.mut_s2_c6(),       fg.s2_c6);
+    check_fd(tr_fd.mut_s2_fine(),     fg.s2_fine);
+    check_fd(tr_fd.mut_s2_sub_glob(), fg.s2_sub_glob);
+    check_fd(tr_fd.mut_s2_sub_c6(),   fg.s2_sub_c6);
     check_fd(tr_fd.mut_vmob_mob(), fg.vmob_mob);
     check_fd(tr_fd.mut_vmob_pot(), fg.vmob_pot);
     check_fd(tr_fd.mut_bias(),     fg.bias);
 
-    // 2. Cold zero gate (n < 15) + 1T vs 4T bit-exact determinism
-    EoFmTrainer tr1(0xE6B3333ULL);
-    tr1.set_uniform_counts(100u);
-    const auto fc_probe = tr1.forward_fp32(batch[0].P, batch[0].O, static_cast<int>(batch[0].ply), cfg, 0ULL);
-    tr1.set_cnt_s1_gz2(fc_probe.st, fc_probe.s1_gz2[0], static_cast<uint32_t>(cfg.min_fm_count - 1)); // strictly < min_fm_count
-    tr1.init_fm_factors(0xE6B4444ULL, cfg.min_fm_count, 0.15);
-    const size_t cold_off = (static_cast<size_t>(fc_probe.st) * tr1.num_s1_gz2() + fc_probe.s1_gz2[0]) * 6u;
-    for (int d = 0; d < 6; ++d) {
-        assert(tr1.e()[cold_off + static_cast<size_t>(d)] == 0.0f);
-        assert(tr1.o()[cold_off + static_cast<size_t>(d)] == 0.0f);
+    // 2. Random hierarchical weight bake: exact GxZ2 + D4 stabilizer symmetry & n==0 var > 0
+    {
+        EoFmTrainer tr_sym(0xE8A7777ULL);
+        tr_sym.set_uniform_counts(100u);
+        tr_sym.set_cnt_s1_gz2(0, 0u, 0u); // unseen state n == 0
+        tr_sym.init_fm_factors(0xE8A8888ULL, 0, 0.20, true);
+        fill_rand(tr_sym.mut_w_glob(), 0.01f);
+        fill_rand(tr_sym.mut_w_sub_glob(), 0.01f);
+        fill_rand(tr_sym.mut_s2_glob(), 0.01f);
+        fill_rand(tr_sym.mut_s2_sub_glob(), 0.01f);
+
+        auto qw_sym = tr_sym.export_quantized_weights(0, true, false);
+        const auto& tbl = eval::EoFmEval::tables();
+        uint32_t pow3_arr[11]{1};
+        for (int i = 1; i <= 10; ++i) pow3_arr[i] = pow3_arr[i - 1] * 3u;
+        for (int st = 0; st < eval::EoFmEval::kNumStages; ++st) {
+            const auto& tab = qw_sym->stages[static_cast<size_t>(st)];
+            for (int tid = 0; tid < eval::EoFmEval::kNumS1Types; ++tid) {
+                const auto& ts = tbl.types[static_cast<size_t>(tid)];
+                const uint32_t sc = ts.state_count;
+                for (uint32_t s = 0; s < sc; ++s) {
+                    const uint32_t inv_s = (sc - 1u) - s;
+                    const auto& a = tab.s1[ts.table_offset + s];
+                    const auto& b = tab.s1[ts.table_offset + inv_s];
+                    assert(a.var > 0u);
+                    for (int d = 0; d < 6; ++d) {
+                        assert(a.e[d] == b.e[d]);
+                        assert(a.o[d] == -b.o[d]);
+                        if (s == inv_s) assert(a.o[d] == 0);
+                    }
+                    uint8_t dig[10]{};
+                    uint32_t tmp = s;
+                    for (int i = 0; i < ts.num_cells; ++i) { dig[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
+                    for (int si = 1; si < ts.num_stab; ++si) {
+                        uint32_t ps = 0;
+                        for (int i = 0; i < ts.num_cells; ++i) {
+                            ps += static_cast<uint32_t>(dig[ts.stab_perms[si][i]]) * pow3_arr[i];
+                        }
+                        const auto& c = tab.s1[ts.table_offset + ps];
+                        for (int d = 0; d < 6; ++d) {
+                            assert(a.e[d] == c.e[d] && a.o[d] == c.o[d]);
+                        }
+                        assert(a.var == c.var);
+                    }
+                }
+            }
+        }
+        // Verify unseen n==0 var > 0 explicitly
+        assert(qw_sym->stages[0].s1[0].var > 0u);
     }
 
+    // 3. 1T vs 4T bit-exact determinism
+    EoFmTrainer tr1(0xE6B3333ULL);
+    tr1.set_uniform_counts(100u);
+    tr1.init_fm_factors(0xE6B4444ULL, 0, 0.15, true);
     EoFmTrainer tr4 = tr1;
-    EoFmTrainConfig c1 = cfg; c1.num_threads = 1; c1.lr = 0.01f; c1.lin_lr_mult = 0.30f;
+    EoFmTrainConfig c1 = cfg; c1.num_threads = 1; c1.lr = 0.01f; c1.lin_lr_mult = 0.50f;
     EoFmTrainConfig c4 = c1;  c4.num_threads = 4;
     for (int step = 0; step < 3; ++step) {
         (void)tr1.train_step(batch, c1, &pairs, 0x100ULL + static_cast<uint64_t>(step));
         (void)tr4.train_step(batch, c4, &pairs, 0x100ULL + static_cast<uint64_t>(step));
     }
-    for (int d = 0; d < 6; ++d) {
-        assert(tr1.e()[cold_off + static_cast<size_t>(d)] == 0.0f);
-        assert(tr1.o()[cold_off + static_cast<size_t>(d)] == 0.0f);
-    }
     double diff14 = 0.0;
     auto max_d = [&](const std::vector<float>& a, const std::vector<float>& b) {
         for (size_t i = 0; i < a.size(); ++i) diff14 = std::max(diff14, std::abs(double(a[i]) - double(b[i])));
     };
-    max_d(tr1.w(), tr4.w()); max_d(tr1.e(), tr4.e()); max_d(tr1.o(), tr4.o());
-    max_d(tr1.s2(), tr4.s2()); max_d(tr1.vmob_mob(), tr4.vmob_mob());
-    max_d(tr1.vmob_pot(), tr4.vmob_pot()); max_d(tr1.bias(), tr4.bias());
+    max_d(tr1.w_glob(), tr4.w_glob()); max_d(tr1.w_c6(), tr4.w_c6()); max_d(tr1.w_fine(), tr4.w_fine());
+    max_d(tr1.w_sub_glob(), tr4.w_sub_glob()); max_d(tr1.w_sub_c6(), tr4.w_sub_c6());
+    max_d(tr1.e_glob(), tr4.e_glob()); max_d(tr1.e_c6(), tr4.e_c6()); max_d(tr1.e_fine(), tr4.e_fine());
+    max_d(tr1.e_sub_glob(), tr4.e_sub_glob()); max_d(tr1.e_sub_c6(), tr4.e_sub_c6());
+    max_d(tr1.o_glob(), tr4.o_glob()); max_d(tr1.o_c6(), tr4.o_c6()); max_d(tr1.o_fine(), tr4.o_fine());
+    max_d(tr1.o_sub_glob(), tr4.o_sub_glob()); max_d(tr1.o_sub_c6(), tr4.o_sub_c6());
+    max_d(tr1.s2_glob(), tr4.s2_glob()); max_d(tr1.s2_c6(), tr4.s2_c6()); max_d(tr1.s2_fine(), tr4.s2_fine());
+    max_d(tr1.s2_sub_glob(), tr4.s2_sub_glob()); max_d(tr1.s2_sub_c6(), tr4.s2_sub_c6());
+    max_d(tr1.vmob_mob(), tr4.vmob_mob()); max_d(tr1.vmob_pot(), tr4.vmob_pot()); max_d(tr1.bias(), tr4.bias());
     assert(diff14 == 0.0);
 
-    // 3. Small MmapRingBufferV2 E2E (3-stage pipeline + OOF Faithful sigma + Quantization Gate < 0.15 + 16-sym)
+    // 4. Small MmapRingBufferV2 E2E (3-stage curriculum + OOF Faithful sigma + Quantization Gate < 0.15 + 16-sym)
     const std::string ring_p = "/tmp/p2c_test_eofm_train.ring";
     const std::string p2z_p  = "/tmp/p2c_test_eofm_train.p2z";
     std::remove(ring_p.c_str());
@@ -2800,9 +2873,11 @@ static void test_eofm_trainer_all() {
         ec.pairs_per_step = 32;
         ec.num_threads    = 4;
         ec.phase1_epochs  = 1;
-        ec.phase2_epochs  = 1;
+        ec.phase2_epochs  = 2;
+        ec.phase2a_epochs = 1;
+        ec.phase2b_epochs = 1;
         ec.sigma_epochs   = 2;
-        ec.min_fm_count   = 15;
+        ec.min_fm_count   = 0;
         const auto rep = tr_e2e.train_from_ring_v2(rv2, p2z_p, ec);
         assert(rep.saved);
         assert(rep.quant_passed && rep.quant_rms_discs < 0.15);
@@ -2831,7 +2906,7 @@ static void test_eofm_trainer_all() {
     std::remove(ring_p.c_str());
     std::remove(p2z_p.c_str());
 
-    std::printf("[PASS] Phase E6-B EoFmTrainer (FD max_rel=%.2e < 1e-3, n<15 cold zero, 1T==4T=%.1e, OOF Faithful sigma & QuantGate PASS)\n",
+    std::printf("[PASS] Phase E8-A P2-HPF-EOFM (5-level FD max_rel=%.2e < 1e-3, GxZ2+D4 sym==0, var>0, 1T==4T=%.1e, QuantGate PASS)\n",
                 max_rel, diff14);
 }
 

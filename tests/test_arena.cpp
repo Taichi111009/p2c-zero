@@ -1822,22 +1822,27 @@ static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOp
     compute_move_time_budget(3000, 51, s51, h51);
     CHECK(std::abs(s52 - s51) <= 3); // Black (even) vs White (odd) budget symmetry
 
-    // 2b. E7-D: can_borrow_exact boundary regression assertions
+    // 2b. E7-D/E8-A: can_borrow_exact & MpcTable::kMaxDepth==24 regression assertions
     CHECK(!can_borrow_exact(18, 149));
     CHECK(can_borrow_exact(18, 150));
     CHECK(!can_borrow_exact(19, 219));
     CHECK(can_borrow_exact(19, 220));
     CHECK(!can_borrow_exact(20, 319));
     CHECK(can_borrow_exact(20, 320));
-    CHECK(!can_borrow_exact(21, 549));
-    CHECK(can_borrow_exact(21, 550));
-    CHECK(!can_borrow_exact(22, 899));
-    CHECK(can_borrow_exact(22, 900));
+    CHECK(!can_borrow_exact(21, 449));
+    CHECK(can_borrow_exact(21, 450));
+    CHECK(!can_borrow_exact(22, 719));
+    CHECK(can_borrow_exact(22, 720));
     CHECK(!can_borrow_exact(23, 5000));
 
     // 3. Skip-level ladder + 50% time borrowing + zero overrun + exact TT partial proof commit
     MpcTable mpc;
     CHECK(mpc.load_csv("data/mpc_default.csv"));
+    static_assert(MpcTable::kMaxDepth == 24, "MpcTable::kMaxDepth must be 24");
+    for (int d = 17; d <= 24; ++d) {
+        MpcEntry me{};
+        CHECK(mpc.get_entry(30, d, me) && me.valid && me.sigma > 0.0f);
+    }
     TranspositionTable tt(8);
     SearchEngine<eval::MobilityEval> eng(tt, &mpc, eval::MobilityEval{});
 

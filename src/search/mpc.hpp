@@ -47,7 +47,7 @@ class MpcTable {
 public:
     static constexpr int kNumBuckets      = 6;  // ply / 10 clamped to [0, 5]
     static constexpr int kMinDepth        = 2;
-    static constexpr int kMaxDepth        = 16;
+    static constexpr int kMaxDepth        = 24;
     static constexpr int kEgMpcMinEmpties = 15;
     static constexpr int kEgMpcMaxEmpties = 30;
 
