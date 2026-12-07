@@ -548,7 +548,7 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
             if (!edax.play_move(stm_is_black, sq)) { ok = false; break; }
         } else {
             if (sync_edax_time) {
-                if (!edax.set_time_left(stm_is_black, static_cast<double>(std::max(0, edax_rem_ms)) / 1000.0, 0)) {
+                if (!edax.set_time_left(stm_is_black, static_cast<double>(std::max(1, edax_rem_ms)) / 1000.0, 0)) {
                     ok = false;
                     break;
                 }
