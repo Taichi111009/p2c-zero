@@ -328,6 +328,7 @@ struct EdaxBenchConfig {
     bool        edax_restart_per_game = false;
     std::shared_ptr<const eval::EndgameMoEval> mo_eval;
     std::string log_csv;
+    std::string trace_csv;
     uint32_t    gen_id              = 0;
     std::string model_name          = "model";
 };
@@ -377,6 +378,43 @@ struct EdaxGameStats {
     uint64_t exact_first_emp_sum = 0;
 };
 
+struct EdaxTraceRow {
+    int         pair_id         = 0;
+    int         game_idx        = 0;
+    int         p2c_is_black    = 0;
+    int         final_p2c_diff  = 0;
+    int         ply             = 0;
+    int         empties         = 0;
+    int         stm_is_black    = 0;
+    int         is_p2c          = 0;
+    std::string board_obf;
+    std::string move_sq;
+    double      p2c_score_discs = 0.0;
+    int         p2c_depth       = 0;
+    int         p2c_exact       = 0;
+    uint64_t    p2c_nodes       = 0;
+    int         soft_ms         = 0;
+    int         hard_ms         = 0;
+    int         rem_before_ms   = 0;
+    double      move_ms         = 0.0;
+};
+
+inline std::string format_board_obf(const Board& b, bool stm_is_black) {
+    const uint64_t black_bb = stm_is_black ? b.P : b.O;
+    const uint64_t white_bb = stm_is_black ? b.O : b.P;
+    std::string s;
+    s.reserve(66);
+    for (int sq = 0; sq < 64; ++sq) {
+        const uint64_t bit = 1ULL << sq;
+        if (black_bb & bit)      s.push_back('X');
+        else if (white_bb & bit) s.push_back('O');
+        else                     s.push_back('-');
+    }
+    s.push_back(' ');
+    s.push_back(stm_is_black ? 'X' : 'O');
+    return s;
+}
+
 template <typename Eval>
 inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
                                  EdaxProcess& edax,
@@ -388,7 +426,10 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
                                  int engine_game_time_ms,
                                  int edax_game_time_ms,
                                  int edax_level,
-                                 EdaxGameStats* stats) {
+                                 EdaxGameStats* stats,
+                                 std::vector<EdaxTraceRow>* trace_out = nullptr,
+                                 int pair_id = 0,
+                                 int game_idx = 0) {
     ok = true;
     pass_count = 0;
     if (!edax.clear_board()) { ok = false; return 0; }
@@ -412,16 +453,36 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
     int consec_pass = 0;
     int p2c_rem_ms = engine_game_time_ms;
     int max_exact_emp = 0;
+    const size_t trace_start_idx = (trace_out != nullptr) ? trace_out->size() : 0;
 
     while (b.empties() > 0 && consec_pass < 2) {
         const uint64_t m = bb::get_moves(b.P, b.O);
         if (m == 0ULL) {
             if (bb::get_moves(b.O, b.P) == 0ULL) break;
+            double pass_ms = 0.0;
             if (stm_is_black == engine_is_black) {
                 if (!edax.play_move(stm_is_black, MOVE_PASS)) { ok = false; break; }
             } else {
+                const auto pt0 = std::chrono::steady_clock::now();
                 const int emv = edax.genmove(stm_is_black);
+                const auto pt1 = std::chrono::steady_clock::now();
+                pass_ms = std::chrono::duration<double, std::milli>(pt1 - pt0).count();
                 if (emv != MOVE_PASS) { ok = false; break; }
+            }
+            if (trace_out != nullptr) {
+                EdaxTraceRow tr{};
+                tr.pair_id       = pair_id;
+                tr.game_idx      = game_idx;
+                tr.p2c_is_black  = engine_is_black ? 1 : 0;
+                tr.ply           = ply;
+                tr.empties       = b.empties();
+                tr.stm_is_black  = stm_is_black ? 1 : 0;
+                tr.is_p2c        = (stm_is_black == engine_is_black) ? 1 : 0;
+                tr.board_obf     = format_board_obf(b, stm_is_black);
+                tr.move_sq       = "pass";
+                tr.rem_before_ms = (tr.is_p2c && engine_game_time_ms > 0) ? p2c_rem_ms : 0;
+                tr.move_ms       = pass_ms;
+                trace_out->push_back(std::move(tr));
             }
             ++pass_count;
             b = apply_pass(b);
@@ -434,6 +495,7 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
         int sq = MOVE_NONE;
         if (stm_is_black == engine_is_black) {
             const int cur_emp = b.empties();
+            const int rem_before = (engine_game_time_ms > 0) ? p2c_rem_ms : 0;
             search::SearchConfig mcfg = scfg;
             if (engine_game_time_ms > 0) {
                 mcfg.remaining_game_ms = p2c_rem_ms;
@@ -444,6 +506,7 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
             const auto r = engine.search(b.P, b.O, ply, mcfg);
             const auto mt1 = std::chrono::steady_clock::now();
             const double dt_s = std::chrono::duration<double>(mt1 - mt0).count();
+            const double dt_ms = std::chrono::duration<double, std::milli>(mt1 - mt0).count();
             if (engine_game_time_ms > 0) {
                 const int spent_ms = static_cast<int>(
                     std::chrono::duration_cast<std::chrono::milliseconds>(mt1 - mt0).count());
@@ -459,11 +522,33 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
             }
             sq = r.best_move;
             if (sq < 0 || sq >= 64 || !((m >> sq) & 1ULL)) sq = bb::ctz(m);
+            if (trace_out != nullptr) {
+                EdaxTraceRow tr{};
+                tr.pair_id         = pair_id;
+                tr.game_idx        = game_idx;
+                tr.p2c_is_black    = engine_is_black ? 1 : 0;
+                tr.ply             = ply;
+                tr.empties         = cur_emp;
+                tr.stm_is_black    = stm_is_black ? 1 : 0;
+                tr.is_p2c          = 1;
+                tr.board_obf       = format_board_obf(b, stm_is_black);
+                tr.move_sq         = move_to_string(sq);
+                tr.p2c_score_discs = static_cast<double>(r.score) / static_cast<double>(SCORE_UNIT);
+                tr.p2c_depth       = r.completed_depth;
+                tr.p2c_exact       = r.exact_endgame ? 1 : 0;
+                tr.p2c_nodes       = r.nodes;
+                tr.soft_ms         = mcfg.soft_time_limit_ms;
+                tr.hard_ms         = mcfg.time_limit_ms;
+                tr.rem_before_ms   = rem_before;
+                tr.move_ms         = dt_ms;
+                trace_out->push_back(std::move(tr));
+            }
             if (!edax.play_move(stm_is_black, sq)) { ok = false; break; }
         } else {
             const auto et0 = std::chrono::steady_clock::now();
             sq = edax.genmove(stm_is_black);
             const auto et1 = std::chrono::steady_clock::now();
+            const double et_ms = std::chrono::duration<double, std::milli>(et1 - et0).count();
             if (stats != nullptr) {
                 stats->edax_sec   += std::chrono::duration<double>(et1 - et0).count();
                 stats->edax_moves += 1ULL;
@@ -471,6 +556,20 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
             if (sq < 0 || sq >= 64 || !((m >> sq) & 1ULL)) {
                 ok = false;
                 sq = bb::ctz(m);
+            }
+            if (trace_out != nullptr) {
+                EdaxTraceRow tr{};
+                tr.pair_id      = pair_id;
+                tr.game_idx     = game_idx;
+                tr.p2c_is_black = engine_is_black ? 1 : 0;
+                tr.ply          = ply;
+                tr.empties      = b.empties();
+                tr.stm_is_black = stm_is_black ? 1 : 0;
+                tr.is_p2c       = 0;
+                tr.board_obf    = format_board_obf(b, stm_is_black);
+                tr.move_sq      = move_to_string(sq);
+                tr.move_ms      = et_ms;
+                trace_out->push_back(std::move(tr));
             }
         }
 
@@ -484,7 +583,13 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
         stats->exact_first_emp_sum += static_cast<uint64_t>(max_exact_emp);
     }
     const int stm_diff = final_disc_diff(b.P, b.O);
-    return (stm_is_black == engine_is_black) ? stm_diff : -stm_diff;
+    const int p2c_diff = (stm_is_black == engine_is_black) ? stm_diff : -stm_diff;
+    if (trace_out != nullptr) {
+        for (size_t i = trace_start_idx; i < trace_out->size(); ++i) {
+            (*trace_out)[i].final_p2c_diff = p2c_diff;
+        }
+    }
+    return p2c_diff;
 }
 
 template <typename Eval>
@@ -517,6 +622,15 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
     std::atomic<int>  proto_errs{0};
     std::atomic<int>  pass_sum{0};
     std::vector<EdaxGameStats> thread_stats(static_cast<size_t>(nthreads));
+    std::ofstream trace_ofs;
+    const bool write_trace = !cfg.trace_csv.empty();
+    if (write_trace) {
+        trace_ofs.open(cfg.trace_csv, std::ios::trunc);
+        if (trace_ofs) {
+            trace_ofs << "pair_id,game_idx,p2c_is_black,final_p2c_diff,ply,empties,stm_is_black,is_p2c,"
+                         "board_obf,move_sq,p2c_score_discs,p2c_depth,p2c_exact,p2c_nodes,soft_ms,hard_ms,rem_before_ms,move_ms\n";
+        }
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<std::thread> workers;
@@ -564,6 +678,8 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
                 bool ok1 = true, ok2 = true;
                 int p1 = 0, p2 = 0;
                 int d_black = 0, d_white = 0;
+                std::vector<EdaxTraceRow> trace_rows;
+                std::vector<EdaxTraceRow>* trace_ptr = write_trace ? &trace_rows : nullptr;
                 if (cfg.edax_restart_per_game &&
                     !edax.start(cfg.edax_bin, cfg.edax_level, 1, cfg.eval_file,
                                 cfg.edax_move_time_ms, cfg.edax_game_time_ms)) {
@@ -573,7 +689,8 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
                     tt.clear();
                     d_black = play_single_edax_game(
                         engine, edax, op, true, scfg, ok1, p1,
-                        cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &tstats
+                        cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &tstats,
+                        trace_ptr, pid, 0
                     );
                 }
                 if (cfg.edax_restart_per_game &&
@@ -585,7 +702,8 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
                     tt.clear();
                     d_white = play_single_edax_game(
                         engine, edax, op, false, scfg, ok2, p2,
-                        cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &tstats
+                        cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &tstats,
+                        trace_ptr, pid, 1
                     );
                 }
                 if (!ok1) proto_errs.fetch_add(1, std::memory_order_relaxed);
@@ -606,6 +724,22 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
                 if (ok1 && ok2) {
                     std::lock_guard<std::mutex> lk(sprt_mtx);
                     agg.record_pair(d_black, d_white);
+                    if (write_trace && trace_ofs) {
+                        for (const auto& tr : trace_rows) {
+                            trace_ofs << tr.pair_id << ',' << tr.game_idx << ',' << tr.p2c_is_black << ','
+                                      << tr.final_p2c_diff << ',' << tr.ply << ',' << tr.empties << ','
+                                      << tr.stm_is_black << ',' << tr.is_p2c << ',' << tr.board_obf << ','
+                                      << tr.move_sq << ',';
+                            if (tr.is_p2c) {
+                                trace_ofs << std::fixed << std::setprecision(3) << tr.p2c_score_discs
+                                          << ',' << tr.p2c_depth << ',' << tr.p2c_exact << ',' << tr.p2c_nodes;
+                            } else {
+                                trace_ofs << "0,0,0,0";
+                            }
+                            trace_ofs << ',' << tr.soft_ms << ',' << tr.hard_ms << ',' << tr.rem_before_ms
+                                      << ',' << std::fixed << std::setprecision(3) << tr.move_ms << '\n';
+                        }
+                    }
                 }
             }
         });

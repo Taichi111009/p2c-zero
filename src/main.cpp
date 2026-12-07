@@ -2133,6 +2133,7 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.edax_restart_per_game = ap.has_flag("--edax-restart-per-game");
     cfg.mo_eval               = mo_eval;
     cfg.log_csv             = ap.get_str("--log", "");
+    cfg.trace_csv           = ap.get_str("--trace-csv", "");
     cfg.gen_id              = static_cast<uint32_t>(ap.get_int("--gen", 0));
     cfg.model_name          = model_kind_name(mk);
 
