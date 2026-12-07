@@ -145,7 +145,8 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
         if (e >= 24) return 2.20;
         if (e >= 22) return 2.85;
         if (e >= 20) return 3.20;
-        return 1.90;
+        if (e >= 18) return 1.90;
+        return 0.50; // e == 17: 1 empty above <=16 exact, keep odd/even w_sum symmetric
     };
 
     double w_sum = 0.08; // compressed reserve for empties <= 16 (surplus recovery)
@@ -655,7 +656,7 @@ public:
             ? cfg.remaining_game_ms
             : std::max(cfg.time_limit_ms, cfg.soft_time_limit_ms * 6);
         const int sd_est = estimate_solvable_depth(rem_for_sd);
-        const int ladder_start_empties = std::clamp(sd_est + 8, 24, 28);
+        const int ladder_start_empties = std::clamp(sd_est + 3, 22, 24);
         const bool use_eg_ladder = ladder_timed && (empties <= ladder_start_empties);
 
         const int eff_exact_eg = use_eg_ladder
@@ -1457,7 +1458,7 @@ private:
                 ? cfg.remaining_game_ms
                 : std::max(cfg.time_limit_ms, cfg.soft_time_limit_ms * 6);
             const int sd_est = estimate_solvable_depth(rem_for_sd);
-            const int ladder_start_empties = std::clamp(sd_est + 8, 24, 28);
+            const int ladder_start_empties = std::clamp(sd_est + 3, 22, 24);
             const bool use_eg_ladder = ladder_timed && (empties <= ladder_start_empties);
 
             const int eff_exact_eg = use_eg_ladder
@@ -2248,10 +2249,6 @@ private:
                 if (mpc_t_override > 0.0f) {
                     cur_eg_t  = std::max(cur_eg_t, mpc_t_override);
                     cur_mid_t = std::max(cur_mid_t, mpc_t_override);
-                } else if (!is_eg && cfg.multi_stage_mpc && depth < empties && !is_pv && depth >= 7 &&
-                           has_static_eval &&
-                           std::abs(static_cast<int>(static_eo.score) - (alpha + beta) / 2) > 512) {
-                    cur_mid_t = std::max(1.00f, cfg.mpc_t_base - 0.12f);
                 }
                 margin = is_eg
                     ? mpc_->calc_eg_margin(me, cur_eg_t, ply, leaf_sig_used)
@@ -2281,41 +2278,37 @@ private:
                     const int s_margin = mpc_->calc_margin(me, cfg.mpc_t_base, ply, empties, leaf_sig, cfg.mpc_dyn_t);
                     const int pred = MpcTable::predict_score(me, static_eo.score);
                     if (beta + s_margin <= SCORE_MAX && pred >= beta + s_margin) {
-                        const int16_t cb = static_cast<int16_t>(std::clamp(beta, -SCORE_MAX, SCORE_MAX));
-                        tt_.store(key, 2, false, mpc_lvl, cb, static_cast<int16_t>(SCORE_INF), MOVE_NONE, gen_);
                         return beta;
                     }
                     if (alpha - s_margin >= -SCORE_MAX && pred <= alpha - s_margin) {
-                        const int16_t ca = static_cast<int16_t>(std::clamp(alpha, -SCORE_MAX, SCORE_MAX));
-                        tt_.store(key, 2, false, mpc_lvl, static_cast<int16_t>(-SCORE_INF), ca, MOVE_NONE, gen_);
                         return alpha;
                     }
                 }
             }
 
             if (mpc_ready) {
-                const uint8_t tt_d = static_cast<uint8_t>(std::min(depth, 63));
-                if (!is_eg_mpc && mpc_probe_depth == 0 && depth >= 8 && depth < empties && has_static_eval) {
-                    MpcEntry me2{};
-                    const float s_0_to_ds = mpc_->get_entry(ply, 2, me2)
-                        ? (me2.sigma * std::sqrt(static_cast<float>(ds) * 0.5f))
-                        : mpc_->mean_leaf_sigma(ply / 10);
-                    const float s_leaf = std::max(
-                        s_0_to_ds,
-                        (leaf_sig_used > 0) ? static_cast<float>(leaf_sig_used) : mpc_->mean_leaf_sigma(ply / 10)
-                    );
-                    const float sigma_0 = std::hypot(me.sigma, s_leaf);
+                if (!has_static_eval) {
+                    static_eo = eval.evaluate_with_moves(P, O, ply, moves);
+                    has_static_eval = true;
+                }
+                MpcEntry me2{};
+                const float s_0_to_ds = mpc_->get_entry(ply, 2, me2)
+                    ? (me2.sigma * std::sqrt(static_cast<float>(ds) * 0.5f))
+                    : mpc_->mean_leaf_sigma(ply / 10);
+                const float s_leaf = std::max(
+                    s_0_to_ds,
+                    (leaf_sig_used > 0) ? static_cast<float>(leaf_sig_used) : mpc_->mean_leaf_sigma(ply / 10)
+                );
+                const float sigma_0 = std::hypot(me.sigma, s_leaf);
+
+                if (!is_eg_mpc && mpc_probe_depth == 0 && depth >= 8 && depth < empties) {
                     const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + 1.15f;
                     const int margin0 = static_cast<int>(std::ceil(t0 * sigma_0));
                     const int pred0 = MpcTable::predict_score(me, static_eo.score);
                     if (beta + margin0 <= SCORE_MAX && pred0 >= beta + margin0) {
-                        const int16_t cb = static_cast<int16_t>(std::clamp(beta, -SCORE_MAX, SCORE_MAX));
-                        tt_.store(key, tt_d, false, mpc_lvl, cb, static_cast<int16_t>(SCORE_INF), MOVE_NONE, gen_);
                         return beta;
                     }
                     if (alpha - margin0 >= -SCORE_MAX && pred0 <= alpha - margin0) {
-                        const int16_t ca = static_cast<int16_t>(std::clamp(alpha, -SCORE_MAX, SCORE_MAX));
-                        tt_.store(key, tt_d, false, mpc_lvl, static_cast<int16_t>(-SCORE_INF), ca, MOVE_NONE, gen_);
                         return alpha;
                     }
                 }
@@ -2350,8 +2343,6 @@ private:
                         return true;
                     }
                     if (MpcTable::predict_score(me, sc) >= bound_b) {
-                        const int16_t cb = static_cast<int16_t>(std::clamp(beta, -SCORE_MAX, SCORE_MAX));
-                        tt_.store(key, tt_d, false, mpc_lvl, cb, static_cast<int16_t>(SCORE_INF), MOVE_NONE, gen_);
                         mpc_ret = beta;
                         mpc_done = true;
                         return true;
@@ -2373,8 +2364,6 @@ private:
                         return true;
                     }
                     if (MpcTable::predict_score(me, sc) <= bound_a) {
-                        const int16_t ca = static_cast<int16_t>(std::clamp(alpha, -SCORE_MAX, SCORE_MAX));
-                        tt_.store(key, tt_d, false, mpc_lvl, static_cast<int16_t>(-SCORE_INF), ca, MOVE_NONE, gen_);
                         mpc_ret = alpha;
                         mpc_done = true;
                         return true;
@@ -2382,11 +2371,26 @@ private:
                     return false;
                 };
 
-                const bool beta_first = !has_static_eval || (static_cast<int>(static_eo.score) >= (alpha + beta) / 2);
+                // Edax-style static eval gate: avoid wasted opposite-side shallow probe
+                const float t_gate = is_eg_mpc
+                    ? cur_eg_t
+                    : mpc_->effective_t(cur_mid_t, empties, cfg.mpc_dyn_t);
+                const float scale_gate = mpc_->neural_scale(leaf_sig_used, ply);
+                const int eval_error = static_cast<int>(std::ceil(
+                    t_gate * scale_gate * 0.5f * (sigma_0 + me.sigma)
+                ));
+                const int eval_sc = static_cast<int>(static_eo.score);
+                const bool can_beta  = (eval_sc >= beta - eval_error);
+                const bool can_alpha = (eval_sc < alpha + eval_error);
+                const bool beta_first = (eval_sc >= (alpha + beta) / 2);
                 if (beta_first) {
-                    if (!try_beta_probe()) (void)try_alpha_probe();
+                    if (!(can_beta && try_beta_probe())) {
+                        if (can_alpha) (void)try_alpha_probe();
+                    }
                 } else {
-                    if (!try_alpha_probe()) (void)try_beta_probe();
+                    if (!(can_alpha && try_alpha_probe())) {
+                        if (can_beta) (void)try_beta_probe();
+                    }
                 }
 
                 ts.ts_collector = saved_ts;
@@ -2524,7 +2528,7 @@ private:
                 int n = 0;
 
                 // E5-A: 2-pass batch prefetch->probe ETC for internal non-PV nodes (depth >= 5)
-                const bool do_etc = (!is_pv && depth >= 5 && depth < empties && empties > eg_handoff);
+                const bool do_etc = (!is_pv && depth >= 5 && empties > eg_handoff);
                 uint64_t child_keys[32];
                 int etc_bonus[32];
 
@@ -2583,9 +2587,15 @@ private:
                 const uint8_t k1 = ts.killers[ply & 63][1];
                 const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
                 const bool use_eval_mo = (depth >= 5) || (is_pv && depth >= 4);
+                const bool use_eg_mo = (use_eval_mo && depth >= empties && mo_eval_ != nullptr && mo_eval_->loaded);
+                const bool use_eg_mo_v2 = (use_eg_mo && mo_eval_->is_v2());
+                eval::EndgameMoEval::D1State eg_mo_st{};
+                if (use_eg_mo_v2) {
+                    eval::EndgameMoEval::prepare_d1_state(P, O, eg_mo_st);
+                }
                 [[maybe_unused]] detail::pre_inv_state_t<Eval> mo_st{};
                 if constexpr (detail::has_reg_diff_v<Eval>) {
-                    if (use_eval_mo && !(depth >= empties && mo_eval_ != nullptr && mo_eval_->loaded)) {
+                    if (use_eval_mo && !use_eg_mo) {
                         eval.prepare_d1_state(mo_st);
                     }
                 }
@@ -2607,8 +2617,10 @@ private:
                         const int base = ts.history[ply & 1][sq] + detail::STATIC_SQ_BONUS[sq]
                                        - opp_wmob * 16 + etc_bonus[i];
                         if (use_eval_mo) {
-                            if (depth >= empties && mo_eval_ != nullptr && mo_eval_->loaded) {
-                                const int child_eval = mo_eval_->evaluate(list[i].cP, list[i].cO, empties - 1);
+                            if (use_eg_mo) {
+                                const int child_eval = use_eg_mo_v2
+                                    ? mo_eval_->evaluate_d1_child(eg_mo_st, sq, list[i].fl, empties - 1)
+                                    : mo_eval_->evaluate(list[i].cP, list[i].cO, empties - 1);
                                 ord = -child_eval + (base >> 2);
                             } else if constexpr (detail::has_mo_delta_v<Eval>) {
                                 // E6-A: Zero-unmake 7Q pure-linear 50-pattern delta MO (no vmob / no FM)
