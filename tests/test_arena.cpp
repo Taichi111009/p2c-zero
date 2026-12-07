@@ -846,7 +846,7 @@ static void test_endgame_mpc_tt_nonpollution_and_abort(const std::vector<XotOpen
     std::printf("[PASS] Endgame MPC 4T SMP, TT exact non-pollution & 1ms abort safety\n");
 }
 
-static void test_endgame_mpc_node_reduction(const std::vector<XotOpening>& openings) {
+static void test_endgame_mpc_node_reduction(const std::vector<XotOpening>& /*openings*/) {
     MpcTable mpc;
     CHECK(mpc.load_csv("data/mpc_default.csv"));
 
