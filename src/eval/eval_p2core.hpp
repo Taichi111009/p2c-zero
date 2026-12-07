@@ -93,7 +93,7 @@ public:
     static constexpr int kVarInsts       = 30;
     static constexpr int kVarStates      = 183708;
 
-    static constexpr int kNlHidden       = 8;
+    static constexpr int kNlHidden       = 4;
     static constexpr int kWeightScaleQ3  = 1024; // 1 disc = 1024 (8 * SCORE_UNIT)
     static constexpr int kVarScaleQ6     = 64;   // 1 disc^2 = 64 units in uint8_t var
 
@@ -114,7 +114,7 @@ public:
         int32_t  nl_b1[kNlHidden]{};                   //      32 B (Q8)
         int16_t  nl_w2[kNlHidden]{};                   //      16 B (Q3 per SCReLU unit)
         uint8_t  nl_enabled = 0;                       //       1 B (0 = bypass head)
-        uint8_t  hot_pad[11]{};                        // pad hot block to 64B boundary
+        uint8_t  hot_pad[35]{};                        // pad hot block to 64B boundary
         uint8_t  var[kVarStates]{};                    // 183,708 B (179.4 KiB, cold at d=1)
         uint8_t  tail_pad[36]{};                       // exact 64-byte multiple
     };

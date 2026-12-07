@@ -99,7 +99,13 @@ public:
                 val_idx.push_back(i);
             } else {
                 train_idx.push_back(i);
-                if (cfg.recent_ratio > 0.0f && i >= recent_start &&
+                // Rebalance midgame (ply 12..39) & thin 1-ply stages (ply 34..39) against 66% endgame skew
+                if (s.ply >= 12u && s.ply <= 39u) {
+                    train_idx.push_back(i);
+                    if (s.ply >= 34u && s.ply <= 39u) {
+                        train_idx.push_back(i);
+                    }
+                } else if (cfg.recent_ratio > 0.0f && i >= recent_start &&
                     ((h >> 8) % 100ULL) < static_cast<uint64_t>(cfg.recent_ratio * 100.0f)) {
                     train_idx.push_back(i);
                 }
@@ -129,9 +135,9 @@ public:
 
             StageFP32()
                 : w(kTotalStates, 0.0f),
-                  w_g2(kTotalStates, 1.0f),
+                  w_g2(kTotalStates, 1.0e-4f),
                   var(kVarStates, 0.0f),
-                  var_g2(kVarStates, 1.0f) {
+                  var_g2(kVarStates, 1.0e-3f) {
                 for (int j = 0; j < kNlHidden; ++j) {
                     nl_b1_g2[j] = 1.0e-4f;
                     nl_w2_g2[j] = 1.0e-4f;
@@ -347,8 +353,56 @@ public:
                 }
             }
             symmetrize_fp32_w();
+            // Same-parity adjacent stage smoothing (st-2, st+2) to regularize sparse 10-cell states
+            const float alpha_adj = (ep + 1 < cfg.phase1_epochs) ? 0.08f : 0.03f;
+            std::vector<std::vector<float>> prev_w(kNumStages);
+            for (int st = 0; st < kNumStages; ++st) prev_w[static_cast<size_t>(st)] = stages[static_cast<size_t>(st)].w;
+            for (int st = 0; st < kNumStages; ++st) {
+                const bool has_lo = (st >= 2);
+                const bool has_hi = (st + 2 < kNumStages);
+                if (!has_lo && !has_hi) continue;
+                auto& dst = stages[static_cast<size_t>(st)].w;
+                for (int i = 0; i < kTotalStates; ++i) {
+                    float nbr = 0.0f;
+                    int cnt = 0;
+                    if (has_lo) { nbr += prev_w[static_cast<size_t>(st - 2)][static_cast<size_t>(i)]; ++cnt; }
+                    if (has_hi) { nbr += prev_w[static_cast<size_t>(st + 2)][static_cast<size_t>(i)]; ++cnt; }
+                    nbr /= static_cast<float>(cnt);
+                    dst[static_cast<size_t>(i)] = (1.0f - alpha_adj) * prev_w[static_cast<size_t>(st)][static_cast<size_t>(i)] + alpha_adj * nbr;
+                }
+            }
         }
 
+        // Recalibrate per-stage linear unit slope & bias on validation set
+        {
+            struct SlStat { double sy=0, sp=0, spp=0, syp=0; int n=0; };
+            std::array<SlStat, kNumStages> ss{};
+            for (uint64_t idx : val_idx) {
+                const Sample32& s = ring.at(idx);
+                double y = 0.0;
+                (void)EoFmTrainer::compute_sample_weight_and_target(s, y);
+                const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
+                const int st_id = EvalT::stage_for_ply(ply);
+                uint16_t eff[kNumPatterns];
+                EvalT::extract_indices(s.P, s.O, eff);
+                float g[kNumGroups];
+                const double p = static_cast<double>(forward_linear(stages[static_cast<size_t>(st_id)], eff, g));
+                auto& a = ss[static_cast<size_t>(st_id)];
+                a.sy += y; a.sp += p; a.spp += p * p; a.syp += y * p; a.n++;
+            }
+            for (int st_id = 0; st_id < kNumStages; ++st_id) {
+                const auto& a = ss[static_cast<size_t>(st_id)];
+                if (a.n < 64) continue;
+                const double my = a.sy / a.n, mp = a.sp / a.n;
+                const double vp = a.spp / a.n - mp * mp;
+                if (vp < 1.0) continue;
+                const double slope = std::clamp((a.syp / a.n - my * mp) / vp, 0.85, 1.25);
+                const double shift = my - slope * mp;
+                auto& st = stages[static_cast<size_t>(st_id)];
+                for (float& wv : st.w) wv = std::clamp(static_cast<float>(wv * slope), -31.5f, 31.5f);
+                st.bias = static_cast<float>(st.bias * slope + shift);
+            }
+        }
         std::array<double, kNumStages> p1_st_mae{};
         rep.phase1_val = evaluate_val(false, &p1_st_mae);
 
