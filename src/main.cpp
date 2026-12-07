@@ -1890,9 +1890,9 @@ inline int cmd_train_eofm(const ArgParser& ap) {
     cfg.phase2b_epochs  = ap.get_int("--phase2b-epochs", 4);
     cfg.sigma_epochs    = ap.get_int("--sigma-epochs", 8);
     cfg.p1_lr_start     = static_cast<float>(ap.get_double("--p1-lr", 0.030));
-    cfg.p1_lr_end       = static_cast<float>(ap.get_double("--p1-lr-end", 0.02));
+    cfg.p1_lr_end       = static_cast<float>(ap.get_double("--p1-lr-end", 0.002));
     cfg.p2_lr_start     = static_cast<float>(ap.get_double("--p2-lr", 0.015));
-    cfg.p2_lr_end       = static_cast<float>(ap.get_double("--p2-lr-end", 0.002));
+    cfg.p2_lr_end       = static_cast<float>(ap.get_double("--p2-lr-end", 0.001));
     cfg.p2_lin_lr_ratio = static_cast<float>(ap.get_double("--p2-lin-lr-ratio", 0.50));
     cfg.min_fm_count    = ap.get_int("--min-fm-count", 0);
     cfg.recent_ratio    = static_cast<float>(ap.get_double("--recent-ratio", 0.0));
@@ -1940,9 +1940,9 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.phase1_epochs = ap.get_int("--phase1-epochs", 4);
     cfg.phase2_epochs = ap.get_int("--phase2-epochs", 4);
     cfg.sigma_epochs  = ap.get_int("--sigma-epochs", 6);
-    cfg.p1_lr_start   = static_cast<float>(ap.get_double("--p1-lr", 0.15));
+    cfg.p1_lr_start   = static_cast<float>(ap.get_double("--p1-lr", 0.025));
     cfg.p1_lr_end     = static_cast<float>(ap.get_double("--p1-lr-end", 0.005));
-    cfg.p2_lr_start   = static_cast<float>(ap.get_double("--p2-lr", 0.020));
+    cfg.p2_lr_start   = static_cast<float>(ap.get_double("--p2-lr", 0.010));
     cfg.p2_lr_end     = static_cast<float>(ap.get_double("--p2-lr-end", 0.001));
     cfg.sigma_lr      = static_cast<float>(ap.get_double("--sigma-lr", 0.025));
     cfg.recent_ratio  = static_cast<float>(ap.get_double("--recent-ratio", 0.0));
@@ -1953,13 +1953,14 @@ inline int cmd_train_p2core(const ArgParser& ap) {
 
     p2c::train::P2CoreTrainer trainer(cfg.seed);
     const auto rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg);
-    std::printf("TrainP2Core: Train=%llu Val=%llu | P1(MAE=%.3f mid20_30=%.3f) -> P2(MAE=%.3f mid20_30=%.3f nl_stages=%d/%d) | SigRMSE=%.3f | QuantRMS=%.4f (%s) saved=%d (%.1fs)\n",
+    std::printf("TrainP2Core: Train=%llu Val=%llu | P1(MAE=%.3f mid20_30=%.3f) -> P2(MAE=%.3f mid20_30=%.3f PairAcc=%.4f nl_stages=%d/%d) | SigRMSE=%.3f | QuantRMS=%.4f (%s) saved=%d (%.1fs)\n",
                 static_cast<unsigned long long>(rep.train_count),
                 static_cast<unsigned long long>(rep.val_count),
                 rep.phase1_val.overall_mae_discs,
                 rep.phase1_val.mid20_30_mae,
                 rep.phase2_val.overall_mae_discs,
                 rep.phase2_val.mid20_30_mae,
+                rep.phase2_val.pair_acc,
                 rep.nl_stages_enabled, p2c::eval::P2CoreEval::kNumStages,
                 rep.sigma_rmse_discs,
                 rep.quant_rms_discs,

@@ -21,15 +21,17 @@ namespace p2c::train {
 struct P2CoreTrainConfig {
     int      num_threads    = 4;
     int      batch_size     = 4096;
-    int      phase1_epochs  = 4;
-    int      phase2_epochs  = 4;
-    int      sigma_epochs   = 6;
-    float    p1_lr_start    = 0.15f;
-    float    p1_lr_end      = 0.02f;
-    float    p2_lr_start    = 0.020f;
-    float    p2_lr_end      = 0.002f;
+    int      phase1_epochs  = 5;
+    int      phase2_epochs  = 3;
+    int      sigma_epochs   = 5;
+    float    p1_lr_start    = 0.025f; // AdamW peak LR for sparse pattern tables
+    float    p1_lr_end      = 0.002f;
+    float    p2_lr_start    = 0.010f;
+    float    p2_lr_end      = 0.001f;
     float    sigma_lr       = 0.025f;
-    float    l2_reg         = 1.0e-5f;
+    float    l2_reg         = 2.0e-4f; // Stronger L2 on child residual -> pulls unseen states to P2-HPF parent
+    float    parent_l2_reg  = 2.0e-5f; // Mild L2 on P2-HPF parent sub-tuples
+    float    pair_weight    = 0.25f;   // PairRank logistic loss weight on Sample32 pairs
     float    huber_delta    = 6.0f;
     float    recent_ratio   = 0.0f;
     uint64_t recent_window  = 0ULL;
@@ -42,12 +44,13 @@ struct P2CoreValReport {
     double overall_mae_discs = 0.0;
     double overall_rmse      = 0.0;
     double mid20_30_mae      = 0.0;
+    double pair_acc          = 0.0;
     uint64_t count           = 0;
 };
 
 struct P2CorePipelineReport {
-    uint64_t        train_count      = 0;
-    uint64_t        val_count        = 0;
+    uint64_t        train_count       = 0;
+    uint64_t        val_count         = 0;
     P2CoreValReport phase1_val{};
     P2CoreValReport phase2_val{};
     int             nl_stages_enabled = 0;
@@ -58,10 +61,20 @@ struct P2CorePipelineReport {
     double          elapsed_sec       = 0.0;
 };
 
+// =============================================================================
+// P2CoreTrainer (Step 4):
+//   - P2-HPF Hierarchical Residual Parameterization (parent 7/8-cell sub-tuples
+//     merged into 9/10-cell child tables at quantization -> 0 inference overhead)
+//   - Sparse Mini-Batch AdamW with cosine LR decay
+//   - PairRank logistic loss on Sample32 pairs (even/odd slots with matching salt)
+//   - Midgame rebalancing + same-parity adjacent stage smoothing + unit-slope recal
+//   - Zero-init residual L1 8->4->1 SCReLU head + OOF split uint8_t sigma
+// =============================================================================
 class P2CoreTrainer {
 public:
     using EvalT = p2c::eval::P2CoreEval;
     static constexpr int kNumStages   = EvalT::kNumStages;
+    static constexpr int kNumTypes    = EvalT::kNumTypes;
     static constexpr int kNumPatterns = EvalT::kNumPatterns;
     static constexpr int kNumGroups   = EvalT::kNumGroups;
     static constexpr int kGroupSize   = EvalT::kGroupSize;
@@ -81,9 +94,80 @@ public:
         const uint64_t total_n = ring.size();
         if (total_n < 16ULL) return rep;
 
+        // Build P2-HPF parent projection tables for all 9/10-cell pattern types (types 0..6):
+        //   0: Edge+2X       (10c) -> parent 8c (cells 0..7, 6561 states)
+        //   1: Edge+2C       (10c) -> parent 8c (cells 0..7, 6561 states)
+        //   2: Corner3x3      (9c) -> parent 7c (cells 0..6, 2187 states)
+        //   3: Corner3x3+Diag(10c) -> parent 8c (cells 0..7, 6561 states)
+        //   4: Corner2x5     (10c) -> parent 8c (cells 0,1,2,3,5,6,7,8, 6561 states)
+        //   5: Corner10_tri  (10c) -> parent 8c (cells 0..7, 6561 states)
+        //   6: Inner3x3       (9c) -> parent 7c (cells 0..6, 2187 states)
+        const auto& tbl = EvalT::tables();
+        struct ParentMap {
+            uint32_t total_parent_states = 0;
+            std::array<uint32_t, kNumTypes> type_p_off{};
+            std::array<uint32_t, kNumTypes> type_p_cnt{};
+            std::array<uint8_t,  kNumTypes> type_has_p{};
+            std::array<std::vector<uint16_t>, kNumTypes> proj; // child state -> local parent state
+            std::array<uint32_t, kNumPatterns> pat_p_off{};
+            std::array<uint8_t,  kNumPatterns> pat_has_p{};
+            std::array<uint8_t,  kNumPatterns> pat_tid{};
+        };
+        ParentMap pmap{};
+        {
+            uint32_t pow3[11];
+            pow3[0] = 1u;
+            for (int i = 1; i <= 10; ++i) pow3[i] = pow3[i - 1] * 3u;
+
+            uint32_t p_cur = 0u;
+            for (int tid = 0; tid < kNumTypes; ++tid) {
+                const auto& ts = tbl.types[static_cast<size_t>(tid)];
+                if (ts.num_cells >= 9) {
+                    pmap.type_has_p[static_cast<size_t>(tid)] = 1u;
+                    pmap.type_p_off[static_cast<size_t>(tid)] = p_cur;
+                    const int pk = ts.num_cells - 2; // 10->8, 9->7
+                    const uint32_t psc = pow3[pk];
+                    pmap.type_p_cnt[static_cast<size_t>(tid)] = psc;
+                    p_cur += psc;
+
+                    std::vector<int> keep_pos;
+                    if (tid == 4) {
+                        // Corner2x5: keep 2x4 block (indices 0,1,2,3 and 5,6,7,8)
+                        keep_pos = {0, 1, 2, 3, 5, 6, 7, 8};
+                    } else {
+                        for (int i = 0; i < pk; ++i) keep_pos.push_back(i);
+                    }
+                    auto& pr = pmap.proj[static_cast<size_t>(tid)];
+                    pr.resize(ts.state_count);
+                    uint8_t digs[10]{};
+                    for (uint32_t s = 0; s < ts.state_count; ++s) {
+                        uint32_t tmp = s;
+                        for (int i = 0; i < ts.num_cells; ++i) {
+                            digs[i] = static_cast<uint8_t>(tmp % 3u);
+                            tmp /= 3u;
+                        }
+                        uint32_t ps = 0u;
+                        for (int i = 0; i < pk; ++i) {
+                            ps += static_cast<uint32_t>(digs[keep_pos[static_cast<size_t>(i)]]) * pow3[i];
+                        }
+                        pr[s] = static_cast<uint16_t>(ps);
+                    }
+                }
+            }
+            pmap.total_parent_states = p_cur;
+            for (int p = 0; p < kNumPatterns; ++p) {
+                const uint8_t tid = tbl.pats[static_cast<size_t>(p)].type_id;
+                pmap.pat_tid[static_cast<size_t>(p)]   = tid;
+                pmap.pat_has_p[static_cast<size_t>(p)] = pmap.type_has_p[tid];
+                pmap.pat_p_off[static_cast<size_t>(p)] = pmap.type_p_off[tid];
+            }
+        }
+
         // Deterministic 95/5 split respecting Sample32 pair boundaries (even/odd slots)
         std::vector<uint64_t> train_idx;
         std::vector<uint64_t> val_idx;
+        std::vector<uint64_t> train_pairs; // even slot index of valid Sample32 pairs
+        std::vector<uint64_t> val_pairs;
         train_idx.reserve(static_cast<size_t>(total_n));
         val_idx.reserve(static_cast<size_t>(total_n / 18 + 64));
 
@@ -95,19 +179,26 @@ public:
             if (s.weight_q8 == 0u || (s.P == 0ULL && s.O == 0ULL)) continue;
             const uint64_t pair_id = i >> 1;
             const uint64_t h = splitmix64(pair_id ^ 0x9E3779B97F4A7C15ULL);
-            if ((h % 20ULL) == 0ULL) {
+            const bool is_val = ((h % 20ULL) == 0ULL);
+            if (is_val) {
                 val_idx.push_back(i);
             } else {
                 train_idx.push_back(i);
-                // Rebalance midgame (ply 12..39) & thin 1-ply stages (ply 34..39) against 66% endgame skew
                 if (s.ply >= 12u && s.ply <= 39u) {
                     train_idx.push_back(i);
-                    if (s.ply >= 34u && s.ply <= 39u) {
-                        train_idx.push_back(i);
-                    }
+                    if (s.ply >= 34u && s.ply <= 39u) train_idx.push_back(i);
                 } else if (cfg.recent_ratio > 0.0f && i >= recent_start &&
                     ((h >> 8) % 100ULL) < static_cast<uint64_t>(cfg.recent_ratio * 100.0f)) {
                     train_idx.push_back(i);
+                }
+            }
+            // Detect valid Sample32Pair at even index
+            if ((i & 1ULL) == 0ULL && i + 1ULL < total_n && s.pair_salt != 0u) {
+                const Sample32& s2 = ring.at(i + 1ULL);
+                if (s2.weight_q8 > 0u && s2.pair_salt == s.pair_salt &&
+                    s.ply == s2.ply && std::abs(static_cast<int>(s.root_q_q8) - static_cast<int>(s2.root_q_q8)) >= 256) {
+                    if (is_val) val_pairs.push_back(i);
+                    else        train_pairs.push_back(i);
                 }
             }
         }
@@ -115,48 +206,62 @@ public:
         rep.train_count = train_idx.size();
         rep.val_count   = val_idx.size();
 
-        // Float32 working parameters per stage
+        // Float32 parameters + AdamW moments per stage
+        const uint32_t P_STATES = pmap.total_parent_states;
         struct StageFP32 {
-            std::vector<float> w;
-            std::vector<float> w_g2;
-            float bias    = 0.0f;
-            float bias_g2 = 1.0e-4f;
+            std::vector<float> w;      // child residual weights
+            std::vector<float> w_m;
+            std::vector<float> w_v;
+            std::vector<uint32_t> w_step;
+
+            std::vector<float> pw;     // P2-HPF parent weights
+            std::vector<float> pw_m;
+            std::vector<float> pw_v;
+            std::vector<uint32_t> pw_step;
+
+            float bias = 0.0f, bias_m = 0.0f, bias_v = 0.0f;
+            uint32_t bias_step = 0u;
 
             float nl_w1[kNlHidden][kNumGroups]{};
-            float nl_w1_g2[kNlHidden][kNumGroups]{};
+            float nl_w1_m[kNlHidden][kNumGroups]{};
+            float nl_w1_v[kNlHidden][kNumGroups]{};
             float nl_b1[kNlHidden]{};
-            float nl_b1_g2[kNlHidden]{};
+            float nl_b1_m[kNlHidden]{};
+            float nl_b1_v[kNlHidden]{};
             float nl_w2[kNlHidden]{};
-            float nl_w2_g2[kNlHidden]{};
+            float nl_w2_m[kNlHidden]{};
+            float nl_w2_v[kNlHidden]{};
+            uint32_t nl_step = 0u;
             bool  nl_enabled = false;
 
             std::vector<float> var;
             std::vector<float> var_g2;
 
-            StageFP32()
-                : w(kTotalStates, 0.0f),
-                  w_g2(kTotalStates, 1.0e-4f),
-                  var(kVarStates, 0.0f),
-                  var_g2(kVarStates, 1.0e-3f) {
-                for (int j = 0; j < kNlHidden; ++j) {
-                    nl_b1_g2[j] = 1.0e-4f;
-                    nl_w2_g2[j] = 1.0e-4f;
-                    for (int k = 0; k < kNumGroups; ++k) nl_w1_g2[j][k] = 1.0e-4f;
-                }
-            }
+            explicit StageFP32(uint32_t p_states)
+                : w(kTotalStates, 0.0f), w_m(kTotalStates, 0.0f), w_v(kTotalStates, 0.0f), w_step(kTotalStates, 0u),
+                  pw(p_states, 0.0f), pw_m(p_states, 0.0f), pw_v(p_states, 0.0f), pw_step(p_states, 0u),
+                  var(kVarStates, 0.0f), var_g2(kVarStates, 1.0e-3f) {}
         };
 
-        std::vector<StageFP32> stages(kNumStages);
-        const auto& tbl = EvalT::tables();
+        std::vector<StageFP32> stages;
+        stages.reserve(kNumStages);
+        for (int st = 0; st < kNumStages; ++st) stages.emplace_back(P_STATES);
 
-        auto forward_linear = [&](const StageFP32& st, const uint16_t eff[kNumPatterns],
-                                  float g_out[kNumGroups]) noexcept -> float {
+        auto forward_hpf_linear = [&](const StageFP32& st, const uint16_t eff[kNumPatterns],
+                                      float g_out[kNumGroups]) noexcept -> float {
             float sum = st.bias;
             for (int grp = 0; grp < kNumGroups; ++grp) {
                 const int base = grp * kGroupSize;
                 float gs = 0.0f;
                 for (int i = 0; i < kGroupSize; ++i) {
-                    gs += st.w[tbl.w_off[static_cast<size_t>(base + i)] + eff[base + i]];
+                    const int p = base + i;
+                    const uint16_t e = eff[p];
+                    float val = st.w[tbl.w_off[static_cast<size_t>(p)] + e];
+                    if (pmap.pat_has_p[static_cast<size_t>(p)]) {
+                        const uint8_t tid = pmap.pat_tid[static_cast<size_t>(p)];
+                        val += st.pw[pmap.pat_p_off[static_cast<size_t>(p)] + pmap.proj[tid][e]];
+                    }
+                    gs += val;
                 }
                 g_out[grp] = gs;
                 sum += gs;
@@ -167,9 +272,7 @@ public:
         auto forward_nl = [&](const StageFP32& st, const float g_in[kNumGroups],
                               float a_out[kNlHidden], float s_out[kNlHidden]) noexcept -> float {
             float x[kNumGroups];
-            for (int k = 0; k < kNumGroups; ++k) {
-                x[k] = std::clamp(g_in[k], -31.875f, 31.875f);
-            }
+            for (int k = 0; k < kNumGroups; ++k) x[k] = std::clamp(g_in[k], -31.875f, 31.875f);
             float nl = 0.0f;
             for (int j = 0; j < kNlHidden; ++j) {
                 float z = st.nl_b1[j];
@@ -199,7 +302,7 @@ public:
                 uint16_t eff[kNumPatterns];
                 EvalT::extract_indices(s.P, s.O, eff);
                 float g[kNumGroups];
-                float pred = forward_linear(stages[static_cast<size_t>(st_id)], eff, g);
+                float pred = forward_hpf_linear(stages[static_cast<size_t>(st_id)], eff, g);
                 if (use_nl && stages[static_cast<size_t>(st_id)].nl_enabled) {
                     float a[kNlHidden], sv[kNlHidden];
                     pred += forward_nl(stages[static_cast<size_t>(st_id)], g, a, sv);
@@ -209,15 +312,38 @@ public:
                 sum_sq  += err * err;
                 st_abs[static_cast<size_t>(st_id)] += err;
                 st_n[static_cast<size_t>(st_id)]   += 1ULL;
-                if (ply >= 20 && ply <= 30) {
-                    mid_abs += err;
-                    ++mid_n;
-                }
+                if (ply >= 20 && ply <= 30) { mid_abs += err; ++mid_n; }
             }
-            vr.count = val_idx.size();
+            uint64_t p_ok = 0, p_tot = 0;
+            const size_t vp_lim = std::min<size_t>(val_pairs.size(), 20000u);
+            for (size_t i = 0; i < vp_lim; ++i) {
+                const Sample32& s1 = ring.at(val_pairs[i]);
+                const Sample32& s2 = ring.at(val_pairs[i] + 1ULL);
+                const int ply = std::clamp<int>(static_cast<int>(s1.ply), 0, EvalT::kNumPlies - 1);
+                const int st_id = EvalT::stage_for_ply(ply);
+                uint16_t e1[kNumPatterns], e2[kNumPatterns];
+                EvalT::extract_indices(s1.P, s1.O, e1);
+                EvalT::extract_indices(s2.P, s2.O, e2);
+                float g1[kNumGroups], g2[kNumGroups];
+                float p1 = forward_hpf_linear(stages[static_cast<size_t>(st_id)], e1, g1);
+                float p2 = forward_hpf_linear(stages[static_cast<size_t>(st_id)], e2, g2);
+                if (use_nl && stages[static_cast<size_t>(st_id)].nl_enabled) {
+                    float a[kNlHidden], sv[kNlHidden];
+                    p1 += forward_nl(stages[static_cast<size_t>(st_id)], g1, a, sv);
+                    p2 += forward_nl(stages[static_cast<size_t>(st_id)], g2, a, sv);
+                }
+                const double sg1 = ((s1.flags & S32_ROOT_SIGN_NEG) != 0u) ? -1.0 : 1.0;
+                const double sg2 = ((s2.flags & S32_ROOT_SIGN_NEG) != 0u) ? -1.0 : 1.0;
+                const double dv  = sg1 * p1 - sg2 * p2;
+                if ((s1.root_q_q8 > s2.root_q_q8 && dv > 0.0) ||
+                    (s2.root_q_q8 > s1.root_q_q8 && dv < 0.0)) ++p_ok;
+                ++p_tot;
+            }
+            vr.count             = val_idx.size();
             vr.overall_mae_discs = sum_abs / static_cast<double>(vr.count);
             vr.overall_rmse      = std::sqrt(sum_sq / static_cast<double>(vr.count));
             vr.mid20_30_mae      = (mid_n > 0) ? (mid_abs / static_cast<double>(mid_n)) : 0.0;
+            vr.pair_acc          = (p_tot > 0) ? (static_cast<double>(p_ok) / static_cast<double>(p_tot)) : 0.0;
             if (per_stage_mae) {
                 for (int st = 0; st < kNumStages; ++st) {
                     (*per_stage_mae)[static_cast<size_t>(st)] =
@@ -229,11 +355,260 @@ public:
             return vr;
         };
 
-        auto symmetrize_fp32_w = [&]() {
+        // ---------------------------------------------------------------------
+        // Phase 1: P2-HPF Hierarchical Residual + Sparse Mini-Batch AdamW + PairRank
+        // ---------------------------------------------------------------------
+        const int n_threads = std::max(1, cfg.num_threads);
+        constexpr float kBeta1 = 0.90f;
+        constexpr float kBeta2 = 0.999f;
+        constexpr float kEps   = 1.0e-6f;
+
+        static const std::array<float, 256> inv_bc1_lut = []() {
+            std::array<float, 256> a{};
+            a[0] = 1.0f;
+            for (int i = 1; i < 256; ++i) a[static_cast<size_t>(i)] = 1.0f / (1.0f - std::pow(kBeta1, static_cast<float>(i)));
+            return a;
+        }();
+        static const std::array<float, 4096> inv_bc2_lut = []() {
+            std::array<float, 4096> a{};
+            a[0] = 1.0f;
+            for (int i = 1; i < 4096; ++i) a[static_cast<size_t>(i)] = 1.0f / (1.0f - std::pow(kBeta2, static_cast<float>(i)));
+            return a;
+        }();
+
+        auto adamw_update = [&](float& param, float& m, float& v, uint32_t& step_cnt,
+                                float grad, float lr, float wd, float clamp_abs) noexcept {
+            ++step_cnt;
+            m = kBeta1 * m + (1.0f - kBeta1) * grad;
+            v = kBeta2 * v + (1.0f - kBeta2) * grad * grad;
+            const float inv_bc1 = (step_cnt < 256u)  ? inv_bc1_lut[step_cnt]  : 1.0f;
+            const float inv_bc2 = (step_cnt < 4096u) ? inv_bc2_lut[step_cnt] : 1.0f;
+            const float mhat = m * inv_bc1;
+            const float vhat = v * inv_bc2;
+            param = std::clamp(param * (1.0f - lr * wd) - lr * mhat / (std::sqrt(vhat) + kEps), -clamp_abs, clamp_abs);
+        };
+
+        // Reusable sparse gradient accumulators per stage (zero-overhead dense-indexed touch lists)
+        std::vector<std::vector<float>> acc_w(kNumStages, std::vector<float>(kTotalStates, 0.0f));
+        std::vector<std::vector<uint32_t>> cnt_w(kNumStages, std::vector<uint32_t>(kTotalStates, 0u));
+        std::vector<std::vector<uint32_t>> touched_w(kNumStages);
+        std::vector<std::vector<float>> acc_p(kNumStages, std::vector<float>(P_STATES, 0.0f));
+        std::vector<std::vector<uint32_t>> cnt_p(kNumStages, std::vector<uint32_t>(P_STATES, 0u));
+        std::vector<std::vector<uint32_t>> touched_p(kNumStages);
+
+        std::vector<uint64_t> order = train_idx;
+        std::vector<uint64_t> porder = train_pairs;
+        size_t pair_cursor = 0;
+
+        const size_t step_sz = static_cast<size_t>(std::max(256, cfg.batch_size));
+        const size_t batches_per_ep = (order.size() + step_sz - 1u) / step_sz;
+        const size_t total_batches  = static_cast<size_t>(std::max(1, cfg.phase1_epochs)) * batches_per_ep;
+        size_t global_batch = 0;
+
+        for (int ep = 0; ep < cfg.phase1_epochs; ++ep) {
+            std::shuffle(order.begin(), order.end(), rng_);
+            if (!porder.empty()) std::shuffle(porder.begin(), porder.end(), rng_);
+            pair_cursor = 0;
+
+            for (size_t b0 = 0; b0 < order.size(); b0 += step_sz) {
+                const size_t b1 = std::min(order.size(), b0 + step_sz);
+                const size_t bn = b1 - b0;
+                const double prog = static_cast<double>(global_batch) / static_cast<double>(std::max<size_t>(1, total_batches - 1));
+                const float cos_f = static_cast<float>(0.5 * (1.0 + std::cos(3.14159265358979323846 * prog)));
+                const float lr = cfg.p1_lr_end + (cfg.p1_lr_start - cfg.p1_lr_end) * cos_f;
+                ++global_batch;
+
+                struct GradRec { uint8_t st; uint8_t is_parent; uint32_t off; float g; };
+                std::vector<std::vector<GradRec>> t_grads(static_cast<size_t>(n_threads));
+                std::vector<std::array<float, kNumStages>> t_bias(static_cast<size_t>(n_threads));
+                std::vector<std::array<uint32_t, kNumStages>> t_bcnt(static_cast<size_t>(n_threads));
+
+                auto worker = [&](int tid) {
+                    const size_t s0 = b0 + (bn * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
+                    const size_t s1 = b0 + (bn * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
+                    auto& out = t_grads[static_cast<size_t>(tid)];
+                    out.reserve((s1 - s0) * (kNumPatterns + 36u));
+                    auto& bg = t_bias[static_cast<size_t>(tid)];
+                    auto& bc = t_bcnt[static_cast<size_t>(tid)];
+                    bg.fill(0.0f);
+                    bc.fill(0u);
+
+                    for (size_t i = s0; i < s1; ++i) {
+                        const Sample32& s = ring.at(order[i]);
+                        double target_d = 0.0;
+                        const float wt = static_cast<float>(EoFmTrainer::compute_sample_weight_and_target(s, target_d));
+                        const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
+                        const int st_id = EvalT::stage_for_ply(ply);
+                        uint16_t eff[kNumPatterns];
+                        EvalT::extract_indices(s.P, s.O, eff);
+                        float g[kNumGroups];
+                        const float pred = forward_hpf_linear(stages[static_cast<size_t>(st_id)], eff, g);
+                        const float diff = pred - static_cast<float>(target_d);
+                        const float hgrad = (std::abs(diff) <= cfg.huber_delta)
+                            ? diff : (diff > 0.0f ? cfg.huber_delta : -cfg.huber_delta);
+                        const float g_val = wt * hgrad;
+                        bg[static_cast<size_t>(st_id)] += g_val;
+                        bc[static_cast<size_t>(st_id)] += 1u;
+                        for (int p = 0; p < kNumPatterns; ++p) {
+                            const uint16_t e = eff[p];
+                            out.push_back(GradRec{static_cast<uint8_t>(st_id), 0u, tbl.w_off[static_cast<size_t>(p)] + e, g_val});
+                            if (pmap.pat_has_p[static_cast<size_t>(p)]) {
+                                const uint8_t ptid = pmap.pat_tid[static_cast<size_t>(p)];
+                                out.push_back(GradRec{static_cast<uint8_t>(st_id), 1u,
+                                                      pmap.pat_p_off[static_cast<size_t>(p)] + pmap.proj[ptid][e], g_val});
+                            }
+                        }
+                    }
+                };
+
+                if (n_threads == 1) {
+                    worker(0);
+                } else {
+                    std::vector<std::thread> ths;
+                    ths.reserve(static_cast<size_t>(n_threads));
+                    for (int t = 0; t < n_threads; ++t) ths.emplace_back(worker, t);
+                    for (auto& th : ths) th.join();
+                }
+
+                // PairRank auxiliary gradient on Sample32 pairs (256 pairs per batch)
+                if (cfg.pair_weight > 0.0f && !porder.empty()) {
+                    const size_t n_pr = std::min<size_t>(256u, porder.size());
+                    auto& out0 = t_grads[0];
+                    for (size_t k = 0; k < n_pr; ++k) {
+                        const uint64_t idx = porder[pair_cursor];
+                        pair_cursor = (pair_cursor + 1u) % porder.size();
+                        const Sample32& s1 = ring.at(idx);
+                        const Sample32& s2 = ring.at(idx + 1ULL);
+                        const int ply = std::clamp<int>(static_cast<int>(s1.ply), 0, EvalT::kNumPlies - 1);
+                        const int st_id = EvalT::stage_for_ply(ply);
+                        uint16_t e1[kNumPatterns], e2[kNumPatterns];
+                        EvalT::extract_indices(s1.P, s1.O, e1);
+                        EvalT::extract_indices(s2.P, s2.O, e2);
+                        float g1[kNumGroups], g2[kNumGroups];
+                        const float p1 = forward_hpf_linear(stages[static_cast<size_t>(st_id)], e1, g1);
+                        const float p2 = forward_hpf_linear(stages[static_cast<size_t>(st_id)], e2, g2);
+                        // L = log(1 + exp(-y_sign * (sg1*p1 - sg2*p2) * 0.5))
+                        const float sg1 = ((s1.flags & S32_ROOT_SIGN_NEG) != 0u) ? -1.0f : 1.0f;
+                        const float sg2 = ((s2.flags & S32_ROOT_SIGN_NEG) != 0u) ? -1.0f : 1.0f;
+                        const float y_sign = (s1.root_q_q8 > s2.root_q_q8) ? 1.0f : -1.0f;
+                        const float margin = y_sign * (sg1 * p1 - sg2 * p2) * 0.5f;
+                        const float prob_err = 1.0f / (1.0f + std::exp(std::clamp(margin, -12.0f, 12.0f)));
+                        // dL/dp1 = -0.5 * y_sign * sg1 * prob_err, dL/dp2 = +0.5 * y_sign * sg2 * prob_err
+                        const float gp1 = -0.5f * cfg.pair_weight * y_sign * sg1 * prob_err;
+                        const float gp2 =  0.5f * cfg.pair_weight * y_sign * sg2 * prob_err;
+                        for (int p = 0; p < kNumPatterns; ++p) {
+                            if (e1[p] == e2[p] && sg1 == sg2) continue;
+                            out0.push_back(GradRec{static_cast<uint8_t>(st_id), 0u, tbl.w_off[static_cast<size_t>(p)] + e1[p], gp1});
+                            out0.push_back(GradRec{static_cast<uint8_t>(st_id), 0u, tbl.w_off[static_cast<size_t>(p)] + e2[p], gp2});
+                            if (pmap.pat_has_p[static_cast<size_t>(p)]) {
+                                const uint8_t ptid = pmap.pat_tid[static_cast<size_t>(p)];
+                                const uint32_t po1 = pmap.pat_p_off[static_cast<size_t>(p)] + pmap.proj[ptid][e1[p]];
+                                const uint32_t po2 = pmap.pat_p_off[static_cast<size_t>(p)] + pmap.proj[ptid][e2[p]];
+                                if (po1 != po2 || sg1 != sg2) {
+                                    out0.push_back(GradRec{static_cast<uint8_t>(st_id), 1u, po1, gp1});
+                                    out0.push_back(GradRec{static_cast<uint8_t>(st_id), 1u, po2, gp2});
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Aggregate per-state gradients deterministically, then apply 1 AdamW step per touched state
+                for (int st = 0; st < kNumStages; ++st) {
+                    float gb = 0.0f; uint32_t gc = 0u;
+                    for (int t = 0; t < n_threads; ++t) {
+                        gb += t_bias[static_cast<size_t>(t)][static_cast<size_t>(st)];
+                        gc += t_bcnt[static_cast<size_t>(t)][static_cast<size_t>(st)];
+                    }
+                    if (gc > 0u) {
+                        auto& S = stages[static_cast<size_t>(st)];
+                        adamw_update(S.bias, S.bias_m, S.bias_v, S.bias_step, gb / static_cast<float>(gc), lr, 0.0f, 32.0f);
+                    }
+                    touched_w[static_cast<size_t>(st)].clear();
+                    touched_p[static_cast<size_t>(st)].clear();
+                }
+
+                for (int t = 0; t < n_threads; ++t) {
+                    for (const auto& gr : t_grads[static_cast<size_t>(t)]) {
+                        if (gr.is_parent == 0u) {
+                            if (cnt_w[gr.st][gr.off] == 0u) touched_w[gr.st].push_back(gr.off);
+                            acc_w[gr.st][gr.off] += gr.g;
+                            cnt_w[gr.st][gr.off] += 1u;
+                        } else {
+                            if (cnt_p[gr.st][gr.off] == 0u) touched_p[gr.st].push_back(gr.off);
+                            acc_p[gr.st][gr.off] += gr.g;
+                            cnt_p[gr.st][gr.off] += 1u;
+                        }
+                    }
+                }
+
+                for (int st = 0; st < kNumStages; ++st) {
+                    auto& S = stages[static_cast<size_t>(st)];
+                    for (uint32_t off : touched_w[static_cast<size_t>(st)]) {
+                        const float g_avg = acc_w[static_cast<size_t>(st)][off] / static_cast<float>(cnt_w[static_cast<size_t>(st)][off]);
+                        acc_w[static_cast<size_t>(st)][off] = 0.0f;
+                        cnt_w[static_cast<size_t>(st)][off] = 0u;
+                        adamw_update(S.w[off], S.w_m[off], S.w_v[off], S.w_step[off], g_avg, lr, cfg.l2_reg, 24.0f);
+                    }
+                    for (uint32_t off : touched_p[static_cast<size_t>(st)]) {
+                        const float g_avg = acc_p[static_cast<size_t>(st)][off] / static_cast<float>(cnt_p[static_cast<size_t>(st)][off]);
+                        acc_p[static_cast<size_t>(st)][off] = 0.0f;
+                        cnt_p[static_cast<size_t>(st)][off] = 0u;
+                        adamw_update(S.pw[off], S.pw_m[off], S.pw_v[off], S.pw_step[off], g_avg, lr, cfg.parent_l2_reg, 24.0f);
+                    }
+                }
+            }
+
+            // Same-parity adjacent stage smoothing on both parent and child residual tables
+            const float alpha_adj = (ep + 1 < cfg.phase1_epochs) ? 0.06f : 0.02f;
+            std::vector<std::vector<float>> prev_w(kNumStages), prev_p(kNumStages);
+            for (int st = 0; st < kNumStages; ++st) {
+                prev_w[static_cast<size_t>(st)] = stages[static_cast<size_t>(st)].w;
+                prev_p[static_cast<size_t>(st)] = stages[static_cast<size_t>(st)].pw;
+            }
+            for (int st = 0; st < kNumStages; ++st) {
+                const bool has_lo = (st >= 2), has_hi = (st + 2 < kNumStages);
+                if (!has_lo && !has_hi) continue;
+                const float inv_c = (has_lo && has_hi) ? 0.5f : 1.0f;
+                auto& dw = stages[static_cast<size_t>(st)].w;
+                for (int i = 0; i < kTotalStates; ++i) {
+                    float nb = 0.0f;
+                    if (has_lo) nb += prev_w[static_cast<size_t>(st - 2)][static_cast<size_t>(i)];
+                    if (has_hi) nb += prev_w[static_cast<size_t>(st + 2)][static_cast<size_t>(i)];
+                    dw[static_cast<size_t>(i)] = (1.0f - alpha_adj) * prev_w[static_cast<size_t>(st)][static_cast<size_t>(i)] + alpha_adj * (nb * inv_c);
+                }
+                auto& dp = stages[static_cast<size_t>(st)].pw;
+                for (uint32_t i = 0; i < P_STATES; ++i) {
+                    float nb = 0.0f;
+                    if (has_lo) nb += prev_p[static_cast<size_t>(st - 2)][i];
+                    if (has_hi) nb += prev_p[static_cast<size_t>(st + 2)][i];
+                    dp[i] = (1.0f - alpha_adj) * prev_p[static_cast<size_t>(st)][i] + alpha_adj * (nb * inv_c);
+                }
+            }
+        }
+
+        // Merge P2-HPF parent weights into child tables (zero inference overhead!) & D4 symmetrize
+        for (int st = 0; st < kNumStages; ++st) {
+            auto& S = stages[static_cast<size_t>(st)];
+            for (int tid = 0; tid < kNumTypes; ++tid) {
+                if (!pmap.type_has_p[static_cast<size_t>(tid)]) continue;
+                const auto& ts = tbl.types[static_cast<size_t>(tid)];
+                const uint32_t poff = pmap.type_p_off[static_cast<size_t>(tid)];
+                const auto& pr = pmap.proj[static_cast<size_t>(tid)];
+                float* wp = S.w.data() + ts.w_offset;
+                for (uint32_t s = 0; s < ts.state_count; ++s) {
+                    wp[s] = std::clamp(wp[s] + S.pw[poff + pr[s]], -31.5f, 31.5f);
+                }
+            }
+            std::fill(S.pw.begin(), S.pw.end(), 0.0f);
+        }
+
+        // D4 symmetrize merged FP32 weights
+        {
             uint32_t pow3_arr[11];
             pow3_arr[0] = 1;
             for (int i = 1; i <= 10; ++i) pow3_arr[i] = pow3_arr[i - 1] * 3u;
-            for (int tid = 0; tid < EvalT::kNumTypes; ++tid) {
+            for (int tid = 0; tid < kNumTypes; ++tid) {
                 const auto& ts = tbl.types[static_cast<size_t>(tid)];
                 if (ts.num_stab <= 1) continue;
                 const int k = ts.num_cells;
@@ -257,123 +632,13 @@ public:
                     float* wp = stages[static_cast<size_t>(st)].w.data() + ts.w_offset;
                     std::fill(w_sum.begin(), w_sum.end(), 0.0);
                     std::fill(w_cnt.begin(), w_cnt.end(), 0u);
-                    for (uint32_t s = 0; s < sc; ++s) {
-                        w_sum[canon[s]] += static_cast<double>(wp[s]);
-                        w_cnt[canon[s]] += 1u;
-                    }
-                    for (uint32_t s = 0; s < sc; ++s) {
-                        wp[s] = static_cast<float>(w_sum[canon[s]] / static_cast<double>(w_cnt[canon[s]]));
-                    }
-                }
-            }
-        };
-
-        // ---------------------------------------------------------------------
-        // Phase 1: 64-pattern linear weights (Huber + AdaGrad + D4 sym)
-        // ---------------------------------------------------------------------
-        const int n_threads = std::max(1, cfg.num_threads);
-        std::vector<uint64_t> order = train_idx;
-        for (int ep = 0; ep < cfg.phase1_epochs; ++ep) {
-            std::shuffle(order.begin(), order.end(), rng_);
-            const float prog = (cfg.phase1_epochs > 1)
-                ? static_cast<float>(ep) / static_cast<float>(cfg.phase1_epochs - 1) : 1.0f;
-            const float lr = cfg.p1_lr_start + (cfg.p1_lr_end - cfg.p1_lr_start) * prog;
-
-            const size_t step = static_cast<size_t>(std::max(256, cfg.batch_size));
-            for (size_t b0 = 0; b0 < order.size(); b0 += step) {
-                const size_t b1 = std::min(order.size(), b0 + step);
-                const size_t bn = b1 - b0;
-
-                struct GradEntry { uint8_t st; uint32_t off; float g; };
-                std::vector<std::vector<GradEntry>> t_grads(static_cast<size_t>(n_threads));
-                std::vector<std::array<float, kNumStages>> t_bias(static_cast<size_t>(n_threads));
-
-                auto worker = [&](int tid) {
-                    const size_t s0 = b0 + (bn * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
-                    const size_t s1 = b0 + (bn * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
-                    auto& out = t_grads[static_cast<size_t>(tid)];
-                    out.reserve((s1 - s0) * kNumPatterns);
-                    auto& bg = t_bias[static_cast<size_t>(tid)];
-                    bg.fill(0.0f);
-
-                    for (size_t i = s0; i < s1; ++i) {
-                        const Sample32& s = ring.at(order[i]);
-                        double target_d = 0.0;
-                        const float wt = static_cast<float>(EoFmTrainer::compute_sample_weight_and_target(s, target_d));
-                        const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
-                        const int st_id = EvalT::stage_for_ply(ply);
-                        uint16_t eff[kNumPatterns];
-                        EvalT::extract_indices(s.P, s.O, eff);
-                        float g[kNumGroups];
-                        const float pred = forward_linear(stages[static_cast<size_t>(st_id)], eff, g);
-                        const float diff = pred - static_cast<float>(target_d);
-                        const float hgrad = (std::abs(diff) <= cfg.huber_delta)
-                            ? diff : (diff > 0.0f ? cfg.huber_delta : -cfg.huber_delta);
-                        const float g_scaled = (wt * hgrad) / static_cast<float>(kNumPatterns);
-                        bg[static_cast<size_t>(st_id)] += g_scaled;
-                        for (int p = 0; p < kNumPatterns; ++p) {
-                            out.push_back(GradEntry{
-                                static_cast<uint8_t>(st_id),
-                                tbl.w_off[static_cast<size_t>(p)] + eff[p],
-                                g_scaled
-                            });
-                        }
-                    }
-                };
-
-                if (n_threads == 1) {
-                    worker(0);
-                } else {
-                    std::vector<std::thread> ths;
-                    ths.reserve(static_cast<size_t>(n_threads));
-                    for (int t = 0; t < n_threads; ++t) ths.emplace_back(worker, t);
-                    for (auto& th : ths) th.join();
-                }
-
-                // Deterministic merge & AdaGrad update
-                for (int st = 0; st < kNumStages; ++st) {
-                    float gb = 0.0f;
-                    for (int t = 0; t < n_threads; ++t) gb += t_bias[static_cast<size_t>(t)][static_cast<size_t>(st)];
-                    gb /= static_cast<float>(bn);
-                    if (gb != 0.0f) {
-                        stages[static_cast<size_t>(st)].bias_g2 += gb * gb;
-                        stages[static_cast<size_t>(st)].bias -= lr * gb / std::sqrt(stages[static_cast<size_t>(st)].bias_g2);
-                    }
-                }
-                for (int t = 0; t < n_threads; ++t) {
-                    for (const auto& ge : t_grads[static_cast<size_t>(t)]) {
-                        auto& st = stages[static_cast<size_t>(ge.st)];
-                        const float g_reg = ge.g + cfg.l2_reg * st.w[ge.off];
-                        st.w_g2[ge.off] += g_reg * g_reg;
-                        st.w[ge.off] = std::clamp(
-                            st.w[ge.off] - lr * g_reg / std::sqrt(st.w_g2[ge.off]),
-                            -31.5f, 31.5f
-                        );
-                    }
-                }
-            }
-            symmetrize_fp32_w();
-            // Same-parity adjacent stage smoothing (st-2, st+2) to regularize sparse 10-cell states
-            const float alpha_adj = (ep + 1 < cfg.phase1_epochs) ? 0.08f : 0.03f;
-            std::vector<std::vector<float>> prev_w(kNumStages);
-            for (int st = 0; st < kNumStages; ++st) prev_w[static_cast<size_t>(st)] = stages[static_cast<size_t>(st)].w;
-            for (int st = 0; st < kNumStages; ++st) {
-                const bool has_lo = (st >= 2);
-                const bool has_hi = (st + 2 < kNumStages);
-                if (!has_lo && !has_hi) continue;
-                auto& dst = stages[static_cast<size_t>(st)].w;
-                for (int i = 0; i < kTotalStates; ++i) {
-                    float nbr = 0.0f;
-                    int cnt = 0;
-                    if (has_lo) { nbr += prev_w[static_cast<size_t>(st - 2)][static_cast<size_t>(i)]; ++cnt; }
-                    if (has_hi) { nbr += prev_w[static_cast<size_t>(st + 2)][static_cast<size_t>(i)]; ++cnt; }
-                    nbr /= static_cast<float>(cnt);
-                    dst[static_cast<size_t>(i)] = (1.0f - alpha_adj) * prev_w[static_cast<size_t>(st)][static_cast<size_t>(i)] + alpha_adj * nbr;
+                    for (uint32_t s = 0; s < sc; ++s) { w_sum[canon[s]] += wp[s]; w_cnt[canon[s]] += 1u; }
+                    for (uint32_t s = 0; s < sc; ++s) wp[s] = static_cast<float>(w_sum[canon[s]] / w_cnt[canon[s]]);
                 }
             }
         }
 
-        // Recalibrate per-stage linear unit slope & bias on validation set
+        // Per-stage unit-slope & bias recalibration on validation set
         {
             struct SlStat { double sy=0, sp=0, spp=0, syp=0; int n=0; };
             std::array<SlStat, kNumStages> ss{};
@@ -386,7 +651,7 @@ public:
                 uint16_t eff[kNumPatterns];
                 EvalT::extract_indices(s.P, s.O, eff);
                 float g[kNumGroups];
-                const double p = static_cast<double>(forward_linear(stages[static_cast<size_t>(st_id)], eff, g));
+                const double p = static_cast<double>(forward_hpf_linear(stages[static_cast<size_t>(st_id)], eff, g));
                 auto& a = ss[static_cast<size_t>(st_id)];
                 a.sy += y; a.sp += p; a.spp += p * p; a.syp += y * p; a.n++;
             }
@@ -403,12 +668,13 @@ public:
                 st.bias = static_cast<float>(st.bias * slope + shift);
             }
         }
+
         std::array<double, kNumStages> p1_st_mae{};
         rep.phase1_val = evaluate_val(false, &p1_st_mae);
 
         // ---------------------------------------------------------------------
-        // Phase 2a: L1 Spatial-Group Nonlinear Head (8 -> 8 SCReLU -> 1)
-        //           Zero-initialized W2 residual; enabled per-stage only if Val MAE improves
+        // Phase 2a: L1 Spatial-Group Nonlinear Head (8 -> 4 SCReLU -> 1)
+        //           Zero-initialized W2 residual; AdamW; enabled per-stage only if Val MAE improves
         // ---------------------------------------------------------------------
         if (cfg.train_nl_head && cfg.phase2_epochs > 0) {
             std::normal_distribution<float> nd(0.0f, 0.25f);
@@ -416,28 +682,28 @@ public:
                 stages[static_cast<size_t>(st)].nl_enabled = true;
                 for (int j = 0; j < kNlHidden; ++j) {
                     stages[static_cast<size_t>(st)].nl_b1[j] = 0.0f;
-                    stages[static_cast<size_t>(st)].nl_w2[j] = 0.0f; // strict zero-init residual
-                    for (int k = 0; k < kNumGroups; ++k) {
-                        stages[static_cast<size_t>(st)].nl_w1[j][k] = nd(rng_);
-                    }
+                    stages[static_cast<size_t>(st)].nl_w2[j] = 0.0f;
+                    for (int k = 0; k < kNumGroups; ++k) stages[static_cast<size_t>(st)].nl_w1[j][k] = nd(rng_);
                 }
             }
 
+            const size_t p2_total = static_cast<size_t>(cfg.phase2_epochs) * batches_per_ep;
+            size_t p2_b = 0;
             for (int ep = 0; ep < cfg.phase2_epochs; ++ep) {
                 std::shuffle(order.begin(), order.end(), rng_);
-                const float prog = (cfg.phase2_epochs > 1)
-                    ? static_cast<float>(ep) / static_cast<float>(cfg.phase2_epochs - 1) : 1.0f;
-                const float lr = cfg.p2_lr_start + (cfg.p2_lr_end - cfg.p2_lr_start) * prog;
-
-                const size_t step = static_cast<size_t>(std::max(256, cfg.batch_size));
-                for (size_t b0 = 0; b0 < order.size(); b0 += step) {
-                    const size_t b1 = std::min(order.size(), b0 + step);
+                for (size_t b0 = 0; b0 < order.size(); b0 += step_sz) {
+                    const size_t b1 = std::min(order.size(), b0 + step_sz);
                     const size_t bn = b1 - b0;
+                    const double prog = static_cast<double>(p2_b) / static_cast<double>(std::max<size_t>(1, p2_total - 1));
+                    const float lr = cfg.p2_lr_end + (cfg.p2_lr_start - cfg.p2_lr_end) *
+                                     static_cast<float>(0.5 * (1.0 + std::cos(3.14159265358979323846 * prog)));
+                    ++p2_b;
 
                     struct NlGrad {
                         float w1[kNlHidden][kNumGroups]{};
                         float b1[kNlHidden]{};
                         float w2[kNlHidden]{};
+                        uint32_t cnt = 0;
                     };
                     std::vector<std::array<NlGrad, kNumStages>> t_nl(static_cast<size_t>(n_threads));
 
@@ -445,7 +711,6 @@ public:
                         const size_t s0 = b0 + (bn * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
                         const size_t s1 = b0 + (bn * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
                         auto& ng = t_nl[static_cast<size_t>(tid)];
-
                         for (size_t i = s0; i < s1; ++i) {
                             const Sample32& s = ring.at(order[i]);
                             double target_d = 0.0;
@@ -455,27 +720,25 @@ public:
                             uint16_t eff[kNumPatterns];
                             EvalT::extract_indices(s.P, s.O, eff);
                             float g[kNumGroups], a[kNlHidden], sv[kNlHidden];
-                            const float lin = forward_linear(stages[static_cast<size_t>(st_id)], eff, g);
+                            const float lin = forward_hpf_linear(stages[static_cast<size_t>(st_id)], eff, g);
                             const float nl  = forward_nl(stages[static_cast<size_t>(st_id)], g, a, sv);
                             const float diff = (lin + nl) - static_cast<float>(target_d);
                             const float hgrad = (std::abs(diff) <= cfg.huber_delta)
                                 ? diff : (diff > 0.0f ? cfg.huber_delta : -cfg.huber_delta);
-                            const float dL_dy = (wt * hgrad) / static_cast<float>(bn);
+                            const float dL_dy = wt * hgrad;
 
                             float x[kNumGroups];
                             for (int k = 0; k < kNumGroups; ++k) x[k] = std::clamp(g[k], -31.875f, 31.875f);
 
                             auto& stg = ng[static_cast<size_t>(st_id)];
                             const auto& st = stages[static_cast<size_t>(st_id)];
+                            stg.cnt++;
                             for (int j = 0; j < kNlHidden; ++j) {
                                 stg.w2[j] += dL_dy * sv[j];
                                 if (a[j] > 0.0f && a[j] < 15.875f) {
-                                    // d(0.5 * a^2)/da = a
                                     const float dL_dz = dL_dy * st.nl_w2[j] * a[j];
                                     stg.b1[j] += dL_dz;
-                                    for (int k = 0; k < kNumGroups; ++k) {
-                                        stg.w1[j][k] += dL_dz * x[k];
-                                    }
+                                    for (int k = 0; k < kNumGroups; ++k) stg.w1[j][k] += dL_dz * x[k];
                                 }
                             }
                         }
@@ -491,28 +754,31 @@ public:
                     }
 
                     for (int st_id = 0; st_id < kNumStages; ++st_id) {
+                        uint32_t tot_c = 0u;
+                        for (int t = 0; t < n_threads; ++t) tot_c += t_nl[static_cast<size_t>(t)][static_cast<size_t>(st_id)].cnt;
+                        if (tot_c == 0u) continue;
+                        const float inv_c = 1.0f / static_cast<float>(tot_c);
                         auto& st = stages[static_cast<size_t>(st_id)];
+                        ++st.nl_step;
+                        const float bc1 = 1.0f - std::pow(kBeta1, static_cast<float>(std::min<uint32_t>(st.nl_step, 1000u)));
+                        const float bc2 = 1.0f - std::pow(kBeta2, static_cast<float>(std::min<uint32_t>(st.nl_step, 10000u)));
+                        auto upd = [&](float& p, float& m, float& v, float g_avg, float wd, float lim) {
+                            m = kBeta1 * m + (1.0f - kBeta1) * g_avg;
+                            v = kBeta2 * v + (1.0f - kBeta2) * g_avg * g_avg;
+                            p = std::clamp(p * (1.0f - lr * wd) - lr * (m / bc1) / (std::sqrt(v / bc2) + kEps), -lim, lim);
+                        };
                         for (int j = 0; j < kNlHidden; ++j) {
                             float gw2 = 0.0f, gb1 = 0.0f;
                             for (int t = 0; t < n_threads; ++t) {
                                 gw2 += t_nl[static_cast<size_t>(t)][static_cast<size_t>(st_id)].w2[j];
                                 gb1 += t_nl[static_cast<size_t>(t)][static_cast<size_t>(st_id)].b1[j];
                             }
-                            gw2 += 1.0e-4f * st.nl_w2[j];
-                            st.nl_w2_g2[j] += gw2 * gw2;
-                            st.nl_w2[j] = std::clamp(st.nl_w2[j] - lr * gw2 / std::sqrt(st.nl_w2_g2[j]), -3.0f, 3.0f);
-
-                            st.nl_b1_g2[j] += gb1 * gb1;
-                            st.nl_b1[j] = std::clamp(st.nl_b1[j] - lr * gb1 / std::sqrt(st.nl_b1_g2[j]), -16.0f, 16.0f);
-
+                            upd(st.nl_w2[j], st.nl_w2_m[j], st.nl_w2_v[j], gw2 * inv_c, 1.0e-3f, 3.0f);
+                            upd(st.nl_b1[j], st.nl_b1_m[j], st.nl_b1_v[j], gb1 * inv_c, 0.0f,   16.0f);
                             for (int k = 0; k < kNumGroups; ++k) {
                                 float gw1 = 0.0f;
-                                for (int t = 0; t < n_threads; ++t) {
-                                    gw1 += t_nl[static_cast<size_t>(t)][static_cast<size_t>(st_id)].w1[j][k];
-                                }
-                                gw1 += 1.0e-4f * st.nl_w1[j][k];
-                                st.nl_w1_g2[j][k] += gw1 * gw1;
-                                st.nl_w1[j][k] = std::clamp(st.nl_w1[j][k] - lr * gw1 / std::sqrt(st.nl_w1_g2[j][k]), -4.0f, 4.0f);
+                                for (int t = 0; t < n_threads; ++t) gw1 += t_nl[static_cast<size_t>(t)][static_cast<size_t>(st_id)].w1[j][k];
+                                upd(st.nl_w1[j][k], st.nl_w1_m[j][k], st.nl_w1_v[j][k], gw1 * inv_c, 1.0e-3f, 4.0f);
                             }
                         }
                     }
@@ -553,7 +819,7 @@ public:
                     EvalT::extract_indices(s.P, s.O, eff);
                     auto& st = stages[static_cast<size_t>(st_id)];
                     float g[kNumGroups];
-                    float pred = forward_linear(st, eff, g);
+                    float pred = forward_hpf_linear(st, eff, g);
                     if (st.nl_enabled) {
                         float a[kNlHidden], sv[kNlHidden];
                         pred += forward_nl(st, g, a, sv);
@@ -589,7 +855,7 @@ public:
                 EvalT::extract_indices(s.P, s.O, eff);
                 const auto& st = stages[static_cast<size_t>(st_id)];
                 float g[kNumGroups];
-                float pred = forward_linear(st, eff, g);
+                float pred = forward_hpf_linear(st, eff, g);
                 if (st.nl_enabled) {
                     float a[kNlHidden], sv[kNlHidden];
                     pred += forward_nl(st, g, a, sv);
@@ -645,7 +911,7 @@ public:
             uint16_t eff[kNumPatterns];
             EvalT::extract_indices(s.P, s.O, eff);
             float g[kNumGroups];
-            float fp = forward_linear(stages[static_cast<size_t>(st_id)], eff, g);
+            float fp = forward_hpf_linear(stages[static_cast<size_t>(st_id)], eff, g);
             if (stages[static_cast<size_t>(st_id)].nl_enabled) {
                 float a[kNlHidden], sv[kNlHidden];
                 fp += forward_nl(stages[static_cast<size_t>(st_id)], g, a, sv);
