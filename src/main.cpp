@@ -2269,6 +2269,12 @@ inline int cmd_bench_edax(const ArgParser& ap) {
         std::fprintf(stderr, "Error: Edax binary not executable at '%s'\n", cfg.edax_bin.c_str());
         return 1;
     }
+    if (cfg.edax_game_time_ms > 0 && cfg.edax_game_time_ms < 2500) {
+        std::fprintf(stderr,
+            "Warning: Edax 4.7 enforces minimal_needed_time=100ms/move (~1.5s/game floor); "
+            "equal-game-time-ms=%d will give Edax extra time. Use >=3000ms for strict 1:1 clock parity.\n",
+            cfg.edax_game_time_ms);
+    }
 
     bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
         const auto res = p2c::arena::run_edax_benchmark(ev, mpc_ptr, openings, cfg);

@@ -452,6 +452,8 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
     bool stm_is_black = ((ply & 1) == 0);
     int consec_pass = 0;
     int p2c_rem_ms = engine_game_time_ms;
+    int edax_rem_ms = edax_game_time_ms;
+    const bool sync_edax_time = (edax_game_time_ms > 0 && (edax_level == 60 || edax_game_time_ms < 1000));
     int max_exact_emp = 0;
     const size_t trace_start_idx = (trace_out != nullptr) ? trace_out->size() : 0;
 
@@ -545,10 +547,21 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
             }
             if (!edax.play_move(stm_is_black, sq)) { ok = false; break; }
         } else {
+            if (sync_edax_time) {
+                if (!edax.set_time_left(stm_is_black, static_cast<double>(std::max(0, edax_rem_ms)) / 1000.0, 0)) {
+                    ok = false;
+                    break;
+                }
+            }
             const auto et0 = std::chrono::steady_clock::now();
             sq = edax.genmove(stm_is_black);
             const auto et1 = std::chrono::steady_clock::now();
             const double et_ms = std::chrono::duration<double, std::milli>(et1 - et0).count();
+            if (sync_edax_time) {
+                const int spent_ms = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(et1 - et0).count());
+                edax_rem_ms = std::max(0, edax_rem_ms - spent_ms);
+            }
             if (stats != nullptr) {
                 stats->edax_sec   += std::chrono::duration<double>(et1 - et0).count();
                 stats->edax_moves += 1ULL;

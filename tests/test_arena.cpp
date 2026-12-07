@@ -868,12 +868,13 @@ static void test_endgame_mpc_node_reduction(const std::vector<XotOpening>& openi
     sc_exact.num_threads           = 1;
     sc_exact.mpc_enabled           = true;
 
+    const auto det_openings = generate_xot_openings(64);
     uint64_t sel_nodes = 0;
     uint64_t exact_nodes = 0;
     for (int i = 0; i < 4; ++i) {
         int ply = 0;
         const int target_e = 22 + (i % 3); // 22, 23, 24, 22
-        const Board b = find_rollout_board(openings, static_cast<size_t>(i * 7 + 3), target_e, ply);
+        const Board b = find_rollout_board(det_openings, static_cast<size_t>(i * 7 + 3), target_e, ply);
 
         tt.clear();
         const auto rs = engine.search(b.P, b.O, ply, sc_sel);
