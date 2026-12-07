@@ -1817,6 +1817,10 @@ static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOp
     compute_move_time_budget(3000, 48, s48, h48);
     compute_move_time_budget(1500, 20, s20, h20);
     CHECK(s20 > s48 * 3);
+    int s52 = 0, h52 = 0, s51 = 0, h51 = 0;
+    compute_move_time_budget(3000, 52, s52, h52);
+    compute_move_time_budget(3000, 51, s51, h51);
+    CHECK(std::abs(s52 - s51) <= 3); // Black (even) vs White (odd) budget symmetry
 
     // 3. Skip-level ladder + 50% time borrowing + zero overrun + exact TT partial proof commit
     MpcTable mpc;
