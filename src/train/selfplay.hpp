@@ -656,6 +656,9 @@ struct DcrSelfPlayConfig {
     int      num_games         = 1000;
     size_t   tt_mb_per_thread  = 64;
     int      d_fast            = 5;
+    int      d_mid             = 10;
+    float    p_mid             = 0.0f;
+    float    d_mid_mpc_t       = 1.65f;
     int      d_deep            = 8;
     bool     d_deep_mpc        = false;
     float    d_deep_mpc_t      = 2.4f;
@@ -668,11 +671,14 @@ struct DcrSelfPlayConfig {
     float    pool_prob         = 0.20f;
     bool     leaf_research     = true;
     bool     fast_gate         = false;
+    bool     disable_lmr       = false;
+    int      ood_leaves_per_game = 0;
     int      fast_tie_margin   = 19;   // ~0.15 disc tie-break on d_fast moves
     float    sigma_p90_mult    = 1.35f;
     float    sigma_p90_thresh  = 0.0f; // >0 overrides mpc mean_leaf_sigma * sigma_p90_mult
     uint16_t gen_id            = 0;
     uint64_t seed              = 0xD0C20001ULL;
+    std::shared_ptr<const eval::EndgameMoEval> mo_eval;
 };
 
 struct DcrSelfPlayStats {
@@ -681,6 +687,7 @@ struct DcrSelfPlayStats {
     uint64_t total_nodes       = 0;
     uint64_t deep_root_samples = 0;
     uint64_t leaf_samples      = 0;
+    uint64_t ood_leaf_samples  = 0;
     uint64_t pair_count        = 0;
     uint64_t exact_samples     = 0;
     uint64_t fork_starts       = 0;
@@ -797,6 +804,19 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     fast_cfg.mpc_t_base            = cfg.mpc_t_base;
     fast_cfg.mpc_level             = (mpc != nullptr) ? 1u : 0u;
     fast_cfg.fast_gate             = cfg.fast_gate;
+    fast_cfg.disable_lmr           = cfg.disable_lmr;
+
+    search::SearchConfig mid_cfg{};
+    mid_cfg.max_depth             = cfg.d_mid;
+    mid_cfg.endgame_exact_empties = cfg.eg_anchor_empties;
+    mid_cfg.time_limit_ms         = 0;
+    mid_cfg.num_threads           = 1;
+    mid_cfg.mpc_enabled           = (mpc != nullptr);
+    mid_cfg.mpc_dyn_t             = cfg.mpc_dyn_t;
+    mid_cfg.mpc_t_base            = cfg.d_mid_mpc_t;
+    mid_cfg.mpc_level             = mid_cfg.mpc_enabled ? 1u : 0u;
+    mid_cfg.fast_gate             = cfg.fast_gate;
+    mid_cfg.disable_lmr           = cfg.disable_lmr;
 
     search::SearchConfig deep_cfg{};
     deep_cfg.max_depth             = cfg.d_deep;
@@ -808,11 +828,13 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     deep_cfg.mpc_t_base            = cfg.d_deep_mpc_t;
     deep_cfg.mpc_level             = deep_cfg.mpc_enabled ? 1u : 0u;
     deep_cfg.fast_gate             = cfg.fast_gate;
+    deep_cfg.disable_lmr           = cfg.disable_lmr;
 
     Eval local_ev = champ_eval;
     bool has_eg_anchor = false;
     double eg_anchor_diff = 0.0;
     bool eg_anchor_stm = stm_is_black;
+    int ood_recorded = 0;
 
     // Midgame phase (empties > cfg.eg_anchor_empties)
     while (consec_pass < 2) {
@@ -870,13 +892,61 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
             }
         }
 
+        const double u_tier = rng.next_unit();
         const bool do_deep = can_record &&
-                             ((rng.next_unit() < static_cast<double>(cfg.p_deep)) ||
+                             ((u_tier < static_cast<double>(cfg.p_deep)) ||
                               (high_sigma && rng.next_unit() < 0.25));
+        const bool do_mid  = can_record && !do_deep &&
+                             (cfg.d_mid > cfg.d_fast && cfg.p_mid > 0.0f &&
+                              u_tier < static_cast<double>(cfg.p_deep + cfg.p_mid));
 
-        if (do_deep) {
+        auto maybe_record_ood_leaf = [&](int main_sq) {
+            const int num_mv = bb::popcount(moves);
+            if (!can_record || cfg.ood_leaves_per_game <= 0 || ood_recorded >= cfg.ood_leaves_per_game ||
+                empties < 22 || empties > 48 || num_mv < 3) {
+                return;
+            }
+            const int rem_slots = std::max(1, (empties - 21) / 2);
+            const double p_ood = std::min(1.0, static_cast<double>(cfg.ood_leaves_per_game - ood_recorded) /
+                                               static_cast<double>(rem_slots));
+            if (rng.next_unit() >= p_ood) return;
+
+            const uint64_t alt_moves = moves & ~(1ULL << main_sq);
+            if (alt_moves == 0ULL) return;
+            const int ood_sq = pick_random_legal_sq(alt_moves, rng);
+            const uint64_t ood_fl = bb::calc_flip(b.P, b.O, ood_sq);
+            Board ood_b = apply_move(b, ood_sq, ood_fl);
+            int ood_ply = ply + 1;
+            if (bb::get_moves(ood_b.P, ood_b.O) == 0ULL) {
+                if (bb::get_moves(ood_b.O, ood_b.P) == 0ULL) return;
+                ood_b = apply_pass(ood_b);
+            }
+            const int l_sc = champ_engine.eval_leaf_d4_mpcoff(
+                ood_b.P, ood_b.O, std::clamp(ood_ply, 0, 59), cfg.eg_anchor_empties, worker_stats.total_nodes
+            );
+            Sample32 os{};
+            os.P            = ood_b.P;
+            os.O            = ood_b.O;
+            os.leaf_val_q8  = score128_to_q8(l_sc);
+            os.td_anchor_q8 = os.leaf_val_q8;
+            os.root_q_q8    = os.leaf_val_q8;
+            os.weight_q8    = 256u;
+            os.ply          = static_cast<uint8_t>(std::clamp(ood_ply, 0, 59));
+            os.flags        = is_fork ? static_cast<uint8_t>(S32_IS_LEAF_RESEARCH | S32_IS_FORK)
+                                      : static_cast<uint8_t>(S32_IS_LEAF_RESEARCH);
+            os.depth_eff    = 4u;
+            os.lambda_q8    = 255u;
+            os.gen_id       = cfg.gen_id;
+            os.pair_salt    = 0u;
+            out_singles.push_back(os);
+            ++worker_stats.ood_leaf_samples;
+            ++ood_recorded;
+        };
+
+        if (do_deep || do_mid) {
+            const auto& tier_cfg = do_deep ? deep_cfg : mid_cfg;
             const auto dres = champ_engine.search_root_dcr_with_leaves(
-                b.P, b.O, std::clamp(ply, 0, 59), deep_cfg, cfg.leaf_research
+                b.P, b.O, std::clamp(ply, 0, 59), tier_cfg, cfg.leaf_research
             );
             worker_stats.total_nodes += dres.nodes;
 
@@ -944,6 +1014,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
             if (chosen_sq < 0 || chosen_sq >= 64 || !((moves >> chosen_sq) & 1ULL)) {
                 chosen_sq = bb::ctz(moves);
             }
+            maybe_record_ood_leaf(chosen_sq);
             const uint64_t fl = bb::calc_flip(b.P, b.O, chosen_sq);
             b = apply_move(b, chosen_sq, fl);
             stm_is_black = !stm_is_black;
@@ -987,6 +1058,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
             }
         }
 
+        maybe_record_ood_leaf(chosen_sq);
         const uint64_t fl = bb::calc_flip(b.P, b.O, chosen_sq);
         b = apply_move(b, chosen_sq, fl);
         stm_is_black = !stm_is_black;
@@ -1014,7 +1086,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
         int best_sq = MOVE_NONE;
         uint64_t eg_nodes = 0;
         tt_gen = static_cast<uint8_t>((tt_gen + 1) & 0x7F);
-        const int eg_diff = search::solve_endgame_nws(b.P, b.O, tt, tt_gen, best_sq, eg_nodes, 0);
+        const int eg_diff = search::solve_endgame_nws(b.P, b.O, tt, tt_gen, best_sq, eg_nodes, 0, cfg.mo_eval.get(), true);
         worker_stats.total_nodes += eg_nodes;
         if (best_sq < 0 || best_sq >= 64 || !((moves >> best_sq) & 1ULL)) {
             best_sq = bb::ctz(moves);
@@ -1096,6 +1168,7 @@ inline DcrSelfPlayStats run_selfplay_dcr(const Eval& base_eval,
         workers.emplace_back([&, tid]() {
             search::TranspositionTable tt(cfg.tt_mb_per_thread);
             search::SearchEngine<Eval> champ_engine(tt, mpc, base_eval);
+            champ_engine.set_endgame_mo(cfg.mo_eval);
             uint8_t tt_gen = 1u;
 
             std::unique_ptr<search::TranspositionTable> pool_tt;
@@ -1104,7 +1177,9 @@ inline DcrSelfPlayStats run_selfplay_dcr(const Eval& base_eval,
                 pool_tt = std::make_unique<search::TranspositionTable>(16u);
                 pool_engines.reserve(pool_evals.size());
                 for (const auto& pe : pool_evals) {
-                    pool_engines.push_back(std::make_unique<search::SearchEngine<Eval>>(*pool_tt, mpc, pe));
+                    auto eng = std::make_unique<search::SearchEngine<Eval>>(*pool_tt, mpc, pe);
+                    eng->set_endgame_mo(cfg.mo_eval);
+                    pool_engines.push_back(std::move(eng));
                 }
             }
 
@@ -1142,6 +1217,7 @@ inline DcrSelfPlayStats run_selfplay_dcr(const Eval& base_eval,
         total.total_nodes       += s.total_nodes;
         total.deep_root_samples += s.deep_root_samples;
         total.leaf_samples      += s.leaf_samples;
+        total.ood_leaf_samples  += s.ood_leaf_samples;
         total.pair_count        += s.pair_count;
         total.exact_samples     += s.exact_samples;
         total.fork_starts       += s.fork_starts;

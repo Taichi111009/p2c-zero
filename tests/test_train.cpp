@@ -2880,7 +2880,7 @@ static void test_eofm_trainer_all() {
         ec.min_fm_count   = 0;
         const auto rep = tr_e2e.train_from_ring_v2(rv2, p2z_p, ec);
         assert(rep.saved);
-        assert(rep.quant_passed && rep.quant_rms_discs < 0.15);
+        assert(rep.quant_passed && rep.quant_rms_discs < 0.03);
 
         auto w_chk = std::make_shared<eval::EoFmEval::Weights>();
         assert(w_chk->load_p2z(p2z_p));
@@ -2908,6 +2908,56 @@ static void test_eofm_trainer_all() {
 
     std::printf("[PASS] Phase E8-A P2-HPF-EOFM (5-level FD max_rel=%.2e < 1e-3, GxZ2+D4 sym==0, var>0, 1T==4T=%.1e, QuantGate PASS)\n",
                 max_rel, diff14);
+
+    // 5. Phase E8-B: selfplay-dcr 3-Tier PCR + 1-ply OOD leaf injection + 1T determinism
+    {
+        const std::string sp1_p = "/tmp/p2c_test_e8b_sp1.ring";
+        const std::string sp2_p = "/tmp/p2c_test_e8b_sp2.ring";
+        std::remove(sp1_p.c_str());
+        std::remove(sp2_p.c_str());
+
+        eval::EoFmEval ev_sp(std::make_shared<eval::EoFmEval::Weights>());
+        std::vector<eval::EoFmEval> empty_pool;
+        DcrSelfPlayConfig scfg{};
+        scfg.num_threads         = 1;
+        scfg.num_games           = 8;
+        scfg.tt_mb_per_thread    = 8;
+        scfg.d_fast              = 3;
+        scfg.d_mid               = 5;
+        scfg.p_mid               = 0.25f;
+        scfg.d_deep              = 6;
+        scfg.p_deep              = 0.20f;
+        scfg.eg_anchor_empties   = 12;
+        scfg.fork_prob           = 0.0f;
+        scfg.pool_prob           = 0.0f;
+        scfg.disable_lmr         = true;
+        scfg.ood_leaves_per_game = 4;
+        scfg.seed                = 0xE8B12345ULL;
+
+        MmapRingBufferV2 r1, r2;
+        assert(r1.open(sp1_p, 4096, true, false));
+        assert(r2.open(sp2_p, 4096, true, false));
+        ForkQueue fq1, fq2;
+        const auto st1 = run_selfplay_dcr(ev_sp, empty_pool, nullptr, r1, &fq1, scfg);
+        const auto st2 = run_selfplay_dcr(ev_sp, empty_pool, nullptr, r2, &fq2, scfg);
+        assert(st1.games_completed == 8 && st2.games_completed == 8);
+        assert(st1.ood_leaf_samples > 0 && st1.ood_leaf_samples == st2.ood_leaf_samples);
+        assert(r1.size() == r2.size());
+        uint64_t d4_leaf_cnt = 0;
+        for (uint64_t i = 0; i < r1.size(); ++i) {
+            const Sample32& a = r1.at(i);
+            const Sample32& b = r2.at(i);
+            assert(std::memcmp(&a, &b, sizeof(Sample32)) == 0);
+            if ((a.flags & S32_IS_LEAF_RESEARCH) != 0u && a.depth_eff == 4u) ++d4_leaf_cnt;
+        }
+        assert(d4_leaf_cnt >= st1.ood_leaf_samples);
+        r1.close();
+        r2.close();
+        std::remove(sp1_p.c_str());
+        std::remove(sp2_p.c_str());
+        std::printf("[PASS] Phase E8-B selfplay-dcr (3-Tier PCR + OOD=%llu + no-lmr 1T deterministic)\n",
+                    static_cast<unsigned long long>(st1.ood_leaf_samples));
+    }
 }
 
 } // namespace

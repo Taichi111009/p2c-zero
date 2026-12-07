@@ -261,6 +261,8 @@ inline int cmd_selfplay(const ArgParser& ap) {
     return ok ? 0 : 1;
 }
 
+inline std::shared_ptr<const p2c::eval::EndgameMoEval> load_eg_mo_file(const std::string& path, bool& ok);
+
 inline int cmd_selfplay_dcr(const ArgParser& ap) {
     ModelKind mk = ModelKind::EoFm50;
     const std::string model_str = ap.get_str("--model", "eofm_50");
@@ -276,6 +278,11 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
     const std::string mpc_csv      = ap.get_str("--mpc-csv", "");
     const std::string pwl_csv      = ap.get_str("--pwl-csv", "");
     const std::string fg_csv       = ap.get_str("--fg-csv", "");
+    const std::string mo_p         = ap.get_str("--eg-mo", "");
+
+    bool mo_ok = true;
+    auto mo_eval = load_eg_mo_file(mo_p, mo_ok);
+    if (!mo_ok) return 1;
 
     if (fs::path(ring_v2_path).has_parent_path()) {
         fs::create_directories(fs::path(ring_v2_path).parent_path());
@@ -298,6 +305,9 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
     dcfg.num_games         = ap.get_int("--games", 1000);
     dcfg.tt_mb_per_thread  = static_cast<size_t>(ap.get_int("--tt-mb", 64));
     dcfg.d_fast            = ap.get_int("--d-fast", 5);
+    dcfg.d_mid             = ap.get_int("--d-mid", 10);
+    dcfg.p_mid             = static_cast<float>(ap.get_double("--p-mid", 0.0));
+    dcfg.d_mid_mpc_t       = static_cast<float>(ap.get_double("--d-mid-mpc-t", 1.65));
     dcfg.d_deep            = ap.get_int("--d-deep", 12);
     dcfg.d_deep_mpc        = ap.has_flag("--d-deep-mpc");
     dcfg.d_deep_mpc_t      = static_cast<float>(ap.get_double("--d-deep-mpc-t", 2.2));
@@ -308,8 +318,11 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
     dcfg.td_lambda         = static_cast<float>(ap.get_double("--td-lambda", 0.75));
     dcfg.fork_prob         = static_cast<float>(ap.get_double("--fork-prob", 0.25));
     dcfg.fast_gate         = ap.has_flag("--fast-gate");
+    dcfg.disable_lmr       = ap.has_flag("--no-lmr");
+    dcfg.ood_leaves_per_game = ap.get_int("--ood-leaves", 0);
     dcfg.gen_id            = static_cast<uint16_t>(ap.get_int("--gen", 0));
     dcfg.seed              = ap.get_u64("--seed", 0xD0C20001ULL);
+    dcfg.mo_eval           = mo_eval;
 
     p2c::train::ForkQueue fork_q;
     bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
@@ -319,12 +332,13 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
         ring_v2.sync();
         const double mnps = (st.elapsed_sec > 0.0)
             ? (static_cast<double>(st.total_nodes) / (st.elapsed_sec * 1.0e6)) : 0.0;
-        std::printf("SelfPlayDCR[%s]: games=%llu samples=%llu (deep_root=%llu leaf=%llu pairs=%llu exact=%llu fork=%llu) | ring_size=%llu | %.2f games/s, %.0f samples/s, %.2f MNPS (%.2fs)\n",
+        std::printf("SelfPlayDCR[%s]: games=%llu samples=%llu (deep_root=%llu leaf=%llu ood=%llu pairs=%llu exact=%llu fork=%llu) | ring_size=%llu | %.2f games/s, %.0f samples/s, %.2f MNPS (%.2fs)\n",
                     model_kind_name(mk),
                     static_cast<unsigned long long>(st.games_completed),
                     static_cast<unsigned long long>(st.samples_written),
                     static_cast<unsigned long long>(st.deep_root_samples),
                     static_cast<unsigned long long>(st.leaf_samples),
+                    static_cast<unsigned long long>(st.ood_leaf_samples),
                     static_cast<unsigned long long>(st.pair_count),
                     static_cast<unsigned long long>(st.exact_samples),
                     static_cast<unsigned long long>(st.fork_starts),
@@ -725,7 +739,8 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
     }
 
     p2c::train::MpcCalibConfig mcfg{};
-    mcfg.max_depth            = ap.get_int("--max-depth", 8);
+    const int def_mpc_d       = (mk == ModelKind::EoFm50) ? 16 : 8;
+    mcfg.max_depth            = ap.get_int("--max-depth", def_mpc_d);
     mcfg.samples_per_bucket   = ap.get_int("--samples-per-bucket", 128);
     mcfg.high_depth_samples   = ap.get_int("--high-depth-samples", 32);
     mcfg.num_threads          = ap.get_int("--threads", 4);

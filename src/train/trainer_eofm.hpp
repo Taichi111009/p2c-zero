@@ -2108,26 +2108,13 @@ public:
         p2b_cfg.lin_lr_mult     = cfg.p2_lin_lr_ratio;
 
         if (p2b_ep > 0) {
-            // Initialize fine FM slightly around 0 before unlocking
-            const double fine_sd = 0.005;
-            uint64_t fst = seed_ ^ 0xF1AE0002ULL;
-            auto next_u01_f = [&]() noexcept -> double {
-                uint64_t z = (fst += 0x9E3779B97F4A7C15ULL);
-                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-                z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-                z ^= (z >> 31);
-                return (static_cast<double>(z >> 11) + 0.5) * (1.0 / 9007199254740992.0);
-            };
-            for (size_t i = 0; i < cnt_gz_fine_.size(); ++i) {
-                for (int d = 0; d < 6; ++d) {
-                    const double u1 = std::max(1e-12, next_u01_f());
-                    const double u2 = next_u01_f();
-                    const double r  = fine_sd * std::sqrt(-2.0 * std::log(u1));
-                    const double th = 6.283185307179586 * u2;
-                    e_fine_[i * 6u + static_cast<size_t>(d)] = static_cast<float>(r * std::cos(th));
-                    o_fine_[i * 6u + static_cast<size_t>(d)] = static_cast<float>(r * std::sin(th));
-                }
-            }
+            // Strict zero initialization for fine FM residuals (symmetry already broken by Phase 2a bases)
+            std::fill(e_fine_.begin(), e_fine_.end(), 0.0f);
+            std::fill(o_fine_.begin(), o_fine_.end(), 0.0f);
+            std::fill(m_e_fine_.begin(), m_e_fine_.end(), 0.0f);
+            std::fill(v_e_fine_.begin(), v_e_fine_.end(), 0.0f);
+            std::fill(m_o_fine_.begin(), m_o_fine_.end(), 0.0f);
+            std::fill(v_o_fine_.begin(), v_o_fine_.end(), 0.0f);
 
             const size_t half_steps = std::max<size_t>(1, steps_per_epoch / 2u);
             const size_t p2b_total  = static_cast<size_t>(p2b_ep) * steps_per_epoch;
