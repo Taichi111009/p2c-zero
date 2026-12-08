@@ -840,12 +840,25 @@ static void test_p2core_eval(const std::vector<SamplePos>& positions) {
 
             ev_full.make_move(pos.P, pos.O, sq, fl);
             const EvalOutput e_child_inc = ev_full.evaluate(cP, cO, cply);
+            P2CoreEval::PreInvertedState d1_after_make{};
+            ev_full.prepare_d1_state(d1_after_make);
             ev_full.unmake_move(pos.P, pos.O, sq, fl);
+
+            // Verify zero-make d=2 -> d=1 state chaining matches make_move + prepare_d1_state bit-exact
+            P2CoreEval::PreInvertedState e2_st{};
+            P2CoreEval::PreInvertedState d1_from_d2{};
+            ev_full.prepare_d2_state(e2_st);
+            ev_full.compute_d2_to_d1_state(e2_st, sq, fl, d1_from_d2);
+            assert(std::memcmp(&d1_from_d2, &d1_after_make, sizeof(d1_from_d2)) == 0);
 
             ev_lin.make_move(pos.P, pos.O, sq, fl);
             const EvalOutput e_child_lin = ev_lin.evaluate(cP, cO, cply);
             ev_lin.unmake_move(pos.P, pos.O, sq, fl);
 
+            const EvalOutput e_d1_lin = ev_lin.evaluate_d1_child(
+                d1_st, sq, fl, cP, cO, cply, -p2c::SCORE_MAX, p2c::SCORE_MAX, 0, false, ~0ULL
+            );
+            assert(e_d1_lin.score == e_child_lin.score && e_d1_lin.sigma == 0u);
             assert(e_d1.score == e_child_inc.score);
             assert(e_d1.sigma == 0u); // d=1 leaf MUST NOT touch cold var[]
             assert(mo_sc == e_child_lin.score);

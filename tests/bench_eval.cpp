@@ -143,7 +143,8 @@ template <typename Eval>
 static double run_leaf_worker(const Eval& base_eval, const std::vector<TraceOp>& ops,
                               int evals_per_pass, int passes, bool with_tt_sim, int tid,
                               std::atomic<int>& ready, std::atomic<bool>& go,
-                              int64_t& sink_out, bool cascade_fg_leaf = false) {
+                              int64_t& sink_out, bool cascade_fg_leaf = false,
+                              bool d1_child_leaf = false) {
     Eval ev = base_eval;
     std::vector<uint64_t> sim_tt;
     constexpr size_t kTtMask = (64u * 1024u * 1024u / 8u) - 1u; // 64 MiB per thread
@@ -182,6 +183,16 @@ static double run_leaf_worker(const Eval& base_eval, const std::vector<TraceOp>&
                         }
                     }
                     if constexpr (Eval::kIncremental) {
+                        if constexpr (search::detail::has_reg_diff_v<Eval>) {
+                            if (d1_child_leaf) {
+                                typename Eval::PreInvertedState d1_st{};
+                                ev.prepare_d1_state(d1_st);
+                                const EvalOutput eo = ev.evaluate_d1_child(
+                                    d1_st, op.sq, op.fl, op.P, op.O, op.ply, -32000, 32000, 0, false, ~0ULL);
+                                acc += eo.score + static_cast<int64_t>(eo.sigma);
+                                break;
+                            }
+                        }
                         ev.make_move(0ULL, 0ULL, op.sq, op.fl);
                         EvalOutput eo{};
                         if constexpr (search::detail::has_cascade_fg_v<Eval>) {
@@ -245,7 +256,8 @@ static BenchRow benchmark_evaluator(const char* name, double footprint_kib, cons
                                     const std::vector<TraceOp>& ops, int evals_per_pass,
                                     const std::vector<std::pair<Board, int>>& pos_d6,
                                     const std::vector<std::pair<Board, int>>& pos_d8,
-                                    bool fast_gate_on = false) {
+                                    bool fast_gate_on = false,
+                                    bool d1_child_leaf = false) {
     BenchRow row{};
     row.name = name;
     row.footprint_kib = footprint_kib;
@@ -257,7 +269,7 @@ static BenchRow benchmark_evaluator(const char* name, double footprint_kib, cons
         std::atomic<int> ready{0};
         std::atomic<bool> go{true};
         int64_t sink = 0;
-        row.lat_1t_ns = run_leaf_worker(ev, ops, evals_per_pass, kPasses, false, 0, ready, go, sink, fast_gate_on);
+        row.lat_1t_ns = run_leaf_worker(ev, ops, evals_per_pass, kPasses, false, 0, ready, go, sink, fast_gate_on, d1_child_leaf);
         if (sink == 123456789LL) std::printf("%lld\n", static_cast<long long>(sink));
     }
 
@@ -270,7 +282,7 @@ static BenchRow benchmark_evaluator(const char* name, double footprint_kib, cons
         std::thread ths[4];
         for (int t = 0; t < 4; ++t) {
             ths[t] = std::thread([&, t]() {
-                lats[t] = run_leaf_worker(ev, ops, evals_per_pass, kPasses, with_tt_sim, t, ready, go, sinks[t], fast_gate_on);
+                lats[t] = run_leaf_worker(ev, ops, evals_per_pass, kPasses, with_tt_sim, t, ready, go, sinks[t], fast_gate_on, d1_child_leaf);
             });
         }
         while (ready.load(std::memory_order_acquire) < 4) {
@@ -505,6 +517,7 @@ int main(int argc, char** argv) {
     rows.push_back(benchmark_evaluator("EO-FM 50 (Full)",  eofm_kib,   eofm_eval,        leaf_ops, actual_evals, pos_d6, pos_d8, false));
     rows.push_back(benchmark_evaluator("EO-FM 50 (FG ON)", eofm_kib,   eofm_eval,        leaf_ops, actual_evals, pos_d6, pos_d8, true));
     rows.push_back(benchmark_evaluator("P2Core-Lin",       p2core_kib, p2core_lin_eval,  leaf_ops, actual_evals, pos_d6, pos_d8, false));
+    rows.push_back(benchmark_evaluator("P2Core-Lin (d1)",  p2core_kib, p2core_lin_eval,  leaf_ops, actual_evals, pos_d6, pos_d8, false, true));
     rows.push_back(benchmark_evaluator("P2Core-Full",      p2core_kib, p2core_full_eval, leaf_ops, actual_evals, pos_d6, pos_d8, false));
 
     std::printf("\n=========================================================================================================\n");

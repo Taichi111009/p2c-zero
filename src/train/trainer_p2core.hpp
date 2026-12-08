@@ -1086,6 +1086,7 @@ public:
                 float a[kNlHidden], sv[kNlHidden];
                 fp += forward_nl(stages[static_cast<size_t>(st_id)], g, a, sv);
             }
+            fp = std::clamp(fp, -64.0f, 64.0f);
             qeval.reset(s.P, s.O);
             const double qp = static_cast<double>(qeval.evaluate(s.P, s.O, ply).score) / static_cast<double>(SCORE_UNIT);
             const double d = qp - static_cast<double>(fp);

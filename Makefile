@@ -9,7 +9,7 @@ else
     ARCH_FLAGS :=
 endif
 
-CXXFLAGS := -O3 -std=c++17 -Wall -Wextra -Wpedantic -Isrc $(ARCH_FLAGS)
+CXXFLAGS := -O3 -std=c++17 -fno-rtti -Wall -Wextra -Wpedantic -Isrc $(ARCH_FLAGS)
 LDFLAGS  := -pthread $(ARCH_FLAGS)
 
 BUILD_DIR := build

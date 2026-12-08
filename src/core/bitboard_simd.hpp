@@ -198,9 +198,50 @@ inline uint64_t rbit64(uint64_t x) noexcept {
 #endif
 }
 
+// Okuhara-style ARM64 64-bit scalar get_moves (zero NEON V0/V1 vector pressure):
+//   +1/-1 use carry-propagation addition (with rbit64 for -1);
+//   +/-8, +/-7, +/-9 use 64-bit GPR Kogge-Stone.
+inline uint64_t get_moves_okuhara(uint64_t P, uint64_t O) noexcept {
+    constexpr uint64_t kMaskH = 0x7E7E7E7E7E7E7E7EULL;
+    const uint64_t mO_h = O & kMaskH;
+
+    // +1 (East) & -1 (West) via carry-propagation addition
+    const uint64_t east  = mO_h + (mO_h & (P << 1));
+    const uint64_t rmO_h = rbit64(mO_h);
+    const uint64_t rP    = rbit64(P);
+    const uint64_t west  = rbit64(rmO_h + (rmO_h & (rP << 1)));
+
+    auto ks_pos = [](uint64_t p, uint64_t mO, int s) constexpr noexcept -> uint64_t {
+        uint64_t fl = mO & (p << s);
+        fl |= mO & (fl << s);
+        const uint64_t adj = mO & (mO << s);
+        fl |= adj & (fl << (2 * s));
+        fl |= adj & (fl << (2 * s));
+        return fl << s;
+    };
+    auto ks_neg = [](uint64_t p, uint64_t mO, int s) constexpr noexcept -> uint64_t {
+        uint64_t fl = mO & (p >> s);
+        fl |= mO & (fl >> s);
+        const uint64_t adj = mO & (mO >> s);
+        fl |= adj & (fl >> (2 * s));
+        fl |= adj & (fl >> (2 * s));
+        return fl >> s;
+    };
+
+    const uint64_t raw = east | west
+                       | ks_pos(P, O,    8) | ks_neg(P, O,    8)
+                       | ks_pos(P, mO_h, 7) | ks_neg(P, mO_h, 7)
+                       | ks_pos(P, mO_h, 9) | ks_neg(P, mO_h, 9);
+    return raw & ~(P | O);
+}
+
+inline uint64_t get_moves(uint64_t P, uint64_t O) noexcept {
+    return get_moves_okuhara(P, O);
+}
+
 // 4x uint64x2_t Kogge-Stone across all 8 directions:
 // lane pairs: (+1, -1), (+8, -8), (+7, -7), (+9, -9)
-inline uint64_t get_moves(uint64_t P, uint64_t O) noexcept {
+inline uint64_t get_moves_neon_ks(uint64_t P, uint64_t O) noexcept {
     constexpr uint64_t kMaskH = 0x7E7E7E7E7E7E7E7EULL;
     const uint64x2_t vP = vdupq_n_u64(P);
     const uint64x2_t vO_h = vdupq_n_u64(O & kMaskH);
