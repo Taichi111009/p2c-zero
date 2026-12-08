@@ -1832,8 +1832,8 @@ static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOp
     CHECK(can_borrow_exact(20, 320));
     CHECK(!can_borrow_exact(21, 449));
     CHECK(can_borrow_exact(21, 450));
-    CHECK(!can_borrow_exact(22, 719));
-    CHECK(can_borrow_exact(22, 720));
+    CHECK(!can_borrow_exact(22, 849));
+    CHECK(can_borrow_exact(22, 850));
     CHECK(!can_borrow_exact(23, 5000));
 
     // 3. Skip-level ladder + 50% time borrowing + zero overrun + exact TT partial proof commit

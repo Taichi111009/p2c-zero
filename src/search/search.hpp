@@ -117,7 +117,7 @@ inline bool can_borrow_exact(int empties, int rem_ms) noexcept {
     if (empties == 19) return rem_ms >= 220;
     if (empties == 20) return rem_ms >= 320;
     if (empties == 21) return rem_ms >= 450;
-    if (empties == 22) return rem_ms >= 720;
+    if (empties == 22) return rem_ms >= 850;
     return false;
 }
 
@@ -154,8 +154,8 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
         if (e >= 30) return 1.00;
         if (e >= 26) return 1.40;
         if (e >= 24) return 2.10;
-        if (e >= 22) return 3.20;
-        if (e >= 20) return 3.60;
+        if (e >= 22) return 2.60;
+        if (e >= 20) return 4.00;
         if (e >= 18) return 2.20;
         return 0.60; // e == 17: 1 empty above <=16 exact, keep odd/even w_sum symmetric
     };
@@ -170,7 +170,8 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
     const int soft        = std::clamp(static_cast<int>(std::lround(raw_soft)), 5, soft_cap);
 
     const double hard_mult = (emp_c <= 24) ? 2.4 : 2.0;
-    const int hard_cap     = std::max(soft, static_cast<int>(static_cast<double>(usable) * 0.72));
+    const double hard_frac = (emp_c == 22 || emp_c == 23) ? 0.50 : 0.72;
+    const int hard_cap     = std::max(soft, static_cast<int>(static_cast<double>(usable) * hard_frac));
     const int hard         = std::clamp(static_cast<int>(std::lround(static_cast<double>(soft) * hard_mult)), soft, hard_cap);
 
     out_soft_ms = soft;
@@ -704,7 +705,9 @@ public:
             : (ladder_stages
                    ? ((empties <= 18)
                           ? std::min({cfg.max_depth, 6, std::max(1, empties - 2)})
-                          : std::min({cfg.max_depth, 10, std::max(1, empties - 10)}))
+                          : ((empties >= 21)
+                                 ? std::min({cfg.max_depth, 12, std::max(1, empties - 8)})
+                                 : std::min({cfg.max_depth, 10, std::max(1, empties - 10)})))
                    : (wld_eg ? std::min({cfg.max_depth, 8, std::max(1, empties - 2)})
                              : (sel_eg ? std::min({cfg.max_depth, sel_warmup_cap, std::max(1, empties - 2)})
                                        : std::min(cfg.max_depth, empties))));
@@ -1496,7 +1499,7 @@ private:
                                const SearchConfig& cfg, Eval& eval, detail::ThreadState& ts,
                                int& best_move_val, int& score_val, int& completed_depth_val,
                                bool is_main) noexcept {
-        int delta = 256 + (is_main ? 0 : ts.tid * 128);
+        int delta = 384 + (is_main ? 0 : ts.tid * 128);
         int a = std::max(-SCORE_INF, score_val - delta);
         int b = std::min(SCORE_INF, score_val + delta);
         while (!stop_flag_.load(std::memory_order_relaxed)) {
@@ -1603,7 +1606,9 @@ private:
                 : (ladder_stages
                        ? ((empties <= 18)
                               ? std::min({cfg.max_depth, 6, std::max(1, empties - 2)})
-                              : std::min({cfg.max_depth, 10, std::max(1, empties - 10)}))
+                              : ((empties >= 21)
+                                     ? std::min({cfg.max_depth, 12, std::max(1, empties - 8)})
+                                     : std::min({cfg.max_depth, 10, std::max(1, empties - 10)})))
                        : (wld_eg ? std::min({cfg.max_depth, 8, std::max(1, empties - 2)})
                                  : (sel_eg ? std::min({cfg.max_depth, sel_warmup_cap, std::max(1, empties - 2)})
                                            : target_depth)));
@@ -2587,7 +2592,7 @@ private:
                 // Disable TreeStrap collector during shallow MPC probes; cap recursion to 1 strict level (eg: ds >= 7, mid: ds >= 5)
                 TreeStrapCollector* const saved_ts = ts.ts_collector;
                 ts.ts_collector = nullptr;
-                const bool allow_rec = (!cfg.mpc_no_recursive && mpc_probe_depth == 0 && (is_eg_mpc ? (ds >= 7) : (cfg.mid_mpc_recursive && ds >= 5)));
+                const bool allow_rec = (!cfg.mpc_no_recursive && mpc_probe_depth == 0 && (is_eg_mpc ? (ds >= 5) : (cfg.mid_mpc_recursive && ds >= 5)));
                 float child_t = 0.0f;
                 uint8_t probe_mpc_lvl = 0;
                 if (allow_rec) {
