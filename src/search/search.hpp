@@ -49,6 +49,7 @@ struct SearchConfig {
     bool    endgame_ladder         = false; // E5-B: 6-stage endgame selectivity ladder (73->87->95->98->99->100%)
     bool    disable_lmr            = false; // E5-B: audit flag to disable default 1-ply & v2 midgame LMR
     bool    mpc_no_recursive       = false; // E5-B: audit flag to disable recursive MPC (probe_mpc_lvl = 0)
+    bool    mid_mpc_recursive      = false; // E9-B: midgame recursive MPC disabled by default (endgame recursive stays ON)
 };
 
 struct SearchResult {
@@ -1998,26 +1999,28 @@ private:
             return -sc;
         }
 
-        const bool st = (cfg.num_threads <= 1);
-        const int beta = alpha + 1;
-        const bool do_tt_probe = detail::needs_leaf_moves_v<Eval> || (empties <= 22);
-        const uint64_t key = do_tt_probe ? hash_board(P, O) : 0ULL;
+        [[maybe_unused]] const bool st = (cfg.num_threads <= 1);
+        [[maybe_unused]] const int beta = alpha + 1;
+        [[maybe_unused]] uint64_t key = 0ULL;
         TTData td{};
         uint8_t tt_m1 = MOVE_NONE;
         uint8_t tt_m2 = MOVE_NONE;
-        if (do_tt_probe && tt_probe_fast(key, td, st)) {
-            tt_m1 = td.best_move;
-            tt_m2 = td.second_move;
-            if (td.is_exact && td.mpc_level == 0 && td.depth >= empties) {
-                const int lo = (td.score_lo <= -SCORE_INF) ? -SCORE_INF : static_cast<int>(td.score_lo) * SCORE_UNIT;
-                const int hi = (td.score_hi >=  SCORE_INF) ?  SCORE_INF : static_cast<int>(td.score_hi) * SCORE_UNIT;
-                if (lo >= beta)  return lo;
-                if (hi <= alpha) return hi;
-                if (lo == hi)    return lo;
-            } else if (!td.is_exact && td.depth >= 1 && td.mpc_level <= mpc_lvl) {
-                if (td.score_lo >= beta)  return td.score_lo;
-                if (td.score_hi <= alpha) return td.score_hi;
-                if (td.mpc_level == mpc_lvl && td.score_lo == td.score_hi) return td.score_lo;
+        if constexpr (detail::needs_leaf_moves_v<Eval>) {
+            key = hash_board(P, O);
+            if (tt_probe_fast(key, td, st)) {
+                tt_m1 = td.best_move;
+                tt_m2 = td.second_move;
+                if (td.is_exact && td.mpc_level == 0 && td.depth >= empties) {
+                    const int lo = (td.score_lo <= -SCORE_INF) ? -SCORE_INF : static_cast<int>(td.score_lo) * SCORE_UNIT;
+                    const int hi = (td.score_hi >=  SCORE_INF) ?  SCORE_INF : static_cast<int>(td.score_hi) * SCORE_UNIT;
+                    if (lo >= beta)  return lo;
+                    if (hi <= alpha) return hi;
+                    if (lo == hi)    return lo;
+                } else if (!td.is_exact && td.depth >= 1 && td.mpc_level <= mpc_lvl) {
+                    if (td.score_lo >= beta)  return td.score_lo;
+                    if (td.score_hi <= alpha) return td.score_hi;
+                    if (td.mpc_level == mpc_lvl && td.score_lo == td.score_hi) return td.score_lo;
+                }
             }
         }
 
@@ -2245,7 +2248,9 @@ private:
                 return true;
             }
             const uint64_t cO = P ^ fl ^ (1ULL << sq);
-            tt_.prefetch(hash_board(cP, cO));
+            if constexpr (detail::needs_leaf_moves_v<Eval>) {
+                tt_.prefetch(hash_board(cP, cO));
+            }
             if constexpr (Eval::kIncremental) eval.make_move(P, O, sq, fl);
             const uint64_t c_moves = bb::get_moves(cP, cO);
             const int child_sc = pvs_depth1_nws(
@@ -2379,14 +2384,14 @@ private:
 
         // E5-A: Fast-path dispatch for depth==1 non-PV NWS nodes (zero TT / zero sort / zero unmake)
         if (!is_pv && beta == alpha + 1 && depth == 1 && depth < empties &&
-            empties > eg_handoff && ts.ts_collector == nullptr) {
+            ts.ts_collector == nullptr) {
             --ts.nodes; // pvs_depth1_nws increments ts.nodes itself
             return pvs_depth1_nws(P, O, alpha, ply, empties, mpc_lvl, cfg, eval, ts,
                                   prev_sq, pre_moves, mpc_probe_depth);
         }
         // Step 5: Fast-path dispatch for depth==2 non-PV NWS nodes (zero sort / TT-probe-only)
         if (!is_pv && beta == alpha + 1 && depth == 2 && depth < empties &&
-            empties > eg_handoff && ts.ts_collector == nullptr) {
+            ts.ts_collector == nullptr) {
             --ts.nodes; // pvs_depth2_nws increments ts.nodes itself
             return pvs_depth2_nws(P, O, alpha, ply, empties, mpc_lvl, cfg, eval, ts,
                                   prev_sq, pre_moves, mpc_probe_depth);
@@ -2567,7 +2572,7 @@ private:
                 );
                 const float sigma_0 = std::hypot(me.sigma, s_leaf);
 
-                if (!is_eg_mpc && mpc_probe_depth == 0 && depth >= 8 && depth < empties) {
+                if (cfg.static_mpc && !is_eg_mpc && mpc_probe_depth == 0 && depth >= 8 && depth < empties) {
                     const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + 1.15f;
                     const int margin0 = static_cast<int>(std::ceil(t0 * sigma_0));
                     const int pred0 = MpcTable::predict_score(me, static_eo.score);
@@ -2582,7 +2587,7 @@ private:
                 // Disable TreeStrap collector during shallow MPC probes; cap recursion to 1 strict level (eg: ds >= 7, mid: ds >= 5)
                 TreeStrapCollector* const saved_ts = ts.ts_collector;
                 ts.ts_collector = nullptr;
-                const bool allow_rec = (!cfg.mpc_no_recursive && mpc_probe_depth == 0 && (is_eg_mpc ? (ds >= 7) : (ds >= 5)));
+                const bool allow_rec = (!cfg.mpc_no_recursive && mpc_probe_depth == 0 && (is_eg_mpc ? (ds >= 7) : (cfg.mid_mpc_recursive && ds >= 5)));
                 float child_t = 0.0f;
                 uint8_t probe_mpc_lvl = 0;
                 if (allow_rec) {
