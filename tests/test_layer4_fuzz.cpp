@@ -69,7 +69,7 @@ static void verify_tt_integrity(const TranspositionTable& tt) {
 }
 
 static void test_mpc_eg_d2_and_csv() {
-    constexpr std::array<int, 8> kExpectedShallow = {1, 2, 1, 2, 3, 4, 3, 4};
+    constexpr std::array<int, 8> kExpectedShallow = {1, 2, 3, 2, 3, 4, 5, 4};
     for (int d = 3; d <= 10; ++d) {
         assert(eg_d2_shallow_depth(d) == kExpectedShallow[d - 3]);
     }

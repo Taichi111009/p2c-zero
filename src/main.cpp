@@ -771,8 +771,8 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
     p2c::train::MpcCalibConfig mcfg{};
     const int def_mpc_d       = (mk == ModelKind::EoFm50 || mk == ModelKind::P2Core || mk == ModelKind::P2CoreLin || mk == ModelKind::P2CoreNl || mk == ModelKind::P2CoreSig) ? 16 : 8;
     mcfg.max_depth            = ap.get_int("--max-depth", def_mpc_d);
-    mcfg.samples_per_bucket   = ap.get_int("--samples-per-bucket", 128);
-    mcfg.high_depth_samples   = ap.get_int("--high-depth-samples", 32);
+    mcfg.samples_per_bucket   = ap.get_int("--samples-per-bucket", 384);
+    mcfg.high_depth_samples   = ap.get_int("--high-depth-samples", 0);
     mcfg.num_threads          = ap.get_int("--threads", 4);
     mcfg.calibrate_endgame    = !ap.has_flag("--no-eg-calib");
     mcfg.eg_max_empties       = ap.get_int("--eg-max", 22);
@@ -2158,6 +2158,9 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.base_disable_lmr         = shared_no_lmr || ap.has_flag("--base-no-lmr");
     cfg.cand_mpc_no_recursive    = shared_no_rec || ap.has_flag("--cand-mpc-no-rec");
     cfg.base_mpc_no_recursive    = shared_no_rec || ap.has_flag("--base-mpc-no-rec");
+    const bool shared_mid_rec    = ap.has_flag("--mid-mpc-rec");
+    cfg.cand_mid_mpc_recursive   = shared_mid_rec || ap.has_flag("--cand-mid-mpc-rec");
+    cfg.base_mid_mpc_recursive   = shared_mid_rec || ap.has_flag("--base-mid-mpc-rec");
     cfg.cand_mo_eval             = cand_mo;
     cfg.base_mo_eval             = base_mo;
     cfg.num_threads              = ap.get_int("--threads", 4);
@@ -2264,6 +2267,7 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.endgame_ladder      = ap.has_flag("--eg-ladder");
     cfg.disable_lmr           = ap.has_flag("--no-lmr");
     cfg.mpc_no_recursive      = ap.has_flag("--mpc-no-rec");
+    cfg.mid_mpc_recursive     = ap.has_flag("--mid-mpc-rec");
     cfg.edax_restart_per_game = ap.has_flag("--edax-restart-per-game");
     cfg.mo_eval               = mo_eval;
     cfg.log_csv             = ap.get_str("--log", "");
@@ -2338,6 +2342,7 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     const bool eg_ladder        = ap.has_flag("--eg-ladder");
     const bool no_lmr           = ap.has_flag("--no-lmr");
     const bool mpc_no_rec       = ap.has_flag("--mpc-no-rec");
+    const bool mid_mpc_rec      = ap.has_flag("--mid-mpc-rec");
     const float mpc_t_base      = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
 
     bool mo_ok = true;
@@ -2420,6 +2425,7 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             sc.endgame_ladder        = eg_ladder;
             sc.disable_lmr           = no_lmr;
             sc.mpc_no_recursive      = mpc_no_rec;
+            sc.mid_mpc_recursive     = mid_mpc_rec;
             sc.use_local_tt          = use_local_tt;
             const auto t0 = std::chrono::steady_clock::now();
             const auto er = engine.search(b.P, b.O, ply, sc);

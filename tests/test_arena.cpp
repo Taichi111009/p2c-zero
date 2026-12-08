@@ -427,8 +427,8 @@ static void test_nonreg_gate_and_phase4_schedule() {
     CHECK(!should_promote(GateMode::NonReg, 2, SprtState::REJECT, -15.0));
     CHECK(should_promote(GateMode::NonReg, 2, SprtState::INCONCLUSIVE, +2.5, 2.0));
 
-    // Verify all 8 Phase 4 (d=3..10) eg_d2 shallow pairs: (1,3),(2,4),(1,5),(2,6),(3,7),(4,8),(3,9),(4,10)
-    constexpr int expected_ds[8] = {1, 2, 1, 2, 3, 4, 3, 4};
+    // Verify all 8 Phase E10-B (d=3..10) eg_d2 shallow pairs: (1,3),(2,4),(3,5),(2,6),(3,7),(4,8),(5,9),(4,10)
+    constexpr int expected_ds[8] = {1, 2, 3, 2, 3, 4, 5, 4};
     for (int d = 3; d <= 10; ++d) {
         CHECK(eg_d2_shallow_depth(d) == expected_ds[d - 3]);
     }
@@ -701,18 +701,27 @@ static void test_mpc_two_stage_d12_and_d15_recursive_probe(const std::vector<Xot
     MpcTable reloaded;
     CHECK(load_calibrated_mpc(csv_path, reloaded));
     CHECK(reloaded.has_eg_entries());
+    CHECK(reloaded.has_param_mid());
+    CHECK(reloaded.has_param_eg());
     for (int pb = 0; pb < MpcTable::kNumBuckets; ++pb) {
         for (int d = 3; d <= MpcTable::kMaxDepth; ++d) {
             MpcEntry me{};
             CHECK(reloaded.get_entry(pb * 10, d, me));
-            CHECK(me.valid && me.a > 0.1f && me.sigma > 0.0f);
+            CHECK(me.valid && me.a == 1.0f && me.b == 0.0f && me.sigma > 0.0f);
         }
     }
     for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
         MpcEntry ee{};
         CHECK(reloaded.get_eg_entry(e, ee));
-        CHECK(ee.valid && ee.a > 0.1f && ee.sigma > 0.0f);
+        CHECK(ee.valid && ee.a == 1.0f && ee.b == 0.0f && ee.sigma > 0.0f);
+        if (e >= MpcTable::kEgMpcMinEmpties + 2 &&
+            eg_mpc_shallow_depth(e) == eg_mpc_shallow_depth(e - 2)) {
+            MpcEntry ee_prev{};
+            CHECK(reloaded.get_eg_entry(e - 2, ee_prev));
+            CHECK(ee.sigma >= ee_prev.sigma);
+        }
     }
+    CHECK(reloaded.eg_sigma_units(30, 6) > reloaded.eg_sigma_units(16, 4));
 
     // Verify recursive midgame probe (d=15 -> ds=7 -> ds'=3) terminates cleanly & returns legal move
     TranspositionTable tt(8);

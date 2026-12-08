@@ -325,6 +325,7 @@ struct EdaxBenchConfig {
     bool        endgame_ladder      = false;
     bool        disable_lmr           = false;
     bool        mpc_no_recursive      = false;
+    bool        mid_mpc_recursive     = false;
     bool        edax_restart_per_game = false;
     std::shared_ptr<const eval::EndgameMoEval> mo_eval;
     std::string log_csv;
@@ -682,6 +683,7 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
             scfg.endgame_ladder        = cfg.endgame_ladder;
             scfg.disable_lmr           = cfg.disable_lmr;
             scfg.mpc_no_recursive      = cfg.mpc_no_recursive;
+            scfg.mid_mpc_recursive     = cfg.mid_mpc_recursive;
 
             auto& tstats = thread_stats[static_cast<size_t>(tid)];
             while (true) {
