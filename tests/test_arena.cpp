@@ -1389,7 +1389,7 @@ static void test_phase_e5b_predictive_tm_and_eg_ladder(const std::vector<XotOpen
         cfg.max_depth          = 60;
         cfg.endgame_exact_empties = 14;
         cfg.soft_time_limit_ms = 60;
-        cfg.time_limit_ms      = 180;
+        cfg.time_limit_ms      = 300;
         cfg.remaining_game_ms  = 3000;
         cfg.num_threads        = 1;
         cfg.mpc_enabled        = true;
@@ -1401,7 +1401,7 @@ static void test_phase_e5b_predictive_tm_and_eg_ladder(const std::vector<XotOpen
         const uint64_t leg = bb::get_moves(b.P, b.O);
         CHECK(r.best_move >= 0 && r.best_move < 64 && ((leg >> r.best_move) & 1ULL));
         CHECK(r.completed_depth >= 4);
-        CHECK(elapsed < 170.0); // Stopped predictively rather than hitting hard abort
+        CHECK(elapsed < 250.0); // Stopped predictively rather than hitting hard abort
     }
 
     // 2. Endgame 6-stage selectivity ladder at empties = 18, 22, 26

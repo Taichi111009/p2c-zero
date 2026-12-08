@@ -14,6 +14,7 @@
 #include "eval/eval_eofm.hpp"
 #include "eval/eval_l2_hybrid.hpp"
 #include "eval/eval_ntuple.hpp"
+#include "eval/eval_p2core.hpp"
 #include "search/search.hpp"
 #include "search/tt.hpp"
 
@@ -377,9 +378,11 @@ static BenchRow benchmark_evaluator(const char* name, double footprint_kib, cons
 int main(int argc, char** argv) {
     std::string eofm_weights_path;
     std::string eofm_fg_path;
+    std::string p2core_weights_path;
     for (int i = 1; i + 1 < argc; ++i) {
-        if (std::strcmp(argv[i], "--eofm-weights") == 0) eofm_weights_path = argv[i + 1];
-        if (std::strcmp(argv[i], "--eofm-fg") == 0)      eofm_fg_path      = argv[i + 1];
+        if (std::strcmp(argv[i], "--eofm-weights") == 0)   eofm_weights_path   = argv[i + 1];
+        if (std::strcmp(argv[i], "--eofm-fg") == 0)        eofm_fg_path        = argv[i + 1];
+        if (std::strcmp(argv[i], "--p2core-weights") == 0) p2core_weights_path = argv[i + 1];
     }
 
     std::printf("Preparing Neoverse N1 Eval Microbenchmark...\n");
@@ -425,6 +428,32 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    auto w_p2core = std::make_shared<P2CoreEval::Weights>();
+    if (!p2core_weights_path.empty()) {
+        if (!w_p2core->load(p2core_weights_path)) {
+            std::fprintf(stderr, "Failed to load --p2core-weights '%s'\n", p2core_weights_path.c_str());
+            return 1;
+        }
+    } else {
+        Rng64 p2rng(0xC02E0001ULL);
+        for (int st = 0; st < P2CoreEval::kNumStages; ++st) {
+            auto& tab = w_p2core->stages[static_cast<size_t>(st)];
+            for (int i = 0; i < P2CoreEval::kTotalStates; ++i) {
+                tab.w[i] = static_cast<int16_t>(static_cast<int64_t>(p2rng.next() % 1025ULL) - 512);
+            }
+            tab.nl_enabled = 1u;
+            for (int j = 0; j < P2CoreEval::kNlHidden; ++j) {
+                tab.nl_w2[j] = static_cast<int16_t>((j & 1) ? 64 : -64);
+                for (int k = 0; k < P2CoreEval::kNumGroups; ++k) {
+                    tab.nl_w1[j][k] = static_cast<int16_t>(static_cast<int64_t>(p2rng.next() % 129ULL) - 64);
+                }
+            }
+        }
+        w_p2core->symmetrize();
+    }
+    P2CoreEval p2core_lin_eval(w_p2core, false, false);
+    P2CoreEval p2core_full_eval(w_p2core, true, true);
+
     // Measure empirical Gate-1 / Gate-2 / Stage-3 breakdown across the leaf trace for EO-FM 50 (FG ON)
     {
         EoFmEval probe = eofm_eval;
@@ -464,16 +493,19 @@ int main(int argc, char** argv) {
     const double ca_kib   = static_cast<double>(w_a->memory_bytes()) / 1024.0;
     const double cb8_kib  = static_cast<double>(L2HybridEval<8>::Weights::memory_bytes()) / 1024.0;
     const double cb16_kib = static_cast<double>(L2HybridEval<16>::Weights::memory_bytes()) / 1024.0;
-    const double eofm_kib = static_cast<double>(w_eofm->memory_bytes()) / 1024.0;
+    const double eofm_kib   = static_cast<double>(w_eofm->memory_bytes()) / 1024.0;
+    const double p2core_kib = static_cast<double>(w_p2core->memory_bytes()) / 1024.0;
 
     std::vector<BenchRow> rows;
-    rows.push_back(benchmark_evaluator("MobilityEval",     0.0,      mob_eval,      leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("RAW_NTUPLE_64",    ca_kib,   raw64_eval,    leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("Cand A Full SDOT", ca_kib,   cand_a_eval,   leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("Cand B (32->8)",   cb8_kib,  cand_b8_eval,  leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("Cand B (32->16)",  cb16_kib, cand_b16_eval, leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("EO-FM 50 (Full)",  eofm_kib, eofm_eval,     leaf_ops, actual_evals, pos_d6, pos_d8, false));
-    rows.push_back(benchmark_evaluator("EO-FM 50 (FG ON)", eofm_kib, eofm_eval,     leaf_ops, actual_evals, pos_d6, pos_d8, true));
+    rows.push_back(benchmark_evaluator("MobilityEval",     0.0,        mob_eval,         leaf_ops, actual_evals, pos_d6, pos_d8));
+    rows.push_back(benchmark_evaluator("RAW_NTUPLE_64",    ca_kib,     raw64_eval,       leaf_ops, actual_evals, pos_d6, pos_d8));
+    rows.push_back(benchmark_evaluator("Cand A Full SDOT", ca_kib,     cand_a_eval,      leaf_ops, actual_evals, pos_d6, pos_d8));
+    rows.push_back(benchmark_evaluator("Cand B (32->8)",   cb8_kib,    cand_b8_eval,     leaf_ops, actual_evals, pos_d6, pos_d8));
+    rows.push_back(benchmark_evaluator("Cand B (32->16)",  cb16_kib,   cand_b16_eval,    leaf_ops, actual_evals, pos_d6, pos_d8));
+    rows.push_back(benchmark_evaluator("EO-FM 50 (Full)",  eofm_kib,   eofm_eval,        leaf_ops, actual_evals, pos_d6, pos_d8, false));
+    rows.push_back(benchmark_evaluator("EO-FM 50 (FG ON)", eofm_kib,   eofm_eval,        leaf_ops, actual_evals, pos_d6, pos_d8, true));
+    rows.push_back(benchmark_evaluator("P2Core-Lin",       p2core_kib, p2core_lin_eval,  leaf_ops, actual_evals, pos_d6, pos_d8, false));
+    rows.push_back(benchmark_evaluator("P2Core-Full",      p2core_kib, p2core_full_eval, leaf_ops, actual_evals, pos_d6, pos_d8, false));
 
     std::printf("\n=========================================================================================================\n");
     std::printf("Model                   Size(KiB) | Leaf1T(ns)  Leaf4T(ns)  4T+TT(ns) (Deg) |  d6 1T/4T (kNPS)  |  d8 1T/4T (kNPS)\n");

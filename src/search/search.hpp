@@ -355,6 +355,15 @@ struct has_reg_diff<T, std::void_t<decltype(T::kHasRegDiff)>>
 template <typename T>
 inline constexpr bool has_reg_diff_v = has_reg_diff<T>::value;
 
+// SFINAE trait: whether evaluator needs legal move bitboard at d=1 leaves
+template <typename T, typename = void>
+struct needs_leaf_moves : std::true_type {};
+template <typename T>
+struct needs_leaf_moves<T, std::void_t<decltype(T::kNeedsLeafMoves)>>
+    : std::bool_constant<T::kNeedsLeafMoves> {};
+template <typename T>
+inline constexpr bool needs_leaf_moves_v = needs_leaf_moves<T>::value;
+
 // SFINAE trait for 2-stage Sigma-Adaptive Cascade FastGate (EoFmEval)
 template <typename T, typename = void>
 struct has_cascade_fg : std::false_type {};
@@ -1991,11 +2000,12 @@ private:
 
         const bool st = (cfg.num_threads <= 1);
         const int beta = alpha + 1;
-        const uint64_t key = hash_board(P, O);
+        const bool do_tt_probe = detail::needs_leaf_moves_v<Eval> || (empties <= 22);
+        const uint64_t key = do_tt_probe ? hash_board(P, O) : 0ULL;
         TTData td{};
         uint8_t tt_m1 = MOVE_NONE;
         uint8_t tt_m2 = MOVE_NONE;
-        if (tt_probe_fast(key, td, st)) {
+        if (do_tt_probe && tt_probe_fast(key, td, st)) {
             tt_m1 = td.best_move;
             tt_m2 = td.second_move;
             if (td.is_exact && td.mpc_level == 0 && td.depth >= empties) {
@@ -2167,10 +2177,12 @@ private:
             }
         }
 
-        const int16_t clamped  = static_cast<int16_t>(std::clamp(best, -SCORE_MAX, SCORE_MAX));
-        const int16_t store_lo = (best > alpha) ? clamped : static_cast<int16_t>(-SCORE_INF);
-        const int16_t store_hi = (best < beta)  ? clamped : static_cast<int16_t>( SCORE_INF);
-        tt_store_fast(key, 1, false, mpc_lvl, store_lo, store_hi, best_sq, gen_, st);
+        if constexpr (detail::needs_leaf_moves_v<Eval>) {
+            const int16_t clamped  = static_cast<int16_t>(std::clamp(best, -SCORE_MAX, SCORE_MAX));
+            const int16_t store_lo = (best > alpha) ? clamped : static_cast<int16_t>(-SCORE_INF);
+            const int16_t store_hi = (best < beta)  ? clamped : static_cast<int16_t>( SCORE_INF);
+            tt_store_fast(key, 1, false, mpc_lvl, store_lo, store_hi, best_sq, gen_, st);
+        }
         return best;
     }
 

@@ -819,6 +819,8 @@ static void test_p2core_eval(const std::vector<SamplePos>& positions) {
             if (e_full.sigma > 0u) ++sig_nz_cnt;
 
             const EvalOutput e_lin = ev_lin.evaluate(pos.P, pos.O, pos.ply);
+            const EvalOutput e_lin_fast = ev_lin.evaluate_stateless_fast(pos.P, pos.O, pos.ply);
+            assert(e_lin.score == e_lin_fast.score);
             assert(e_lin.sigma == 0u);
             if (e_full.score != e_lin.score) ++nl_diff_cnt;
 

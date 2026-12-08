@@ -66,6 +66,10 @@ public:
     static constexpr bool kHasRegDiff         = true;
     static constexpr bool kHasCascadeFastGate = false;
     static constexpr bool kHasMoDelta         = true;
+    static constexpr bool kNeedsLeafMoves     = false;
+
+    static constexpr int kPrefetchDist        = 0;
+    static constexpr int kPrefetchLoc         = 3;
 
     static constexpr int kNumPlies       = 60;
     static constexpr int kNumStages      = 22;
@@ -495,10 +499,28 @@ public:
         const auto& tab = weights_->stages[static_cast<size_t>(stage_for_ply(child_ply))];
         const int16_t*  wp = tab.w;
         const uint32_t* wo = tables().w_off.data();
-        int32_t sum = tab.linear_bias;
-        for (int p = 0; p < kNumPatterns; ++p) {
-            sum += static_cast<int32_t>(wp[wo[p] + eff[p]]);
+        if constexpr (kPrefetchDist > 0) {
+            for (int p = 0; p < kPrefetchDist * 4 && p < kNumPatterns; ++p) {
+                __builtin_prefetch(wp + wo[p] + eff[p], 0, kPrefetchLoc);
+            }
         }
+        int32_t s0 = tab.linear_bias, s1 = 0, s2 = 0, s3 = 0;
+        for (int p = 0; p < kNumPatterns; p += 4) {
+            if constexpr (kPrefetchDist > 0) {
+                const int pf = p + kPrefetchDist * 4;
+                if (pf < kNumPatterns) {
+                    __builtin_prefetch(wp + wo[pf + 0] + eff[pf + 0], 0, kPrefetchLoc);
+                    __builtin_prefetch(wp + wo[pf + 1] + eff[pf + 1], 0, kPrefetchLoc);
+                    __builtin_prefetch(wp + wo[pf + 2] + eff[pf + 2], 0, kPrefetchLoc);
+                    __builtin_prefetch(wp + wo[pf + 3] + eff[pf + 3], 0, kPrefetchLoc);
+                }
+            }
+            s0 += static_cast<int32_t>(wp[wo[p + 0] + eff[p + 0]]);
+            s1 += static_cast<int32_t>(wp[wo[p + 1] + eff[p + 1]]);
+            s2 += static_cast<int32_t>(wp[wo[p + 2] + eff[p + 2]]);
+            s3 += static_cast<int32_t>(wp[wo[p + 3] + eff[p + 3]]);
+        }
+        const int32_t sum = (s0 + s1) + (s2 + s3);
         return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(sum + 4), -SCORE_MAX, SCORE_MAX));
     }
 
@@ -715,7 +737,7 @@ private:
     static inline int32_t eval_nl_head(const StageTable& tab, const int32_t g[kNumGroups]) noexcept {
         alignas(16) int16_t x[kNumGroups];
         for (int k = 0; k < kNumGroups; ++k) {
-            x[k] = static_cast<int16_t>(std::clamp<int32_t>(asr32<7>(g[k]), -255, 255));
+            x[k] = static_cast<int16_t>(std::clamp<int32_t>(asr32<7>(g[k] + 64), -255, 255));
         }
 #if defined(__ARM_NEON) || defined(__aarch64__)
         const int16x8_t vx = vld1q_s16(x);
@@ -750,27 +772,68 @@ private:
         const int16_t*  wp = tab.w;
         const uint32_t* wo = tables().w_off.data();
 
+        if (!use_nl_head_ || !tab.nl_enabled) {
+            if constexpr (kPrefetchDist > 0) {
+                for (int p = 0; p < kPrefetchDist * 4 && p < kNumPatterns; ++p) {
+                    __builtin_prefetch(wp + wo[p] + eff[p], 0, kPrefetchLoc);
+                }
+            }
+            int32_t s0 = tab.linear_bias, s1 = 0, s2 = 0, s3 = 0;
+            for (int p = 0; p < kNumPatterns; p += 4) {
+                if constexpr (kPrefetchDist > 0) {
+                    const int pf = p + kPrefetchDist * 4;
+                    if (pf < kNumPatterns) {
+                        __builtin_prefetch(wp + wo[pf + 0] + eff[pf + 0], 0, kPrefetchLoc);
+                        __builtin_prefetch(wp + wo[pf + 1] + eff[pf + 1], 0, kPrefetchLoc);
+                        __builtin_prefetch(wp + wo[pf + 2] + eff[pf + 2], 0, kPrefetchLoc);
+                        __builtin_prefetch(wp + wo[pf + 3] + eff[pf + 3], 0, kPrefetchLoc);
+                    }
+                }
+                s0 += static_cast<int32_t>(wp[wo[p + 0] + eff[p + 0]]);
+                s1 += static_cast<int32_t>(wp[wo[p + 1] + eff[p + 1]]);
+                s2 += static_cast<int32_t>(wp[wo[p + 2] + eff[p + 2]]);
+                s3 += static_cast<int32_t>(wp[wo[p + 3] + eff[p + 3]]);
+            }
+            const int32_t total_q3 = (s0 + s1) + (s2 + s3);
+            return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
+        }
+
+        if constexpr (kPrefetchDist > 0) {
+            for (int grp = 0; grp < kPrefetchDist && grp < kNumGroups; ++grp) {
+                const int pb = grp * kGroupSize;
+                for (int k = 0; k < kGroupSize; ++k) {
+                    __builtin_prefetch(wp + wo[pb + k] + eff[pb + k], 0, kPrefetchLoc);
+                }
+            }
+        }
+
         int32_t g[kNumGroups];
         int32_t lin_q3 = tab.linear_bias;
         for (int grp = 0; grp < kNumGroups; ++grp) {
+            if constexpr (kPrefetchDist > 0) {
+                const int pf_grp = grp + kPrefetchDist;
+                if (pf_grp < kNumGroups) {
+                    const int pb = pf_grp * kGroupSize;
+                    for (int k = 0; k < kGroupSize; ++k) {
+                        __builtin_prefetch(wp + wo[pb + k] + eff[pb + k], 0, kPrefetchLoc);
+                    }
+                }
+            }
             const int base = grp * kGroupSize;
             const int32_t gs =
-                static_cast<int32_t>(wp[wo[base + 0] + eff[base + 0]]) +
-                static_cast<int32_t>(wp[wo[base + 1] + eff[base + 1]]) +
-                static_cast<int32_t>(wp[wo[base + 2] + eff[base + 2]]) +
-                static_cast<int32_t>(wp[wo[base + 3] + eff[base + 3]]) +
-                static_cast<int32_t>(wp[wo[base + 4] + eff[base + 4]]) +
-                static_cast<int32_t>(wp[wo[base + 5] + eff[base + 5]]) +
-                static_cast<int32_t>(wp[wo[base + 6] + eff[base + 6]]) +
-                static_cast<int32_t>(wp[wo[base + 7] + eff[base + 7]]);
+                (static_cast<int32_t>(wp[wo[base + 0] + eff[base + 0]]) +
+                 static_cast<int32_t>(wp[wo[base + 1] + eff[base + 1]])) +
+                (static_cast<int32_t>(wp[wo[base + 2] + eff[base + 2]]) +
+                 static_cast<int32_t>(wp[wo[base + 3] + eff[base + 3]])) +
+                (static_cast<int32_t>(wp[wo[base + 4] + eff[base + 4]]) +
+                 static_cast<int32_t>(wp[wo[base + 5] + eff[base + 5]])) +
+                (static_cast<int32_t>(wp[wo[base + 6] + eff[base + 6]]) +
+                 static_cast<int32_t>(wp[wo[base + 7] + eff[base + 7]]));
             g[grp] = gs;
             lin_q3 += gs;
         }
 
-        int32_t total_q3 = lin_q3;
-        if (use_nl_head_ && tab.nl_enabled) {
-            total_q3 += eval_nl_head(tab, g);
-        }
+        const int32_t total_q3 = lin_q3 + eval_nl_head(tab, g);
         return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
     }
 
