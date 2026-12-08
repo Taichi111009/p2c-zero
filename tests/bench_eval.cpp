@@ -517,5 +517,35 @@ int main(int argc, char** argv) {
                     r.knps_d6_1t, r.knps_d6_4t, r.knps_d8_1t, r.knps_d8_4t);
     }
     std::printf("=========================================================================================================\n");
+    // E10-A: Measure real-search d1_child latency (prepare_d1_state + evaluate_d1_child, zero make/unmake)
+    {
+        P2CoreEval ev = p2core_lin_eval;
+        P2CoreEval::PreInvertedState d1_st{};
+        auto t0 = std::chrono::steady_clock::now();
+        int64_t sink = 0;
+        uint64_t eval_cnt = 0;
+        for (int rep = 0; rep < 5; ++rep) {
+            for (const auto& op : leaf_ops) {
+                switch (op.kind) {
+                    case TraceOp::RESET:      ev.reset(op.P, op.O); ev.prepare_d1_state(d1_st); break;
+                    case TraceOp::PUSH_MOVE:  ev.make_move(op.P, op.O, op.sq, op.fl); ev.prepare_d1_state(d1_st); break;
+                    case TraceOp::POP_MOVE:   ev.unmake_move(op.P, op.O, op.sq, op.fl); ev.prepare_d1_state(d1_st); break;
+                    case TraceOp::PUSH_PASS:  ev.make_pass(); ev.prepare_d1_state(d1_st); break;
+                    case TraceOp::POP_PASS:   ev.unmake_pass(); ev.prepare_d1_state(d1_st); break;
+                    case TraceOp::LEAF_MOVE_EVAL: {
+                        const auto eo = ev.evaluate_d1_child(d1_st, op.sq, op.fl, op.P, op.O, op.ply, -SCORE_MAX, SCORE_MAX, 0, false, ~0ULL);
+                        sink += eo.score;
+                        ++eval_cnt;
+                        break;
+                    }
+                }
+            }
+        }
+        const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("P2Core-Lin d1_child 1T (zero-unmake): %.1f ns/leaf (evals=%llu, sink=%lld)\n",
+                    ns / static_cast<double>(std::max<uint64_t>(1, eval_cnt)),
+                    static_cast<unsigned long long>(eval_cnt),
+                    static_cast<long long>(sink));
+    }
     return 0;
 }

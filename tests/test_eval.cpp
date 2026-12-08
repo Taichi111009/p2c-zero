@@ -850,6 +850,17 @@ static void test_p2core_eval(const std::vector<SamplePos>& positions) {
             assert(e_d1.sigma == 0u); // d=1 leaf MUST NOT touch cold var[]
             assert(mo_sc == e_child_lin.score);
 
+            // E10-A: Verify d=2 -> d=1 zero-unmake chaining matches make_move + prepare_d1_state bit-exactly
+            P2CoreEval::PreInvertedState d2_st{}, chained_d1{}, ref_d1{};
+            ev_full.prepare_d2_state(d2_st);
+            P2CoreEval::compute_d2_to_d1_state(d2_st, sq, fl, chained_d1);
+            ev_full.make_move(pos.P, pos.O, sq, fl);
+            ev_full.prepare_d1_state(ref_d1);
+            ev_full.unmake_move(pos.P, pos.O, sq, fl);
+            for (int p = 0; p < P2CoreEval::kNumPatterns; ++p) {
+                assert(chained_d1.base[p] == ref_d1.base[p]);
+            }
+
             // Verify unmake restored exact parent evaluation
             const EvalOutput e_after = ev_full.evaluate(pos.P, pos.O, pos.ply);
             assert(e_after.score == e_full.score && e_after.sigma == e_full.sigma);

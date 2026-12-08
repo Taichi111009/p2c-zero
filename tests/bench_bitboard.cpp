@@ -83,9 +83,14 @@ int main() {
         return acc;
     });
 #if defined(__ARM_NEON) || defined(__aarch64__)
-    run_bench_ns("neon::get_moves", kRounds, kSamples, [&](int) {
+    run_bench_ns("neon::get_moves(okuhara)", kRounds, kSamples, [&](int) {
         uint64_t acc = 0;
         for (const auto& s : samples) acc += bb::neon::get_moves(s.P, s.O);
+        return acc;
+    });
+    run_bench_ns("neon::get_moves(legacy)", kRounds, kSamples, [&](int) {
+        uint64_t acc = 0;
+        for (const auto& s : samples) acc += bb::neon::get_moves_neon_legacy(s.P, s.O);
         return acc;
     });
 #elif defined(__AVX2__)

@@ -105,10 +105,24 @@ public:
         const uint64x2_t eq23 = vceqq_u64(veorq_u64(k23, d23), vkey);
         const uint32x4_t eq4  = vuzp1q_u32(vreinterpretq_u32_u64(eq01),
                                            vreinterpretq_u32_u64(eq23));
-        if (vmaxvq_u32(eq4) == 0u) {
+        // Direct lane mask extraction (avoids re-scanning all 4 ways on hit)
+        const uint32x4_t lane_bits = {1u, 2u, 4u, 8u};
+        const uint32_t mask = vaddvq_u32(vandq_u32(eq4, lane_bits));
+        if (mask == 0u) {
             return false;
         }
-#endif
+        uint32_t m = mask;
+        while (m) {
+            const int w = __builtin_ctz(m);
+            m &= (m - 1u);
+            const uint64_t d = b.data[w];
+            if ((d >> 63) != 0ULL) {
+                out = unpack(d);
+                return true;
+            }
+        }
+        return false;
+#else
         for (int w = 0; w < 4; ++w) {
             const uint64_t d = b.data[w];
             const uint64_t k = b.key_xor_data[w];
@@ -118,6 +132,7 @@ public:
             }
         }
         return false;
+#endif
     }
 
     void store(uint64_t key, uint8_t depth, bool is_exact, uint8_t mpc_level,
@@ -182,7 +197,8 @@ private:
                 const TTData old = unpack(raw_d);
                 const bool same_cond = (old.depth == d_clamped) &&
                                        (old.is_exact == is_exact) &&
-                                       (old.mpc_level == mpc_clamped);
+                                       (old.mpc_level == mpc_clamped) &&
+                                       (is_exact || old.mpc_level == 0u || old.gen == g);
                 if (same_cond) {
                     int16_t new_lo = std::max(old.score_lo, lo);
                     int16_t new_hi = std::min(old.score_hi, hi);
@@ -220,13 +236,13 @@ private:
                     return;
                 }
 
-                // Different condition: overwrite only if higher priority or stale gen (for non-exact)
+                // E10-A: Protect deep entries from shallow stale-gen overwrites (age bonus capped at +3 ply)
+                const int age_bonus = (old.gen != g) ? 3 : 0;
                 const bool overwrite =
                     (is_exact && !old.is_exact) ||
-                    (old.gen != g) ||
                     (is_exact == old.is_exact &&
-                     (d_clamped > old.depth ||
-                      (d_clamped == old.depth && mpc_clamped <= old.mpc_level)));
+                     (static_cast<int>(d_clamped) + age_bonus > static_cast<int>(old.depth) ||
+                      (d_clamped == old.depth && (old.gen != g || mpc_clamped <= old.mpc_level))));
 
                 if (!overwrite) {
                     return;

@@ -198,9 +198,8 @@ inline uint64_t rbit64(uint64_t x) noexcept {
 #endif
 }
 
-// 4x uint64x2_t Kogge-Stone across all 8 directions:
-// lane pairs: (+1, -1), (+8, -8), (+7, -7), (+9, -9)
-inline uint64_t get_moves(uint64_t P, uint64_t O) noexcept {
+// Legacy NEON 20x USHL get_moves (kept for bench_bitboard A/B comparison on ARM64)
+inline uint64_t get_moves_neon_legacy(uint64_t P, uint64_t O) noexcept {
     constexpr uint64_t kMaskH = 0x7E7E7E7E7E7E7E7EULL;
     const uint64x2_t vP = vdupq_n_u64(P);
     const uint64x2_t vO_h = vdupq_n_u64(O & kMaskH);
@@ -230,6 +229,52 @@ inline uint64_t get_moves(uint64_t P, uint64_t O) noexcept {
     );
     uint64_t raw = vgetq_lane_u64(acc, 0) | vgetq_lane_u64(acc, 1);
     return raw & ~(P | O);
+}
+
+// E10-A: Okuhara-style ARM64 64-bit scalar 8-direction get_moves (+1 carry-add trick).
+// Uses 3x 64-bit integer ALUs with zero V0/V1 NEON pipe pressure so it runs out-of-order
+// alongside NEON pattern updates on Neoverse N1.
+inline uint64_t get_moves(uint64_t P, uint64_t O) noexcept {
+    constexpr uint64_t kMaskH = 0x7E7E7E7E7E7E7E7EULL;
+    const uint64_t mO = O & kMaskH;
+
+    // +1 direction: carry-propagation add trick
+    const uint64_t f1_l = mO & (P << 1);
+    uint64_t moves = mO + f1_l;
+
+    // -1 direction
+    uint64_t f1_r = mO & (P >> 1);
+    f1_r |= mO & (f1_r >> 1);
+    const uint64_t p1_r = mO & (mO >> 1);
+    f1_r |= p1_r & (f1_r >> 2);
+    f1_r |= p1_r & (f1_r >> 2);
+    moves |= (f1_r >> 1);
+
+    // +8 / -8 directions
+    uint64_t f8_l = O & (P << 8), f8_r = O & (P >> 8);
+    f8_l |= O & (f8_l << 8);      f8_r |= O & (f8_r >> 8);
+    const uint64_t p8_l = O & (O << 8), p8_r = O & (O >> 8);
+    f8_l |= p8_l & (f8_l << 16);  f8_r |= p8_r & (f8_r >> 16);
+    f8_l |= p8_l & (f8_l << 16);  f8_r |= p8_r & (f8_r >> 16);
+    moves |= (f8_l << 8) | (f8_r >> 8);
+
+    // +7 / -7 directions
+    uint64_t f7_l = mO & (P << 7), f7_r = mO & (P >> 7);
+    f7_l |= mO & (f7_l << 7);      f7_r |= mO & (f7_r >> 7);
+    const uint64_t p7_l = mO & (mO << 7), p7_r = mO & (mO >> 7);
+    f7_l |= p7_l & (f7_l << 14);   f7_r |= p7_r & (f7_r >> 14);
+    f7_l |= p7_l & (f7_l << 14);   f7_r |= p7_r & (f7_r >> 14);
+    moves |= (f7_l << 7) | (f7_r >> 7);
+
+    // +9 / -9 directions
+    uint64_t f9_l = mO & (P << 9), f9_r = mO & (P >> 9);
+    f9_l |= mO & (f9_l << 9);      f9_r |= mO & (f9_r >> 9);
+    const uint64_t p9_l = mO & (mO << 9), p9_r = mO & (mO >> 9);
+    f9_l |= p9_l & (f9_l << 18);   f9_r |= p9_r & (f9_r >> 18);
+    f9_l |= p9_l & (f9_l << 18);   f9_r |= p9_r & (f9_r >> 18);
+    moves |= (f9_l << 9) | (f9_r >> 9);
+
+    return moves & ~(P | O);
 }
 
 inline uint64_t get_moves_and_potential(uint64_t P, uint64_t O, uint64_t& out_pot) noexcept {
