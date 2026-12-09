@@ -3035,6 +3035,80 @@ static void test_p2core_trainer() {
     std::remove(out_p.c_str());
     std::printf("[PASS] P2CoreTrainer (Global-1+Coarse-6+Fine-22 D4 symmetry, QuantRMS=%.4f, var>0 100%%)\n",
                 rep.quant_rms_discs);
+
+    // P2Core-60 minimal smoke test (num_stages=60, 4-level residual folding)
+    {
+        const std::string ring60_p = "/tmp/test_p2core60_ring.bin";
+        const std::string out60_p  = "/tmp/test_p2core60_out.p2z";
+        std::remove(ring60_p.c_str());
+        std::remove(out60_p.c_str());
+        {
+            MmapRingBufferV2 ring;
+            assert(ring.open(ring60_p, 512, true, false));
+            Rng64 rng(0x60C04E77ULL);
+            std::vector<Sample32> singles;
+            for (int g = 0; g < 8; ++g) {
+                Board b = Board::initial();
+                int ply = 0;
+                while (ply < 48) {
+                    uint64_t m = bb::get_moves(b.P, b.O);
+                    if (!m) {
+                        if (!bb::get_moves(b.O, b.P)) break;
+                        b = apply_pass(b);
+                        continue;
+                    }
+                    Sample32 s{};
+                    s.P = b.P;
+                    s.O = b.O;
+                    s.ply = static_cast<uint8_t>(ply);
+                    s.depth_eff = 8u;
+                    s.weight_q8 = 256u;
+                    s.root_q_q8 = static_cast<int16_t>((static_cast<int>(rng.next() % 17) - 8) * 256);
+                    singles.push_back(s);
+                    const int cnt = bb::popcount(m);
+                    int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                    for (int k = 0; k < pick; ++k) m &= (m - 1);
+                    int sq = bb::ctz(m);
+                    b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                    ++ply;
+                }
+            }
+            ring.append_samples(singles, {});
+            ring.close();
+        }
+        MmapRingBufferV2 ring_ro60;
+        assert(ring_ro60.open(ring60_p, 0, false, true));
+        P2CoreTrainer tr60(0x602E1234ULL);
+        P2CoreTrainConfig cfg60{};
+        cfg60.num_threads   = 2;
+        cfg60.batch_size    = 256;
+        cfg60.num_stages    = 60;
+        cfg60.phase1_epochs = 1;
+        cfg60.train_nl_head = false;
+        cfg60.train_sigma   = true;
+        cfg60.sigma_epochs  = 1;
+        const auto rep60 = tr60.train_from_ring_v2(ring_ro60, out60_p, cfg60);
+        assert(rep60.saved);
+        assert(rep60.quant_rms_discs < 0.05);
+        ring_ro60.close();
+
+        auto w60 = std::make_shared<eval::P2CoreEval::Weights>();
+        assert(w60->load(out60_p) && w60->num_stages() == 60);
+        auto w60_sym = std::make_shared<eval::P2CoreEval::Weights>(*w60);
+        w60_sym->symmetrize();
+        for (int st = 0; st < 60; ++st) {
+            const auto& t1 = w60->stages[static_cast<size_t>(st)];
+            const auto& t2 = w60_sym->stages[static_cast<size_t>(st)];
+            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            for (int i = 0; i < eval::P2CoreEval::kVarStates; ++i) {
+                assert(t1.var[i] >= 1u);
+            }
+        }
+        std::remove(ring60_p.c_str());
+        std::remove(out60_p.c_str());
+        std::printf("[PASS] P2Core-60 Trainer (4-level residual, 60st, D4 sym, QuantRMS=%.4f, var>0 100%%)\n",
+                    rep60.quant_rms_discs);
+    }
 }
 
 } // namespace

@@ -73,7 +73,9 @@ public:
     static constexpr int kPrefetchLoc         = 3;
 
     static constexpr int kNumPlies       = 60;
-    static constexpr int kNumStages      = 22;
+    static constexpr int kDefaultStages  = 22;
+    static constexpr int kMaxStages      = 60;
+    static constexpr int kNumStages      = kDefaultStages;
     static constexpr int kNumTypes       = 16;
     static constexpr int kNumGroups      = 8;
     static constexpr int kGroupSize      = 8;
@@ -108,6 +110,10 @@ public:
 
     static constexpr int stage_for_ply(int ply) noexcept {
         return EoFmEval::stage_for_ply(ply);
+    }
+
+    inline int stage_idx(int ply) const noexcept {
+        return (num_stages_ == kMaxStages) ? std::clamp(ply, 0, 59) : stage_for_ply(ply);
     }
 
     struct alignas(16) PreInvertedState {
@@ -191,8 +197,13 @@ public:
     struct Weights {
         HugePageBuffer<StageTable> stages;
 
-        Weights() {
-            stages.assign(kNumStages, StageTable{});
+        explicit Weights(int n_stages = kDefaultStages) {
+            const int ns = (n_stages == kMaxStages) ? kMaxStages : kDefaultStages;
+            stages.assign(static_cast<size_t>(ns), StageTable{});
+        }
+
+        int num_stages() const noexcept {
+            return static_cast<int>(stages.size());
         }
 
         size_t memory_bytes() const noexcept {
@@ -244,7 +255,8 @@ public:
                     }
                 }
 
-                for (int st = 0; st < kNumStages; ++st) {
+                const int n_stages = num_stages();
+                for (int st = 0; st < n_stages; ++st) {
                     auto& tab = stages[static_cast<size_t>(st)];
                     int16_t* wp = tab.w + ts.w_offset;
                     std::vector<int64_t> w_sum(sc, 0);
@@ -280,14 +292,15 @@ public:
         }
 
         bool save(const std::string& path) const {
-            if (stages.size() != kNumStages) return false;
-            const uint64_t payload = static_cast<uint64_t>(kNumStages) * sizeof(StageTable);
+            const int n_stages = num_stages();
+            if (n_stages != kDefaultStages && n_stages != kMaxStages) return false;
+            const uint64_t payload = static_cast<uint64_t>(n_stages) * sizeof(StageTable);
             const uint64_t csum    = fnv1a64(stages.data(), static_cast<size_t>(payload));
 
             P2CoreHeader hdr{};
             std::memcpy(hdr.magic, "P2CORE64", 8);
             hdr.version          = 1u;
-            hdr.num_stages       = static_cast<uint32_t>(kNumStages);
+            hdr.num_stages       = static_cast<uint32_t>(n_stages);
             hdr.total_states     = static_cast<uint32_t>(kTotalStates);
             hdr.var_states       = static_cast<uint32_t>(kVarStates);
             hdr.payload_bytes    = payload;
@@ -296,7 +309,7 @@ public:
             FILE* fp = std::fopen(path.c_str(), "wb");
             if (!fp) return false;
             const bool ok = (std::fwrite(&hdr, sizeof(hdr), 1, fp) == 1) &&
-                            (std::fwrite(stages.data(), sizeof(StageTable), kNumStages, fp) == kNumStages);
+                            (std::fwrite(stages.data(), sizeof(StageTable), static_cast<size_t>(n_stages), fp) == static_cast<size_t>(n_stages));
             std::fclose(fp);
             return ok;
         }
@@ -309,18 +322,22 @@ public:
                 std::fclose(fp);
                 return false;
             }
-            const uint64_t expected_payload = static_cast<uint64_t>(kNumStages) * sizeof(StageTable);
             if (std::memcmp(hdr.magic, "P2CORE64", 8) != 0 ||
                 hdr.version != 1u ||
-                hdr.num_stages != static_cast<uint32_t>(kNumStages) ||
+                (hdr.num_stages != static_cast<uint32_t>(kDefaultStages) &&
+                 hdr.num_stages != static_cast<uint32_t>(kMaxStages)) ||
                 hdr.total_states != static_cast<uint32_t>(kTotalStates) ||
-                hdr.var_states != static_cast<uint32_t>(kVarStates) ||
-                hdr.payload_bytes != expected_payload) {
+                hdr.var_states != static_cast<uint32_t>(kVarStates)) {
                 std::fclose(fp);
                 return false;
             }
-            HugePageBuffer<StageTable> tmp(kNumStages);
-            if (std::fread(tmp.data(), sizeof(StageTable), kNumStages, fp) != kNumStages) {
+            const uint64_t expected_payload = static_cast<uint64_t>(hdr.num_stages) * sizeof(StageTable);
+            if (hdr.payload_bytes != expected_payload) {
+                std::fclose(fp);
+                return false;
+            }
+            HugePageBuffer<StageTable> tmp(static_cast<size_t>(hdr.num_stages));
+            if (std::fread(tmp.data(), sizeof(StageTable), static_cast<size_t>(hdr.num_stages), fp) != static_cast<size_t>(hdr.num_stages)) {
                 std::fclose(fp);
                 return false;
             }
@@ -404,6 +421,7 @@ public:
                         bool use_nl_head = true,
                         bool use_sigma   = true)
         : weights_(weights ? std::move(weights) : std::make_shared<Weights>()),
+          num_stages_(static_cast<int>(weights_->stages.size())),
           use_nl_head_(use_nl_head),
           use_sigma_(use_sigma) {
         reset(0ULL, 0ULL);
@@ -548,7 +566,7 @@ public:
 #else
         alignas(16) uint16_t eff[kNumPatterns];
         compute_d1_eff(st, sq, flipped, eff);
-        const auto& tab = weights_->stages[static_cast<size_t>(stage_for_ply(child_ply))];
+        const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(child_ply))];
         const int16_t*  wp = tab.w;
         const uint32_t* wo = tables().w_off.data();
         int32_t s0 = tab.linear_bias, s1 = 0, s2 = 0, s3 = 0;
@@ -585,7 +603,7 @@ public:
         tmp.reset(P, O);
         alignas(16) uint16_t eff[kNumPatterns];
         tmp.compute_current_eff(eff);
-        const auto& tab = weights_->stages[static_cast<size_t>(stage_for_ply(ply))];
+        const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
         const int16_t*  wp = tab.w;
         const uint32_t* wo = tables().w_off.data();
         int32_t sum = tab.linear_bias;
@@ -858,7 +876,7 @@ private:
     }
 
     inline int16_t eval_linear_from_regs(int ply, const uint16x8_t v[kNumNeonRegs]) const noexcept {
-        const auto& tab = weights_->stages[static_cast<size_t>(stage_for_ply(ply))];
+        const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
         const int16_t* wp = tab.w;
         const uint64x2_t q0 = vreinterpretq_u64_u16(v[0]);
         const uint64x2_t q1 = vreinterpretq_u64_u16(v[1]);
@@ -883,7 +901,7 @@ private:
     }
 
     inline int16_t eval_score_from_regs(int ply, const uint16x8_t v[kNumNeonRegs]) const noexcept {
-        const auto& tab = weights_->stages[static_cast<size_t>(stage_for_ply(ply))];
+        const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
         const int16_t* wp = tab.w;
         const uint64x2_t q0 = vreinterpretq_u64_u16(v[0]);
         const uint64x2_t q1 = vreinterpretq_u64_u16(v[1]);
@@ -989,7 +1007,7 @@ private:
     }
 
     inline int16_t eval_score_from_eff(int ply, const uint16_t eff[kNumPatterns]) const noexcept {
-        const auto& tab = weights_->stages[static_cast<size_t>(stage_for_ply(ply))];
+        const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
         const int16_t*  wp = tab.w;
         const uint32_t* wo = tables().w_off.data();
 
@@ -1062,7 +1080,7 @@ private:
         const int16_t sc = eval_score_from_eff(ply, eff);
         uint16_t sig = 0u;
         if (use_sigma_) {
-            const auto& tab = weights_->stages[static_cast<size_t>(stage_for_ply(ply))];
+            const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
             const uint8_t*  vp  = tab.var;
             const auto&     tbl = tables();
             uint32_t var_sum = 0u;
@@ -1215,6 +1233,7 @@ private:
     }
 
     std::shared_ptr<const Weights> weights_;
+    int  num_stages_  = kDefaultStages;
     bool use_nl_head_ = true;
     bool use_sigma_   = true;
     alignas(16) uint16_t idx_[kNumPatterns]{};

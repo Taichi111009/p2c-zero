@@ -1325,6 +1325,64 @@ int main() {
     test_egmo_v2(positions);
     test_p2core_eval(positions);
 
+    // P2Core-60 (60-stage) init, symmetrize, save/load, NEON vs scalar, and d=2->d=1 exact match
+    {
+        auto w60 = std::make_shared<P2CoreEval::Weights>(P2CoreEval::kMaxStages);
+        assert(w60->num_stages() == 60);
+        Rng64 rng60(0x6060C0DEULL);
+        for (int st = 0; st < 60; ++st) {
+            auto& tab = w60->stages[static_cast<size_t>(st)];
+            tab.linear_bias = static_cast<int32_t>((st - 30) * 16);
+            for (int k = 0; k < 256; ++k) {
+                const uint32_t idx = static_cast<uint32_t>(rng60.next() % P2CoreEval::kTotalStates);
+                tab.w[idx] = static_cast<int16_t>(static_cast<int64_t>(rng60.next() % 1025ULL) - 512);
+            }
+        }
+        w60->symmetrize();
+        const std::string p60 = "/tmp/p2c_test_p2core60.p2z";
+        assert(w60->save(p60));
+        auto w60_rel = std::make_shared<P2CoreEval::Weights>();
+        assert(w60_rel->load(p60) && w60_rel->num_stages() == 60);
+        std::remove(p60.c_str());
+
+        P2CoreEval ev60(w60_rel, false, false);
+        P2CoreEval ev60_ref(w60, false, false);
+        for (size_t i = 0; i < 200u && i < positions.size(); ++i) {
+            const auto& pos = positions[i];
+            ev60.reset(pos.P, pos.O);
+            const EvalOutput eo_inc = ev60.evaluate(pos.P, pos.O, pos.ply);
+            const EvalOutput eo_ref = ev60_ref.evaluate_stateless_fast(pos.P, pos.O, pos.ply);
+            assert(eo_inc.score == eo_ref.score);
+
+            const uint64_t mP = bb::get_moves(pos.P, pos.O);
+            if (mP != 0ULL) {
+                P2CoreEval::PreInvertedState e2{};
+                ev60.prepare_d2_state(e2);
+                const int sq = bb::ctz(mP);
+                const uint64_t fl = bb::calc_flip(pos.P, pos.O, sq);
+                const uint64_t cP = pos.O ^ fl;
+                const uint64_t cO = pos.P ^ fl ^ (1ULL << sq);
+                const int cply = std::min(pos.ply + 1, 59);
+                P2CoreEval::PreInvertedState d1_st{};
+                ev60.compute_d2_to_d1_state(e2, sq, fl, d1_st);
+                const uint64_t cm = bb::get_moves(cP, cO);
+                if (cm != 0ULL) {
+                    const int sq2 = bb::ctz(cm);
+                    const uint64_t fl2 = bb::calc_flip(cP, cO, sq2);
+                    const uint64_t gcP = cO ^ fl2;
+                    const uint64_t gcO = cP ^ fl2 ^ (1ULL << sq2);
+                    const int gcply = std::min(cply + 1, 59);
+                    const int16_t d1_sc = ev60.evaluate_d1_child(
+                        d1_st, sq2, fl2, gcP, gcO, gcply, -SCORE_MAX, SCORE_MAX, 0, false
+                    ).score;
+                    const int16_t ref_sc = ev60_ref.evaluate_stateless_fast(gcP, gcO, gcply).score;
+                    assert(d1_sc == ref_sc);
+                }
+            }
+        }
+        std::printf("[PASS] P2Core-60 (60-stage init, symmetrize, save/load, NEON==scalar, d2->d1 exact)\n");
+    }
+
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;
 }

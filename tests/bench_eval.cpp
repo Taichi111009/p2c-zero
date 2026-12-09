@@ -465,6 +465,18 @@ int main(int argc, char** argv) {
     }
     P2CoreEval p2core_lin_eval(w_p2core, false, false);
     P2CoreEval p2core_full_eval(w_p2core, true, true);
+    auto w_p2core60 = std::make_shared<P2CoreEval::Weights>(P2CoreEval::kMaxStages);
+    {
+        Rng64 p2rng60(0xC02E0060ULL);
+        for (int st = 0; st < P2CoreEval::kMaxStages; ++st) {
+            auto& tab = w_p2core60->stages[static_cast<size_t>(st)];
+            for (int i = 0; i < P2CoreEval::kTotalStates; ++i) {
+                tab.w[i] = static_cast<int16_t>(static_cast<int64_t>(p2rng60.next() % 1025ULL) - 512);
+            }
+        }
+        w_p2core60->symmetrize();
+    }
+    P2CoreEval p2core60_lin_eval(w_p2core60, false, false);
 
     // Measure empirical Gate-1 / Gate-2 / Stage-3 breakdown across the leaf trace for EO-FM 50 (FG ON)
     {
@@ -506,19 +518,21 @@ int main(int argc, char** argv) {
     const double cb8_kib  = static_cast<double>(L2HybridEval<8>::Weights::memory_bytes()) / 1024.0;
     const double cb16_kib = static_cast<double>(L2HybridEval<16>::Weights::memory_bytes()) / 1024.0;
     const double eofm_kib   = static_cast<double>(w_eofm->memory_bytes()) / 1024.0;
-    const double p2core_kib = static_cast<double>(w_p2core->memory_bytes()) / 1024.0;
+    const double p2core_kib   = static_cast<double>(w_p2core->memory_bytes()) / 1024.0;
+    const double p2core60_kib = static_cast<double>(w_p2core60->memory_bytes()) / 1024.0;
 
     std::vector<BenchRow> rows;
-    rows.push_back(benchmark_evaluator("MobilityEval",     0.0,        mob_eval,         leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("RAW_NTUPLE_64",    ca_kib,     raw64_eval,       leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("Cand A Full SDOT", ca_kib,     cand_a_eval,      leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("Cand B (32->8)",   cb8_kib,    cand_b8_eval,     leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("Cand B (32->16)",  cb16_kib,   cand_b16_eval,    leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("EO-FM 50 (Full)",  eofm_kib,   eofm_eval,        leaf_ops, actual_evals, pos_d6, pos_d8, false));
-    rows.push_back(benchmark_evaluator("EO-FM 50 (FG ON)", eofm_kib,   eofm_eval,        leaf_ops, actual_evals, pos_d6, pos_d8, true));
-    rows.push_back(benchmark_evaluator("P2Core-Lin",       p2core_kib, p2core_lin_eval,  leaf_ops, actual_evals, pos_d6, pos_d8, false));
-    rows.push_back(benchmark_evaluator("P2Core-Lin (d1)",  p2core_kib, p2core_lin_eval,  leaf_ops, actual_evals, pos_d6, pos_d8, false, true));
-    rows.push_back(benchmark_evaluator("P2Core-Full",      p2core_kib, p2core_full_eval, leaf_ops, actual_evals, pos_d6, pos_d8, false));
+    rows.push_back(benchmark_evaluator("MobilityEval",     0.0,          mob_eval,          leaf_ops, actual_evals, pos_d6, pos_d8));
+    rows.push_back(benchmark_evaluator("RAW_NTUPLE_64",    ca_kib,       raw64_eval,        leaf_ops, actual_evals, pos_d6, pos_d8));
+    rows.push_back(benchmark_evaluator("Cand A Full SDOT", ca_kib,       cand_a_eval,       leaf_ops, actual_evals, pos_d6, pos_d8));
+    rows.push_back(benchmark_evaluator("Cand B (32->8)",   cb8_kib,      cand_b8_eval,      leaf_ops, actual_evals, pos_d6, pos_d8));
+    rows.push_back(benchmark_evaluator("Cand B (32->16)",  cb16_kib,     cand_b16_eval,     leaf_ops, actual_evals, pos_d6, pos_d8));
+    rows.push_back(benchmark_evaluator("EO-FM 50 (Full)",  eofm_kib,     eofm_eval,         leaf_ops, actual_evals, pos_d6, pos_d8, false));
+    rows.push_back(benchmark_evaluator("EO-FM 50 (FG ON)", eofm_kib,     eofm_eval,         leaf_ops, actual_evals, pos_d6, pos_d8, true));
+    rows.push_back(benchmark_evaluator("P2Core-Lin",       p2core_kib,   p2core_lin_eval,   leaf_ops, actual_evals, pos_d6, pos_d8, false));
+    rows.push_back(benchmark_evaluator("P2Core-Lin (60st)",p2core60_kib, p2core60_lin_eval, leaf_ops, actual_evals, pos_d6, pos_d8, false));
+    rows.push_back(benchmark_evaluator("P2Core-Lin (d1)",  p2core_kib,   p2core_lin_eval,   leaf_ops, actual_evals, pos_d6, pos_d8, false, true));
+    rows.push_back(benchmark_evaluator("P2Core-Full",      p2core_kib,   p2core_full_eval,  leaf_ops, actual_evals, pos_d6, pos_d8, false));
 
     std::printf("\n=========================================================================================================\n");
     std::printf("Model                   Size(KiB) | Leaf1T(ns)  Leaf4T(ns)  4T+TT(ns) (Deg) |  d6 1T/4T (kNPS)  |  d8 1T/4T (kNPS)\n");

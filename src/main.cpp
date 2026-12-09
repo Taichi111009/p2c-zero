@@ -1938,6 +1938,7 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     p2c::train::P2CoreTrainConfig cfg{};
     cfg.num_threads   = ap.get_int("--threads", 4);
     cfg.batch_size    = ap.get_int("--batch", 4096);
+    cfg.num_stages    = ap.get_int("--num-stages", 22);
     cfg.phase1_epochs = ap.get_int("--phase1-epochs", 6);
     cfg.phase2_epochs = ap.get_int("--phase2-epochs", 4);
     cfg.sigma_epochs  = ap.get_int("--sigma-epochs", 6);
@@ -1948,6 +1949,8 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.sigma_lr      = static_cast<float>(ap.get_double("--sigma-lr", 0.025));
     cfg.l2_reg        = static_cast<float>(ap.get_double("--l2-reg", 2.5e-4));
     cfg.parent_l2_reg = static_cast<float>(ap.get_double("--parent-l2-reg", 1.0e-4));
+    cfg.wd_mid22      = static_cast<float>(ap.get_double("--wd-mid22", 1.5e-4));
+    cfg.wd_fine60     = static_cast<float>(ap.get_double("--wd-fine60", 4.0e-4));
     cfg.pair_weight   = static_cast<float>(ap.get_double("--pair-weight", 0.25));
     cfg.gen_half_life = static_cast<float>(ap.get_double("--gen-half-life", 0.0));
     cfg.gen_min_weight = static_cast<float>(ap.get_double("--gen-min-weight", 0.20));
@@ -1960,6 +1963,7 @@ inline int cmd_train_p2core(const ArgParser& ap) {
 
     p2c::train::P2CoreTrainer trainer(cfg.seed);
     const auto rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg);
+    const int report_stages = (cfg.num_stages == 60) ? 60 : p2c::eval::P2CoreEval::kDefaultStages;
     std::printf("TrainP2Core: Train=%llu Val=%llu | P1(MAE=%.3f mid20_30=%.3f) -> P2(MAE=%.3f mid20_30=%.3f PairAcc=%.4f nl_stages=%d/%d) | SigRMSE=%.3f | QuantRMS=%.4f (%s) saved=%d (%.1fs)\n",
                 static_cast<unsigned long long>(rep.train_count),
                 static_cast<unsigned long long>(rep.val_count),
@@ -1968,7 +1972,7 @@ inline int cmd_train_p2core(const ArgParser& ap) {
                 rep.phase2_val.overall_mae_discs,
                 rep.phase2_val.mid20_30_mae,
                 rep.phase2_val.pair_acc,
-                rep.nl_stages_enabled, p2c::eval::P2CoreEval::kNumStages,
+                rep.nl_stages_enabled, report_stages,
                 rep.sigma_rmse_discs,
                 rep.quant_rms_discs,
                 rep.quant_passed ? "PASS" : "WARN",
