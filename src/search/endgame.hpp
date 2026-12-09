@@ -172,10 +172,10 @@ constexpr std::array<uint64_t, 64> make_adj_corner_masks() noexcept {
 inline constexpr std::array<uint64_t, 64> ADJ_CORNER_MASK = make_adj_corner_masks();
 
 inline constexpr int kGlobalTTMinEmpties   = 11;
-inline constexpr int kGlobalTTMinEmptiesST = 10;
-inline constexpr int kLocalTTMinEmpties    = 5;
-inline constexpr int kLocalTTMaxEmpties    = 9;
-inline constexpr int kEtcMinEmpties        = 12;
+inline constexpr int kGlobalTTMinEmptiesST = 11;
+inline constexpr int kLocalTTMinEmpties    = 6;
+inline constexpr int kLocalTTMaxEmpties    = 10;
+inline constexpr int kEtcMinEmpties        = 14;
 inline constexpr int kMoEvalMinEmpties   = 15;
 inline constexpr int kWarmupMaxDepthCap  = 14;
 
@@ -297,15 +297,14 @@ inline int last1(uint64_t P, uint64_t, int sq, uint64_t& nodes) noexcept {
 }
 
 // Pure NWS last2 (returns O-perspective, minimizes against alpha; beta = alpha + 1).
-// Uses node-hoisted FlipContext and inline pass handling (zero self-recursion).
+// Uses fast hybrid bb::calc_flip_unchecked and inline pass handling (zero self-recursion).
 inline int last2_nws(uint64_t P, uint64_t O, int alpha,
                      int sq1, int sq2, uint64_t& nodes) noexcept {
     ++nodes;
-    const bb::FlipContext ctx(P, O);
     int best = 65;
 
     if ((O & FLIP_NEIGHBOR_MASK[sq1]) != 0ULL) {
-        const uint64_t fl1 = ctx.calc_flip(sq1);
+        const uint64_t fl1 = bb::calc_flip_unchecked(P, O, sq1);
         if (fl1 != 0ULL) {
             best = solve_1_nws(O ^ fl1, alpha, sq2, nodes);
             if (best <= alpha) return best;
@@ -313,7 +312,7 @@ inline int last2_nws(uint64_t P, uint64_t O, int alpha,
     }
 
     if ((O & FLIP_NEIGHBOR_MASK[sq2]) != 0ULL) {
-        const uint64_t fl2 = ctx.calc_flip(sq2);
+        const uint64_t fl2 = bb::calc_flip_unchecked(P, O, sq2);
         if (fl2 != 0ULL) {
             const int sc = solve_1_nws(O ^ fl2, alpha, sq1, nodes);
             return (sc < best) ? sc : best;
@@ -326,17 +325,16 @@ inline int last2_nws(uint64_t P, uint64_t O, int alpha,
 
     // P must pass: O plays inline (O maximizes O-perspective against alpha; fail-high if sc > alpha)
     ++nodes;
-    const bb::FlipContext ctx_o(O, P);
     int best_o = -65;
     if ((P & FLIP_NEIGHBOR_MASK[sq1]) != 0ULL) {
-        const uint64_t ofl1 = ctx_o.calc_flip(sq1);
+        const uint64_t ofl1 = bb::calc_flip_unchecked(O, P, sq1);
         if (ofl1 != 0ULL) {
             best_o = -solve_1_nws(P ^ ofl1, -alpha - 1, sq2, nodes);
             if (best_o > alpha) return best_o;
         }
     }
     if ((P & FLIP_NEIGHBOR_MASK[sq2]) != 0ULL) {
-        const uint64_t ofl2 = ctx_o.calc_flip(sq2);
+        const uint64_t ofl2 = bb::calc_flip_unchecked(O, P, sq2);
         if (ofl2 != 0ULL) {
             const int sc_o = -solve_1_nws(P ^ ofl2, -alpha - 1, sq1, nodes);
             return (sc_o > best_o) ? sc_o : best_o;
@@ -349,25 +347,23 @@ inline int last2_nws(uint64_t P, uint64_t O, int alpha,
 }
 
 // Pure NWS last3 (returns P-perspective, maximizes against alpha; beta = alpha + 1).
-// Orders odd-parity squares first, breaking ties by EG_SQUARE_VALUE descending (corners first).
+// Minimal-comparison odd-parity ordering + fast hybrid bb::calc_flip_unchecked.
 inline int last3_nws(uint64_t P, uint64_t O, int alpha,
                      int sq1, int sq2, int sq3,
                      uint8_t parity, bool passed, uint64_t& nodes) noexcept {
     ++nodes;
-    int s[3] = {sq1, sq2, sq3};
-    auto key3 = [parity](int sq) noexcept -> int {
-        return ((parity & QUADRANT_BIT[sq]) ? 64 : 0) + EG_SQUARE_VALUE[sq];
+    const bool p1 = (parity & QUADRANT_BIT[sq1]) != 0;
+    const bool p2 = (parity & QUADRANT_BIT[sq2]) != 0;
+    const int s[3] = {
+        p1 ? sq1 : (p2 ? sq2 : sq3),
+        p1 ? (p2 ? sq2 : sq3) : sq1,
+        p1 ? (p2 ? sq3 : sq2) : (p2 ? sq3 : sq2)
     };
-    int k0 = key3(s[0]), k1 = key3(s[1]), k2 = key3(s[2]);
-    if (k0 < k1) { std::swap(s[0], s[1]); std::swap(k0, k1); }
-    if (k1 < k2) { std::swap(s[1], s[2]); std::swap(k1, k2); }
-    if (k0 < k1) { std::swap(s[0], s[1]); }
 
-    const bb::FlipContext ctx(P, O);
     int best = -65;
 
     if ((O & FLIP_NEIGHBOR_MASK[s[0]]) != 0ULL) {
-        const uint64_t fl0 = ctx.calc_flip(s[0]);
+        const uint64_t fl0 = bb::calc_flip_unchecked(P, O, s[0]);
         if (fl0 != 0ULL) {
             best = last2_nws(O ^ fl0, P ^ fl0 ^ (1ULL << s[0]), alpha, s[1], s[2], nodes);
             if (best > alpha) return best;
@@ -375,7 +371,7 @@ inline int last3_nws(uint64_t P, uint64_t O, int alpha,
     }
 
     if ((O & FLIP_NEIGHBOR_MASK[s[1]]) != 0ULL) {
-        const uint64_t fl1 = ctx.calc_flip(s[1]);
+        const uint64_t fl1 = bb::calc_flip_unchecked(P, O, s[1]);
         if (fl1 != 0ULL) {
             const int sc = last2_nws(O ^ fl1, P ^ fl1 ^ (1ULL << s[1]), alpha, s[0], s[2], nodes);
             if (sc > best) {
@@ -386,7 +382,7 @@ inline int last3_nws(uint64_t P, uint64_t O, int alpha,
     }
 
     if ((O & FLIP_NEIGHBOR_MASK[s[2]]) != 0ULL) {
-        const uint64_t fl2 = ctx.calc_flip(s[2]);
+        const uint64_t fl2 = bb::calc_flip_unchecked(P, O, s[2]);
         if (fl2 != 0ULL) {
             const int sc = last2_nws(O ^ fl2, P ^ fl2 ^ (1ULL << s[2]), alpha, s[0], s[1], nodes);
             return (sc > best) ? sc : best;
@@ -404,7 +400,7 @@ inline int last3_nws(uint64_t P, uint64_t O, int alpha,
 }
 
 // Pure NWS last4 (returns O-perspective, minimizes against alpha; beta = alpha + 1).
-// Two-sided stability_cutoff_nws + 1+3 isolated 1-empty quadrant prioritized at ord[0].
+// Two-sided stability_cutoff_nws + O(1) parity perm + 1-swap 1+3 lone-quadrant priority.
 inline int last4_nws(uint64_t P, uint64_t O, int alpha,
                      int sq1, int sq2, int sq3, int sq4,
                      uint8_t parity, bool passed, uint64_t& nodes) noexcept {
@@ -414,40 +410,35 @@ inline int last4_nws(uint64_t P, uint64_t O, int alpha,
     }
 
     ++nodes;
-    int ord[4] = {sq1, sq2, sq3, sq4};
-    uint8_t qcnt[4] = {0, 0, 0, 0};
-    const uint8_t q0 = QUADRANT_ID[sq1];
-    const uint8_t q1 = QUADRANT_ID[sq2];
-    const uint8_t q2 = QUADRANT_ID[sq3];
-    const uint8_t q3 = QUADRANT_ID[sq4];
-    ++qcnt[q0]; ++qcnt[q1]; ++qcnt[q2]; ++qcnt[q3];
-
-    // Priority: lone 1-empty quadrant (qcnt==1, incl. 1+3) > other odd (qcnt==3) > even (qcnt==2/4)
-    auto prio4 = [&qcnt](int sq) noexcept -> int {
-        const uint8_t c = qcnt[QUADRANT_ID[sq]];
-        const int tier = (c == 1u) ? 128 : ((c == 3u) ? 64 : 0);
-        return tier + EG_SQUARE_VALUE[sq];
-    };
-    int pk[4] = {prio4(ord[0]), prio4(ord[1]), prio4(ord[2]), prio4(ord[3])};
-    for (int i = 1; i < 4; ++i) {
-        const int s_cur = ord[i];
-        const int p_cur = pk[i];
-        int j = i - 1;
-        while (j >= 0 && pk[j] < p_cur) {
-            ord[j + 1] = ord[j];
-            pk[j + 1]  = pk[j];
-            --j;
+    const int raw[4] = {sq1, sq2, sq3, sq4};
+    const int pm = ((parity & QUADRANT_BIT[sq1]) ? 1 : 0)
+                 | ((parity & QUADRANT_BIT[sq2]) ? 2 : 0)
+                 | ((parity & QUADRANT_BIT[sq3]) ? 4 : 0)
+                 | ((parity & QUADRANT_BIT[sq4]) ? 8 : 0);
+    const auto& perm = PARITY4_PERM[pm];
+    int ord[4] = {raw[perm[0]], raw[perm[1]], raw[perm[2]], raw[perm[3]]};
+    if (pm == 15) {
+        // Only 3+1 partition can have a lone 1-empty quadrant mixed with 3-empty quadrant:
+        // find the lone quadrant in <=3 comparisons and swap it to ord[0].
+        const uint8_t q0 = QUADRANT_ID[ord[0]];
+        const uint8_t q1 = QUADRANT_ID[ord[1]];
+        const uint8_t q2 = QUADRANT_ID[ord[2]];
+        if (q0 == q1) {
+            if (q2 != q0) {
+                std::swap(ord[0], ord[2]);
+            } else if (QUADRANT_ID[ord[3]] != q0) {
+                std::swap(ord[0], ord[3]);
+            }
+        } else if (q0 == q2) {
+            std::swap(ord[0], ord[1]);
         }
-        ord[j + 1] = s_cur;
-        pk[j + 1]  = p_cur;
     }
 
-    const bb::FlipContext ctx(P, O);
     int best = 65;
     for (int i = 0; i < 4; ++i) {
         const int sq = ord[i];
         if ((O & FLIP_NEIGHBOR_MASK[sq]) != 0ULL) {
-            const uint64_t fl = ctx.calc_flip(sq);
+            const uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
             if (fl != 0ULL) {
                 const int r0 = ord[(i == 0) ? 1 : 0];
                 const int r1 = ord[(i <= 1) ? 2 : 1];
@@ -480,11 +471,10 @@ inline int last2_min(uint64_t P, uint64_t O, int alpha, int beta,
         return last2_nws(P, O, alpha, sq1, sq2, nodes);
     }
     ++nodes;
-    const bb::FlipContext ctx(P, O);
     int best = 65;
 
     if ((O & FLIP_NEIGHBOR_MASK[sq1]) != 0ULL) {
-        const uint64_t fl1 = ctx.calc_flip(sq1);
+        const uint64_t fl1 = bb::calc_flip_unchecked(P, O, sq1);
         if (fl1 != 0ULL) {
             best = solve_1_nws(O ^ fl1, alpha, sq2, nodes);
             if (best <= alpha) return best;
@@ -493,7 +483,7 @@ inline int last2_min(uint64_t P, uint64_t O, int alpha, int beta,
     }
 
     if ((O & FLIP_NEIGHBOR_MASK[sq2]) != 0ULL) {
-        const uint64_t fl2 = ctx.calc_flip(sq2);
+        const uint64_t fl2 = bb::calc_flip_unchecked(P, O, sq2);
         if (fl2 != 0ULL) {
             const int sc = solve_1_nws(O ^ fl2, alpha, sq1, nodes);
             if (sc < best) best = sc;
@@ -526,11 +516,10 @@ inline int last3_max(uint64_t P, uint64_t O, int alpha, int beta,
         p1 ? (p2 ? sq3 : sq2) : (p2 ? sq3 : sq2)
     };
 
-    const bb::FlipContext ctx(P, O);
     int best = -65;
 
     if ((O & FLIP_NEIGHBOR_MASK[s[0]]) != 0ULL) {
-        const uint64_t fl0 = ctx.calc_flip(s[0]);
+        const uint64_t fl0 = bb::calc_flip_unchecked(P, O, s[0]);
         if (fl0 != 0ULL) {
             best = last2_min(O ^ fl0, P ^ fl0 ^ (1ULL << s[0]), alpha, beta, s[1], s[2], false, nodes);
             if (best >= beta) return best;
@@ -539,7 +528,7 @@ inline int last3_max(uint64_t P, uint64_t O, int alpha, int beta,
     }
 
     if ((O & FLIP_NEIGHBOR_MASK[s[1]]) != 0ULL) {
-        const uint64_t fl1 = ctx.calc_flip(s[1]);
+        const uint64_t fl1 = bb::calc_flip_unchecked(P, O, s[1]);
         if (fl1 != 0ULL) {
             const int sc = last2_min(O ^ fl1, P ^ fl1 ^ (1ULL << s[1]), alpha, beta, s[0], s[2], false, nodes);
             if (sc > best) {
@@ -551,7 +540,7 @@ inline int last3_max(uint64_t P, uint64_t O, int alpha, int beta,
     }
 
     if ((O & FLIP_NEIGHBOR_MASK[s[2]]) != 0ULL) {
-        const uint64_t fl2 = ctx.calc_flip(s[2]);
+        const uint64_t fl2 = bb::calc_flip_unchecked(P, O, s[2]);
         if (fl2 != 0ULL) {
             const int sc = last2_min(O ^ fl2, P ^ fl2 ^ (1ULL << s[2]), alpha, beta, s[0], s[1], false, nodes);
             if (sc > best) best = sc;
@@ -590,12 +579,11 @@ inline int last4_min(uint64_t P, uint64_t O, int alpha, int beta,
     const auto& perm = PARITY4_PERM[pm];
     const int ord[4] = {raw[perm[0]], raw[perm[1]], raw[perm[2]], raw[perm[3]]};
 
-    const bb::FlipContext ctx(P, O);
     int best = 65;
     for (int i = 0; i < 4; ++i) {
         const int sq = ord[i];
         if ((O & FLIP_NEIGHBOR_MASK[sq]) != 0ULL) {
-            const uint64_t fl = ctx.calc_flip(sq);
+            const uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
             if (fl != 0ULL) {
                 const int r0 = ord[(i == 0) ? 1 : 0];
                 const int r1 = ord[(i <= 1) ? 2 : 1];
@@ -1323,9 +1311,8 @@ inline int solve_endgame_root_window(uint64_t P, uint64_t O, int alpha, int beta
 
 } // namespace detail
 
-// 2-way associative per-empty (5..9e) L2-resident Thread-Local Endgame TT (144 KiB):
-//   5e: 512 buckets x 2-way x 16B = 16 KiB
-//   6..9e: 4 x 1,024 buckets x 2-way x 16B = 128 KiB (Total = 144 KiB)
+// 2-way associative per-empty (6..10e) L2-resident Thread-Local Endgame TT (160 KiB):
+//   6..10e: 5 x 1,024 buckets x 2-way x 16B = 160 KiB (15.6% of 1 MiB L2)
 // Game-persistent (exact endgame bounds are mathematically invariant across moves).
 struct alignas(16) LocalTTEntry {
     uint64_t key         = 0ULL;
@@ -1345,27 +1332,24 @@ static_assert(sizeof(LocalTTBucket) == 32, "LocalTTBucket must be 32 bytes");
 
 class alignas(64) LocalEndgameTT {
 public:
-    static constexpr size_t kBuckets5  = 512u;
-    static constexpr size_t kMask5     = kBuckets5 - 1u;
-    static constexpr size_t kBuckets69 = 1024u;
-    static constexpr size_t kMask69    = kBuckets69 - 1u;
+    static constexpr size_t kBuckets = 1024u;
+    static constexpr size_t kMask    = kBuckets - 1u;
+    static constexpr int    kTiers   = 5; // empties 6..10
 
     LocalEndgameTT() noexcept { clear(); }
 
     void clear() noexcept {
-        auto reset_bkt = [](LocalTTBucket& b) noexcept {
-            for (int w = 0; w < 2; ++w) {
-                b.way[w].key         = 0ULL;
-                b.way[w].lo          = -65;
-                b.way[w].hi          = 65;
-                b.way[w].best_move   = MOVE_NONE;
-                b.way[w].second_move = MOVE_NONE;
-                b.way[w].gen         = 0u;
+        for (int s = 0; s < kTiers; ++s) {
+            for (auto& b : table_[s]) {
+                for (int w = 0; w < 2; ++w) {
+                    b.way[w].key         = 0ULL;
+                    b.way[w].lo          = -65;
+                    b.way[w].hi          = 65;
+                    b.way[w].best_move   = MOVE_NONE;
+                    b.way[w].second_move = MOVE_NONE;
+                    b.way[w].gen         = 0u;
+                }
             }
-        };
-        for (auto& b : table5_) reset_bkt(b);
-        for (int s = 0; s < 4; ++s) {
-            for (auto& b : table69_[s]) reset_bkt(b);
         }
     }
 
@@ -1385,10 +1369,8 @@ public:
     }
 
     void prefetch(uint64_t key, int empties = 7) const noexcept {
-        if (empties == 5) {
-            __builtin_prefetch(&table5_[static_cast<size_t>((key >> 1) & kMask5)], 0, 3);
-        } else if (empties >= 6 && empties <= 9) {
-            __builtin_prefetch(&table69_[empties - 6][static_cast<size_t>((key >> 1) & kMask69)], 0, 3);
+        if (empties >= 6 && empties <= 10) {
+            __builtin_prefetch(&table_[empties - 6][static_cast<size_t>((key >> 1) & kMask)], 0, 3);
         }
     }
 
@@ -1469,27 +1451,20 @@ public:
 
 private:
     const LocalTTBucket* bucket_ptr(uint64_t key, int empties) const noexcept {
-        if (empties == 5) {
-            return &table5_[static_cast<size_t>((key >> 1) & kMask5)];
-        }
-        if (empties >= 6 && empties <= 9) {
-            return &table69_[empties - 6][static_cast<size_t>((key >> 1) & kMask69)];
+        if (empties >= 6 && empties <= 10) {
+            return &table_[empties - 6][static_cast<size_t>((key >> 1) & kMask)];
         }
         return nullptr;
     }
 
     LocalTTBucket* bucket_ptr_mut(uint64_t key, int empties) noexcept {
-        if (empties == 5) {
-            return &table5_[static_cast<size_t>((key >> 1) & kMask5)];
-        }
-        if (empties >= 6 && empties <= 9) {
-            return &table69_[empties - 6][static_cast<size_t>((key >> 1) & kMask69)];
+        if (empties >= 6 && empties <= 10) {
+            return &table_[empties - 6][static_cast<size_t>((key >> 1) & kMask)];
         }
         return nullptr;
     }
 
-    std::array<LocalTTBucket, kBuckets5> table5_{};
-    std::array<std::array<LocalTTBucket, kBuckets69>, 4> table69_{};
+    std::array<std::array<LocalTTBucket, kBuckets>, kTiers> table_{};
     uint8_t gen_ = 1u;
 };
 
@@ -1538,7 +1513,7 @@ inline int solve_shallow_5_6_list(uint64_t P, uint64_t O, int alpha, int beta,
     ++nodes;
     const int a0 = alpha;
     const int b0 = beta;
-    const bool use_tt56 = (local_tt != nullptr && !passed);
+    const bool use_tt56 = (local_tt != nullptr && !passed && empties >= kLocalTTMinEmpties);
     const uint64_t key56 = use_tt56 ? hash_board(P, O) : 0ULL;
     uint8_t tt_m1 = MOVE_NONE;
     if (use_tt56) {
@@ -1554,7 +1529,6 @@ inline int solve_shallow_5_6_list(uint64_t P, uint64_t O, int alpha, int beta,
     }
 
     const bool lazy = (pre_moves == ~0ULL);
-    const bb::FlipContext ctx(P, O);
 
     int best = -65;
     uint8_t best_sq = MOVE_NONE;
@@ -1562,7 +1536,7 @@ inline int solve_shallow_5_6_list(uint64_t P, uint64_t O, int alpha, int beta,
         const int sq = static_cast<int>(el.sq[idx]);
         if (!lazy && !((pre_moves >> sq) & 1ULL)) return false;
         if (lazy && (O & FLIP_NEIGHBOR_MASK[sq]) == 0ULL) return false;
-        const uint64_t fl = ctx.calc_flip(sq);
+        const uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
         if (lazy && fl == 0ULL) return false;
         const uint64_t cP = O ^ fl;
         int sc;

@@ -166,6 +166,12 @@ inline uint64_t get_potential_mobility_bb(uint64_t P, uint64_t O) noexcept {
     return adj & ~(P | O);
 }
 
+inline int get_weighted_potential_mobility(uint64_t P, uint64_t O) noexcept {
+    constexpr uint64_t kCorners = 0x8100000000000081ULL;
+    const uint64_t pot = get_potential_mobility_bb(P, O);
+    return __builtin_popcountll(pot) + __builtin_popcountll(pot & kCorners);
+}
+
 // -----------------------------------------------------------------------------
 // Scalar Reference Oracle (zero SIMD, coordinate-stepping flip logic)
 // -----------------------------------------------------------------------------

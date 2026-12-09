@@ -16,6 +16,7 @@
 #include "core/board.hpp"
 #include "core/types.hpp"
 #include "eval/eval_baseline.hpp"
+#include "eval/eval_p2core.hpp"
 #include "search/endgame.hpp"
 #include "search/mpc.hpp"
 #include "search/search.hpp"
@@ -438,8 +439,74 @@ static void test_shallow_endgame_and_local_tt_1000() {
     std::printf("[PASS] shallow endgame & LocalEndgameTT 1,000-board exact minimax fuzz (1..8 empties)\n");
 }
 
+
+static void test_e13b_midgame_exact_p2core() {
+    // Verify Phase E13-B (pv_tt_, 1-ply shallow MO at d>=9, PV-IID at d>=8, do_etc at d>=6,
+    // adaptive Root Aspiration at d>=7) preserves exact non-MPC fixed-depth search score.
+    auto w = std::make_shared<eval::P2CoreEval::Weights>();
+    SplitMix64 wrng(0xE13B5EED12345678ULL);
+    for (int st = 0; st < eval::P2CoreEval::kNumStages; ++st) {
+        auto& tab = w->stages[static_cast<size_t>(st)];
+        tab.linear_bias = static_cast<int32_t>(static_cast<int64_t>(wrng.next() % 129ULL) - 64);
+        for (int k = 0; k < eval::P2CoreEval::kTotalStates; k += 17) {
+            tab.w[k] = static_cast<int16_t>(static_cast<int64_t>(wrng.next() % 257ULL) - 128);
+        }
+    }
+    eval::P2CoreEval ev(w);
+
+    // Generate 2 midgame boards around ply 20..24
+    SplitMix64 brng(0xE13B0001CAFEBABEULL);
+    TranspositionTable tt = TranspositionTable::with_buckets(16384);
+    SearchEngine<eval::P2CoreEval> eng(tt, nullptr, ev);
+
+    for (int g = 0; g < 2; ++g) {
+        Board b = Board::initial();
+        int target_ply = 20 + g * 4;
+        int ply = 0;
+        for (int step = 0; step < target_ply; ++step) {
+            uint64_t m = bb::get_moves(b.P, b.O);
+            if (m == 0ULL) {
+                if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                b = apply_pass(b);
+                continue;
+            }
+            int cnt = bb::popcount(m);
+            int pick = static_cast<int>(brng.next() % static_cast<uint64_t>(cnt));
+            for (int k = 0; k < pick; ++k) m &= (m - 1);
+            int sq = bb::ctz(m);
+            b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            ++ply;
+        }
+        if (bb::get_moves(b.P, b.O) == 0ULL) continue;
+
+        // 1. Clean full-window single-depth search at d=9 (no aspiration)
+        int clean_sc = 0;
+        uint64_t clean_nodes = 0;
+        bool ok = eng.search_single_depth_clean(b.P, b.O, ply, 9, clean_sc, clean_nodes);
+        assert(ok);
+
+        // 2. Full iterative deepening d=1..9 with adaptive Root Aspiration, pv_tt_, PV-IID, 1-ply MO
+        tt.clear();
+        SearchConfig cfg{};
+        cfg.max_depth = 9;
+        cfg.endgame_exact_empties = 0;
+        cfg.endgame_mpc_empties = 0;
+        cfg.num_threads = 1;
+        cfg.mpc_enabled = false;
+        cfg.disable_lmr = true;
+        cfg.fast_gate = false;
+        SearchResult res = eng.search(b.P, b.O, ply, cfg);
+        assert(res.completed_depth == 9);
+        assert(res.score == clean_sc);
+        assert(res.best_move >= 0 && res.best_move < 64);
+        assert(((bb::get_moves(b.P, b.O) >> res.best_move) & 1ULL) != 0ULL);
+    }
+    std::printf("[PASS] Phase E13-B P2Core d=9 non-MPC exact match (pv_tt_, 1-ply MO, PV-IID, adaptive Aspiration)\n");
+}
+
 int main() {
     test_mpc_eg_d2_and_csv();
+    test_e13b_midgame_exact_p2core();
     test_exact_endgame_trigger();
     test_shallow_endgame_and_local_tt_1000();
     test_abort_non_pollution();
