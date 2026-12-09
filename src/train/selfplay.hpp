@@ -671,7 +671,7 @@ struct DcrSelfPlayConfig {
     float    pool_prob         = 0.20f;
     bool     leaf_research     = true;
     bool     fast_gate         = false;
-    bool     disable_lmr       = false;
+    bool     disable_lmr       = true;
     int      ood_leaves_per_game = 0;
     int      fast_tie_margin   = 19;   // ~0.15 disc tie-break on d_fast moves
     float    sigma_p90_mult    = 1.35f;

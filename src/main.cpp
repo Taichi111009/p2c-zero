@@ -348,7 +348,8 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
     dcfg.td_lambda         = static_cast<float>(ap.get_double("--td-lambda", 0.75));
     dcfg.fork_prob         = static_cast<float>(ap.get_double("--fork-prob", 0.25));
     dcfg.fast_gate         = ap.has_flag("--fast-gate");
-    dcfg.disable_lmr       = ap.has_flag("--no-lmr");
+    const bool enable_lmr  = ap.has_flag("--enable-lmr") || ap.has_flag("--mid-lmr");
+    dcfg.disable_lmr       = ap.has_flag("--no-lmr") ? true : !enable_lmr;
     dcfg.ood_leaves_per_game = ap.get_int("--ood-leaves", 0);
     dcfg.gen_id            = static_cast<uint16_t>(ap.get_int("--gen", 0));
     dcfg.seed              = ap.get_u64("--seed", 0xD0C20001ULL);
@@ -2147,6 +2148,9 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.fast_gate_mult           = static_cast<float>(ap.get_double("--fast-gate-mult", 2.5));
     cfg.cand_fast_move_order     = shared_fmo || ap.has_flag("--cand-fast-mo");
     cfg.base_fast_move_order     = shared_fmo || ap.has_flag("--base-fast-mo");
+    const bool shared_en_lmr     = shared_lmr || ap.has_flag("--enable-lmr");
+    const bool cand_en_lmr       = shared_en_lmr || ap.has_flag("--cand-mid-lmr") || ap.has_flag("--cand-enable-lmr");
+    const bool base_en_lmr       = shared_en_lmr || ap.has_flag("--base-mid-lmr") || ap.has_flag("--base-enable-lmr");
     cfg.cand_midgame_lmr_v2      = shared_lmr || ap.has_flag("--cand-mid-lmr");
     cfg.base_midgame_lmr_v2      = shared_lmr || ap.has_flag("--base-mid-lmr");
     const bool shared_eg_lad     = ap.has_flag("--eg-ladder");
@@ -2154,8 +2158,8 @@ inline int cmd_arena(const ArgParser& ap) {
     const bool shared_no_rec     = ap.has_flag("--mpc-no-rec");
     cfg.cand_endgame_ladder      = shared_eg_lad || ap.has_flag("--cand-eg-ladder");
     cfg.base_endgame_ladder      = shared_eg_lad || ap.has_flag("--base-eg-ladder");
-    cfg.cand_disable_lmr         = shared_no_lmr || ap.has_flag("--cand-no-lmr");
-    cfg.base_disable_lmr         = shared_no_lmr || ap.has_flag("--base-no-lmr");
+    cfg.cand_disable_lmr         = (shared_no_lmr || ap.has_flag("--cand-no-lmr")) ? true : !cand_en_lmr;
+    cfg.base_disable_lmr         = (shared_no_lmr || ap.has_flag("--base-no-lmr")) ? true : !base_en_lmr;
     cfg.cand_mpc_no_recursive    = shared_no_rec || ap.has_flag("--cand-mpc-no-rec");
     cfg.base_mpc_no_recursive    = shared_no_rec || ap.has_flag("--base-mpc-no-rec");
     const bool shared_mid_rec    = ap.has_flag("--mid-mpc-rec");
@@ -2265,7 +2269,8 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.fast_move_order     = ap.has_flag("--fast-mo");
     cfg.midgame_lmr_v2      = ap.has_flag("--mid-lmr");
     cfg.endgame_ladder      = ap.has_flag("--eg-ladder");
-    cfg.disable_lmr           = ap.has_flag("--no-lmr");
+    const bool enable_lmr   = cfg.midgame_lmr_v2 || ap.has_flag("--enable-lmr");
+    cfg.disable_lmr         = ap.has_flag("--no-lmr") ? true : !enable_lmr;
     cfg.mpc_no_recursive      = ap.has_flag("--mpc-no-rec");
     cfg.mid_mpc_recursive     = ap.has_flag("--mid-mpc-rec");
     cfg.edax_restart_per_game = ap.has_flag("--edax-restart-per-game");
@@ -2340,7 +2345,8 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     const bool fast_mo          = ap.has_flag("--fast-mo");
     const bool mid_lmr          = ap.has_flag("--mid-lmr");
     const bool eg_ladder        = ap.has_flag("--eg-ladder");
-    const bool no_lmr           = ap.has_flag("--no-lmr");
+    const bool enable_lmr       = mid_lmr || ap.has_flag("--enable-lmr");
+    const bool no_lmr           = ap.has_flag("--no-lmr") ? true : !enable_lmr;
     const bool mpc_no_rec       = ap.has_flag("--mpc-no-rec");
     const bool mid_mpc_rec      = ap.has_flag("--mid-mpc-rec");
     const float mpc_t_base      = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));

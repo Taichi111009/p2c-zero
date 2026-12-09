@@ -842,7 +842,7 @@ public:
         double prev_iter_ms = 0.0;
         int prev_step = 0;
         bool did_plus1_tail = false;
-        double ebf_2ply = 5.0;
+        double ebf_2ply = 6.0;
 
         auto maybe_extend_midgame_fail_low = [&]() noexcept {
             if (!has_deadline || fail_low_extended || cfg.remaining_game_ms <= cfg.time_limit_ms) return;
@@ -970,9 +970,9 @@ public:
                             break;
                         }
                         if (d >= 4) {
-                            if (elapsed_ms + 0.50 * (ebf_2ply * iter_ms) > eff_soft_ms) {
+                            if (elapsed_ms + 0.64 * (ebf_2ply * iter_ms) > eff_soft_ms) {
                                 const double pred_1ply = std::sqrt(ebf_2ply) * iter_ms;
-                                if (d + 1 <= warmup_depth && (elapsed_ms + 0.48 * pred_1ply <= eff_soft_ms)) {
+                                if (d + 1 <= warmup_depth && (elapsed_ms + 0.58 * pred_1ply <= eff_soft_ms)) {
                                     next_d = d + 1;
                                     did_plus1_tail = true;
                                 } else {
@@ -2624,8 +2624,11 @@ private:
                     has_static_eval = true;
                 }
                 leaf_sig_used = Eval::kHasSigma ? static_eo.sigma : 0;
+                const uint8_t base_mid_lvl = resolve_midgame_mpc_level(cfg);
                 cur_eg_t = cfg.multi_stage_mpc ? MpcTable::selectivity_t(mpc_lvl) : cfg.endgame_mpc_t;
-                cur_mid_t = std::max(cfg.mpc_t_base, MpcTable::selectivity_t(mpc_lvl));
+                cur_mid_t = (mpc_lvl < base_mid_lvl)
+                    ? std::max(cfg.mpc_t_base, MpcTable::selectivity_t(mpc_lvl))
+                    : cfg.mpc_t_base;
                 if (mpc_t_override > 0.0f) {
                     cur_eg_t  = std::max(cur_eg_t, mpc_t_override);
                     cur_mid_t = std::max(cur_mid_t, mpc_t_override);
@@ -2672,13 +2675,13 @@ private:
                     has_static_eval = true;
                 }
                 const float s_0_to_ds = mpc_->mid_sigma_units(ply, ds, 0);
-                const float s_leaf = std::max(
-                    s_0_to_ds,
-                    (leaf_sig_used > 0) ? static_cast<float>(leaf_sig_used) : mpc_->mean_leaf_sigma(ply / 10)
-                );
-                const float sigma_0 = std::hypot(me.sigma, s_leaf);
 
                 if (cfg.static_mpc && !is_eg_mpc && mpc_probe_depth == 0 && depth >= 8 && depth < empties) {
+                    const float s_leaf = std::max(
+                        s_0_to_ds,
+                        (leaf_sig_used > 0) ? static_cast<float>(leaf_sig_used) : mpc_->mean_leaf_sigma(ply / 10)
+                    );
+                    const float sigma_0 = std::hypot(me.sigma, s_leaf);
                     const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + 1.15f;
                     const int margin0 = static_cast<int>(std::ceil(t0 * sigma_0));
                     const int pred0 = MpcTable::predict_score(me, static_eo.score);

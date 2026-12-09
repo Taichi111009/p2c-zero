@@ -107,32 +107,10 @@ inline std::vector<TrainingSample> collect_calib_pool_v2(const MmapRingBufferV2&
         if (s.weight_q8 == 0u) continue;
         if ((s.flags & S32_IS_LEAF_RESEARCH) != 0u) continue;
 
-        uint64_t P = s.P;
-        uint64_t O = s.O;
-        uint8_t ply = s.ply;
-        if ((rng() & 1ULL) == 0ULL) {
-            const uint64_t moves = bb::get_moves(P, O);
-            if (moves != 0ULL) {
-                const int cnt = bb::popcount(moves);
-                int pick = static_cast<int>(rng() % static_cast<uint64_t>(cnt));
-                uint64_t m = moves;
-                for (int k = 0; k < pick; ++k) m &= (m - 1ULL);
-                const int sq = bb::ctz(m);
-                const uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
-                const uint64_t cP = O ^ fl;
-                const uint64_t cO = P ^ fl ^ (1ULL << sq);
-                if (bb::get_moves(cP, cO) != 0ULL && ply < 59u) {
-                    P = cP;
-                    O = cO;
-                    ++ply;
-                }
-            }
-        }
-
         TrainingSample ts{};
-        ts.P            = P;
-        ts.O            = O;
-        ts.ply          = ply;
+        ts.P            = s.P;
+        ts.O            = s.O;
+        ts.ply          = s.ply;
         ts.search_depth = s.depth_eff;
         ts.gen_id       = s.gen_id;
         out.push_back(ts);
@@ -240,15 +218,49 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
     std::array<std::vector<EgCalItem>, kEgMaxAll + 1> eg_buckets{};
     const size_t eg_cand_cap = static_cast<size_t>(std::max(1, cfg.eg_samples_per_empty)) * 6u;
 
+    uint64_t mid_rng_st = cfg.seed ^ 0x517CC1B727220A95ULL;
+    auto mid_rng = [&]() -> uint64_t {
+        uint64_t z = (mid_rng_st += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+
     for (const auto& s : pool) {
         if ((s.flags & FLAG_TREESTRAP_NODE) != 0u) continue;
         if (bb::get_moves(s.P, s.O) == 0ULL) continue;
         const int empties = 64 - bb::popcount(s.P | s.O);
 
-        const int pb = std::clamp(static_cast<int>(s.ply) / 10, 0, kBuckets - 1);
-        if (bucket_cnt[pb] < cfg.samples_per_bucket && empties > low_max_d + 1) {
-            items.push_back(CalItem{s.P, s.O, static_cast<int>(s.ply), pb});
-            ++bucket_cnt[pb];
+        {
+            uint64_t mP = s.P;
+            uint64_t mO = s.O;
+            int m_ply = static_cast<int>(s.ply);
+            int m_empties = empties;
+            if ((mid_rng() & 1ULL) == 0ULL) {
+                const uint64_t moves = bb::get_moves(mP, mO);
+                if (moves != 0ULL) {
+                    const int cnt = bb::popcount(moves);
+                    const int pick = static_cast<int>(mid_rng() % static_cast<uint64_t>(cnt));
+                    uint64_t m = moves;
+                    for (int k = 0; k < pick; ++k) m &= (m - 1ULL);
+                    const int sq = bb::ctz(m);
+                    const uint64_t fl = bb::calc_flip_unchecked(mP, mO, sq);
+                    const uint64_t cP = mO ^ fl;
+                    const uint64_t cO = mP ^ fl ^ (1ULL << sq);
+                    const int c_emp = 64 - bb::popcount(cP | cO);
+                    if (bb::get_moves(cP, cO) != 0ULL && m_ply < 59 && c_emp > low_max_d + 1) {
+                        mP = cP;
+                        mO = cO;
+                        ++m_ply;
+                        m_empties = c_emp;
+                    }
+                }
+            }
+            const int pb = std::clamp(m_ply / 10, 0, kBuckets - 1);
+            if (bucket_cnt[pb] < cfg.samples_per_bucket && m_empties > low_max_d + 1) {
+                items.push_back(CalItem{mP, mO, m_ply, pb});
+                ++bucket_cnt[pb];
+            }
         }
 
         if (cfg.calibrate_endgame && empties >= kEgMin && empties <= eg_max &&
@@ -399,7 +411,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                         it.P, it.O, tt_ex, static_cast<uint8_t>((i & 63) + 1), dummy_mv, ex_nodes, 0
                     );
                     acc.nodes += ex_nodes;
-                    if (std::abs(ex_disc) >= 48) continue;
+                    if (std::abs(ex_disc) > 24) continue;
 
                     const double err_discs = static_cast<double>(ex_disc * SCORE_UNIT - x_sc) / 128.0;
                     acc.eg_errs[it.empties].push_back(err_discs);
@@ -588,40 +600,22 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
     }
 
     if (cfg.calibrate_endgame && !eg_cells.empty()) {
-        auto fit_c0_for_g = [&](double g1, double g2, double& c0_out) -> double {
-            double num = 0.0, den = 0.0;
-            for (const auto& ec : eg_cells) {
-                const double f = std::pow(static_cast<double>(std::max(1, ec.emp - ec.ds)) / 12.0, g1)
-                               * std::pow(static_cast<double>(ec.ds + 2) / 4.0, -g2);
-                num += f * ec.target;
-                den += f * f;
-            }
-            c0_out = (den > 1.0e-12) ? std::max(0.5, num / den) : 4.5;
-            double sse = 0.0;
-            for (const auto& ec : eg_cells) {
-                const double f = std::pow(static_cast<double>(std::max(1, ec.emp - ec.ds)) / 12.0, g1)
-                               * std::pow(static_cast<double>(ec.ds + 2) / 4.0, -g2);
-                const double diff = c0_out * f - ec.target;
-                sse += diff * diff;
-            }
-            return sse;
-        };
-
-        double best_sse = 1.0e30;
-        double best_g1 = 0.50, best_g2 = 0.15, best_c0 = 4.50;
-        for (int i1 = 0; i1 <= 28; ++i1) {
-            const double g1 = 0.15 + 0.025 * static_cast<double>(i1);
-            for (int i2 = 0; i2 <= 18; ++i2) {
-                const double g2 = 0.05 + 0.025 * static_cast<double>(i2);
-                double c0 = 4.50;
-                const double sse = fit_c0_for_g(g1, g2, c0);
-                if (sse < best_sse) {
-                    best_sse = sse;
-                    best_g1 = g1;
-                    best_g2 = g2;
-                    best_c0 = c0;
-                }
-            }
+        constexpr double best_g1 = 0.45;
+        constexpr double best_g2 = 0.20;
+        double num = 0.0, den = 0.0;
+        for (const auto& ec : eg_cells) {
+            const double f = std::pow(static_cast<double>(std::max(1, ec.emp - ec.ds)) / 12.0, best_g1)
+                           * std::pow(static_cast<double>(ec.ds + 2) / 4.0, -best_g2);
+            num += f * ec.target;
+            den += f * f;
+        }
+        const double best_c0 = (den > 1.0e-12) ? std::max(0.5, num / den) : 4.5;
+        double best_sse = 0.0;
+        for (const auto& ec : eg_cells) {
+            const double f = std::pow(static_cast<double>(std::max(1, ec.emp - ec.ds)) / 12.0, best_g1)
+                           * std::pow(static_cast<double>(ec.ds + 2) / 4.0, -best_g2);
+            const double diff = best_c0 * f - ec.target;
+            best_sse += diff * diff;
         }
         double mean_t = 0.0;
         for (const auto& ec : eg_cells) mean_t += ec.target;
@@ -670,12 +664,13 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
         std::printf("MPC ParamEg:  c0=%.3f gamma1=%.3f gamma2=%.3f k_eg=%.2f R2=%.4f (cells=%d)\n",
                     res.param_eg.c0, res.param_eg.gamma1, res.param_eg.gamma2,
                     res.param_eg.k_eg, res.eg_r2, res.eg_pairs_fitted);
-        std::printf("  eg16=%.2f eg18=%.2f eg20=%.2f eg22=%.2f eg26=%.2f discs\n",
+        std::printf("  eg16=%.2f eg18=%.2f eg20=%.2f eg22=%.2f eg26=%.2f eg30=%.2f discs\n",
                     table.eg_sigma_units(16, search::eg_mpc_shallow_depth(16)) / 128.0f,
                     table.eg_sigma_units(18, search::eg_mpc_shallow_depth(18)) / 128.0f,
                     table.eg_sigma_units(20, search::eg_mpc_shallow_depth(20)) / 128.0f,
                     table.eg_sigma_units(22, search::eg_mpc_shallow_depth(22)) / 128.0f,
-                    table.eg_sigma_units(26, search::eg_mpc_shallow_depth(26)) / 128.0f);
+                    table.eg_sigma_units(26, search::eg_mpc_shallow_depth(26)) / 128.0f,
+                    table.eg_sigma_units(30, search::eg_mpc_shallow_depth(30)) / 128.0f);
     }
 
     std::ofstream ofs(out_csv_path);

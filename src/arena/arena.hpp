@@ -42,8 +42,8 @@ struct ArenaConfig {
     bool       base_midgame_lmr_v2      = false;
     bool       cand_endgame_ladder      = false;
     bool       base_endgame_ladder      = false;
-    bool       cand_disable_lmr         = false;
-    bool       base_disable_lmr         = false;
+    bool       cand_disable_lmr         = true;
+    bool       base_disable_lmr         = true;
     bool       cand_mpc_no_recursive    = false;
     bool       base_mpc_no_recursive    = false;
     bool       cand_mid_mpc_recursive   = false;

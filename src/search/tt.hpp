@@ -101,8 +101,9 @@ public:
         const uint64x2_t d23  = vld1q_u64(&b.data[2]);
         const uint64x2_t k23  = vld1q_u64(&b.key_xor_data[2]);
         const uint64x2_t vkey = vdupq_n_u64(key);
-        const uint64x2_t eq01 = vceqq_u64(veorq_u64(k01, d01), vkey);
-        const uint64x2_t eq23 = vceqq_u64(veorq_u64(k23, d23), vkey);
+        const uint64x2_t valid_bit = vdupq_n_u64(1ULL << 63);
+        const uint64x2_t eq01 = vandq_u64(vceqq_u64(veorq_u64(k01, d01), vkey), vtstq_u64(d01, valid_bit));
+        const uint64x2_t eq23 = vandq_u64(vceqq_u64(veorq_u64(k23, d23), vkey), vtstq_u64(d23, valid_bit));
         const uint32x4_t eq4  = vuzp1q_u32(vreinterpretq_u32_u64(eq01),
                                            vreinterpretq_u32_u64(eq23));
         const uint32_t eq_mask =
@@ -114,12 +115,8 @@ public:
             return false;
         }
         const int w = __builtin_ctz(eq_mask);
-        const uint64_t d = b.data[w];
-        if ((d >> 63) != 0ULL) {
-            out = unpack(d);
-            return true;
-        }
-        return false;
+        out = unpack(b.data[w]);
+        return true;
 #else
         for (int w = 0; w < 4; ++w) {
             const uint64_t d = b.data[w];

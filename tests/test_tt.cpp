@@ -226,6 +226,19 @@ static void test_tt_semantics() {
         assert(got.is_exact && got.depth == 20 && got.score_lo == -4 && got.score_hi == 4);
     }
 
+    // 10. key == 0 edge case: empty bucket must miss (probe & probe_st), stored key=0 must hit
+    {
+        TranspositionTable ztt = TranspositionTable::with_buckets(16);
+        TTData got{};
+        assert(!ztt.probe(0ULL, got));
+        assert(!ztt.probe_st(0ULL, got));
+        ztt.store_st(0ULL, 8, false, 1, -128, 128, 27, 1, 2);
+        assert(ztt.probe(0ULL, got));
+        assert(got.depth == 8 && got.score_lo == -128 && got.score_hi == 128 && got.best_move == 27);
+        assert(ztt.probe_st(0ULL, got));
+        assert(got.depth == 8 && got.score_lo == -128 && got.score_hi == 128 && got.best_move == 27);
+    }
+
     std::printf("[PASS] TranspositionTable lock-free 64B SoA bucket, ST NEON probe, cost5, gen4, Exact protection\n");
 }
 

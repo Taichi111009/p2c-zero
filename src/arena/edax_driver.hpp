@@ -323,7 +323,7 @@ struct EdaxBenchConfig {
     bool        fast_move_order     = false;
     bool        midgame_lmr_v2      = false;
     bool        endgame_ladder      = false;
-    bool        disable_lmr           = false;
+    bool        disable_lmr           = true;
     bool        mpc_no_recursive      = false;
     bool        mid_mpc_recursive     = false;
     bool        edax_restart_per_game = false;

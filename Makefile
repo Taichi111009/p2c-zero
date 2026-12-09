@@ -73,7 +73,7 @@ ARENA_HDRS := \
 	src/arena/arena.hpp \
 	src/arena/edax_driver.hpp
 
-.PHONY: all test test-ffo20 bench-bb bench-eval check-arm64 clean
+.PHONY: all pgo test test-ffo20 bench-bb bench-eval check-arm64 clean
 
 all: $(TEST_BINS) $(BENCH_BINS) $(CLI_BIN)
 
@@ -115,6 +115,25 @@ $(BUILD_DIR)/bench_bitboard: tests/bench_bitboard.cpp $(CORE_HDRS) | $(BUILD_DIR
 
 $(BUILD_DIR)/bench_eval: tests/bench_eval.cpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
+
+PGO_DIR := $(BUILD_DIR)/pgo_prof
+
+pgo: src/main.cpp tests/bench_eval.cpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH_HDRS) $(TRAIN_HDRS) $(ARENA_HDRS) | $(BUILD_DIR)
+	@rm -rf $(PGO_DIR) && mkdir -p $(PGO_DIR)
+	$(CXX) $(CXXFLAGS) -fprofile-generate=$(PGO_DIR) src/main.cpp -o $(BUILD_DIR)/p2c_zero_pgo_gen $(LDFLAGS) -fprofile-generate=$(PGO_DIR)
+	$(CXX) $(CXXFLAGS) -fprofile-generate=$(PGO_DIR) tests/bench_eval.cpp -o $(BUILD_DIR)/bench_eval_pgo_gen $(LDFLAGS) -fprofile-generate=$(PGO_DIR)
+	./$(BUILD_DIR)/bench_eval_pgo_gen
+	@if [ -f runs/p2core_e9d/p2core_v3_r70.p2z ] && [ -f runs/p2core_e10b/p2core_v3_r70_mpc_e10b.csv ]; then \
+		./$(BUILD_DIR)/p2c_zero_pgo_gen bench-ffo --model p2core_lin --weights runs/p2core_e9d/p2core_v3_r70.p2z --mpc-csv runs/p2core_e10b/p2core_v3_r70_mpc_e10b.csv --limit 10 --eval-depth 14 --endgame 0 --multi-mpc --mid-mpc-rec --threads 1; \
+		if [ -x /usr/local/bin/edax ] || command -v edax >/dev/null 2>&1; then \
+			./$(BUILD_DIR)/p2c_zero_pgo_gen bench-edax --model p2core_lin --weights runs/p2core_e9d/p2core_v3_r70.p2z --mpc-csv runs/p2core_e10b/p2core_v3_r70_mpc_e10b.csv --eg-mo runs/eofm_phase_e7/eg_mo_v2.egmo --xot data/xot_openings.txt --pairs 2 --equal-game-time-ms 1500 --endgame 18 --endgame-wld 0 --endgame-mpc 26 --multi-mpc --eg-ladder --mid-mpc-rec --edax-restart-per-game --threads 1 || true; \
+		fi; \
+	else \
+		./$(BUILD_DIR)/p2c_zero_pgo_gen bench-ffo --limit 10 --eval-depth 12 --threads 1; \
+	fi
+	$(CXX) $(CXXFLAGS) -fprofile-use=$(PGO_DIR) -fprofile-correction -Wno-missing-profile src/main.cpp -o $(CLI_BIN) $(LDFLAGS) -fprofile-use=$(PGO_DIR) -fprofile-correction
+	$(CXX) $(CXXFLAGS) -fprofile-use=$(PGO_DIR) -fprofile-correction -Wno-missing-profile tests/bench_eval.cpp -o $(BUILD_DIR)/bench_eval $(LDFLAGS) -fprofile-use=$(PGO_DIR) -fprofile-correction
+	@rm -f $(BUILD_DIR)/p2c_zero_pgo_gen $(BUILD_DIR)/bench_eval_pgo_gen
 
 test: $(TEST_BINS) $(CLI_BIN)
 	./$(BUILD_DIR)/test_core
