@@ -740,8 +740,7 @@ public:
         const int rem_for_sd = (cfg.remaining_game_ms > 0)
             ? cfg.remaining_game_ms
             : std::max(cfg.time_limit_ms, cfg.soft_time_limit_ms * 6);
-        const int sd_est = estimate_solvable_depth(rem_for_sd);
-        const int ladder_start_empties = std::clamp(sd_est + 3, 23, 24);
+        const int ladder_start_empties = 22;
         const bool use_eg_ladder = ladder_timed && (empties <= ladder_start_empties);
 
         const int eff_exact_eg = use_eg_ladder
@@ -768,8 +767,8 @@ public:
             ? ((empties <= 12) ? 0 : std::min(6, empties - 2))
             : (ladder_stages
                    ? ((empties <= 18)
-                          ? std::min({cfg.max_depth, 4, std::max(1, empties - 2)})
-                          : std::min({cfg.max_depth, 8, std::max(1, empties - 12)}))
+                          ? std::min({cfg.max_depth, 6, std::max(1, empties - 2)})
+                          : std::min({cfg.max_depth, 12, std::max(1, empties - 10)}))
                    : (wld_eg ? std::min({cfg.max_depth, 8, std::max(1, empties - 2)})
                              : (sel_eg ? std::min({cfg.max_depth, sel_warmup_cap, std::max(1, empties - 2)})
                                        : std::min(cfg.max_depth, empties))));
@@ -1020,7 +1019,7 @@ public:
             int next_d = d + 1;
             if (ladder_stages) {
                 next_d = d + 2;
-                if (d < warmup_depth && has_soft && elapsed_ms >= std::max(8.0, cur_soft_ms * 0.15)) {
+                if (d < warmup_depth && has_soft && elapsed_ms >= std::max(12.0, cur_soft_ms * 0.25)) {
                     break;
                 }
             } else if (use_d2_step) {
@@ -1262,7 +1261,7 @@ public:
                     const bool borrow_ok = can_borrow_exact(empties, rem_for_sd);
                     if (nxt_lvl == 0) {
                         // Direct jump to 100% Exact: disable 0.72 shrinkage and permit entry when borrow-solvable
-                        if (borrow_ok && rem_after >= 260.0) {
+                        if (borrow_ok && rem_after >= 150.0) {
                             continue;
                         }
                         const double t_soft_eg = borrow_ok
@@ -1794,8 +1793,7 @@ private:
             const int rem_for_sd = (cfg.remaining_game_ms > 0)
                 ? cfg.remaining_game_ms
                 : std::max(cfg.time_limit_ms, cfg.soft_time_limit_ms * 6);
-            const int sd_est = estimate_solvable_depth(rem_for_sd);
-            const int ladder_start_empties = std::clamp(sd_est + 3, 23, 24);
+            const int ladder_start_empties = 22;
             const bool use_eg_ladder = ladder_timed && (empties <= ladder_start_empties);
 
             const int eff_exact_eg = use_eg_ladder
@@ -1827,8 +1825,8 @@ private:
                 ? ((empties <= 12) ? 0 : std::min(6, empties - 2))
                 : (ladder_stages
                        ? ((empties <= 18)
-                              ? std::min({cfg.max_depth, 4, std::max(1, empties - 2)})
-                              : std::min({cfg.max_depth, 8, std::max(1, empties - 12)}))
+                              ? std::min({cfg.max_depth, 6, std::max(1, empties - 2)})
+                              : std::min({cfg.max_depth, 12, std::max(1, empties - 10)}))
                        : (wld_eg ? std::min({cfg.max_depth, 8, std::max(1, empties - 2)})
                                  : (sel_eg ? std::min({cfg.max_depth, sel_warmup_cap, std::max(1, empties - 2)})
                                            : target_depth)));
