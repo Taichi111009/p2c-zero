@@ -805,7 +805,6 @@ public:
         main_ts.clear_heuristics();
         if (cfg.use_local_tt && (exact_eg || wld_eg || sel_eg || ladder_stages || empties <= MpcTable::kEgMpcMaxEmpties)) {
             if (!main_local_tt_) main_local_tt_ = std::make_unique<LocalEndgameTT>();
-            main_local_tt_->new_search();
             main_ts.local_tt = main_local_tt_.get();
         }
 
@@ -1643,7 +1642,6 @@ private:
             const bool ladder_stages = use_eg_ladder && !exact_eg;
             if (cfg.use_local_tt && (exact_eg || wld_eg || sel_eg || ladder_stages || empties <= MpcTable::kEgMpcMaxEmpties)) {
                 if (!local_tt) local_tt = std::make_unique<LocalEndgameTT>();
-                local_tt->new_search();
                 ts.local_tt = local_tt.get();
             } else {
                 ts.local_tt = nullptr;
@@ -2486,7 +2484,7 @@ private:
             const int a_eg = std::clamp(floor_div128(alpha), -64, 64);
             const int b_eg = std::clamp(ceil_div128(beta), -64, 64);
             int stab_sc = 0;
-            if (stability_cutoff(P, O, a_eg, b_eg, stab_sc)) {
+            if (stability_cutoff(P, O, a_eg, b_eg, empties, stab_sc)) {
                 return stab_sc * SCORE_UNIT;
             }
         }

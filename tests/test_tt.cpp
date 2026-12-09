@@ -239,6 +239,41 @@ static void test_tt_semantics() {
         assert(got.depth == 8 && got.score_lo == -128 && got.score_hi == 128 && got.best_move == 27);
     }
 
+
+    // 11. Phase E13-A: Graduated 4-bit age decay + shallow admission gate protects prev-gen deep entry
+    {
+        TranspositionTable att = TranspositionTable::with_buckets(16);
+        const uint64_t k_deep = hash_board(0x0010180000181000ULL, 0x0008040000040800ULL);
+        const size_t target_bkt = att.bucket_index(k_deep);
+        std::vector<uint64_t> same_bkt;
+        for (uint64_t x = 1; same_bkt.size() < 5; ++x) {
+            const uint64_t hk = hash_board(x * 0x20003ULL, ~x & 0x0000FFFF0000FFFFULL);
+            if (hk != k_deep && att.bucket_index(hk) == target_bkt) {
+                same_bkt.push_back(hk);
+            }
+        }
+
+        // Fill all 4 ways in previous generation (gen=5): 1 deep high-cost (d=14, cost=18) + 3 medium (d=10, cost=10)
+        att.store_st(k_deep,      14, false, 1, -300, 300, 19, 5, 18);
+        att.store_st(same_bkt[0], 10, false, 1, -200, 200, 20, 5, 10);
+        att.store_st(same_bkt[1], 10, false, 1, -200, 200, 21, 5, 10);
+        att.store_st(same_bkt[2], 10, false, 1, -200, 200, 22, 5, 10);
+
+        // Current generation (gen=6): shallow low-cost (d=2, cost=0) MUST NOT evict k_deep (and is rejected by admission gate)
+        att.store_st(same_bkt[3], 2, false, 0, -50, 50, 23, 6, 0);
+        TTData got{};
+        assert(att.probe_st(k_deep, got));
+        assert(got.depth == 14 && got.best_move == 19);
+        assert(!att.probe_st(same_bkt[3], got)); // rejected by shallow admission gate
+
+        // Current generation (gen=6): deep high-cost (d=12, cost=12) enters by evicting a d=10 entry, NOT k_deep
+        att.store_st(same_bkt[4], 12, false, 1, -250, 250, 24, 6, 12);
+        assert(att.probe_st(same_bkt[4], got));
+        assert(got.depth == 12 && got.best_move == 24);
+        assert(att.probe_st(k_deep, got));
+        assert(got.depth == 14 && got.best_move == 19);
+    }
+
     std::printf("[PASS] TranspositionTable lock-free 64B SoA bucket, ST NEON probe, cost5, gen4, Exact protection\n");
 }
 

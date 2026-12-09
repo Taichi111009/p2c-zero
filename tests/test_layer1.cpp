@@ -218,10 +218,129 @@ static void test_solve_1_neon_and_flip_neighbor_mask() {
     std::printf("[PASS] FLIP_NEIGHBOR_MASK[64] + solve_1_neon 50,000 random 1-empty positions exact match\n");
 }
 
+
+static void test_stability_zero_lut_and_twosided_nws() {
+    auto scalar_stable = [](uint64_t C, uint64_t empty) -> uint64_t {
+        if (C == 0ULL) return 0ULL;
+        const uint64_t occ = ~empty;
+        auto line_full = [&](int r, int c, int dr, int dc) -> bool {
+            for (int rr = r, cc = c; rr >= 0 && rr < 8 && cc >= 0 && cc < 8; rr += dr, cc += dc) {
+                if (((occ >> (rr * 8 + cc)) & 1ULL) == 0ULL) return false;
+            }
+            for (int rr = r - dr, cc = c - dc; rr >= 0 && rr < 8 && cc >= 0 && cc < 8; rr -= dr, cc -= dc) {
+                if (((occ >> (rr * 8 + cc)) & 1ULL) == 0ULL) return false;
+            }
+            return true;
+        };
+        uint64_t st = 0ULL;
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (int r = 0; r < 8; ++r) {
+                for (int c = 0; c < 8; ++c) {
+                    const int sq = r * 8 + c;
+                    if (((C >> sq) & 1ULL) == 0ULL || ((st >> sq) & 1ULL) != 0ULL) continue;
+                    const int dirs[4][2] = {{0, 1}, {1, 0}, {1, 1}, {1, -1}};
+                    bool all_safe = true;
+                    for (int d = 0; d < 4; ++d) {
+                        const int dr = dirs[d][0], dc = dirs[d][1];
+                        const int r1 = r + dr, c1 = c + dc;
+                        const int r2 = r - dr, c2 = c - dc;
+                        const bool s1 = (r1 < 0 || r1 >= 8 || c1 < 0 || c1 >= 8) || (((st >> (r1 * 8 + c1)) & 1ULL) != 0ULL);
+                        const bool s2 = (r2 < 0 || r2 >= 8 || c2 < 0 || c2 >= 8) || (((st >> (r2 * 8 + c2)) & 1ULL) != 0ULL);
+                        if (!(s1 || s2 || line_full(r, c, dr, dc))) {
+                            all_safe = false;
+                            break;
+                        }
+                    }
+                    if (all_safe) {
+                        st |= (1ULL << sq);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        return st;
+    };
+
+    SplitMix64 rng(0x13A0000357AB1E11ULL);
+    int fail_low_hits = 0;
+    int fail_high_hits = 0;
+    for (int iter = 0; iter < 10000; ++iter) {
+        // Generate boards across varying densities, biasing toward corners/edges and endgames
+        uint64_t empty = 0ULL;
+        if (iter < 2000) {
+            // 4..12 empties endgame boards
+            const int emp_cnt = 4 + static_cast<int>(rng.next() % 9ULL);
+            while (bb::popcount(empty) < emp_cnt) {
+                empty |= (1ULL << (rng.next() & 63ULL));
+            }
+        } else {
+            empty = rng.next() & rng.next();
+            if ((iter & 3) == 0) empty &= ~0xFF818181818181FFULL; // full outer edges
+        }
+        const uint64_t occ = ~empty;
+        const uint64_t P = occ & rng.next();
+        const uint64_t O = occ & ~P;
+        const int empties = bb::popcount(empty);
+
+        const uint64_t st_p = search::get_stable_discs(P, occ);
+        const uint64_t st_o = search::get_stable_discs(O, occ);
+        const uint64_t ref_p = scalar_stable(P, empty);
+        const uint64_t ref_o = scalar_stable(O, empty);
+
+        // Exactness & soundness: zero-LUT pre-seed + 6-mask-removed get_stable_discs matches 4-axis fixed point
+        assert((st_p & ~P) == 0ULL);
+        assert((st_o & ~O) == 0ULL);
+        assert((st_p & ~ref_p) == 0ULL);
+        assert((st_o & ~ref_o) == 0ULL);
+        assert(st_p == ref_p);
+        assert(st_o == ref_o);
+
+        // Two-sided stability_cutoff_nws soundness check
+        const int ub_p = 64 - 2 * bb::popcount(ref_o);
+        const int lb_p = 2 * bb::popcount(ref_p) - 64;
+        for (int side = 0; side < 2; ++side) {
+            const int alpha = (side == 0)
+                ? static_cast<int>(rng.next() % 65ULL)       // [0..64] -> exercises Fail-Low side
+                : -1 - static_cast<int>(rng.next() % 64ULL); // [-64..-1] -> exercises Fail-High side
+            int sc = 0;
+            if (search::stability_cutoff_nws(P, O, alpha, empties, sc)) {
+                if (sc <= alpha) {
+                    assert(ub_p <= sc && sc <= alpha);
+                    ++fail_low_hits;
+                } else {
+                    assert(lb_p >= sc && sc > alpha);
+                    ++fail_high_hits;
+                }
+            }
+        }
+
+        // Exact minimax verification on small-empty boards (empties == 4)
+        if (empties == 4 && iter < 500) {
+            const int exact = search::solve_minimax_naive(P, O);
+            for (int alpha = -64; alpha <= 64; alpha += 8) {
+                int sc = 0;
+                if (search::stability_cutoff_nws(P, O, alpha, empties, sc)) {
+                    if (sc <= alpha) {
+                        assert(exact <= sc && exact <= alpha);
+                    } else {
+                        assert(exact >= sc && exact > alpha);
+                    }
+                }
+            }
+        }
+    }
+    assert(fail_low_hits > 0 && fail_high_hits > 0);
+    std::printf("[PASS] get_stable_discs (zero-LUT) & two-sided stability_cutoff_nws exact across 10k boards (FL=%d, FH=%d)\n",
+                fail_low_hits, fail_high_hits);
+}
+
 int main() {
     test_simd_1m_parity();
     test_perft_d1_d10();
     test_solve_1_neon_and_flip_neighbor_mask();
+    test_stability_zero_lut_and_twosided_nws();
     std::printf("All Layer 1 CI checks PASSED!\n");
     return 0;
 }

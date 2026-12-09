@@ -14,7 +14,7 @@ inline constexpr bool kUseEdgeStabilityLut = false;
 // Avoids wasting stability computation on emp 4..9 when target bound is unreachable.
 inline constexpr std::array<int8_t, 65> STABILITY_THRESHOLD = {{
     99, 99, 99, 99,  6,  8, 10, 12,
-    14, 16, 20, 22, 24, 26, 28, 30,
+    14, 16, 18, 20, 22, 26, 28, 30,
     32, 34, 36, 38, 40, 42, 44, 46,
     48, 48, 50, 50, 52, 52, 54, 54,
     56, 56, 58, 58, 60, 60, 62, 62,
@@ -191,21 +191,59 @@ inline FullLines compute_full_lines(uint64_t occ) noexcept {
     return FullLines{full_h, full_v, full_d7, full_d9};
 }
 
+// Zero-LUT 3-stage parallel-prefix edge-run pre-seed:
+// Seeds contiguous same-color runs anchored at all 4 corners plus full edges (0B memory traffic).
+inline uint64_t seed_edge_runs_zero_lut(uint64_t C, uint64_t full_h, uint64_t full_v) noexcept {
+    constexpr uint64_t kEdgeH = 0x8181818181818181ULL;
+    constexpr uint64_t kEdgeV = 0xFF000000000000FFULL;
+
+    const uint64_t ch = C & kEdgeV;
+    uint64_t hl = ch & 0x0100000000000001ULL;
+    hl |= ch & (hl << 1);
+    const uint64_t c2l = ch & (ch << 1);
+    hl |= c2l & (hl << 2);
+    const uint64_t c4l = c2l & (c2l << 2);
+    hl |= c4l & (hl << 4);
+
+    uint64_t hr = ch & 0x8000000000000080ULL;
+    hr |= ch & (hr >> 1);
+    const uint64_t c2r = ch & (ch >> 1);
+    hr |= c2r & (hr >> 2);
+    const uint64_t c4r = c2r & (c2r >> 2);
+    hr |= c4r & (hr >> 4);
+
+    const uint64_t cv = C & kEdgeH;
+    uint64_t vu = cv & 0x0000000000000081ULL;
+    vu |= cv & (vu << 8);
+    const uint64_t u2 = cv & (cv << 8);
+    vu |= u2 & (vu << 16);
+    const uint64_t u4 = u2 & (u2 << 16);
+    vu |= u4 & (vu << 32);
+
+    uint64_t vd = cv & 0x8100000000000000ULL;
+    vd |= cv & (vd >> 8);
+    const uint64_t d2 = cv & (cv >> 8);
+    vd |= d2 & (vd >> 16);
+    const uint64_t d4 = d2 & (d2 >> 16);
+    vd |= d4 & (vd >> 32);
+
+    return hl | hr | vu | vd | (ch & full_h) | (cv & full_v);
+}
+
 // Sound subset of truly stable discs of color C (zero overestimation guaranteed).
 inline uint64_t get_stable_discs(uint64_t C, const FullLines& fl, uint64_t Opp = 0ULL) noexcept {
-    constexpr uint64_t kCorners  = 0x8100000000000081ULL;
     constexpr uint64_t kEdgeH    = 0x8181818181818181ULL;
     constexpr uint64_t kEdgeV    = 0xFF000000000000FFULL;
     constexpr uint64_t kEdgeAll  = 0xFF818181818181FFULL;
 
-    uint64_t S = (C & kCorners) |
+    uint64_t S = seed_edge_runs_zero_lut(C, fl.h, fl.v) |
                  (C & fl.h & fl.v & fl.d7 & fl.d9);
     if constexpr (kUseEdgeStabilityLut) {
         if ((C & kEdgeAll) != 0ULL) {
             S |= edge_stable_discs(C, Opp);
         }
     } else {
-        S |= (C & fl.h & kEdgeV) | (C & fl.v & kEdgeH);
+        (void)Opp;
     }
     if (S == 0ULL) {
         return 0ULL;
@@ -216,11 +254,13 @@ inline uint64_t get_stable_discs(uint64_t C, const FullLines& fl, uint64_t Opp =
     const uint64_t base_d7 = fl.d7 | kEdgeAll;
     const uint64_t base_d9 = fl.d9 | kEdgeAll;
 
+    // base_h / base_d7 / base_d9 already have A-file & H-file bits set to 1,
+    // so horizontal/diagonal wrap bits are absorbed without 6 redundant column masks.
     while (true) {
-        uint64_t safe_h  = base_h  | ((S & 0x7F7F7F7F7F7F7F7FULL) << 1) | ((S & 0xFEFEFEFEFEFEFEFEULL) >> 1);
+        uint64_t safe_h  = base_h  | (S << 1) | (S >> 1);
         uint64_t safe_v  = base_v  | (S << 8) | (S >> 8);
-        uint64_t safe_d7 = base_d7 | ((S & 0xFEFEFEFEFEFEFEFEULL) << 7) | ((S & 0x7F7F7F7F7F7F7F7FULL) >> 7);
-        uint64_t safe_d9 = base_d9 | ((S & 0x7F7F7F7F7F7F7F7FULL) << 9) | ((S & 0xFEFEFEFEFEFEFEFEULL) >> 9);
+        uint64_t safe_d7 = base_d7 | (S << 7) | (S >> 7);
+        uint64_t safe_d9 = base_d9 | (S << 9) | (S >> 9);
 
         uint64_t S_next = S | (C & safe_h & safe_v & safe_d7 & safe_d9);
         if (S_next == S) {
@@ -276,26 +316,52 @@ inline bool stability_cutoff(uint64_t P, uint64_t O, int alpha, int beta,
     return false;
 }
 
-// Fast single-sided stability cutoff for Null-Window Search (beta == alpha + 1).
+// Fast two-sided stability cutoff for Null-Window Search (beta == alpha + 1)
+// with Stage-1 zero-LUT edge-run pre-cutoff before compute_full_lines.
 inline bool stability_cutoff_nws(uint64_t P, uint64_t O, int alpha,
                                  int empties, int& out_score) noexcept {
     const int thr = (empties >= 0 && empties <= 64) ? STABILITY_THRESHOLD[empties] : 99;
-    if (alpha < thr) {
-        return false;
-    }
     constexpr uint64_t kCorners = 0x8100000000000081ULL;
-    if ((O & kCorners) == 0ULL) {
-        return false;
-    }
-    const int cnt_O = bb::popcount(O);
-    if (64 - 2 * cnt_O > alpha) {
-        return false;
-    }
-    const uint64_t sO = get_stable_discs(O, compute_full_lines(P | O), P);
-    const int upper = 64 - 2 * bb::popcount(sO);
-    if (upper <= alpha) {
-        out_score = upper;
-        return true;
+    if (alpha >= thr) {
+        if ((O & kCorners) == 0ULL) {
+            return false;
+        }
+        const int cnt_O = bb::popcount(O);
+        if (64 - 2 * cnt_O > alpha) {
+            return false;
+        }
+        const uint64_t sO_edge = seed_edge_runs_zero_lut(O, 0ULL, 0ULL);
+        const int upper_edge = 64 - 2 * bb::popcount(sO_edge);
+        if (upper_edge <= alpha) {
+            out_score = upper_edge;
+            return true;
+        }
+        const uint64_t sO = get_stable_discs(O, compute_full_lines(P | O), P);
+        const int upper = 64 - 2 * bb::popcount(sO);
+        if (upper <= alpha) {
+            out_score = upper;
+            return true;
+        }
+    } else if (alpha < -thr) {
+        if ((P & kCorners) == 0ULL) {
+            return false;
+        }
+        const int cnt_P = bb::popcount(P);
+        if (2 * cnt_P - 64 <= alpha) {
+            return false;
+        }
+        const uint64_t sP_edge = seed_edge_runs_zero_lut(P, 0ULL, 0ULL);
+        const int lower_edge = 2 * bb::popcount(sP_edge) - 64;
+        if (lower_edge > alpha) {
+            out_score = lower_edge;
+            return true;
+        }
+        const uint64_t sP = get_stable_discs(P, compute_full_lines(P | O), O);
+        const int lower = 2 * bb::popcount(sP) - 64;
+        if (lower > alpha) {
+            out_score = lower;
+            return true;
+        }
     }
     return false;
 }

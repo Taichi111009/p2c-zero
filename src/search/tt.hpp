@@ -106,11 +106,8 @@ public:
         const uint64x2_t eq23 = vandq_u64(vceqq_u64(veorq_u64(k23, d23), vkey), vtstq_u64(d23, valid_bit));
         const uint32x4_t eq4  = vuzp1q_u32(vreinterpretq_u32_u64(eq01),
                                            vreinterpretq_u32_u64(eq23));
-        const uint32_t eq_mask =
-            (vgetq_lane_u32(eq4, 0) ? 1u : 0u) |
-            (vgetq_lane_u32(eq4, 1) ? 2u : 0u) |
-            (vgetq_lane_u32(eq4, 2) ? 4u : 0u) |
-            (vgetq_lane_u32(eq4, 3) ? 8u : 0u);
+        static const uint32x4_t kWayBits = {1u, 2u, 4u, 8u};
+        const uint32_t eq_mask = vaddvq_u32(vandq_u32(eq4, kWayBits));
         if (eq_mask == 0u) {
             return false;
         }
@@ -231,13 +228,14 @@ private:
                     return;
                 }
 
-                // Different condition: age-weighted replacement (protect deep previous-gen entries)
-                const int age_bonus = (old.gen != g) ? 3 : 0;
+                // Different condition: graduated age-weighted replacement (protect age==1 deep entries)
+                const int old_age   = static_cast<int>((g - old.gen) & 0x0Fu);
+                const int age_bonus = (old_age >= 2) ? 3 : 0;
                 const bool overwrite =
                     (is_exact && !old.is_exact) ||
                     (is_exact == old.is_exact &&
                      (static_cast<int>(d_clamped) + age_bonus > static_cast<int>(old.depth) ||
-                      (d_clamped == old.depth && (old.gen != g || mpc_clamped <= old.mpc_level))));
+                      (d_clamped == old.depth && (old_age >= 2 || mpc_clamped <= old.mpc_level))));
 
                 if (!overwrite) {
                     return;
@@ -264,13 +262,16 @@ private:
             }
         }
 
-        // 2. Find empty slot or lowest-priority victim
+        // 2. Find empty slot or lowest-priority victim (graduated 4-bit age decay + admission gate)
         int victim = 0;
         int min_prio = 0x7FFFFFFF;
+        int victim_age = 0;
+        bool has_empty = false;
         for (int w = 0; w < 4; ++w) {
             const uint64_t raw_d = load_u64<Atomic>(&b.data[w]);
             if ((raw_d >> 63) == 0ULL) {
                 victim = w;
+                has_empty = true;
                 break;
             }
             const bool    v_exact = ((raw_d >> 36) & 1ULL) != 0ULL;
@@ -278,14 +279,28 @@ private:
             const int     v_depth = static_cast<int>((raw_d >> 30) & 0x3FULL);
             const int     v_cost  = static_cast<int>((raw_d >> 58) & 0x1FULL);
             const int     v_mpc   = static_cast<int>((raw_d >> 37) & 0x7ULL);
+            const int     v_age   = static_cast<int>((g - v_gen) & 0x0Fu);
+            const int     age_pts = (4 - std::min(4, v_age)) * 24;
             const int prio = (v_exact ? 2048 : 0) +
-                             ((v_gen == g) ? 512 : 0) +
+                             age_pts +
                              v_depth * 8 +
                              v_cost * 6 -
                              v_mpc * 4;
             if (prio < min_prio) {
                 min_prio = prio;
                 victim = w;
+                victim_age = v_age;
+            }
+        }
+
+        if (!has_empty) {
+            const int new_prio = (is_exact ? 2048 : 0) +
+                                 96 +
+                                 static_cast<int>(d_clamped) * 8 +
+                                 static_cast<int>(cost_clamped) * 6 -
+                                 static_cast<int>(mpc_clamped) * 4;
+            if (!is_exact && d_clamped <= 4u && victim_age < 3 && (new_prio + 16 < min_prio)) {
+                return;
             }
         }
 
