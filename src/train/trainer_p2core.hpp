@@ -49,16 +49,18 @@ struct P2CoreTrainConfig {
     uint64_t recent_window  = 0ULL;
     bool     train_nl_head  = true;
     bool     train_sigma    = true;
-    bool     use_pcg        = false;
-    int      pcg_outer      = 4;
-    int      pcg_inner      = 15;
-    uint64_t tail_window    = 8000000ULL;
-    float    old_weight     = 0.25f;
-    float    d4_leaf_weight = 0.15f;
-    bool     skip_d4_leaves = false;
-    float    pcg_lam0       = 3.0f;
-    float    pcg_lameven    = 16.0f;
-    float    pcg_lamodd     = 2.0f;
+    bool     use_pcg          = false;
+    int      pcg_outer        = 8;
+    int      pcg_inner        = 15;
+    uint64_t tail_window      = 8000000ULL;
+    float    old_weight       = 0.25f;
+    float    d4_leaf_weight   = 0.15f;
+    bool     skip_d4_leaves   = false;
+    bool     pcg_close_weight = false;
+    float    pcg_wdl_alpha    = 0.15f;
+    float    pcg_lam0         = 3.0f;
+    float    pcg_lameven      = 16.0f;
+    float    pcg_lamodd       = 2.0f;
     uint64_t seed           = 0xC0DE6401ULL;
 };
 
@@ -701,14 +703,20 @@ public:
                 }
             };
 
-            auto pcg_sample_eval = [](float pred, float target, float base_w, bool is_eg,
+            const bool  use_close_w   = cfg.pcg_close_weight;
+            const float mid_wdl_alpha = std::clamp(cfg.pcg_wdl_alpha, 0.0f, 1.0f);
+            auto pcg_sample_eval = [use_close_w, mid_wdl_alpha](
+                                      float pred, float target, float base_w, bool is_eg,
                                       float& out_loss, float& out_g, float& out_h) noexcept {
-                const float y_scaled = target / 15.0f;
-                const float u = std::max(0.15f, 1.0f / (1.0f + y_scaled * y_scaled));
-                const float W = base_w * u;
-                const float delta = is_eg ? 4.0f : 6.0f;
+                float u = 1.0f;
+                if (use_close_w) {
+                    const float y_scaled = target / 15.0f;
+                    u = std::max(0.15f, 1.0f / (1.0f + y_scaled * y_scaled));
+                }
+                const float W     = base_w * u;
+                const float delta = is_eg ? 6.0f : 8.0f;
                 const float tau   = is_eg ? 3.5f : 5.0f;
-                const float awdl  = is_eg ? 0.15f : 0.30f;
+                const float awdl  = is_eg ? (0.5f * mid_wdl_alpha) : mid_wdl_alpha;
                 const float e     = pred - target;
                 const float ae    = std::abs(e);
                 const float l_hub = (ae <= delta) ? (0.5f * e * e) : (delta * (ae - 0.5f * delta));
@@ -786,8 +794,10 @@ public:
 
             auto eval_val_pcg = [&](const std::vector<float>& wv,
                                     double& out_mae, double& out_close_mae,
-                                    double& out_mid20_30, double& out_pair_acc) {
+                                    double& out_mid20_30, double& out_val_slope,
+                                    double& out_pair_acc) {
                 double sum_abs = 0.0, close_abs = 0.0, mid_abs = 0.0;
+                double sum_y = 0.0, sum_p = 0.0, sum_yp = 0.0, sum_pp = 0.0;
                 uint64_t n_all = 0u, n_close = 0u, n_mid = 0u;
                 uint16_t eff[kNumPatterns];
                 for (uint64_t idx : val_idx) {
@@ -802,8 +812,13 @@ public:
                     for (int p = 0; p < kNumPatterns; ++p) {
                         pred += ws[raw_to_canon[tbl.w_off[static_cast<size_t>(p)] + eff[p]]];
                     }
-                    const double err = std::abs(static_cast<double>(pred) - target);
+                    const double pd  = static_cast<double>(pred);
+                    const double err = std::abs(pd - target);
                     sum_abs += err;
+                    sum_y   += target;
+                    sum_p   += pd;
+                    sum_yp  += target * pd;
+                    sum_pp  += pd * pd;
                     ++n_all;
                     if (ply >= 30 && ply <= 39) {
                         mid_abs += err;
@@ -842,6 +857,16 @@ public:
                 out_mae       = n_all   ? (sum_abs / static_cast<double>(n_all))     : 0.0;
                 out_close_mae = n_close ? (close_abs / static_cast<double>(n_close)) : out_mae;
                 out_mid20_30  = n_mid   ? (mid_abs / static_cast<double>(n_mid))     : out_mae;
+                if (n_all > 0u) {
+                    const double inv_n  = 1.0 / static_cast<double>(n_all);
+                    const double mean_y = sum_y * inv_n;
+                    const double mean_p = sum_p * inv_n;
+                    const double cov_yp = sum_yp * inv_n - mean_y * mean_p;
+                    const double var_p  = sum_pp * inv_n - mean_p * mean_p;
+                    out_val_slope = (var_p > 1.0e-9) ? (cov_yp / var_p) : 0.0;
+                } else {
+                    out_val_slope = 0.0;
+                }
                 out_pair_acc  = p_tot   ? (static_cast<double>(p_ok) / static_cast<double>(p_tot)) : 0.0;
             };
 
@@ -852,6 +877,7 @@ public:
 
             for (int outer = 0; outer < n_outer; ++outer) {
                 const auto ot0 = std::chrono::steady_clock::now();
+                const bool l2_warmstart = (outer == 0);
 
                 // 1. Assemble rhs = -(X^T g + L_reg w), diag_H (with exact m_{i,j}^2), and h_arr[i]
                 run_stage_parallel([&](int /*tid*/, int s0, int s1) {
@@ -874,7 +900,18 @@ public:
                                 pred += ws[cid];
                             }
                             float li = 0.0f, gi = 0.0f, hi = 0.0f;
-                            pcg_sample_eval(pred, cs.target, cs.base_weight, cs.is_endgame != 0u, li, gi, hi);
+                            if (l2_warmstart) {
+                                float u = 1.0f;
+                                if (use_close_w) {
+                                    const float y_scaled = cs.target / 15.0f;
+                                    u = std::max(0.15f, 1.0f / (1.0f + y_scaled * y_scaled));
+                                }
+                                const float W = cs.base_weight * u;
+                                gi = W * (pred - cs.target);
+                                hi = W;
+                            } else {
+                                pcg_sample_eval(pred, cs.target, cs.base_weight, cs.is_endgame != 0u, li, gi, hi);
+                            }
                             h_arr[i] = hi;
                             for (int p = 0; p < kNumPatterns; ++p) {
                                 rs[c_ids[p]] -= gi;
@@ -1021,43 +1058,54 @@ public:
                     });
                 }
 
-                // 4. Backtracking line search (in-place update + undo on reject)
-                float applied_step = 0.0f;
-                bool accepted = false;
-                for (float step : {1.0f, 0.5f, 0.25f, 0.125f, 0.0625f, 0.03125f}) {
-                    const float delta_step = step - applied_step;
+                // 4. Update weights: Outer 1 uses pure-L2 warm-start full step; Outer >= 2 uses strict Huber+WDL backtracking
+                if (l2_warmstart) {
                     run_stage_parallel([&](int /*tid*/, int s0, int s1) {
                         const size_t off0 = static_cast<size_t>(s0) * stride;
                         const size_t off1 = static_cast<size_t>(s1) * stride;
                         for (size_t i = off0; i < off1; ++i) {
-                            w_vec[i] += delta_step * dw_vec[i];
+                            w_vec[i] += dw_vec[i];
                         }
                     });
-                    applied_step = step;
-                    const double trial_obj = eval_objective(w_vec);
-                    if (std::isfinite(trial_obj) && trial_obj <= cur_obj + 1.0e-9 * std::abs(cur_obj)) {
-                        cur_obj = trial_obj;
-                        accepted = true;
-                        break;
+                    cur_obj = eval_objective(w_vec);
+                } else {
+                    float applied_step = 0.0f;
+                    bool accepted = false;
+                    for (float step : {1.0f, 0.5f, 0.25f, 0.125f, 0.0625f, 0.03125f}) {
+                        const float delta_step = step - applied_step;
+                        run_stage_parallel([&](int /*tid*/, int s0, int s1) {
+                            const size_t off0 = static_cast<size_t>(s0) * stride;
+                            const size_t off1 = static_cast<size_t>(s1) * stride;
+                            for (size_t i = off0; i < off1; ++i) {
+                                w_vec[i] += delta_step * dw_vec[i];
+                            }
+                        });
+                        applied_step = step;
+                        const double trial_obj = eval_objective(w_vec);
+                        if (std::isfinite(trial_obj) && trial_obj <= cur_obj + 1.0e-9 * std::abs(cur_obj)) {
+                            cur_obj = trial_obj;
+                            accepted = true;
+                            break;
+                        }
+                    }
+                    if (!accepted && applied_step != 0.0f) {
+                        const float revert_step = -applied_step;
+                        run_stage_parallel([&](int /*tid*/, int s0, int s1) {
+                            const size_t off0 = static_cast<size_t>(s0) * stride;
+                            const size_t off1 = static_cast<size_t>(s1) * stride;
+                            for (size_t i = off0; i < off1; ++i) {
+                                w_vec[i] += revert_step * dw_vec[i];
+                            }
+                        });
                     }
                 }
-                if (!accepted && applied_step != 0.0f) {
-                    const float revert_step = -applied_step;
-                    run_stage_parallel([&](int /*tid*/, int s0, int s1) {
-                        const size_t off0 = static_cast<size_t>(s0) * stride;
-                        const size_t off1 = static_cast<size_t>(s1) * stride;
-                        for (size_t i = off0; i < off1; ++i) {
-                            w_vec[i] += revert_step * dw_vec[i];
-                        }
-                    });
-                }
 
-                double v_mae = 0.0, v_close = 0.0, v_mid = 0.0, v_pair = 0.0;
-                eval_val_pcg(w_vec, v_mae, v_close, v_mid, v_pair);
+                double v_mae = 0.0, v_close = 0.0, v_mid = 0.0, v_slope = 0.0, v_pair = 0.0;
+                eval_val_pcg(w_vec, v_mae, v_close, v_mid, v_slope, v_pair);
                 rep.phase1_close_mae = v_close;
                 const double o_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - ot0).count();
-                std::printf("[PCG Outer %d/%d] Loss=%.4f ValMAE=%.4f CloseValMAE=%.4f mid20_30=%.4f PairAcc=%.4f (%.2fs)\n",
-                            outer + 1, n_outer, cur_obj, v_mae, v_close, v_mid, v_pair, o_sec);
+                std::printf("[PCG Outer %d/%d] Loss=%.4f ValMAE=%.4f CloseValMAE=%.4f mid20_30=%.4f ValSlope=%.3f PairAcc=%.4f (%.2fs)\n",
+                            outer + 1, n_outer, cur_obj, v_mae, v_close, v_mid, v_slope, v_pair, o_sec);
             }
             rep.pcg_loss_final = cur_obj;
 
