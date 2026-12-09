@@ -229,12 +229,16 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
             const auto& op = openings[static_cast<size_t>(pid) % openings.size()];
             tt_c.clear();
             tt_b.clear();
+            eng_c.clear_aux_tt();
+            eng_b.clear_aux_tt();
             const int blk_diff1 = play_single_arena_game(
                 eng_c, eng_b, op, scfg_c, scfg_b, result.total_nodes, cfg.game_time_ms,
                 &result.cand_stats, &result.base_stats
             );
             tt_c.clear();
             tt_b.clear();
+            eng_c.clear_aux_tt();
+            eng_b.clear_aux_tt();
             const int blk_diff2 = play_single_arena_game(
                 eng_b, eng_c, op, scfg_b, scfg_c, result.total_nodes, cfg.game_time_ms,
                 &result.base_stats, &result.cand_stats
@@ -275,11 +279,15 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
                     const auto& op = openings[static_cast<size_t>(pid) % openings.size()];
                     tt_c.clear();
                     tt_b.clear();
+                    eng_c.clear_aux_tt();
+                    eng_b.clear_aux_tt();
                     const int blk_diff1 = play_single_arena_game(
                         eng_c, eng_b, op, scfg_c, scfg_b, local_nodes, cfg.game_time_ms, &cs, &bs
                     );
                     tt_c.clear();
                     tt_b.clear();
+                    eng_c.clear_aux_tt();
+                    eng_b.clear_aux_tt();
                     const int blk_diff2 = play_single_arena_game(
                         eng_b, eng_c, op, scfg_b, scfg_c, local_nodes, cfg.game_time_ms, &bs, &cs
                     );

@@ -1808,21 +1808,25 @@ static void test_phase_e7a_eofm_selfplay_dcr_smoke() {
 }
 
 static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOpening>& openings) {
-    // 1. Edax 4.7 skip-level ladder schedule verification
-    CHECK((build_eg_ladder_stages(16, true) == std::vector<uint8_t>{0}));
-    CHECK((build_eg_ladder_stages(17, true) == std::vector<uint8_t>{2, 0}));
-    CHECK((build_eg_ladder_stages(20, true) == std::vector<uint8_t>{5, 2, 0}));
-    CHECK((build_eg_ladder_stages(21, true) == std::vector<uint8_t>{5, 3, 2, 0}));
-    CHECK((build_eg_ladder_stages(23, true) == std::vector<uint8_t>{5, 3, 2, 0}));
-    CHECK((build_eg_ladder_stages(24, true) == std::vector<uint8_t>{5, 4, 3, 2, 1, 0}));
-    CHECK((build_eg_ladder_stages(27, true) == std::vector<uint8_t>{5, 4, 3, 2, 1, 0}));
-    CHECK((build_eg_ladder_stages(22, false) == std::vector<uint8_t>{0}));
+    // 1. E13-C slimmed endgame ladder schedule + WLD stage verification
+    CHECK((build_eg_ladder_stages(16, true) == std::vector<uint8_t>{kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(17, true) == std::vector<uint8_t>{kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(18, true) == std::vector<uint8_t>{kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(20, true, 180) == std::vector<uint8_t>{5, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(20, true, 179) == std::vector<uint8_t>{5, 2, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(21, true) == std::vector<uint8_t>{5, 2, kLadderStageWld, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(22, true) == std::vector<uint8_t>{5, 2, kLadderStageWld, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(23, true) == std::vector<uint8_t>{5, 3, 2, kLadderStageWld, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(24, true) == std::vector<uint8_t>{5, 3, 2, kLadderStageWld, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(22, false) == std::vector<uint8_t>{kLadderStageExact}));
 
     // 2. Calibrated estimate_solvable_depth & budget concentration
     const int sd3000 = estimate_solvable_depth(3000);
     const int sd1000 = estimate_solvable_depth(1000);
-    CHECK(sd3000 >= 20 && sd3000 <= 22);
-    CHECK(sd1000 >= 19 && sd1000 <= 20);
+    const int sd500  = estimate_solvable_depth(500);
+    CHECK(sd3000 == 22);
+    CHECK(sd1000 == 20);
+    CHECK(sd500  == 19);
     int s48 = 0, h48 = 0, s20 = 0, h20 = 0;
     compute_move_time_budget(3000, 48, s48, h48);
     compute_move_time_budget(1500, 20, s20, h20);
@@ -1832,17 +1836,17 @@ static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOp
     compute_move_time_budget(3000, 51, s51, h51);
     CHECK(std::abs(s52 - s51) <= 3); // Black (even) vs White (odd) budget symmetry
 
-    // 2b. E7-D/E8-A: can_borrow_exact & MpcTable::kMaxDepth==24 regression assertions
-    CHECK(!can_borrow_exact(18, 149));
-    CHECK(can_borrow_exact(18, 150));
-    CHECK(!can_borrow_exact(19, 219));
-    CHECK(can_borrow_exact(19, 220));
-    CHECK(!can_borrow_exact(20, 319));
-    CHECK(can_borrow_exact(20, 320));
-    CHECK(!can_borrow_exact(21, 449));
-    CHECK(can_borrow_exact(21, 450));
-    CHECK(!can_borrow_exact(22, 849));
-    CHECK(can_borrow_exact(22, 850));
+    // 2b. E13-C: Recalibrated can_borrow_exact & MpcTable::kMaxDepth==24 regression assertions
+    CHECK(!can_borrow_exact(18, 79));
+    CHECK(can_borrow_exact(18, 80));
+    CHECK(!can_borrow_exact(19, 129));
+    CHECK(can_borrow_exact(19, 130));
+    CHECK(!can_borrow_exact(20, 179));
+    CHECK(can_borrow_exact(20, 180));
+    CHECK(!can_borrow_exact(21, 299));
+    CHECK(can_borrow_exact(21, 300));
+    CHECK(!can_borrow_exact(22, 549));
+    CHECK(can_borrow_exact(22, 550));
     CHECK(!can_borrow_exact(23, 5000));
 
     // 3. Skip-level ladder + 50% time borrowing + zero overrun + exact TT partial proof commit

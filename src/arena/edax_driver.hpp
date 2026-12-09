@@ -702,6 +702,7 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
                     start_ok.store(false, std::memory_order_relaxed);
                 } else {
                     tt.clear();
+                    engine.clear_aux_tt();
                     d_black = play_single_edax_game(
                         engine, edax, op, true, scfg, ok1, p1,
                         cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &tstats,
@@ -715,6 +716,7 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
                     start_ok.store(false, std::memory_order_relaxed);
                 } else {
                     tt.clear();
+                    engine.clear_aux_tt();
                     d_white = play_single_edax_game(
                         engine, edax, op, false, scfg, ok2, p2,
                         cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &tstats,
