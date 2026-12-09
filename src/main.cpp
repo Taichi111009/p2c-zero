@@ -351,6 +351,10 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
     const bool enable_lmr  = ap.has_flag("--enable-lmr") || ap.has_flag("--mid-lmr");
     dcfg.disable_lmr       = ap.has_flag("--no-lmr") ? true : !enable_lmr;
     dcfg.ood_leaves_per_game = ap.get_int("--ood-leaves", 0);
+    dcfg.clean_v3          = ap.has_flag("--clean-v3");
+    dcfg.early_abort_diff  = ap.get_int("--early-abort-diff", 28);
+    dcfg.reuse_eg_tt       = ap.has_flag("--reuse-eg-tt");
+    dcfg.raw_td_target     = ap.has_flag("--raw-td-target");
     dcfg.gen_id            = static_cast<uint16_t>(ap.get_int("--gen", 0));
     dcfg.seed              = ap.get_u64("--seed", 0xD0C20001ULL);
     dcfg.mo_eval           = mo_eval;

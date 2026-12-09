@@ -651,6 +651,30 @@ inline void backfill_dcr_td_lambda(std::vector<DcrTraceEntry>& trace,
     }
 }
 
+// Raw final disc difference backfill (no TD(lambda) blending; truncates entries at/before off-policy deviation or early abort).
+inline void backfill_dcr_raw_final(std::vector<DcrTraceEntry>& trace,
+                                   double eg_anchor_diff,
+                                   bool eg_stm_is_black,
+                                   bool force_trunc) noexcept {
+    bool saw_offpolicy = force_trunc;
+    for (int i = static_cast<int>(trace.size()) - 1; i >= 0; --i) {
+        auto& cur = trace[static_cast<size_t>(i)];
+        if (cur.offpolicy_after) {
+            saw_offpolicy = true;
+        }
+        if (!cur.is_deep) continue;
+        if (saw_offpolicy) {
+            cur.flags = static_cast<uint8_t>(cur.flags | S32_OFFPOLICY_TRUNC);
+            cur.lambda_q8 = 255u;
+            cur.td_anchor_q8 = score128_to_q8(cur.deep_score128);
+        } else {
+            const double signed_final = (cur.stm_is_black == eg_stm_is_black)
+                ? eg_anchor_diff : -eg_anchor_diff;
+            cur.td_anchor_q8 = discs_to_q8(signed_final);
+        }
+    }
+}
+
 struct DcrSelfPlayConfig {
     int      num_threads       = 4;
     int      num_games         = 1000;
@@ -676,6 +700,10 @@ struct DcrSelfPlayConfig {
     int      fast_tie_margin   = 19;   // ~0.15 disc tie-break on d_fast moves
     float    sigma_p90_mult    = 1.35f;
     float    sigma_p90_thresh  = 0.0f; // >0 overrides mpc mean_leaf_sigma * sigma_p90_mult
+    bool     clean_v3          = false; // Clean Self-Play v3 mode
+    int      early_abort_diff  = 28;    // |v_search| >= early_abort_diff discs (2 consec) -> early abort
+    bool     reuse_eg_tt       = false; // Reuse TT across endgame playout (auto-true in clean_v3)
+    bool     raw_td_target     = false; // Store raw v_final in td_anchor_q8 (auto-true in clean_v3)
     uint16_t gen_id            = 0;
     uint64_t seed              = 0xD0C20001ULL;
     std::shared_ptr<const eval::EndgameMoEval> mo_eval;
@@ -716,6 +744,20 @@ inline int sample_varopen_plies(Rng64& rng) noexcept {
     return 25 + static_cast<int>(rng.next() % 10ULL);         // U[25, 34]
 }
 
+inline int sample_clean_v3_open_plies(Rng64& rng, bool& out_is_deep_open) noexcept {
+    const double u = rng.next_unit();
+    if (u < 0.70) {
+        out_is_deep_open = false;
+        return 6 + static_cast<int>(rng.next() % 11ULL);      // U[6, 16] (70%)
+    }
+    if (u < 0.90) {
+        out_is_deep_open = true;
+        return 17 + static_cast<int>(rng.next() % 10ULL);     // U[17, 26] (20%)
+    }
+    out_is_deep_open = false;
+    return static_cast<int>(rng.next() % 6ULL);               // U[0, 5] (10%)
+}
+
 template <typename Eval>
 inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
                           search::TranspositionTable& tt,
@@ -738,6 +780,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     std::vector<DcrTraceEntry> trace;
     trace.reserve(64);
 
+    Eval local_ev = champ_eval;
     Board b = Board::initial();
     int ply = 0;
     bool stm_is_black = true;
@@ -745,47 +788,86 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     int n_rand = 0;
     int consec_pass = 0;
 
-    if (fork_queue != nullptr && cfg.fork_prob > 0.0f && rng.next_unit() < static_cast<double>(cfg.fork_prob)) {
-        ForkPosition fp{};
-        if (fork_queue->pop_random(fp, rng)) {
-            b = Board{fp.P, fp.O};
-            ply = static_cast<int>(fp.ply);
-            stm_is_black = fp.stm_is_black;
-            is_fork = true;
-            ++worker_stats.fork_starts;
-        }
-    }
-
-    if (!is_fork) {
-        n_rand = sample_varopen_plies(rng);
-        for (int rstep = 0; rstep < n_rand && consec_pass < 2; ) {
-            const int empties = b.empties();
-            if (empties <= cfg.eg_anchor_empties || empties == 0) break;
-            const uint64_t moves = bb::get_moves(b.P, b.O);
-            if (moves == 0ULL) {
-                if (bb::get_moves(b.O, b.P) == 0ULL) {
-                    consec_pass = 2;
-                    break;
-                }
-                b = apply_pass(b);
-                stm_is_black = !stm_is_black;
-                ++consec_pass;
-                continue;
-            }
+    if (cfg.clean_v3) {
+        bool is_deep_open = false;
+        n_rand = sample_clean_v3_open_plies(rng, is_deep_open);
+        const int max_attempts = is_deep_open ? 5 : 1; // initial + up to 4 retries for U[17, 26]
+        for (int attempt = 0; attempt < max_attempts; ++attempt) {
+            b = Board::initial();
+            ply = 0;
+            stm_is_black = true;
             consec_pass = 0;
-            const int sq = pick_random_legal_sq(moves, rng);
-            const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
-            b = apply_move(b, sq, fl);
-            stm_is_black = !stm_is_black;
-            ++ply;
-            ++rstep;
+            for (int rstep = 0; rstep < n_rand && consec_pass < 2; ) {
+                const int empties = b.empties();
+                if (empties <= cfg.eg_anchor_empties || empties == 0) break;
+                const uint64_t moves = bb::get_moves(b.P, b.O);
+                if (moves == 0ULL) {
+                    if (bb::get_moves(b.O, b.P) == 0ULL) {
+                        consec_pass = 2;
+                        break;
+                    }
+                    b = apply_pass(b);
+                    stm_is_black = !stm_is_black;
+                    ++consec_pass;
+                    continue;
+                }
+                consec_pass = 0;
+                const int sq = pick_random_legal_sq(moves, rng);
+                const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+                b = apply_move(b, sq, fl);
+                stm_is_black = !stm_is_black;
+                ++ply;
+                ++rstep;
+            }
+            if (!is_deep_open) break;
+            if (consec_pass < 2 && b.empties() > cfg.eg_anchor_empties) {
+                const auto eo = local_ev.evaluate_stateless(b.P, b.O, std::clamp(ply, 0, 59));
+                if (std::abs(eo.score) <= 16 * SCORE_UNIT) break;
+            }
+        }
+    } else {
+        if (fork_queue != nullptr && cfg.fork_prob > 0.0f && rng.next_unit() < static_cast<double>(cfg.fork_prob)) {
+            ForkPosition fp{};
+            if (fork_queue->pop_random(fp, rng)) {
+                b = Board{fp.P, fp.O};
+                ply = static_cast<int>(fp.ply);
+                stm_is_black = fp.stm_is_black;
+                is_fork = true;
+                ++worker_stats.fork_starts;
+            }
+        }
+
+        if (!is_fork) {
+            n_rand = sample_varopen_plies(rng);
+            for (int rstep = 0; rstep < n_rand && consec_pass < 2; ) {
+                const int empties = b.empties();
+                if (empties <= cfg.eg_anchor_empties || empties == 0) break;
+                const uint64_t moves = bb::get_moves(b.P, b.O);
+                if (moves == 0ULL) {
+                    if (bb::get_moves(b.O, b.P) == 0ULL) {
+                        consec_pass = 2;
+                        break;
+                    }
+                    b = apply_pass(b);
+                    stm_is_black = !stm_is_black;
+                    ++consec_pass;
+                    continue;
+                }
+                consec_pass = 0;
+                const int sq = pick_random_legal_sq(moves, rng);
+                const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+                b = apply_move(b, sq, fl);
+                stm_is_black = !stm_is_black;
+                ++ply;
+                ++rstep;
+            }
         }
     }
 
     bool use_pool = false;
     bool pool_plays_black = false;
     search::SearchEngine<Eval>* opp_engine = nullptr;
-    if (!pool_engines.empty() && cfg.pool_prob > 0.0f && rng.next_unit() < static_cast<double>(cfg.pool_prob)) {
+    if (!cfg.clean_v3 && !pool_engines.empty() && cfg.pool_prob > 0.0f && rng.next_unit() < static_cast<double>(cfg.pool_prob)) {
         use_pool = true;
         pool_plays_black = ((rng.next() & 1ULL) == 0ULL);
         const size_t pidx = static_cast<size_t>(rng.next() % static_cast<uint64_t>(pool_engines.size()));
@@ -830,12 +912,86 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     deep_cfg.fast_gate             = cfg.fast_gate;
     deep_cfg.disable_lmr           = cfg.disable_lmr;
 
-    Eval local_ev = champ_eval;
     bool has_eg_anchor = false;
     double eg_anchor_diff = 0.0;
     bool eg_anchor_stm = stm_is_black;
     int ood_recorded = 0;
+    bool early_aborted = false;
 
+    if (cfg.clean_v3) {
+        const int deviate_ply = 12 + static_cast<int>(rng.next() % 23ULL); // U[12, 34]
+        bool deviated = false;
+        int consec_lopsided = 0;
+
+        // Clean Self-Play v3 Midgame phase (empties > cfg.eg_anchor_empties)
+        while (consec_pass < 2) {
+            const int empties = b.empties();
+            if (empties == 0 || empties <= cfg.eg_anchor_empties) break;
+
+            const uint64_t moves = bb::get_moves(b.P, b.O);
+            if (moves == 0ULL) {
+                if (bb::get_moves(b.O, b.P) == 0ULL) {
+                    consec_pass = 2;
+                    break;
+                }
+                b = apply_pass(b);
+                stm_is_black = !stm_is_black;
+                ++consec_pass;
+                continue;
+            }
+            consec_pass = 0;
+
+            const bool use_deep = (cfg.p_deep > 0.0f) && (rng.next_unit() < static_cast<double>(cfg.p_deep));
+            const auto& active_cfg = use_deep ? deep_cfg : mid_cfg;
+            const auto res = champ_engine.search(b.P, b.O, std::clamp(ply, 0, 59), active_cfg);
+            worker_stats.total_nodes += res.nodes;
+
+            if (cfg.early_abort_diff > 0 && std::abs(res.score) >= cfg.early_abort_diff * SCORE_UNIT) {
+                ++consec_lopsided;
+                if (consec_lopsided >= 2) {
+                    early_aborted = true;
+                    break;
+                }
+            } else {
+                consec_lopsided = 0;
+            }
+
+            int chosen_sq = res.best_move;
+            if (chosen_sq < 0 || chosen_sq >= 64 || !((moves >> chosen_sq) & 1ULL)) {
+                chosen_sq = bb::ctz(moves);
+            }
+
+            bool did_deviate = false;
+            if (!deviated && ply >= deviate_ply && ply <= 34) {
+                const uint64_t alt_moves = moves & ~(1ULL << chosen_sq);
+                if (alt_moves != 0ULL) {
+                    chosen_sq = pick_random_legal_sq(alt_moves, rng);
+                    deviated = true;
+                    did_deviate = true;
+                }
+            }
+
+            const int used_depth = (res.completed_depth > 0) ? res.completed_depth : active_cfg.max_depth;
+            DcrTraceEntry te{};
+            te.P               = b.P;
+            te.O               = b.O;
+            te.ply             = static_cast<uint8_t>(std::clamp(ply, 0, 59));
+            te.stm_is_black    = stm_is_black;
+            te.is_deep         = true;
+            te.offpolicy_after = did_deviate;
+            te.deep_score128   = std::clamp(res.score, -SCORE_MAX, SCORE_MAX);
+            te.depth_eff       = static_cast<uint8_t>(std::clamp(used_depth, 1, 63));
+            te.flags           = S32_NONE;
+            te.lambda_q8       = dcr_root_lambda_q8(ply);
+            te.weight_q8       = 256u;
+            trace.push_back(te);
+
+            const uint64_t fl = bb::calc_flip(b.P, b.O, chosen_sq);
+            b = apply_move(b, chosen_sq, fl);
+            stm_is_black = !stm_is_black;
+            ++ply;
+        }
+    } else
     // Midgame phase (empties > cfg.eg_anchor_empties)
     while (consec_pass < 2) {
         const int empties = b.empties();
@@ -1066,58 +1222,69 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     }
 
     // Exact endgame playout (empties <= cfg.eg_anchor_empties)
-    while (consec_pass < 2) {
-        const int empties = b.empties();
-        if (empties == 0) break;
+    const bool do_reuse_eg_tt = (cfg.reuse_eg_tt || cfg.clean_v3);
+    if (!early_aborted) {
+        if (do_reuse_eg_tt) {
+            tt_gen = static_cast<uint8_t>((tt_gen + 1) & 0x7F);
+        }
+        while (consec_pass < 2) {
+            const int empties = b.empties();
+            if (empties == 0) break;
 
-        const uint64_t moves = bb::get_moves(b.P, b.O);
-        if (moves == 0ULL) {
-            if (bb::get_moves(b.O, b.P) == 0ULL) {
-                consec_pass = 2;
-                break;
+            const uint64_t moves = bb::get_moves(b.P, b.O);
+            if (moves == 0ULL) {
+                if (bb::get_moves(b.O, b.P) == 0ULL) {
+                    consec_pass = 2;
+                    break;
+                }
+                b = apply_pass(b);
+                stm_is_black = !stm_is_black;
+                ++consec_pass;
+                continue;
             }
-            b = apply_pass(b);
+            consec_pass = 0;
+
+            int best_sq = MOVE_NONE;
+            uint64_t eg_nodes = 0;
+            if (!do_reuse_eg_tt) {
+                tt_gen = static_cast<uint8_t>((tt_gen + 1) & 0x7F);
+            }
+            const int eg_diff = search::solve_endgame_nws(b.P, b.O, tt, tt_gen, best_sq, eg_nodes, 0, cfg.mo_eval.get(), true);
+            worker_stats.total_nodes += eg_nodes;
+            if (best_sq < 0 || best_sq >= 64 || !((moves >> best_sq) & 1ULL)) {
+                best_sq = bb::ctz(moves);
+            }
+
+            if (!has_eg_anchor) {
+                has_eg_anchor = true;
+                eg_anchor_diff = static_cast<double>(eg_diff);
+                eg_anchor_stm = stm_is_black;
+            }
+
+            const bool record_eg = (!cfg.clean_v3) || (empties > 6) || ((rng.next() & 3ULL) == 0ULL);
+            if (record_eg) {
+                Sample32 es{};
+                es.P            = b.P;
+                es.O            = b.O;
+                es.leaf_val_q8  = discs_to_q8(static_cast<double>(eg_diff));
+                es.td_anchor_q8 = es.leaf_val_q8;
+                es.root_q_q8    = 0;
+                es.weight_q8    = 256u;
+                es.ply          = static_cast<uint8_t>(std::clamp(ply, 0, 59));
+                es.flags        = is_fork ? static_cast<uint8_t>(S32_ENDGAME_EXACT | S32_IS_FORK) : static_cast<uint8_t>(S32_ENDGAME_EXACT);
+                es.depth_eff    = 64u;
+                es.lambda_q8    = 0u;
+                es.gen_id       = cfg.gen_id;
+                es.pair_salt    = 0u;
+                out_singles.push_back(es);
+                ++worker_stats.exact_samples;
+            }
+
+            const uint64_t fl = bb::calc_flip(b.P, b.O, best_sq);
+            b = apply_move(b, best_sq, fl);
             stm_is_black = !stm_is_black;
-            ++consec_pass;
-            continue;
+            ++ply;
         }
-        consec_pass = 0;
-
-        int best_sq = MOVE_NONE;
-        uint64_t eg_nodes = 0;
-        tt_gen = static_cast<uint8_t>((tt_gen + 1) & 0x7F);
-        const int eg_diff = search::solve_endgame_nws(b.P, b.O, tt, tt_gen, best_sq, eg_nodes, 0, cfg.mo_eval.get(), true);
-        worker_stats.total_nodes += eg_nodes;
-        if (best_sq < 0 || best_sq >= 64 || !((moves >> best_sq) & 1ULL)) {
-            best_sq = bb::ctz(moves);
-        }
-
-        if (!has_eg_anchor) {
-            has_eg_anchor = true;
-            eg_anchor_diff = static_cast<double>(eg_diff);
-            eg_anchor_stm = stm_is_black;
-        }
-
-        Sample32 es{};
-        es.P            = b.P;
-        es.O            = b.O;
-        es.leaf_val_q8  = discs_to_q8(static_cast<double>(eg_diff));
-        es.td_anchor_q8 = es.leaf_val_q8;
-        es.root_q_q8    = 0;
-        es.weight_q8    = 256u;
-        es.ply          = static_cast<uint8_t>(std::clamp(ply, 0, 59));
-        es.flags        = is_fork ? static_cast<uint8_t>(S32_ENDGAME_EXACT | S32_IS_FORK) : static_cast<uint8_t>(S32_ENDGAME_EXACT);
-        es.depth_eff    = 64u;
-        es.lambda_q8    = 0u;
-        es.gen_id       = cfg.gen_id;
-        es.pair_salt    = 0u;
-        out_singles.push_back(es);
-        ++worker_stats.exact_samples;
-
-        const uint64_t fl = bb::calc_flip(b.P, b.O, best_sq);
-        b = apply_move(b, best_sq, fl);
-        stm_is_black = !stm_is_black;
-        ++ply;
     }
 
     if (!has_eg_anchor) {
@@ -1125,7 +1292,11 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
         eg_anchor_stm = stm_is_black;
     }
 
-    backfill_dcr_td_lambda(trace, eg_anchor_diff, eg_anchor_stm, static_cast<double>(cfg.td_lambda));
+    if (cfg.raw_td_target || cfg.clean_v3) {
+        backfill_dcr_raw_final(trace, eg_anchor_diff, eg_anchor_stm, early_aborted);
+    } else {
+        backfill_dcr_td_lambda(trace, eg_anchor_diff, eg_anchor_stm, static_cast<double>(cfg.td_lambda));
+    }
 
     for (const auto& te : trace) {
         if (!te.is_deep) continue;
