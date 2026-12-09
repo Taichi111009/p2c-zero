@@ -3109,6 +3109,97 @@ static void test_p2core_trainer() {
         std::printf("[PASS] P2Core-60 Trainer (4-level residual, 60st, D4 sym, QuantRMS=%.4f, var>0 100%%)\n",
                     rep60.quant_rms_discs);
     }
+
+    // P2Core-60 Flat-60 IRLS-PCG smoke test
+    {
+        const std::string ring_pcg_p = "/tmp/test_p2core60_pcg_ring.bin";
+        const std::string out_pcg_p  = "/tmp/test_p2core60_pcg_out.p2z";
+        std::remove(ring_pcg_p.c_str());
+        std::remove(out_pcg_p.c_str());
+        {
+            MmapRingBufferV2 ring;
+            assert(ring.open(ring_pcg_p, 1024, true, false));
+            Rng64 rng(0xE12A0060ULL);
+            std::vector<Sample32> singles;
+            for (int g = 0; g < 16; ++g) {
+                Board b = Board::initial();
+                int ply = 0;
+                while (ply < 50) {
+                    uint64_t m = bb::get_moves(b.P, b.O);
+                    if (!m) {
+                        if (!bb::get_moves(b.O, b.P)) break;
+                        b = apply_pass(b);
+                        continue;
+                    }
+                    Sample32 s{};
+                    s.P = b.P;
+                    s.O = b.O;
+                    s.ply = static_cast<uint8_t>(ply);
+                    s.depth_eff = (ply >= 40) ? 16u : 10u;
+                    s.weight_q8 = 256u;
+                    const int disc_diff = bb::popcount(b.P) - bb::popcount(b.O);
+                    const int noisy = std::clamp(disc_diff + (static_cast<int>(rng.next() % 9) - 4), -24, 24);
+                    s.td_anchor_q8 = static_cast<int16_t>(noisy * 256);
+                    s.leaf_val_q8  = static_cast<int16_t>(noisy * 256);
+                    s.lambda_q8    = 128u;
+                    if ((rng.next() & 7ULL) == 0ULL) s.flags |= S32_IS_LEAF_RESEARCH;
+                    if (ply >= 42) s.flags |= S32_ENDGAME_EXACT;
+                    singles.push_back(s);
+                    const int cnt = bb::popcount(m);
+                    int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                    for (int k = 0; k < pick; ++k) m &= (m - 1);
+                    int sq = bb::ctz(m);
+                    b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                    ++ply;
+                }
+            }
+            ring.append_samples(singles, {});
+            ring.close();
+        }
+        MmapRingBufferV2 ring_ro_pcg;
+        assert(ring_ro_pcg.open(ring_pcg_p, 0, false, true));
+        P2CoreTrainer tr_pcg(0xE12A1234ULL);
+        P2CoreTrainConfig cfg_pcg{};
+        cfg_pcg.num_threads    = 2;
+        cfg_pcg.num_stages     = 60;
+        cfg_pcg.use_pcg        = true;
+        cfg_pcg.pcg_outer      = 3;
+        cfg_pcg.pcg_inner      = 10;
+        cfg_pcg.tail_window    = 256ULL;
+        cfg_pcg.old_weight     = 0.25f;
+        cfg_pcg.d4_leaf_weight = 0.15f;
+        cfg_pcg.skip_d4_leaves = false;
+        cfg_pcg.pcg_lam0       = 3.0f;
+        cfg_pcg.pcg_lameven    = 16.0f;
+        cfg_pcg.pcg_lamodd     = 2.0f;
+        cfg_pcg.train_nl_head  = false;
+        cfg_pcg.train_sigma    = true;
+        cfg_pcg.sigma_epochs   = 1;
+        const auto rep_pcg = tr_pcg.train_from_ring_v2(ring_ro_pcg, out_pcg_p, cfg_pcg);
+        assert(rep_pcg.saved);
+        assert(std::isfinite(rep_pcg.pcg_loss_initial) && std::isfinite(rep_pcg.pcg_loss_final));
+        assert(rep_pcg.pcg_loss_final < rep_pcg.pcg_loss_initial);
+        assert(std::isfinite(rep_pcg.phase1_val.overall_mae_discs));
+        assert(rep_pcg.quant_rms_discs < 0.05);
+        ring_ro_pcg.close();
+
+        auto w_pcg = std::make_shared<eval::P2CoreEval::Weights>();
+        assert(w_pcg->load(out_pcg_p) && w_pcg->num_stages() == 60);
+        auto w_pcg_sym = std::make_shared<eval::P2CoreEval::Weights>(*w_pcg);
+        w_pcg_sym->symmetrize();
+        for (int st = 0; st < 60; ++st) {
+            const auto& t1 = w_pcg->stages[static_cast<size_t>(st)];
+            const auto& t2 = w_pcg_sym->stages[static_cast<size_t>(st)];
+            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            for (int i = 0; i < eval::P2CoreEval::kVarStates; ++i) {
+                assert(t1.var[i] >= 1u);
+            }
+        }
+        std::remove(ring_pcg_p.c_str());
+        std::remove(out_pcg_p.c_str());
+        std::printf("[PASS] P2Core-60 IRLS-PCG Trainer (Loss %.2f->%.2f, 60st, D4 sym, QuantRMS=%.4f, var>0 100%%)\n",
+                    rep_pcg.pcg_loss_initial, rep_pcg.pcg_loss_final, rep_pcg.quant_rms_discs);
+    }
 }
 
 } // namespace

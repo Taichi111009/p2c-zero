@@ -1959,6 +1959,16 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.recent_window  = ap.get_u64("--recent-window", 0ULL);
     cfg.train_nl_head  = !ap.has_flag("--no-nl-head");
     cfg.train_sigma   = !ap.has_flag("--no-sigma");
+    cfg.use_pcg       = (ap.get_str("--optimizer", "adamw") == "pcg");
+    cfg.pcg_outer     = ap.get_int("--pcg-outer", 4);
+    cfg.pcg_inner     = ap.get_int("--pcg-inner", 15);
+    cfg.tail_window   = ap.get_u64("--tail-window", 8000000ULL);
+    cfg.old_weight    = static_cast<float>(ap.get_double("--old-weight", 0.25));
+    cfg.d4_leaf_weight = static_cast<float>(ap.get_double("--d4-leaf-weight", 0.15));
+    cfg.skip_d4_leaves = ap.has_flag("--skip-d4-leaves");
+    cfg.pcg_lam0      = static_cast<float>(ap.get_double("--pcg-lam0", 3.0));
+    cfg.pcg_lameven   = static_cast<float>(ap.get_double("--pcg-lameven", 16.0));
+    cfg.pcg_lamodd    = static_cast<float>(ap.get_double("--pcg-lamodd", 2.0));
     cfg.seed          = ap.get_u64("--seed", 0xC0DE6401ULL);
 
     p2c::train::P2CoreTrainer trainer(cfg.seed);
