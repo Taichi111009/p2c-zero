@@ -50,7 +50,9 @@ enum class ModelKind {
     P2Core,
     P2CoreLin,
     P2CoreNl,
-    P2CoreSig
+    P2CoreSig,
+    P2CoreV2,
+    P2CoreV2Lin
 };
 
 inline bool parse_model_kind(const std::string& s, ModelKind& out) {
@@ -66,6 +68,8 @@ inline bool parse_model_kind(const std::string& s, ModelKind& out) {
     if (s == "p2core_lin")             { out = ModelKind::P2CoreLin; return true; }
     if (s == "p2core_nl")              { out = ModelKind::P2CoreNl; return true; }
     if (s == "p2core_sig")             { out = ModelKind::P2CoreSig; return true; }
+    if (s == "p2core_v2")              { out = ModelKind::P2CoreV2; return true; }
+    if (s == "p2core_v2_lin")          { out = ModelKind::P2CoreV2Lin; return true; }
     return false;
 }
 
@@ -83,6 +87,8 @@ inline const char* model_kind_name(ModelKind mk) noexcept {
         case ModelKind::P2CoreLin:   return "p2core_lin";
         case ModelKind::P2CoreNl:    return "p2core_nl";
         case ModelKind::P2CoreSig:   return "p2core_sig";
+        case ModelKind::P2CoreV2:    return "p2core_v2";
+        case ModelKind::P2CoreV2Lin: return "p2core_v2_lin";
     }
     return "unknown";
 }
@@ -224,6 +230,18 @@ inline bool dispatch_eval(ModelKind mk, const std::string& weights_path, Fn&& fn
             const bool use_nl  = (mk == ModelKind::P2Core || mk == ModelKind::P2CoreNl);
             const bool use_sig = (mk == ModelKind::P2Core || mk == ModelKind::P2CoreSig);
             fn(P2CoreEval(w, use_nl, use_sig));
+            return true;
+        }
+        case ModelKind::P2CoreV2:
+        case ModelKind::P2CoreV2Lin: {
+            auto w = std::make_shared<P2CoreV2Eval::Weights>();
+            if (!weights_path.empty() && !w->load(weights_path)) {
+                std::fprintf(stderr, "Error: failed to load P2CoreV2 .p2z from '%s'\n", weights_path.c_str());
+                return false;
+            }
+            const bool use_nl  = (mk == ModelKind::P2CoreV2);
+            const bool use_sig = (mk == ModelKind::P2CoreV2);
+            fn(P2CoreV2Eval(w, use_nl, use_sig));
             return true;
         }
     }
@@ -774,7 +792,7 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
     }
 
     p2c::train::MpcCalibConfig mcfg{};
-    const int def_mpc_d       = (mk == ModelKind::EoFm50 || mk == ModelKind::P2Core || mk == ModelKind::P2CoreLin || mk == ModelKind::P2CoreNl || mk == ModelKind::P2CoreSig) ? 16 : 8;
+    const int def_mpc_d       = (mk == ModelKind::EoFm50 || mk == ModelKind::P2Core || mk == ModelKind::P2CoreLin || mk == ModelKind::P2CoreNl || mk == ModelKind::P2CoreSig || mk == ModelKind::P2CoreV2 || mk == ModelKind::P2CoreV2Lin) ? 16 : 8;
     mcfg.max_depth            = ap.get_int("--max-depth", def_mpc_d);
     mcfg.samples_per_bucket   = ap.get_int("--samples-per-bucket", 384);
     mcfg.high_depth_samples   = ap.get_int("--high-depth-samples", 0);
@@ -1923,17 +1941,32 @@ inline int cmd_train_eofm(const ArgParser& ap) {
 
 
 inline int cmd_train_p2core(const ArgParser& ap) {
-    const std::string ring_v2_p = ap.get_str("--ring-v2", "");
-    const std::string out_p2z   = ap.get_str("--out", "p2core_v1.p2z");
-    const uint64_t    ring_cap  = ap.get_u64("--ring-cap", 0ULL);
+    const std::string ring_v2_p       = ap.get_str("--ring-v2", "");
+    const std::string ring_v2_extra_p = ap.get_str("--ring-v2-extra", "");
+    const std::string arch            = ap.get_str("--arch", "v1");
+    const std::string out_p2z         = ap.get_str("--out", "p2core_v1.p2z");
+    const uint64_t    ring_cap        = ap.get_u64("--ring-cap", 0ULL);
     if (ring_v2_p.empty()) {
         std::fprintf(stderr, "Error: train-p2core requires --ring-v2 <path>\n");
+        return 1;
+    }
+    if (arch != "v1" && arch != "v2") {
+        std::fprintf(stderr, "Error: train-p2core --arch must be 'v1' or 'v2' (got '%s')\n", arch.c_str());
         return 1;
     }
     p2c::train::MmapRingBufferV2 ring_v2;
     if (!ring_v2.open(ring_v2_p, ring_cap, false, true) || ring_v2.size() == 0) {
         std::fprintf(stderr, "Error: failed to open v2 ring buffer '%s'\n", ring_v2_p.c_str());
         return 1;
+    }
+    p2c::train::MmapRingBufferV2 ring_v2_extra;
+    const p2c::train::MmapRingBufferV2* extra_ptr = nullptr;
+    if (!ring_v2_extra_p.empty()) {
+        if (!ring_v2_extra.open(ring_v2_extra_p, 0ULL, false, true) || ring_v2_extra.size() == 0) {
+            std::fprintf(stderr, "Error: failed to open extra v2 ring buffer '%s'\n", ring_v2_extra_p.c_str());
+            return 1;
+        }
+        extra_ptr = &ring_v2_extra;
     }
     if (fs::path(out_p2z).has_parent_path()) {
         fs::create_directories(fs::path(out_p2z).parent_path());
@@ -1974,11 +2007,21 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.pcg_wdl_alpha    = static_cast<float>(ap.get_double("--pcg-wdl-alpha", 0.15));
     cfg.pcg_lam0         = static_cast<float>(ap.get_double("--pcg-lam0", 3.0));
     cfg.pcg_lameven      = static_cast<float>(ap.get_double("--pcg-lameven", 16.0));
-    cfg.pcg_lamodd       = static_cast<float>(ap.get_double("--pcg-lamodd", 2.0));
-    cfg.seed          = ap.get_u64("--seed", 0xC0DE6401ULL);
+    cfg.pcg_lamodd           = static_cast<float>(ap.get_double("--pcg-lamodd", 2.0));
+    cfg.extra_tail_window    = ap.get_u64("--extra-tail-window", 0ULL);
+    cfg.extra_weight         = static_cast<float>(ap.get_double("--extra-weight", 1.0));
+    cfg.extra_skip_d4_leaves = ap.has_flag("--extra-skip-d4-leaves");
+    cfg.no_d4_leaf_boost     = ap.has_flag("--no-d4-leaf-boost");
+    cfg.seed                 = ap.get_u64("--seed", 0xC0DE6401ULL);
 
-    p2c::train::P2CoreTrainer trainer(cfg.seed);
-    const auto rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg);
+    p2c::train::P2CorePipelineReport rep{};
+    if (arch == "v2") {
+        p2c::train::P2CoreV2Trainer trainer(cfg.seed);
+        rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr);
+    } else {
+        p2c::train::P2CoreTrainer trainer(cfg.seed);
+        rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr);
+    }
     const int report_stages = (cfg.num_stages == 60) ? 60 : p2c::eval::P2CoreEval::kDefaultStages;
     std::printf("TrainP2Core: Train=%llu Val=%llu | P1(MAE=%.3f mid20_30=%.3f) -> P2(MAE=%.3f mid20_30=%.3f PairAcc=%.4f nl_stages=%d/%d) | SigRMSE=%.3f | QuantRMS=%.4f (%s) saved=%d (%.1fs)\n",
                 static_cast<unsigned long long>(rep.train_count),

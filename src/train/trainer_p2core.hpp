@@ -61,6 +61,10 @@ struct P2CoreTrainConfig {
     float    pcg_lam0         = 3.0f;
     float    pcg_lameven      = 16.0f;
     float    pcg_lamodd       = 2.0f;
+    uint64_t extra_tail_window    = 0ULL;
+    float    extra_weight         = 1.0f;
+    bool     extra_skip_d4_leaves = false;
+    bool     no_d4_leaf_boost     = false;
     uint64_t seed           = 0xC0DE6401ULL;
 };
 
@@ -97,30 +101,55 @@ struct P2CorePipelineReport {
 //   - Midgame rebalancing + same-parity adjacent stage smoothing + unit-slope recal
 //   - Zero-init residual L1 8->4->1 SCReLU head + OOF split uint8_t sigma
 // =============================================================================
-class P2CoreTrainer {
+template <typename EvalT = p2c::eval::P2CoreEval>
+class P2CoreTrainerT {
 public:
-    using EvalT = p2c::eval::P2CoreEval;
-    static constexpr int kNumStages   = EvalT::kNumStages;
-    static constexpr int kNumTypes    = EvalT::kNumTypes;
-    static constexpr int kNumPatterns = EvalT::kNumPatterns;
-    static constexpr int kNumGroups   = EvalT::kNumGroups;
-    static constexpr int kGroupSize   = EvalT::kGroupSize;
-    static constexpr int kNlHidden    = EvalT::kNlHidden;
-    static constexpr int kTotalStates = EvalT::kTotalStates;
-    static constexpr int kVarStates   = EvalT::kVarStates;
-    static constexpr int kVarInsts    = EvalT::kVarInsts;
-    static constexpr int kNumCoarse   = 6;
+    static constexpr int  kNumStages     = EvalT::kNumStages;
+    static constexpr int  kNumTypes      = EvalT::kNumTypes;
+    static constexpr int  kNumPatterns   = EvalT::kNumPatterns;
+    static constexpr int  kNumGroups     = EvalT::kNumGroups;
+    static constexpr int  kGroupSize     = EvalT::kGroupSize;
+    static constexpr int  kNlHidden      = EvalT::kNlHidden;
+    static constexpr int  kTotalStates   = EvalT::kTotalStates;
+    static constexpr int  kVarStates     = EvalT::kVarStates;
+    static constexpr int  kVarInsts      = EvalT::kVarInsts;
+    static constexpr bool kHasSurplus    = EvalT::kHasSurplus;
+    static constexpr int  kSurplusStates = EvalT::kSurplusStates;
+    static constexpr int  kNumCoarse     = 6;
 
-    explicit P2CoreTrainer(uint64_t seed = 0xC0DE6401ULL) : rng_(seed) {}
+    explicit P2CoreTrainerT(uint64_t seed = 0xC0DE6401ULL) : rng_(seed) {}
 
     P2CorePipelineReport train_from_ring_v2(const MmapRingBufferV2& ring,
                                             const std::string& out_path,
-                                            const P2CoreTrainConfig& cfg) {
+                                            const P2CoreTrainConfig& cfg,
+                                            const MmapRingBufferV2* extra_ring = nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
         P2CorePipelineReport rep{};
 
-        const uint64_t total_n = ring.size();
+        const uint64_t N1 = ring.size();
+        const uint64_t N2 = (extra_ring != nullptr) ? extra_ring->size() : 0ULL;
+        const uint64_t start2 = (N2 > 0ULL && cfg.extra_tail_window > 0ULL && N2 > cfg.extra_tail_window)
+            ? ((N2 - cfg.extra_tail_window) & ~1ULL) : 0ULL;
+        const uint64_t N2_eff = (N2 > start2) ? (N2 - start2) : 0ULL;
+        const uint64_t total_n = N1 + N2_eff;
         if (total_n < 16ULL) return rep;
+
+        auto at_merged = [&](uint64_t gidx) -> const Sample32& {
+            return (gidx < N1) ? ring.at(gidx) : extra_ring->at(start2 + (gidx - N1));
+        };
+        auto is_extra_idx = [&](uint64_t gidx) noexcept -> bool {
+            return gidx >= N1;
+        };
+        auto sample_weight_and_target = [&](uint64_t gidx, const Sample32& s, double& target_d) noexcept -> double {
+            double wt = EoFmTrainer::compute_sample_weight_and_target(s, target_d);
+            if (cfg.no_d4_leaf_boost && ((s.flags & S32_IS_LEAF_RESEARCH) != 0u)) {
+                wt /= 1.35;
+            }
+            if (is_extra_idx(gidx)) {
+                wt *= static_cast<double>(cfg.extra_weight);
+            }
+            return wt;
+        };
 
         // Build P2-HPF parent projection tables for all 9/10-cell pattern types (types 0..6):
         //   0: Edge+2X       (10c) -> parent 8c (cells 0..7, 6561 states)
@@ -159,8 +188,8 @@ public:
                     p_cur += psc;
 
                     std::vector<int> keep_pos;
-                    if (tid == 4) {
-                        // Corner2x5: keep 2x4 block (indices 0,1,2,3 and 5,6,7,8)
+                    if (tid == 4 || (EvalT::kPatternVer >= 2 && tid == 15)) {
+                        // Corner2x5 & MidWedge10: keep symmetric 2x4 block (indices 0,1,2,3 and 5,6,7,8)
                         keep_pos = {0, 1, 2, 3, 5, 6, 7, 8};
                     } else {
                         for (int i = 0; i < pk; ++i) keep_pos.push_back(i);
@@ -237,21 +266,29 @@ public:
             ? (total_n - cfg.recent_window) : 0ULL;
 
         for (uint64_t i = 0; i < total_n; ++i) {
-            const Sample32& s = ring.at(i);
+            const Sample32& s = at_merged(i);
             if (s.weight_q8 == 0u || (s.P == 0ULL && s.O == 0ULL)) continue;
-            const uint64_t pair_id = i >> 1;
+            const bool from_extra = is_extra_idx(i);
+            const uint64_t pair_id = from_extra
+                ? (((N1 + 1ULL) >> 1) + ((start2 + (i - N1)) >> 1))
+                : (i >> 1);
             const uint64_t h = splitmix64(pair_id ^ 0x9E3779B97F4A7C15ULL);
             const bool is_val = ((h % 20ULL) == 0ULL);
-            if (is_val) {
-                val_idx.push_back(i);
-            } else {
-                train_idx.push_back(i);
-                if (i >= recent_start) recent_idx.push_back(i);
-                else                   old_idx.push_back(i);
+            const bool skip_single = from_extra && cfg.extra_skip_d4_leaves && ((s.flags & S32_IS_LEAF_RESEARCH) != 0u);
+            if (!skip_single) {
+                if (is_val) {
+                    val_idx.push_back(i);
+                } else {
+                    train_idx.push_back(i);
+                    if (i >= recent_start) recent_idx.push_back(i);
+                    else                   old_idx.push_back(i);
+                }
             }
-            // Detect valid Sample32Pair at even index
-            if ((i & 1ULL) == 0ULL && i + 1ULL < total_n && s.pair_salt != 0u) {
-                const Sample32& s2 = ring.at(i + 1ULL);
+            // Detect valid Sample32Pair at even index within its own ring (never cross ring boundary)
+            const bool is_even_in_ring  = from_extra ? (((start2 + (i - N1)) & 1ULL) == 0ULL) : ((i & 1ULL) == 0ULL);
+            const bool has_next_in_ring = from_extra ? (i + 1ULL < total_n) : (i + 1ULL < N1);
+            if (is_even_in_ring && has_next_in_ring && s.pair_salt != 0u) {
+                const Sample32& s2 = at_merged(i + 1ULL);
                 if (s2.weight_q8 > 0u && s2.pair_salt == s.pair_salt &&
                     s.ply == s2.ply && std::abs(static_cast<int>(s.root_q_q8) - static_cast<int>(s2.root_q_q8)) >= 256) {
                     if (is_val) val_pairs.push_back(i);
@@ -259,6 +296,14 @@ public:
                 }
             }
         }
+        std::printf("TrainP2CoreData: primary=%llu extra=%llu (skip_d4=%d extra_w=%.2f) train=%llu val=%llu pairs=%llu\n",
+                    static_cast<unsigned long long>(N1),
+                    static_cast<unsigned long long>(N2_eff),
+                    cfg.extra_skip_d4_leaves ? 1 : 0,
+                    static_cast<double>(cfg.extra_weight),
+                    static_cast<unsigned long long>(train_idx.size()),
+                    static_cast<unsigned long long>(val_idx.size()),
+                    static_cast<unsigned long long>(train_pairs.size() + val_pairs.size()));
         if (train_idx.empty() || val_idx.empty()) return rep;
         rep.train_count = train_idx.size();
         rep.val_count   = val_idx.size();
@@ -278,6 +323,11 @@ public:
 
             float bias = 0.0f, bias_m = 0.0f, bias_v = 0.0f;
             uint32_t bias_step = 0u;
+
+            std::array<float, kSurplusStates>    surplus{};
+            std::array<float, kSurplusStates>    surplus_m{};
+            std::array<float, kSurplusStates>    surplus_v{};
+            std::array<uint32_t, kSurplusStates> surplus_step{};
 
             float nl_w1[kNlHidden][kNumGroups]{};
             float nl_w1_m[kNlHidden][kNumGroups]{};
@@ -316,6 +366,10 @@ public:
             std::vector<uint32_t> w_step;
             std::vector<float> pw, pw_m, pw_v;
             std::vector<uint32_t> pw_step;
+            std::array<float, kSurplusStates>    surplus{};
+            std::array<float, kSurplusStates>    surplus_m{};
+            std::array<float, kSurplusStates>    surplus_v{};
+            std::array<uint32_t, kSurplusStates> surplus_step{};
             explicit ResidualLevel(uint32_t p_states, bool alloc = true)
                 : w(alloc ? kTotalStates : 0u, 0.0f),
                   w_m(alloc ? kTotalStates : 0u, 0.0f),
@@ -340,11 +394,22 @@ public:
         bool hier_folded = cfg.use_pcg;
 
         auto forward_hpf_linear = [&](int st_id, const uint16_t eff[kNumPatterns],
-                                      float g_out[kNumGroups]) noexcept -> float {
+                                      float g_out[kNumGroups], int disc_p = 0) noexcept -> float {
             const auto& st = stages[static_cast<size_t>(st_id)];
             const int c6 = coarse_of_st(st_id);
             const int m22 = mid22_of(st_id);
             float sum = st.bias;
+            if constexpr (kHasSurplus) {
+                const size_t dp = static_cast<size_t>(std::clamp(disc_p, 0, kSurplusStates - 1));
+                float sv = st.surplus[dp];
+                if (!hier_folded) {
+                    sv += glob_lvl.surplus[dp] + c6_lvls[static_cast<size_t>(c6)].surplus[dp];
+                    if (is_60) sv += mid22_lvls[static_cast<size_t>(m22)].surplus[dp];
+                }
+                sum += sv;
+            } else {
+                (void)disc_p;
+            }
             for (int grp = 0; grp < kNumGroups; ++grp) {
                 const int base = grp * kGroupSize;
                 float gs = 0.0f;
@@ -396,7 +461,7 @@ public:
             std::vector<uint64_t> st_n(static_cast<size_t>(n_stages), 0u);
 
             for (uint64_t idx : val_idx) {
-                const Sample32& s = ring.at(idx);
+                const Sample32& s = at_merged(idx);
                 double target = 0.0;
                 (void)EoFmTrainer::compute_sample_weight_and_target(s, target);
                 const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
@@ -404,7 +469,7 @@ public:
                 uint16_t eff[kNumPatterns];
                 EvalT::extract_indices(s.P, s.O, eff);
                 float g[kNumGroups];
-                float pred = forward_hpf_linear(st_id, eff, g);
+                float pred = forward_hpf_linear(st_id, eff, g, bb::popcount(s.P));
                 if (use_nl && stages[static_cast<size_t>(st_id)].nl_enabled) {
                     float a[kNlHidden], sv[kNlHidden];
                     pred += forward_nl(stages[static_cast<size_t>(st_id)], g, a, sv);
@@ -419,16 +484,16 @@ public:
             uint64_t p_ok = 0, p_tot = 0;
             const size_t vp_lim = std::min<size_t>(val_pairs.size(), 20000u);
             for (size_t i = 0; i < vp_lim; ++i) {
-                const Sample32& s1 = ring.at(val_pairs[i]);
-                const Sample32& s2 = ring.at(val_pairs[i] + 1ULL);
+                const Sample32& s1 = at_merged(val_pairs[i]);
+                const Sample32& s2 = at_merged(val_pairs[i] + 1ULL);
                 const int ply = std::clamp<int>(static_cast<int>(s1.ply), 0, EvalT::kNumPlies - 1);
                 const int st_id = stage_of(ply);
                 uint16_t e1[kNumPatterns], e2[kNumPatterns];
                 EvalT::extract_indices(s1.P, s1.O, e1);
                 EvalT::extract_indices(s2.P, s2.O, e2);
                 float g1[kNumGroups], g2[kNumGroups];
-                float p1 = forward_hpf_linear(st_id, e1, g1);
-                float p2 = forward_hpf_linear(st_id, e2, g2);
+                float p1 = forward_hpf_linear(st_id, e1, g1, bb::popcount(s1.P));
+                float p2 = forward_hpf_linear(st_id, e2, g2, bb::popcount(s2.P));
                 if (use_nl && stages[static_cast<size_t>(st_id)].nl_enabled) {
                     float a[kNlHidden], sv[kNlHidden];
                     p1 += forward_nl(stages[static_cast<size_t>(st_id)], g1, a, sv);
@@ -575,7 +640,8 @@ public:
             }
 
             const size_t C      = static_cast<size_t>(num_canon);
-            const size_t stride = C + 1u; // [0..C-1] canonical weights, [C] stage bias
+            const size_t S_surp = kHasSurplus ? static_cast<size_t>(kSurplusStates) : 0u;
+            const size_t stride = C + 1u + S_surp; // [0..C-1] canonical, [C] bias, [C+1..C+65] surplus (v2)
             const size_t P_tot  = static_cast<size_t>(n_stages) * stride;
 
             // Build stage-contiguous CompactSample array (parallel extraction)
@@ -585,7 +651,8 @@ public:
                 float    base_weight;
                 uint8_t  stage;
                 uint8_t  is_endgame;
-                uint16_t pad;
+                uint8_t  disc_p;
+                uint8_t  pad;
             };
 
             const uint64_t tail_start = (cfg.tail_window > 0ULL && total_n > cfg.tail_window)
@@ -604,7 +671,7 @@ public:
                     uint16_t eff[kNumPatterns];
                     for (size_t k = i0; k < i1; ++k) {
                         const uint64_t idx = train_idx[k];
-                        const Sample32& s = ring.at(idx);
+                        const Sample32& s = at_merged(idx);
                         const bool is_old = (cfg.tail_window > 0ULL && idx < tail_start);
                         if (is_old && cfg.old_weight <= 0.0f) continue;
                         const bool is_d4_leaf = ((s.flags & S32_IS_LEAF_RESEARCH) != 0u);
@@ -615,6 +682,9 @@ public:
                         if (is_d4_leaf) {
                             // Abolish 1.35x amplification on d=4 leaves and apply d4_leaf_weight
                             wt = (wt / 1.35) * static_cast<double>(cfg.d4_leaf_weight);
+                        }
+                        if (is_extra_idx(idx)) {
+                            wt *= static_cast<double>(cfg.extra_weight);
                         }
                         if (is_old) {
                             wt *= static_cast<double>(cfg.old_weight);
@@ -633,6 +703,7 @@ public:
                         cs.base_weight = static_cast<float>(wt);
                         cs.stage       = static_cast<uint8_t>(st_id);
                         cs.is_endgame  = (ply >= 40) ? 1u : 0u;
+                        cs.disc_p      = static_cast<uint8_t>(bb::popcount(s.P));
                         cs.pad         = 0u;
                         out.push_back(cs);
                         ++scnt[static_cast<size_t>(st_id)];
@@ -759,6 +830,7 @@ public:
                         for (size_t i = b0; i < b1; ++i) {
                             const auto& cs = samples[i];
                             float pred = ws[C];
+                            if constexpr (kHasSurplus) pred += ws[C + 1u + cs.disc_p];
                             for (int p = 0; p < kNumPatterns; ++p) {
                                 pred += ws[pat_canon_off[static_cast<size_t>(p)] + cs.local_canon[p]];
                             }
@@ -783,6 +855,23 @@ public:
                                 reg += 0.5 * static_cast<double>(l_odd) * static_cast<double>(d1) * static_cast<double>(d1);
                             }
                         }
+                        if constexpr (kHasSurplus) {
+                            const float s_l2 = cfg.pcg_lam0 * 0.25f;
+                            const float s_le = cfg.pcg_lameven * 0.5f;
+                            for (size_t k = 0; k < S_surp; ++k) {
+                                const size_t j = C + 1u + k;
+                                const float vj = ws[j];
+                                reg += 0.5 * static_cast<double>(s_l2) * static_cast<double>(vj) * static_cast<double>(vj);
+                                if (ws_p2) {
+                                    const float d2 = ws_p2[j] - vj;
+                                    reg += 0.5 * static_cast<double>(s_le) * static_cast<double>(d2) * static_cast<double>(d2);
+                                }
+                                if (ws_p1) {
+                                    const float d1 = ws_p1[j] - vj;
+                                    reg += 0.5 * static_cast<double>(l_odd) * static_cast<double>(d1) * static_cast<double>(d1);
+                                }
+                            }
+                        }
                         acc += reg;
                     }
                     t_obj[static_cast<size_t>(tid)] = acc;
@@ -801,7 +890,7 @@ public:
                 uint64_t n_all = 0u, n_close = 0u, n_mid = 0u;
                 uint16_t eff[kNumPatterns];
                 for (uint64_t idx : val_idx) {
-                    const Sample32& s = ring.at(idx);
+                    const Sample32& s = at_merged(idx);
                     double target = 0.0;
                     (void)EoFmTrainer::compute_sample_weight_and_target(s, target);
                     const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
@@ -809,6 +898,7 @@ public:
                     EvalT::extract_indices(s.P, s.O, eff);
                     const float* ws = wv.data() + static_cast<size_t>(st_id) * stride;
                     float pred = ws[C];
+                    if constexpr (kHasSurplus) pred += ws[C + 1u + static_cast<size_t>(bb::popcount(s.P))];
                     for (int p = 0; p < kNumPatterns; ++p) {
                         pred += ws[raw_to_canon[tbl.w_off[static_cast<size_t>(p)] + eff[p]]];
                     }
@@ -835,14 +925,18 @@ public:
                 uint64_t p_ok = 0u, p_tot = 0u;
                 uint16_t e1[kNumPatterns], e2[kNumPatterns];
                 for (size_t i = 0; i < val_pairs.size() && i < 4000u; ++i) {
-                    const Sample32& s1 = ring.at(val_pairs[i]);
-                    const Sample32& s2 = ring.at(val_pairs[i] + 1ULL);
+                    const Sample32& s1 = at_merged(val_pairs[i]);
+                    const Sample32& s2 = at_merged(val_pairs[i] + 1ULL);
                     const int ply = std::clamp<int>(static_cast<int>(s1.ply), 0, EvalT::kNumPlies - 1);
                     const int st_id = stage_of(ply);
                     EvalT::extract_indices(s1.P, s1.O, e1);
                     EvalT::extract_indices(s2.P, s2.O, e2);
                     const float* ws = wv.data() + static_cast<size_t>(st_id) * stride;
                     float p1 = ws[C], p2 = ws[C];
+                    if constexpr (kHasSurplus) {
+                        p1 += ws[C + 1u + static_cast<size_t>(bb::popcount(s1.P))];
+                        p2 += ws[C + 1u + static_cast<size_t>(bb::popcount(s2.P))];
+                    }
                     for (int p = 0; p < kNumPatterns; ++p) {
                         p1 += ws[raw_to_canon[tbl.w_off[static_cast<size_t>(p)] + e1[p]]];
                         p2 += ws[raw_to_canon[tbl.w_off[static_cast<size_t>(p)] + e2[p]]];
@@ -894,6 +988,7 @@ public:
                         for (size_t i = b0; i < b1; ++i) {
                             const auto& cs = samples[i];
                             float pred = ws[C];
+                            if constexpr (kHasSurplus) pred += ws[C + 1u + cs.disc_p];
                             for (int p = 0; p < kNumPatterns; ++p) {
                                 const uint32_t cid = pat_canon_off[static_cast<size_t>(p)] + cs.local_canon[p];
                                 c_ids[p] = cid;
@@ -917,6 +1012,7 @@ public:
                                 rs[c_ids[p]] -= gi;
                             }
                             rs[C] -= gi;
+                            if constexpr (kHasSurplus) rs[C + 1u + cs.disc_p] -= gi;
 
                             // Exact multiplicity m_{i,j}^2 for diagonal preconditioner
                             std::sort(c_ids, c_ids + kNumPatterns);
@@ -928,6 +1024,7 @@ public:
                                 k += m;
                             }
                             ds[C] += hi;
+                            if constexpr (kHasSurplus) ds[C + 1u + cs.disc_p] += hi;
                         }
 
                         // Add -L_reg * w to rhs and L_reg diagonal to diag
@@ -955,6 +1052,22 @@ public:
                         }
                         rs[C] -= kBiasL2 * ws[C];
                         ds[C]  = 1.0f / std::max(ds[C] + kBiasL2, 1.0e-3f);
+                        if constexpr (kHasSurplus) {
+                            const float s_l2 = cfg.pcg_lam0 * 0.25f;
+                            const float s_le = cfg.pcg_lameven * 0.5f;
+                            for (size_t k = 0; k < S_surp; ++k) {
+                                const size_t j = C + 1u + k;
+                                const float vj = ws[j];
+                                float reg_g = s_l2 * vj;
+                                if (w_m2) reg_g += s_le * (vj - w_m2[j]);
+                                if (w_p2) reg_g += s_le * (vj - w_p2[j]);
+                                if (w_m1) reg_g += l_m1 * (vj - w_m1[j]);
+                                if (w_p1) reg_g += l_p1 * (vj - w_p1[j]);
+                                rs[j] -= reg_g;
+                                const float diag_v = ds[j] + s_l2 + deg_even * s_le + deg_odd;
+                                ds[j] = 1.0f / std::max(diag_v, 1.0e-3f);
+                            }
+                        }
                     }
                 });
 
@@ -991,6 +1104,7 @@ public:
                             for (size_t i = b0; i < b1; ++i) {
                                 const auto& cs = samples[i];
                                 float xp = ps[C];
+                                if constexpr (kHasSurplus) xp += ps[C + 1u + cs.disc_p];
                                 for (int p = 0; p < kNumPatterns; ++p) {
                                     xp += ps[pat_canon_off[static_cast<size_t>(p)] + cs.local_canon[p]];
                                 }
@@ -999,6 +1113,7 @@ public:
                                     aps[pat_canon_off[static_cast<size_t>(p)] + cs.local_canon[p]] += hxp;
                                 }
                                 aps[C] += hxp;
+                                if constexpr (kHasSurplus) aps[C + 1u + cs.disc_p] += hxp;
                             }
 
                             const float* p_m2 = (st >= 2) ? (p_vec.data() + static_cast<size_t>(st - 2) * stride) : nullptr;
@@ -1021,6 +1136,21 @@ public:
                             }
                             aps[C] += kBiasL2 * ps[C];
                             pAp_local += static_cast<double>(ps[C]) * static_cast<double>(aps[C]);
+                            if constexpr (kHasSurplus) {
+                                const float s_l2 = cfg.pcg_lam0 * 0.25f;
+                                const float s_le = cfg.pcg_lameven * 0.5f;
+                                for (size_t k = 0; k < S_surp; ++k) {
+                                    const size_t j = C + 1u + k;
+                                    const float vj = ps[j];
+                                    float reg_p = s_l2 * vj;
+                                    if (p_m2) reg_p += s_le * (vj - p_m2[j]);
+                                    if (p_p2) reg_p += s_le * (vj - p_p2[j]);
+                                    if (p_m1) reg_p += l_m1 * (vj - p_m1[j]);
+                                    if (p_p1) reg_p += l_p1 * (vj - p_p1[j]);
+                                    aps[j] += reg_p;
+                                    pAp_local += static_cast<double>(vj) * static_cast<double>(aps[j]);
+                                }
+                            }
                         }
                         t_dot[static_cast<size_t>(tid)] = pAp_local;
                     });
@@ -1117,6 +1247,11 @@ public:
                     dst.w[static_cast<size_t>(i)] = std::clamp(ws[raw_to_canon[static_cast<size_t>(i)]], -31.5f, 31.5f);
                 }
                 dst.bias = std::clamp(ws[C], -31.5f, 31.5f);
+                if constexpr (kHasSurplus) {
+                    for (int dp = 0; dp < kSurplusStates; ++dp) {
+                        dst.surplus[static_cast<size_t>(dp)] = std::clamp(ws[C + 1u + static_cast<size_t>(dp)], -31.5f, 31.5f);
+                    }
+                }
             }
             hier_folded = true;
         } else {
@@ -1153,6 +1288,15 @@ public:
         std::vector<uint32_t> cnt_p_glob(P_STATES, 0u);
         std::vector<uint32_t> touched_p_glob;
 
+        std::vector<std::array<float, kSurplusStates>>    acc_s(static_cast<size_t>(n_stages));
+        std::vector<std::array<uint32_t, kSurplusStates>> cnt_s(static_cast<size_t>(n_stages));
+        std::vector<std::array<float, kSurplusStates>>    acc_s_m22(is_60 ? EvalT::kDefaultStages : 0);
+        std::vector<std::array<uint32_t, kSurplusStates>> cnt_s_m22(is_60 ? EvalT::kDefaultStages : 0);
+        std::vector<std::array<float, kSurplusStates>>    acc_s_c6(kNumCoarse);
+        std::vector<std::array<uint32_t, kSurplusStates>> cnt_s_c6(kNumCoarse);
+        std::array<float, kSurplusStates>    acc_s_glob{};
+        std::array<uint32_t, kSurplusStates> cnt_s_glob{};
+
         std::vector<uint64_t> porder = train_pairs;
         size_t pair_cursor = 0;
         const size_t total_batches  = static_cast<size_t>(std::max(1, cfg.phase1_epochs)) * batches_per_ep;
@@ -1187,18 +1331,23 @@ public:
                     std::fill(bc.begin(), bc.end(), 0u);
 
                     for (size_t i = s0; i < s1; ++i) {
-                        const Sample32& s = ring.at(order[i]);
+                        const uint64_t gidx = order[i];
+                        const Sample32& s = at_merged(gidx);
                         double target_d = 0.0;
-                        const float wt = static_cast<float>(EoFmTrainer::compute_sample_weight_and_target(s, target_d));
+                        const float wt = static_cast<float>(sample_weight_and_target(gidx, s, target_d));
                         const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
                         const int st_id = stage_of(ply);
+                        const int dp = bb::popcount(s.P);
                         uint16_t eff[kNumPatterns];
                         EvalT::extract_indices(s.P, s.O, eff);
                         float g[kNumGroups];
-                        const float pred = forward_hpf_linear(st_id, eff, g);
+                        const float pred = forward_hpf_linear(st_id, eff, g, dp);
                         const float g_val = wt * loss_grad_scalar(st_id, pred, static_cast<float>(target_d));
                         bg[static_cast<size_t>(st_id)] += g_val;
                         bc[static_cast<size_t>(st_id)] += 1u;
+                        if constexpr (kHasSurplus) {
+                            out.push_back(GradRec{static_cast<uint8_t>(st_id), 2u, static_cast<uint32_t>(dp), g_val});
+                        }
                         for (int p = 0; p < kNumPatterns; ++p) {
                             const uint16_t e = eff[p];
                             out.push_back(GradRec{static_cast<uint8_t>(st_id), 0u, tbl.w_off[static_cast<size_t>(p)] + e, g_val});
@@ -1227,16 +1376,18 @@ public:
                     for (size_t k = 0; k < n_pr; ++k) {
                         const uint64_t idx = porder[pair_cursor];
                         pair_cursor = (pair_cursor + 1u) % porder.size();
-                        const Sample32& s1 = ring.at(idx);
-                        const Sample32& s2 = ring.at(idx + 1ULL);
+                        const Sample32& s1 = at_merged(idx);
+                        const Sample32& s2 = at_merged(idx + 1ULL);
                         const int ply = std::clamp<int>(static_cast<int>(s1.ply), 0, EvalT::kNumPlies - 1);
                         const int st_id = stage_of(ply);
+                        const int dp1 = bb::popcount(s1.P);
+                        const int dp2 = bb::popcount(s2.P);
                         uint16_t e1[kNumPatterns], e2[kNumPatterns];
                         EvalT::extract_indices(s1.P, s1.O, e1);
                         EvalT::extract_indices(s2.P, s2.O, e2);
                         float g1[kNumGroups], g2[kNumGroups];
-                        const float p1 = forward_hpf_linear(st_id, e1, g1);
-                        const float p2 = forward_hpf_linear(st_id, e2, g2);
+                        const float p1 = forward_hpf_linear(st_id, e1, g1, dp1);
+                        const float p2 = forward_hpf_linear(st_id, e2, g2, dp2);
                         // L = log(1 + exp(-y_sign * (sg1*p1 - sg2*p2) * 0.5))
                         const float sg1 = ((s1.flags & S32_ROOT_SIGN_NEG) != 0u) ? -1.0f : 1.0f;
                         const float sg2 = ((s2.flags & S32_ROOT_SIGN_NEG) != 0u) ? -1.0f : 1.0f;
@@ -1246,6 +1397,12 @@ public:
                         // dL/dp1 = -0.5 * y_sign * sg1 * prob_err, dL/dp2 = +0.5 * y_sign * sg2 * prob_err
                         const float gp1 = -0.5f * cfg.pair_weight * y_sign * sg1 * prob_err;
                         const float gp2 =  0.5f * cfg.pair_weight * y_sign * sg2 * prob_err;
+                        if constexpr (kHasSurplus) {
+                            if (dp1 != dp2 || sg1 != sg2) {
+                                out0.push_back(GradRec{static_cast<uint8_t>(st_id), 2u, static_cast<uint32_t>(dp1), gp1});
+                                out0.push_back(GradRec{static_cast<uint8_t>(st_id), 2u, static_cast<uint32_t>(dp2), gp2});
+                            }
+                        }
                         for (int p = 0; p < kNumPatterns; ++p) {
                             if (e1[p] == e2[p] && sg1 == sg2) continue;
                             out0.push_back(GradRec{static_cast<uint8_t>(st_id), 0u, tbl.w_off[static_cast<size_t>(p)] + e1[p], gp1});
@@ -1313,7 +1470,7 @@ public:
                             if (cnt_w_glob[gr.off] == 0u) touched_w_glob.push_back(gr.off);
                             acc_w_glob[gr.off] += gr.g;
                             cnt_w_glob[gr.off] += 1u;
-                        } else {
+                        } else if (gr.is_parent == 1u) {
                             if (cnt_p[gr.st][gr.off] == 0u) touched_p[gr.st].push_back(gr.off);
                             acc_p[gr.st][gr.off] += gr.g;
                             cnt_p[gr.st][gr.off] += 1u;
@@ -1331,6 +1488,17 @@ public:
                             if (cnt_p_glob[gr.off] == 0u) touched_p_glob.push_back(gr.off);
                             acc_p_glob[gr.off] += gr.g;
                             cnt_p_glob[gr.off] += 1u;
+                        } else if constexpr (kHasSurplus) {
+                            acc_s[gr.st][gr.off] += gr.g;
+                            cnt_s[gr.st][gr.off] += 1u;
+                            if (is_60) {
+                                acc_s_m22[m22][gr.off] += gr.g;
+                                cnt_s_m22[m22][gr.off] += 1u;
+                            }
+                            acc_s_c6[c6][gr.off] += gr.g;
+                            cnt_s_c6[c6][gr.off] += 1u;
+                            acc_s_glob[gr.off] += gr.g;
+                            cnt_s_glob[gr.off] += 1u;
                         }
                     }
                 }
@@ -1395,6 +1563,50 @@ public:
                         cnt_p[static_cast<size_t>(st)][off] = 0u;
                         adamw_update(S.pw[off], S.pw_m[off], S.pw_v[off], S.pw_step[off], g_avg, lr, fine_p_wd, 24.0f);
                     }
+                    if constexpr (kHasSurplus) {
+                        for (size_t dp = 0; dp < kSurplusStates; ++dp) {
+                            const uint32_t sc = cnt_s[static_cast<size_t>(st)][dp];
+                            if (sc == 0u) continue;
+                            const float g_avg = acc_s[static_cast<size_t>(st)][dp] / static_cast<float>(sc);
+                            acc_s[static_cast<size_t>(st)][dp] = 0.0f;
+                            cnt_s[static_cast<size_t>(st)][dp] = 0u;
+                            adamw_update(S.surplus[dp], S.surplus_m[dp], S.surplus_v[dp], S.surplus_step[dp], g_avg, lr, fine_wd, 24.0f);
+                        }
+                    }
+                }
+                if constexpr (kHasSurplus) {
+                    for (size_t dp = 0; dp < kSurplusStates; ++dp) {
+                        const uint32_t sc = cnt_s_glob[dp];
+                        if (sc == 0u) continue;
+                        const float g_avg = acc_s_glob[dp] / static_cast<float>(sc);
+                        acc_s_glob[dp] = 0.0f;
+                        cnt_s_glob[dp] = 0u;
+                        adamw_update(glob_lvl.surplus[dp], glob_lvl.surplus_m[dp], glob_lvl.surplus_v[dp], glob_lvl.surplus_step[dp], g_avg, lr, cfg.wd_glob, 24.0f);
+                    }
+                    for (int c = 0; c < kNumCoarse; ++c) {
+                        auto& cl = c6_lvls[static_cast<size_t>(c)];
+                        for (size_t dp = 0; dp < kSurplusStates; ++dp) {
+                            const uint32_t sc = cnt_s_c6[static_cast<size_t>(c)][dp];
+                            if (sc == 0u) continue;
+                            const float g_avg = acc_s_c6[static_cast<size_t>(c)][dp] / static_cast<float>(sc);
+                            acc_s_c6[static_cast<size_t>(c)][dp] = 0.0f;
+                            cnt_s_c6[static_cast<size_t>(c)][dp] = 0u;
+                            adamw_update(cl.surplus[dp], cl.surplus_m[dp], cl.surplus_v[dp], cl.surplus_step[dp], g_avg, lr, cfg.wd_c6, 24.0f);
+                        }
+                    }
+                    if (is_60) {
+                        for (int m = 0; m < EvalT::kDefaultStages; ++m) {
+                            auto& ml = mid22_lvls[static_cast<size_t>(m)];
+                            for (size_t dp = 0; dp < kSurplusStates; ++dp) {
+                                const uint32_t sc = cnt_s_m22[static_cast<size_t>(m)][dp];
+                                if (sc == 0u) continue;
+                                const float g_avg = acc_s_m22[static_cast<size_t>(m)][dp] / static_cast<float>(sc);
+                                acc_s_m22[static_cast<size_t>(m)][dp] = 0.0f;
+                                cnt_s_m22[static_cast<size_t>(m)][dp] = 0u;
+                                adamw_update(ml.surplus[dp], ml.surplus_m[dp], ml.surplus_v[dp], ml.surplus_step[dp], g_avg, lr, cfg.wd_mid22, 24.0f);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1403,9 +1615,11 @@ public:
                 ? ((ep + 1 < cfg.phase1_epochs) ? 0.08f : 0.03f)
                 : ((ep + 1 < cfg.phase1_epochs) ? 0.06f : 0.02f);
             std::vector<std::vector<float>> prev_w(static_cast<size_t>(n_stages)), prev_p(static_cast<size_t>(n_stages));
+            std::vector<std::array<float, kSurplusStates>> prev_s(static_cast<size_t>(n_stages));
             for (int st = 0; st < n_stages; ++st) {
                 prev_w[static_cast<size_t>(st)] = stages[static_cast<size_t>(st)].w;
                 prev_p[static_cast<size_t>(st)] = stages[static_cast<size_t>(st)].pw;
+                if constexpr (kHasSurplus) prev_s[static_cast<size_t>(st)] = stages[static_cast<size_t>(st)].surplus;
             }
             for (int st = 0; st < n_stages; ++st) {
                 const bool has_lo = (st >= 2), has_hi = (st + 2 < n_stages);
@@ -1425,13 +1639,24 @@ public:
                     if (has_hi) nb += prev_p[static_cast<size_t>(st + 2)][i];
                     dp[i] = (1.0f - alpha_adj) * prev_p[static_cast<size_t>(st)][i] + alpha_adj * (nb * inv_c);
                 }
+                if constexpr (kHasSurplus) {
+                    auto& ds = stages[static_cast<size_t>(st)].surplus;
+                    for (size_t i = 0; i < kSurplusStates; ++i) {
+                        float nb = 0.0f;
+                        if (has_lo) nb += prev_s[static_cast<size_t>(st - 2)][i];
+                        if (has_hi) nb += prev_s[static_cast<size_t>(st + 2)][i];
+                        ds[i] = (1.0f - alpha_adj) * prev_s[static_cast<size_t>(st)][i] + alpha_adj * (nb * inv_c);
+                    }
+                }
             }
             if (is_60) {
                 const float alpha_m22 = (ep + 1 < cfg.phase1_epochs) ? 0.06f : 0.02f;
                 std::vector<std::vector<float>> pm_w(EvalT::kDefaultStages), pm_p(EvalT::kDefaultStages);
+                std::vector<std::array<float, kSurplusStates>> pm_s(EvalT::kDefaultStages);
                 for (int m = 0; m < EvalT::kDefaultStages; ++m) {
                     pm_w[static_cast<size_t>(m)] = mid22_lvls[static_cast<size_t>(m)].w;
                     pm_p[static_cast<size_t>(m)] = mid22_lvls[static_cast<size_t>(m)].pw;
+                    if constexpr (kHasSurplus) pm_s[static_cast<size_t>(m)] = mid22_lvls[static_cast<size_t>(m)].surplus;
                 }
                 for (int m = 0; m < EvalT::kDefaultStages; ++m) {
                     const bool has_lo = (m >= 2), has_hi = (m + 2 < EvalT::kDefaultStages);
@@ -1450,6 +1675,15 @@ public:
                         if (has_lo) nb += pm_p[static_cast<size_t>(m - 2)][i];
                         if (has_hi) nb += pm_p[static_cast<size_t>(m + 2)][i];
                         dp[i] = (1.0f - alpha_m22) * pm_p[static_cast<size_t>(m)][i] + alpha_m22 * (nb * inv_c);
+                    }
+                    if constexpr (kHasSurplus) {
+                        auto& ds = mid22_lvls[static_cast<size_t>(m)].surplus;
+                        for (size_t i = 0; i < kSurplusStates; ++i) {
+                            float nb = 0.0f;
+                            if (has_lo) nb += pm_s[static_cast<size_t>(m - 2)][i];
+                            if (has_hi) nb += pm_s[static_cast<size_t>(m + 2)][i];
+                            ds[i] = (1.0f - alpha_m22) * pm_s[static_cast<size_t>(m)][i] + alpha_m22 * (nb * inv_c);
+                        }
                     }
                 }
             }
@@ -1479,18 +1713,28 @@ public:
                     wp[s] = std::clamp(wp[s] + psum, -31.5f, 31.5f);
                 }
             }
+            if constexpr (kHasSurplus) {
+                for (size_t dp = 0; dp < kSurplusStates; ++dp) {
+                    float ss_v = S.surplus[dp] + glob_lvl.surplus[dp] + cl.surplus[dp];
+                    if (is_60) ss_v += mid22_lvls[static_cast<size_t>(m22)].surplus[dp];
+                    S.surplus[dp] = std::clamp(ss_v, -31.5f, 31.5f);
+                }
+            }
             std::fill(S.pw.begin(), S.pw.end(), 0.0f);
         }
         std::fill(glob_lvl.w.begin(), glob_lvl.w.end(), 0.0f);
         std::fill(glob_lvl.pw.begin(), glob_lvl.pw.end(), 0.0f);
+        glob_lvl.surplus.fill(0.0f);
         for (int c = 0; c < kNumCoarse; ++c) {
             std::fill(c6_lvls[static_cast<size_t>(c)].w.begin(), c6_lvls[static_cast<size_t>(c)].w.end(), 0.0f);
             std::fill(c6_lvls[static_cast<size_t>(c)].pw.begin(), c6_lvls[static_cast<size_t>(c)].pw.end(), 0.0f);
+            c6_lvls[static_cast<size_t>(c)].surplus.fill(0.0f);
         }
         if (is_60) {
             for (int m = 0; m < EvalT::kDefaultStages; ++m) {
                 std::fill(mid22_lvls[static_cast<size_t>(m)].w.begin(), mid22_lvls[static_cast<size_t>(m)].w.end(), 0.0f);
                 std::fill(mid22_lvls[static_cast<size_t>(m)].pw.begin(), mid22_lvls[static_cast<size_t>(m)].pw.end(), 0.0f);
+                mid22_lvls[static_cast<size_t>(m)].surplus.fill(0.0f);
             }
         }
         hier_folded = true;
@@ -1535,7 +1779,7 @@ public:
             struct SlStat { double sy=0, sp=0, spp=0, syp=0, n=0; };
             std::vector<SlStat> ss(static_cast<size_t>(n_stages));
             for (uint64_t idx : val_idx) {
-                const Sample32& s = ring.at(idx);
+                const Sample32& s = at_merged(idx);
                 double y = 0.0;
                 (void)EoFmTrainer::compute_sample_weight_and_target(s, y);
                 const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
@@ -1543,7 +1787,7 @@ public:
                 uint16_t eff[kNumPatterns];
                 EvalT::extract_indices(s.P, s.O, eff);
                 float g[kNumGroups];
-                const double p = static_cast<double>(forward_hpf_linear(st_id, eff, g));
+                const double p = static_cast<double>(forward_hpf_linear(st_id, eff, g, bb::popcount(s.P)));
                 const double wg = 1.0;
                 auto& a = ss[static_cast<size_t>(st_id)];
                 a.sy += wg * y; a.sp += wg * p; a.spp += wg * p * p; a.syp += wg * y * p; a.n += wg;
@@ -1558,6 +1802,9 @@ public:
                 const double shift = my - slope * mp;
                 auto& st = stages[static_cast<size_t>(st_id)];
                 for (float& wv : st.w) wv = std::clamp(static_cast<float>(wv * slope), -31.5f, 31.5f);
+                if constexpr (kHasSurplus) {
+                    for (float& sv : st.surplus) sv = std::clamp(static_cast<float>(sv * slope), -31.5f, 31.5f);
+                }
                 st.bias = static_cast<float>(st.bias * slope + shift);
             }
         }
@@ -1606,15 +1853,16 @@ public:
                         const size_t s1 = b0 + (bn * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
                         auto& ng = t_nl[static_cast<size_t>(tid)];
                         for (size_t i = s0; i < s1; ++i) {
-                            const Sample32& s = ring.at(order[i]);
+                            const uint64_t gidx = order[i];
+                            const Sample32& s = at_merged(gidx);
                             double target_d = 0.0;
-                            const float wt = static_cast<float>(EoFmTrainer::compute_sample_weight_and_target(s, target_d));
+                            const float wt = static_cast<float>(sample_weight_and_target(gidx, s, target_d));
                             const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
                             const int st_id = stage_of(ply);
                             uint16_t eff[kNumPatterns];
                             EvalT::extract_indices(s.P, s.O, eff);
                             float g[kNumGroups], a[kNlHidden], sv[kNlHidden];
-                            const float lin = forward_hpf_linear(st_id, eff, g);
+                            const float lin = forward_hpf_linear(st_id, eff, g, bb::popcount(s.P));
                             const float nl  = forward_nl(stages[static_cast<size_t>(st_id)], g, a, sv);
                             const float dL_dy = wt * loss_grad_scalar(st_id, lin + nl, static_cast<float>(target_d));
 
@@ -1702,7 +1950,7 @@ public:
             for (int ep = 0; ep < cfg.sigma_epochs; ++ep) {
                 std::shuffle(sig_order.begin(), sig_order.end(), rng_);
                 for (uint64_t idx : sig_order) {
-                    const Sample32& s = ring.at(idx);
+                    const Sample32& s = at_merged(idx);
                     double target_d = 0.0;
                     (void)EoFmTrainer::compute_sample_weight_and_target(s, target_d);
                     const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
@@ -1711,7 +1959,7 @@ public:
                     EvalT::extract_indices(s.P, s.O, eff);
                     auto& st = stages[static_cast<size_t>(st_id)];
                     float g[kNumGroups];
-                    float pred = forward_hpf_linear(st_id, eff, g);
+                    float pred = forward_hpf_linear(st_id, eff, g, bb::popcount(s.P));
                     if (st.nl_enabled) {
                         float a[kNlHidden], sv[kNlHidden];
                         pred += forward_nl(st, g, a, sv);
@@ -1740,7 +1988,7 @@ public:
             }
             double s_sq = 0.0;
             for (uint64_t idx : val_idx) {
-                const Sample32& s = ring.at(idx);
+                const Sample32& s = at_merged(idx);
                 double target_d = 0.0;
                 (void)EoFmTrainer::compute_sample_weight_and_target(s, target_d);
                 const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
@@ -1749,7 +1997,7 @@ public:
                 EvalT::extract_indices(s.P, s.O, eff);
                 const auto& st = stages[static_cast<size_t>(st_id)];
                 float g[kNumGroups];
-                float pred = forward_hpf_linear(st_id, eff, g);
+                float pred = forward_hpf_linear(st_id, eff, g, bb::popcount(s.P));
                 if (st.nl_enabled) {
                     float a[kNlHidden], sv[kNlHidden];
                     pred += forward_nl(st, g, a, sv);
@@ -1768,7 +2016,7 @@ public:
         // ---------------------------------------------------------------------
         // Quantize to P2CoreEval::Weights, symmetrize, verify RMS, and save
         // ---------------------------------------------------------------------
-        auto qw = std::make_shared<EvalT::Weights>(n_stages);
+        auto qw = std::make_shared<typename EvalT::Weights>(n_stages);
         uint64_t var_zero_cnt = 0;
         const uint64_t var_tot_cnt = static_cast<uint64_t>(n_stages) * static_cast<uint64_t>(kVarStates);
         for (int st_id = 0; st_id < n_stages; ++st_id) {
@@ -1778,6 +2026,12 @@ public:
             for (int i = 0; i < kTotalStates; ++i) {
                 const long v = std::lround(static_cast<double>(src.w[static_cast<size_t>(i)]) * EvalT::kWeightScaleQ3);
                 dst.w[i] = static_cast<int16_t>(std::clamp<long>(v, -32767L, 32767L));
+            }
+            if constexpr (kHasSurplus) {
+                for (int dp = 0; dp < kSurplusStates; ++dp) {
+                    const long sv = std::lround(static_cast<double>(src.surplus[static_cast<size_t>(dp)]) * EvalT::kWeightScaleQ3);
+                    dst.surplus[dp] = static_cast<int16_t>(std::clamp<long>(sv, -32767L, 32767L));
+                }
             }
             dst.nl_enabled = src.nl_enabled ? 1u : 0u;
             for (int j = 0; j < kNlHidden; ++j) {
@@ -1799,13 +2053,14 @@ public:
                 }
             }
             const double v_stage = (sum_c > 0) ? (sum_wv / static_cast<double>(sum_c)) : (16.0 / 32.0);
+            uint8_t* dst_var = qw->var_ptr(st_id);
             for (int i = 0; i < kVarStates; ++i) {
                 const double n = static_cast<double>(var_cnt[static_cast<size_t>(st_id)][static_cast<size_t>(i)]);
                 const double v_eb  = (n * static_cast<double>(src.var[static_cast<size_t>(i)]) + 16.0 * v_stage) / (n + 16.0);
                 const double v_exp = v_eb * (1.0 + 0.35 * (8.0 / (n + 8.0)));
                 const long vq = std::lround(v_exp * EvalT::kVarScaleQ6);
-                dst.var[i] = static_cast<uint8_t>(std::clamp<long>(vq, 1L, 255L));
-                if (dst.var[i] == 0u) ++var_zero_cnt;
+                dst_var[i] = static_cast<uint8_t>(std::clamp<long>(vq, 1L, 255L));
+                if (dst_var[i] == 0u) ++var_zero_cnt;
             }
         }
         qw->symmetrize();
@@ -1819,13 +2074,13 @@ public:
         double q_sq = 0.0;
         const size_t q_n = std::min<size_t>(val_idx.size(), 4096u);
         for (size_t i = 0; i < q_n; ++i) {
-            const Sample32& s = ring.at(val_idx[i]);
+            const Sample32& s = at_merged(val_idx[i]);
             const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
             const int st_id = stage_of(ply);
             uint16_t eff[kNumPatterns];
             EvalT::extract_indices(s.P, s.O, eff);
             float g[kNumGroups];
-            float fp = forward_hpf_linear(st_id, eff, g);
+            float fp = forward_hpf_linear(st_id, eff, g, bb::popcount(s.P));
             if (stages[static_cast<size_t>(st_id)].nl_enabled) {
                 float a[kNlHidden], sv[kNlHidden];
                 fp += forward_nl(stages[static_cast<size_t>(st_id)], g, a, sv);
@@ -1853,5 +2108,8 @@ private:
 
     std::mt19937_64 rng_;
 };
+
+using P2CoreTrainer   = P2CoreTrainerT<p2c::eval::P2CoreEval>;
+using P2CoreV2Trainer = P2CoreTrainerT<p2c::eval::P2CoreV2Eval>;
 
 } // namespace p2c::train

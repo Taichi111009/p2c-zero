@@ -391,10 +391,12 @@ int main(int argc, char** argv) {
     std::string eofm_weights_path;
     std::string eofm_fg_path;
     std::string p2core_weights_path;
+    std::string p2core_v2_weights_path;
     for (int i = 1; i + 1 < argc; ++i) {
-        if (std::strcmp(argv[i], "--eofm-weights") == 0)   eofm_weights_path   = argv[i + 1];
-        if (std::strcmp(argv[i], "--eofm-fg") == 0)        eofm_fg_path        = argv[i + 1];
-        if (std::strcmp(argv[i], "--p2core-weights") == 0) p2core_weights_path = argv[i + 1];
+        if (std::strcmp(argv[i], "--eofm-weights") == 0)      eofm_weights_path      = argv[i + 1];
+        if (std::strcmp(argv[i], "--eofm-fg") == 0)           eofm_fg_path           = argv[i + 1];
+        if (std::strcmp(argv[i], "--p2core-weights") == 0)    p2core_weights_path    = argv[i + 1];
+        if (std::strcmp(argv[i], "--p2core-v2-weights") == 0) p2core_v2_weights_path = argv[i + 1];
     }
 
     std::printf("Preparing Neoverse N1 Eval Microbenchmark...\n");
@@ -478,6 +480,15 @@ int main(int argc, char** argv) {
     }
     P2CoreEval p2core60_lin_eval(w_p2core60, false, false);
 
+    auto w_p2core_v2_60 = std::make_shared<P2CoreV2Eval::Weights>(P2CoreV2Eval::kMaxStages);
+    if (!p2core_v2_weights_path.empty()) {
+        if (!w_p2core_v2_60->load(p2core_v2_weights_path)) {
+            std::fprintf(stderr, "Failed to load --p2core-v2-weights '%s'\n", p2core_v2_weights_path.c_str());
+            return 1;
+        }
+    }
+    P2CoreV2Eval p2core_v2_60_lin_eval(w_p2core_v2_60, false, false);
+
     // Measure empirical Gate-1 / Gate-2 / Stage-3 breakdown across the leaf trace for EO-FM 50 (FG ON)
     {
         EoFmEval probe = eofm_eval;
@@ -519,7 +530,8 @@ int main(int argc, char** argv) {
     const double cb16_kib = static_cast<double>(L2HybridEval<16>::Weights::memory_bytes()) / 1024.0;
     const double eofm_kib   = static_cast<double>(w_eofm->memory_bytes()) / 1024.0;
     const double p2core_kib   = static_cast<double>(w_p2core->memory_bytes()) / 1024.0;
-    const double p2core60_kib = static_cast<double>(w_p2core60->memory_bytes()) / 1024.0;
+    const double p2core60_kib    = static_cast<double>(w_p2core60->memory_bytes()) / 1024.0;
+    const double p2core_v2_60_kib = static_cast<double>(w_p2core_v2_60->memory_bytes()) / 1024.0;
 
     std::vector<BenchRow> rows;
     rows.push_back(benchmark_evaluator("MobilityEval",     0.0,          mob_eval,          leaf_ops, actual_evals, pos_d6, pos_d8));
@@ -532,7 +544,8 @@ int main(int argc, char** argv) {
     rows.push_back(benchmark_evaluator("P2Core-Lin",       p2core_kib,   p2core_lin_eval,   leaf_ops, actual_evals, pos_d6, pos_d8, false));
     rows.push_back(benchmark_evaluator("P2Core-Lin (60st)",p2core60_kib, p2core60_lin_eval, leaf_ops, actual_evals, pos_d6, pos_d8, false));
     rows.push_back(benchmark_evaluator("P2Core-Lin (d1)",  p2core_kib,   p2core_lin_eval,   leaf_ops, actual_evals, pos_d6, pos_d8, false, true));
-    rows.push_back(benchmark_evaluator("P2Core-Full",      p2core_kib,   p2core_full_eval,  leaf_ops, actual_evals, pos_d6, pos_d8, false));
+    rows.push_back(benchmark_evaluator("P2Core-Full",      p2core_kib,       p2core_full_eval,      leaf_ops, actual_evals, pos_d6, pos_d8, false));
+    rows.push_back(benchmark_evaluator("P2CoreV2-Lin (60st)", p2core_v2_60_kib, p2core_v2_60_lin_eval, leaf_ops, actual_evals, pos_d6, pos_d8, false));
 
     std::printf("\n=========================================================================================================\n");
     std::printf("Model                   Size(KiB) | Leaf1T(ns)  Leaf4T(ns)  4T+TT(ns) (Deg) |  d6 1T/4T (kNPS)  |  d8 1T/4T (kNPS)\n");
