@@ -515,6 +515,148 @@ public:
         return sc <= t;
     }
 
+    // Phase E14-B: Lightweight 2nd-best move probe immediately after search()
+    // on the same (P, O, ply) with TT already populated.
+    // Searches all legal moves except best_sq at `probe_depth` with MPC `mpc_t`
+    // via PVS/NWS, without any leaf re-search.
+    bool find_second_best_move(uint64_t P, uint64_t O, int ply, int best_sq, int best_score,
+                               int probe_depth, float mpc_t, const SearchConfig& base_cfg,
+                               int& out_sq2, int& out_sc2, uint64_t& out_nodes) noexcept {
+        (void)best_score;
+        out_sq2 = MOVE_NONE;
+        out_sc2 = -SCORE_INF;
+
+        uint64_t moves = bb::get_moves(P, O);
+        if (best_sq >= 0 && best_sq < 64) {
+            moves &= ~(1ULL << best_sq);
+        }
+        if (moves == 0ULL) return false;
+
+        const int empties = 64 - bb::popcount(P | O);
+        const int eff_depth = std::clamp(probe_depth, 1, std::max(1, empties));
+
+        SearchConfig cfg = base_cfg;
+        cfg.max_depth     = eff_depth;
+        cfg.time_limit_ms = 0;
+        cfg.num_threads   = 1;
+        cfg.mpc_enabled   = (mpc_ != nullptr && mpc_t > 0.0f);
+        cfg.mpc_t_base    = mpc_t;
+        cfg.mpc_level     = cfg.mpc_enabled ? MpcTable::midgame_mpc_level_for_t(mpc_t) : 0u;
+        const uint8_t mpc_lvl = cfg.mpc_level;
+
+        Eval ev = base_eval_;
+        ev.reset(P, O);
+        detail::ThreadState ts{};
+        ts.tid = 0;
+        ts.nodes = 0;
+        std::atomic<bool> never_stop{false};
+        ts.abort = AbortGuard{&never_stop, false, {}, false};
+        ts.clear_heuristics();
+
+        // Order alternative moves using TT hints (tt_m2 / tt_m1) + fast 1-ply eval
+        const uint64_t key = hash_board(P, O);
+        TTData td{};
+        uint8_t tt_hint = MOVE_NONE;
+        if (pv_tt_probe_fast(key, td, true)) {
+            if (td.second_move < 64 && td.second_move != best_sq) tt_hint = td.second_move;
+            else if (td.best_move < 64 && td.best_move != best_sq) tt_hint = td.best_move;
+        }
+        if (tt_hint == MOVE_NONE && tt_probe_fast(key, td, true)) {
+            if (td.second_move < 64 && td.second_move != best_sq) tt_hint = td.second_move;
+            else if (td.best_move < 64 && td.best_move != best_sq) tt_hint = td.best_move;
+        }
+
+        [[maybe_unused]] detail::pre_inv_state_t<Eval> root_mo_st{};
+        if constexpr (detail::has_reg_diff_v<Eval>) {
+            ev.prepare_d1_state(root_mo_st);
+        }
+
+        struct AltMove {
+            uint64_t cP;
+            uint64_t cO;
+            uint64_t fl;
+            int ord;
+            uint8_t sq;
+        };
+        AltMove list[32];
+        int n = 0;
+        uint64_t m = moves;
+        while (m) {
+            const int sq = bb::ctz(m);
+            m &= (m - 1);
+            const uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
+            const uint64_t cP = O ^ fl;
+            const uint64_t cO = P ^ fl ^ (1ULL << sq);
+            int ord;
+            if (sq == tt_hint) {
+                ord = 1 << 30;
+            } else if (cP == 0ULL) {
+                ord = 1 << 29;
+            } else {
+                int child_eval;
+                if constexpr (detail::has_mo_delta_v<Eval>) {
+                    child_eval = ev.eval_mo_delta_neon(root_mo_st, sq, fl, ply + 1);
+                } else if constexpr (detail::has_reg_diff_v<Eval>) {
+                    child_eval = ev.eval_linear64_delta_neon(root_mo_st, sq, fl, ply + 1);
+                } else {
+                    child_eval = ev.evaluate_stateless_fast(cP, cO, ply + 1).score;
+                }
+                ord = -child_eval;
+            }
+            list[n++] = AltMove{cP, cO, fl, ord, static_cast<uint8_t>(sq)};
+        }
+
+        int alpha = -SCORE_INF;
+        const int beta = SCORE_INF;
+        int best_val = -SCORE_INF;
+        int best_alt = MOVE_NONE;
+
+        for (int i = 0; i < n; ++i) {
+            int best_idx = i;
+            for (int j = i + 1; j < n; ++j) {
+                if (list[j].ord > list[best_idx].ord) best_idx = j;
+            }
+            if (best_idx != i) std::swap(list[i], list[best_idx]);
+            const AltMove& am = list[i];
+
+            int sc;
+            if (am.cP == 0ULL) {
+                sc = 64 * SCORE_UNIT;
+            } else {
+                if constexpr (Eval::kIncremental) {
+                    ev.make_move(P, O, am.sq, am.fl);
+                }
+                if (i == 0) {
+                    sc = -pvs(am.cP, am.cO, eff_depth - 1, -beta, -alpha, ply + 1, true,
+                              mpc_lvl, cfg, ev, ts, am.sq);
+                } else {
+                    sc = -pvs(am.cP, am.cO, eff_depth - 1, -alpha - 1, -alpha, ply + 1, false,
+                              mpc_lvl, cfg, ev, ts, am.sq);
+                    if (sc > alpha && sc < beta && std::abs(sc) < SCORE_ABORT) {
+                        sc = -pvs(am.cP, am.cO, eff_depth - 1, -beta, -alpha, ply + 1, true,
+                                  mpc_lvl, cfg, ev, ts, am.sq);
+                    }
+                }
+                if constexpr (Eval::kIncremental) {
+                    ev.unmake_move(P, O, am.sq, am.fl);
+                }
+            }
+
+            if (std::abs(sc) >= SCORE_ABORT) break;
+            if (sc > best_val) {
+                best_val = sc;
+                best_alt = static_cast<int>(am.sq);
+                if (sc > alpha) alpha = sc;
+            }
+        }
+
+        out_nodes += ts.nodes;
+        if (best_alt < 0 || best_alt >= 64) return false;
+        out_sq2 = best_alt;
+        out_sc2 = std::clamp(best_val, -SCORE_MAX, SCORE_MAX);
+        return true;
+    }
+
     // Fast non-MPC full-width iterative deepening 1..max_depth for MPC calibration.
     void search_depths_for_mpc(uint64_t P, uint64_t O, int ply, int max_depth,
                                std::array<int, MpcTable::kMaxDepth + 1>& out_scores,

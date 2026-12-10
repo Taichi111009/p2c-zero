@@ -3408,6 +3408,131 @@ static void test_clean_v3_selfplay() {
     }
 }
 
+static void test_clean_v4_selfplay() {
+    const std::string sp_4t_p = "/tmp/p2c_test_e14b_4t.ring";
+    const std::string sp_1a_p = "/tmp/p2c_test_e14b_1a.ring";
+    const std::string sp_1b_p = "/tmp/p2c_test_e14b_1b.ring";
+    std::remove(sp_4t_p.c_str());
+    std::remove(sp_1a_p.c_str());
+    std::remove(sp_1b_p.c_str());
+
+    auto w60 = std::make_shared<eval::P2CoreEval::Weights>(eval::P2CoreEval::kMaxStages);
+    {
+        // Populate non-zero deterministic pattern weights so midgame moves have realistic score gaps
+        uint64_t rng_s = 0xE14B5EEDULL;
+        for (int st = 0; st < eval::P2CoreEval::kMaxStages; ++st) {
+            auto& tbl = w60->stages[static_cast<size_t>(st)];
+            for (int i = 0; i < eval::P2CoreEval::kTotalStates; ++i) {
+                rng_s ^= rng_s << 13;
+                rng_s ^= rng_s >> 7;
+                rng_s ^= rng_s << 17;
+                tbl.w[i] = static_cast<int16_t>(static_cast<int>(rng_s % 2049ULL) - 1024);
+            }
+        }
+        w60->symmetrize();
+    }
+    eval::P2CoreEval ev_sp(w60);
+    std::vector<eval::P2CoreEval> empty_pool;
+
+    // 1. 4T smoke (30 games, d_mid=6, d_deep=8, p_deep=0.35, eg_anchor=12, clean_v4=true)
+    uint64_t smoke_pairs = 0;
+    {
+        DcrSelfPlayConfig scfg{};
+        scfg.clean_v4             = true;
+        scfg.num_threads          = 4;
+        scfg.num_games            = 30;
+        scfg.tt_mb_per_thread     = 8;
+        scfg.d_mid                = 6;
+        scfg.d_deep               = 8;
+        scfg.p_deep               = 0.35f;
+        scfg.eg_anchor_empties    = 12;
+        scfg.early_abort_diff     = 36;
+        scfg.deviate_prob         = 0.30f;
+        scfg.deviate_max_gap_disc = 2;
+        scfg.pair_prob            = 0.25f;
+        scfg.disable_lmr          = true;
+        scfg.seed                 = 0xE14B0001ULL;
+
+        MmapRingBufferV2 ring;
+        assert(ring.open(sp_4t_p, 16384, true, false));
+        ForkQueue fq;
+        const auto st = run_selfplay_dcr(ev_sp, empty_pool, nullptr, ring, &fq, scfg);
+        assert(st.games_completed == 30);
+        assert(st.samples_written > 0 && ring.size() >= st.samples_written);
+        assert(st.leaf_samples == 0);
+        assert(st.ood_leaf_samples == 0);
+        assert(st.pair_count > 0);
+        assert(st.fork_starts == 0);
+        assert(fq.size() == 0);
+
+        uint64_t verified_pairs = 0;
+        for (uint64_t i = 0; i < ring.size(); ++i) {
+            const Sample32& s = ring.at(i);
+            assert((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
+            if ((i & 1ULL) == 0ULL && (i + 1ULL) < ring.size() && s.pair_salt != 0u) {
+                const Sample32& s2 = ring.at(i + 1ULL);
+                assert(s.ply == s2.ply);
+                assert(s.pair_salt == s2.pair_salt);
+                assert(s.pair_salt != 0u);
+                assert(std::abs(static_cast<int>(s.root_q_q8) - static_cast<int>(s2.root_q_q8)) >= 256);
+                assert((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
+                assert((s2.flags & S32_IS_LEAF_RESEARCH) == 0u);
+                assert((s.flags & S32_ROOT_SIGN_NEG) != 0u);
+                assert((s2.flags & S32_ROOT_SIGN_NEG) != 0u);
+                assert((s.flags & S32_PAIR_FIRST) != 0u);
+                assert((s2.flags & S32_PAIR_SECOND) != 0u);
+                ++verified_pairs;
+            }
+        }
+        assert(verified_pairs == st.pair_count);
+        smoke_pairs = verified_pairs;
+        ring.close();
+        std::remove(sp_4t_p.c_str());
+    }
+
+    // 2. 1T determinism check (same seed -> byte-exact match)
+    {
+        DcrSelfPlayConfig scfg{};
+        scfg.clean_v4             = true;
+        scfg.num_threads          = 1;
+        scfg.num_games            = 8;
+        scfg.tt_mb_per_thread     = 8;
+        scfg.d_mid                = 6;
+        scfg.d_deep               = 8;
+        scfg.p_deep               = 0.35f;
+        scfg.eg_anchor_empties    = 12;
+        scfg.early_abort_diff     = 36;
+        scfg.deviate_prob         = 0.30f;
+        scfg.deviate_max_gap_disc = 2;
+        scfg.pair_prob            = 0.25f;
+        scfg.disable_lmr          = true;
+        scfg.seed                 = 0xE14B0002ULL;
+
+        MmapRingBufferV2 r1, r2;
+        assert(r1.open(sp_1a_p, 8192, true, false));
+        assert(r2.open(sp_1b_p, 8192, true, false));
+        ForkQueue fq1, fq2;
+        const auto st1 = run_selfplay_dcr(ev_sp, empty_pool, nullptr, r1, &fq1, scfg);
+        const auto st2 = run_selfplay_dcr(ev_sp, empty_pool, nullptr, r2, &fq2, scfg);
+        assert(st1.games_completed == 8 && st2.games_completed == 8);
+        assert(st1.leaf_samples == 0 && st1.ood_leaf_samples == 0);
+        assert(r1.size() > 0 && r1.size() == r2.size());
+        for (uint64_t i = 0; i < r1.size(); ++i) {
+            const Sample32& a = r1.at(i);
+            const Sample32& b = r2.at(i);
+            assert(std::memcmp(&a, &b, sizeof(Sample32)) == 0);
+            assert((a.flags & S32_IS_LEAF_RESEARCH) == 0u);
+        }
+        r1.close();
+        r2.close();
+        std::remove(sp_1a_p.c_str());
+        std::remove(sp_1b_p.c_str());
+        std::printf("[PASS] Phase E14-B Clean Self-Play v4 (4T 30g pairs=%llu + 1T deterministic, samples=%llu, leaf=0, ood=0)\n",
+                    static_cast<unsigned long long>(smoke_pairs),
+                    static_cast<unsigned long long>(st1.samples_written));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3440,6 +3565,7 @@ int main() {
     test_eofm_trainer_all();
     test_p2core_trainer();
     test_clean_v3_selfplay();
+    test_clean_v4_selfplay();
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }
