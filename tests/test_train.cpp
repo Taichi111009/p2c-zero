@@ -3533,6 +3533,318 @@ static void test_clean_v4_selfplay() {
     }
 }
 
+template <typename TrainerT, typename EvalT>
+static void verify_hier_map_e15a(int exp_ptypes, uint32_t exp_cp, uint32_t exp_cc, size_t exp_apats) {
+        const auto hm = TrainerT::build_hier_parent_map();
+        assert(hm.num_parent_types == exp_ptypes);
+        assert(hm.C_p == exp_cp);
+        assert(hm.C_c == exp_cc);
+        assert(hm.active_parent_pats.size() == exp_apats);
+
+        const auto& tbl = EvalT::tables();
+        std::mt19937_64 rng(0xE15A0001ULL + exp_cp);
+        std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+        std::vector<float> wp(hm.C_p), wc(hm.C_c);
+        for (float& v : wp) v = dist(rng);
+        for (float& v : wc) v = dist(rng);
+
+        // Fold into raw table
+        std::vector<float> w_raw(EvalT::kTotalStates, 0.0f);
+        for (int i = 0; i < EvalT::kTotalStates; ++i) {
+            const uint32_t cid = hm.raw_to_canon[static_cast<size_t>(i)];
+            float val = wc[cid];
+            const uint16_t pid = hm.child_to_parent[cid];
+            if (pid != TrainerT::HierParentMap::kNoParent) {
+                val += wp[pid] * hm.parent_inv_share[pid];
+            }
+            w_raw[static_cast<size_t>(i)] = val;
+        }
+
+        // Verify exact D4 symmetry of folded raw table
+        uint32_t pow3[11];
+        pow3[0] = 1u;
+        for (int i = 1; i <= 10; ++i) pow3[i] = pow3[i - 1] * 3u;
+        for (int tid = 0; tid < EvalT::kNumTypes; ++tid) {
+            const auto& ts = tbl.types[static_cast<size_t>(tid)];
+            if (ts.num_stab <= 1) continue;
+            uint8_t d[10]{};
+            for (uint32_t s = 0u; s < ts.state_count; ++s) {
+                uint32_t tmp = s;
+                for (int i = 0; i < ts.num_cells; ++i) { d[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
+                const float v0 = w_raw[ts.w_offset + s];
+                for (int si = 1; si < ts.num_stab; ++si) {
+                    uint32_t ps = 0u;
+                    for (int i = 0; i < ts.num_cells; ++i) ps += static_cast<uint32_t>(d[ts.stab_perms[si][i]]) * pow3[i];
+                    assert(std::abs(w_raw[ts.w_offset + ps] - v0) < 1e-6f);
+                }
+            }
+        }
+
+        // Verify 100 random boards match pre-fold vs post-fold within < 1e-5
+        double max_err = 0.0;
+        for (int b_i = 0; b_i < 100; ++b_i) {
+            Board b = Board::initial();
+            const int steps = 4 + static_cast<int>(rng() % 45ULL);
+            for (int st = 0; st < steps; ++st) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (m == 0ULL) {
+                    if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                const int cnt = bb::popcount(m);
+                int pick = static_cast<int>(rng() % static_cast<uint64_t>(cnt));
+                int sq = 0;
+                while (m) { sq = bb::ctz(m); m &= (m - 1); if (pick-- == 0) break; }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+            uint16_t eff[EvalT::kNumPatterns];
+            EvalT::extract_indices(b.P, b.O, eff);
+            double pred_pre = 0.0, pred_post = 0.0;
+            for (int p = 0; p < EvalT::kNumPatterns; ++p) {
+                const uint32_t raw_i = tbl.w_off[static_cast<size_t>(p)] + eff[p];
+                pred_pre  += static_cast<double>(wc[hm.raw_to_canon[raw_i]]);
+                pred_post += static_cast<double>(w_raw[raw_i]);
+            }
+            for (const auto& ap : hm.active_parent_pats) {
+                const uint32_t cid = hm.raw_to_canon[tbl.w_off[ap.src_pat_idx] + eff[ap.src_pat_idx]];
+                pred_pre += static_cast<double>(wp[hm.child_to_parent[cid]]);
+            }
+            max_err = std::max(max_err, std::abs(pred_pre - pred_post));
+        }
+        assert(max_err < 1.0e-5);
+}
+
+static void test_p2core_v2_hier_pcg() {
+    // 1. Continuous target formula monotonicity (ply < 24 -> 0, ply 24..41 strictly increasing, ply 42 -> 1.0)
+    {
+        Sample32 s{};
+        s.weight_q8    = 256u;
+        s.depth_eff    = 10u;
+        s.flags        = S32_NONE;
+        s.leaf_val_q8  = 0;
+        s.td_anchor_q8 = 2560; // +10.0 discs
+
+        for (int ply = 0; ply < 24; ++ply) {
+            s.ply = static_cast<uint8_t>(ply);
+            double tgt = -999.0;
+            (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt);
+            assert(std::abs(tgt - 0.0) < 1e-12);
+        }
+        double prev = 0.0;
+        for (int ply = 24; ply <= 41; ++ply) {
+            s.ply = static_cast<uint8_t>(ply);
+            double tgt = -999.0;
+            (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt);
+            assert(tgt > prev && tgt < 10.0);
+            prev = tgt;
+        }
+        s.ply = 42u;
+        double tgt42 = -999.0;
+        const double w42 = P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt42);
+        assert(std::abs(tgt42 - 10.0) < 1e-12);
+        s.ply = 54u;
+        double tgt54 = -999.0;
+        const double w54 = P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt54);
+        assert(std::abs(tgt54 - 10.0) < 1e-12);
+        assert(w42 > w54); // 1.45 vs 1.25 endgame ply weight
+
+        // Exact & truncated overrides
+        s.ply = 30u;
+        s.flags = S32_OFFPOLICY_TRUNC;
+        double tgt_tr = -999.0;
+        (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt_tr);
+        assert(std::abs(tgt_tr - 0.0) < 1e-12);
+        s.flags = S32_ENDGAME_EXACT;
+        double tgt_ex = -999.0;
+        (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt_ex);
+        assert(std::abs(tgt_ex - 10.0) < 1e-12);
+    }
+
+    // 2. HierParentMap verification for both v1 and v2: counts, D4 symmetry, lossless fold-back (<1e-5)
+    verify_hier_map_e15a<P2CoreTrainer,   eval::P2CoreEval>(4, 16686u, 215937u, 20u);
+    verify_hier_map_e15a<P2CoreV2Trainer, eval::P2CoreV2Eval>(6, 23652u, 265950u, 28u);
+
+    // 3. Star-Schur + Stage-Thomas preconditioner M^{-1} symmetry & strict SPD check
+    {
+        const auto hm = P2CoreV2Trainer::build_hier_parent_map();
+        const int ns = 8;
+        const size_t C_p = hm.C_p;
+        const size_t C_c = hm.C_c;
+        const size_t stride = C_p + C_c + 1u + eval::P2CoreV2Eval::kSurplusStates;
+        const size_t P_tot = static_cast<size_t>(ns) * stride;
+        const float le_p = 26.0f;
+
+        std::mt19937_64 rng(0xE15A0002ULL);
+        std::uniform_real_distribution<float> u_pos(0.5f, 5.0f);
+        std::uniform_real_distribution<float> u_vec(-1.0f, 1.0f);
+
+        std::vector<float> diag_full(P_tot, 1.0f);
+        std::vector<float> diag_single_c(static_cast<size_t>(ns) * C_c, 0.0f);
+        for (int st = 0; st < ns; ++st) {
+            const float deg_even = ((st >= 2) ? 1.0f : 0.0f) + ((st + 2 < ns) ? 1.0f : 0.0f);
+            float* df  = diag_full.data() + static_cast<size_t>(st) * stride;
+            float* dsc = diag_single_c.data() + static_cast<size_t>(st) * C_c;
+            for (size_t c = 0u; c < C_c; ++c) {
+                const float ds = u_pos(rng);
+                dsc[c] = ds;
+                df[C_p + c] = ds + 6.0f + deg_even * 16.0f;
+            }
+            for (size_t p = 0u; p < C_p; ++p) {
+                float sum_c = 0.0f;
+                for (uint32_t k = hm.p_child_off[p]; k < hm.p_child_off[p + 1u]; ++k) {
+                    sum_c += dsc[hm.p_child_ids[k]];
+                }
+                df[p] = sum_c / static_cast<float>(hm.parent_share_deg[p]) + 1.0f + deg_even * le_p;
+            }
+            for (size_t j = C_p + C_c; j < stride; ++j) df[j] = u_pos(rng) + 1.0f;
+        }
+
+        P2CoreV2Trainer::HierPrecond pre{};
+        pre.init(ns, C_p, C_c, stride, le_p);
+        auto st_par = [&](auto&& fn) { fn(0, 0, ns); };
+        auto p_par  = [&](auto&& fn) { fn(0, static_cast<size_t>(0), C_p); };
+        pre.factorize(hm, diag_full, diag_single_c, st_par, p_par);
+
+        std::vector<float> x(P_tot), y(P_tot), Mx(P_tot, 0.0f), My(P_tot, 0.0f);
+        for (size_t i = 0u; i < P_tot; ++i) { x[i] = u_vec(rng); y[i] = u_vec(rng); }
+        pre.apply(hm, x, Mx, st_par, p_par);
+        pre.apply(hm, y, My, st_par, p_par);
+
+        double xMy = 0.0, yMx = 0.0, xMx = 0.0, yMy = 0.0;
+        for (size_t i = 0u; i < P_tot; ++i) {
+            xMy += static_cast<double>(x[i]) * static_cast<double>(My[i]);
+            yMx += static_cast<double>(y[i]) * static_cast<double>(Mx[i]);
+            xMx += static_cast<double>(x[i]) * static_cast<double>(Mx[i]);
+            yMy += static_cast<double>(y[i]) * static_cast<double>(My[i]);
+        }
+        assert(xMx > 0.0 && yMy > 0.0);
+        const double sym_rel = std::abs(xMy - yMx) / std::max(1.0, std::abs(xMy));
+        assert(sym_rel < 1.0e-5);
+    }
+
+    // 4. 60-stage P2CoreV2 Hierarchical IRLS-PCG + convex PairRank end-to-end test
+    {
+        const std::string ring_p = "/tmp/p2c_test_e15a_hier_pcg.ring";
+        const std::string out_p  = "/tmp/p2c_test_e15a_hier_pcg.p2z";
+        std::remove(ring_p.c_str());
+        std::remove(out_p.c_str());
+
+        MmapRingBufferV2 ring;
+        assert(ring.open(ring_p, 4096, true, false));
+        std::mt19937_64 rng(0xE15A0003ULL);
+        constexpr uint64_t kCorners = 0x8100000000000081ULL;
+        auto synth_val = [&](uint64_t P, uint64_t O) -> double {
+            const int dc = bb::popcount(P & kCorners) - bb::popcount(O & kCorners);
+            const int dd = bb::popcount(P) - bb::popcount(O);
+            return std::clamp(6.0 * dc + 0.5 * dd, -30.0, 30.0);
+        };
+
+        std::vector<Sample32> singles;
+        std::vector<std::pair<Sample32, Sample32>> pairs;
+        for (int g = 0; g < 60; ++g) {
+            Board b = Board::initial();
+            for (int ply = 0; ply < 56; ++ply) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (m == 0ULL) {
+                    if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                const double v = synth_val(b.P, b.O);
+                if ((ply % 3) == 0) {
+                    Sample32 s{};
+                    s.P            = b.P;
+                    s.O            = b.O;
+                    s.leaf_val_q8  = discs_to_q8(v);
+                    s.td_anchor_q8 = discs_to_q8(v);
+                    s.weight_q8    = 256u;
+                    s.ply          = static_cast<uint8_t>(ply);
+                    s.depth_eff    = (ply >= 42) ? 64u : 10u;
+                    s.flags        = (ply >= 42) ? S32_ENDGAME_EXACT : S32_NONE;
+                    singles.push_back(s);
+                }
+                // Synthesize sibling PairRank pairs when >= 2 legal moves have >= 1.5 disc gap
+                if (bb::popcount(m) >= 2 && ply >= 10 && ply <= 44 && pairs.size() < 240u) {
+                    int best_sq = -1, worst_sq = -1;
+                    double best_sc = -1e9, worst_sc = 1e9;
+                    uint64_t mm = m;
+                    while (mm) {
+                        const int sq = bb::ctz(mm);
+                        mm &= (mm - 1);
+                        const Board c = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                        const double rsc = -synth_val(c.P, c.O);
+                        if (rsc > best_sc) { best_sc = rsc; best_sq = sq; }
+                        if (rsc < worst_sc) { worst_sc = rsc; worst_sq = sq; }
+                    }
+                    if (best_sq != worst_sq && (best_sc - worst_sc) >= 1.5) {
+                        const Board c1 = apply_move(b, best_sq, bb::calc_flip(b.P, b.O, best_sq));
+                        const Board c2 = apply_move(b, worst_sq, bb::calc_flip(b.P, b.O, worst_sq));
+                        Sample32 s1{}, s2{};
+                        s1.P = c1.P; s1.O = c1.O; s1.ply = static_cast<uint8_t>(ply + 1);
+                        s1.leaf_val_q8 = s1.td_anchor_q8 = discs_to_q8(-best_sc);
+                        s1.root_q_q8 = discs_to_q8(best_sc);
+                        s1.weight_q8 = 256u; s1.depth_eff = 9u; s1.flags = S32_ROOT_SIGN_NEG; s1.pair_salt = 1u;
+
+                        s2.P = c2.P; s2.O = c2.O; s2.ply = static_cast<uint8_t>(ply + 1);
+                        s2.leaf_val_q8 = s2.td_anchor_q8 = discs_to_q8(-worst_sc);
+                        s2.root_q_q8 = discs_to_q8(worst_sc);
+                        s2.weight_q8 = 256u; s2.depth_eff = 6u;
+                        s2.flags = static_cast<uint8_t>(S32_ROOT_SIGN_NEG | S32_PAIR_SECOND); s2.pair_salt = 1u;
+                        pairs.emplace_back(s1, s2);
+                    }
+                }
+                const int cnt = bb::popcount(m);
+                int pick = static_cast<int>(rng() % static_cast<uint64_t>(cnt));
+                int sq = 0;
+                while (m) { sq = bb::ctz(m); m &= (m - 1); if (pick-- == 0) break; }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+        }
+        ring.append_samples(singles, pairs);
+
+        P2CoreTrainConfig hcfg{};
+        hcfg.num_threads     = 2;
+        hcfg.num_stages      = 60;
+        hcfg.use_pcg         = true;
+        hcfg.pcg_hier        = true;
+        hcfg.pcg_outer       = 4;
+        hcfg.pcg_inner       = 10;
+        hcfg.pcg_pair_weight = 0.35f;
+        hcfg.pcg_pair_tau    = 3.0f;
+        hcfg.train_nl_head   = false;
+        hcfg.train_sigma     = true;
+        hcfg.sigma_epochs    = 2;
+        hcfg.seed            = 0xE15A0004ULL;
+
+        P2CoreV2Trainer tr(hcfg.seed);
+        const auto rep = tr.train_from_ring_v2(ring, out_p, hcfg);
+        assert(rep.saved);
+        assert(rep.pcg_loss_initial > 0.0 && rep.pcg_loss_final < rep.pcg_loss_initial);
+        assert(rep.quant_passed && rep.quant_rms_discs < 0.05);
+        assert(rep.phase1_val.pair_acc >= 0.60);
+
+        auto w = std::make_shared<eval::P2CoreV2Eval::Weights>();
+        assert(w->load(out_p) && w->num_stages() == 60);
+        auto w_sym = std::make_shared<eval::P2CoreV2Eval::Weights>(*w);
+        w_sym->symmetrize();
+        for (int st = 0; st < 60; ++st) {
+            const auto& t1 = w->stages[static_cast<size_t>(st)];
+            const auto& t2 = w_sym->stages[static_cast<size_t>(st)];
+            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            const uint8_t* vp = w->var_ptr(st);
+            for (int i = 0; i < eval::P2CoreV2Eval::kVarStates; ++i) {
+                assert(vp[i] >= 1u);
+            }
+        }
+        ring.close();
+        std::remove(ring_p.c_str());
+        std::remove(out_p.c_str());
+        std::printf("[PASS] Phase E15-A P2CoreV2 Hier-IRLS-PCG (cont-target, v1/v2 HierParentMap fold<1e-5, SPD M^-1, Loss %.1f->%.1f, PairAcc=%.3f, QuantRMS=%.4f)\n",
+                    rep.pcg_loss_initial, rep.pcg_loss_final, rep.phase1_val.pair_acc, rep.quant_rms_discs);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3566,6 +3878,7 @@ int main() {
     test_p2core_trainer();
     test_clean_v3_selfplay();
     test_clean_v4_selfplay();
+    test_p2core_v2_hier_pcg();
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }
