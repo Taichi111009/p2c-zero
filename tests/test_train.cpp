@@ -3845,6 +3845,260 @@ static void test_p2core_v2_hier_pcg() {
     }
 }
 
+
+static void test_p2core_v2_mlp_complete() {
+    // 1. GEMM dispatch vs scalar reference (< 1e-4) + finite-difference gradient check (< 1e-3)
+    {
+        std::mt19937_64 rng(0xE15B1001ULL);
+        std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+        const int M = 19, N = 35, K = 26;
+        std::vector<float> A(static_cast<size_t>(M) * K), B_nt(static_cast<size_t>(N) * K);
+        std::vector<float> B_nn(static_cast<size_t>(K) * N), bias(static_cast<size_t>(N));
+        for (float& v : A)    v = dist(rng);
+        for (float& v : B_nt) v = dist(rng);
+        for (float& v : B_nn) v = dist(rng);
+        for (float& v : bias) v = dist(rng);
+
+        std::vector<float> C_ref(static_cast<size_t>(M) * N, 0.0f), C_got(static_cast<size_t>(M) * N, 0.0f);
+        std::vector<float> scratch_bt;
+        mlp_gemm::gemm_nt_add_bias_scalar(M, N, K, A.data(), B_nt.data(), bias.data(), C_ref.data());
+        mlp_gemm::gemm_nt_add_bias(M, N, K, A.data(), B_nt.data(), bias.data(), C_got.data(), scratch_bt);
+        for (size_t i = 0u; i < C_ref.size(); ++i) assert(std::abs(C_ref[i] - C_got[i]) < 1.0e-4f);
+
+        mlp_gemm::gemm_nn_scalar(M, N, K, A.data(), B_nn.data(), C_ref.data());
+        mlp_gemm::gemm_nn(M, N, K, A.data(), B_nn.data(), C_got.data());
+        for (size_t i = 0u; i < C_ref.size(); ++i) assert(std::abs(C_ref[i] - C_got[i]) < 1.0e-4f);
+
+        std::vector<float> At(static_cast<size_t>(K) * M), C_tn_ref(static_cast<size_t>(M) * N, 0.25f);
+        std::vector<float> C_tn_got = C_tn_ref;
+        for (float& v : At) v = dist(rng);
+        mlp_gemm::gemm_tn_accum_scalar(M, N, K, At.data(), B_nn.data(), C_tn_ref.data());
+        mlp_gemm::gemm_tn_accum(M, N, K, At.data(), B_nn.data(), C_tn_got.data());
+        for (size_t i = 0u; i < C_tn_ref.size(); ++i) assert(std::abs(C_tn_ref[i] - C_tn_got[i]) < 1.0e-4f);
+
+        // Finite-difference gradient check on PatternCompletionMLP (H = 16, B = 8)
+        PatternCompletionMLP mlp{};
+        mlp.init(16, 0xE15B1002ULL);
+        const int B = 8;
+        std::vector<float> X(static_cast<size_t>(B) * PatternCompletionMLP::kInDim);
+        std::vector<float> y(static_cast<size_t>(B)), w(static_cast<size_t>(B));
+        for (float& v : X) v = dist(rng);
+        for (int i = 0; i < B; ++i) {
+            y[static_cast<size_t>(i)] = dist(rng) * 4.0f;
+            w[static_cast<size_t>(i)] = 0.3f + std::abs(dist(rng));
+        }
+        (void)mlp.forward_backward_batch(X.data(), y.data(), w.data(), B);
+        const std::vector<float> gW1_an = mlp.gW1, gb1_an = mlp.gb1;
+        const std::vector<float> gW2_an = mlp.gW2, gb2_an = mlp.gb2;
+        const std::vector<float> gW3_an = mlp.gW3;
+        const float gb3_an = mlp.gb3;
+
+        auto eval_loss = [&]() -> double {
+            mlp.forward_batch(X.data(), B);
+            double acc = 0.0;
+            for (int b = 0; b < B; ++b) {
+                const double e  = static_cast<double>(mlp.y_pred[static_cast<size_t>(b)]) - static_cast<double>(y[static_cast<size_t>(b)]);
+                const double ae = std::abs(e);
+                const double d  = static_cast<double>(PatternCompletionMLP::kHuberDelta);
+                const double l  = (ae <= d) ? (0.5 * e * e) : (d * (ae - 0.5 * d));
+                acc += static_cast<double>(w[static_cast<size_t>(b)]) * l;
+            }
+            return acc / static_cast<double>(B);
+        };
+
+        double max_rel = 0.0;
+        auto check_param = [&](float& param, float g_an) {
+            const float orig = param;
+            constexpr float eps = 1.0f / 256.0f; // exact binary step to minimize float32 cancellation
+            const float p_plus  = orig + eps;
+            const float p_minus = orig - eps;
+            param = p_plus;
+            const double lp = eval_loss();
+            param = p_minus;
+            const double lm = eval_loss();
+            param = orig;
+            const double h = static_cast<double>(p_plus) - static_cast<double>(p_minus);
+            const double g_num = (lp - lm) / h;
+            const double denom = std::max(5.0e-2, std::abs(g_num) + std::abs(static_cast<double>(g_an)));
+            const double rel = std::abs(g_num - static_cast<double>(g_an)) / denom;
+            if (rel > max_rel) max_rel = rel;
+            assert(rel < 1.0e-3);
+        };
+        for (size_t i = 0u; i < mlp.W1.size(); i += 17u) check_param(mlp.W1[i], gW1_an[i]);
+        for (size_t i = 0u; i < mlp.b1.size(); i += 3u)  check_param(mlp.b1[i], gb1_an[i]);
+        for (size_t i = 0u; i < mlp.W2.size(); i += 19u) check_param(mlp.W2[i], gW2_an[i]);
+        for (size_t i = 0u; i < mlp.b2.size(); i += 3u)  check_param(mlp.b2[i], gb2_an[i]);
+        for (size_t i = 0u; i < mlp.W3.size(); i += 2u)  check_param(mlp.W3[i], gW3_an[i]);
+        check_param(mlp.b3, gb3_an);
+    }
+
+    // 2. Strict D4 symmetry of baked output for num_stab >= 2 pattern types
+    {
+        const auto hmap = P2CoreV2Trainer::build_hier_parent_map();
+        const auto& tbl = eval::P2CoreV2Eval::tables();
+        const int ns = 4;
+        const size_t C_c = static_cast<size_t>(hmap.C_c);
+        std::vector<float> w_folded(static_cast<size_t>(ns) * C_c, 0.0f);
+        std::vector<uint32_t> obs(static_cast<size_t>(ns) * C_c, 0u);
+        std::mt19937_64 rng(0xE15B2001ULL);
+        std::uniform_real_distribution<float> uval(-2.0f, 2.0f);
+        for (int st = 0; st < ns; ++st) {
+            for (size_t c = 0u; c < C_c; c += 29u) {
+                w_folded[static_cast<size_t>(st) * C_c + c] = uval(rng);
+                obs[static_cast<size_t>(st) * C_c + c] = 12u;
+            }
+        }
+        const auto res = train_and_bake_table_mlps<eval::P2CoreV2Eval>(
+            hmap, w_folded, obs, ns, 16, 2, 5, 32u, 2, 0xE15B2002ULL);
+        assert(res.train_rows > 0u && res.baked_rows > 0u);
+
+        std::array<uint32_t, 11> pow3{};
+        pow3[0] = 1u;
+        for (int i = 1; i <= 10; ++i) pow3[static_cast<size_t>(i)] = pow3[static_cast<size_t>(i - 1)] * 3u;
+        for (int tid = 0; tid < eval::P2CoreV2Eval::kNumTypes; ++tid) {
+            const auto& ts = tbl.types[static_cast<size_t>(tid)];
+            if (ts.num_cells < 9 || ts.num_stab < 2) continue;
+            uint8_t d[10]{};
+            for (uint32_t s = 0u; s < ts.state_count; s += 7u) {
+                uint32_t tmp = s;
+                for (int i = 0; i < ts.num_cells; ++i) { d[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
+                uint32_t ms = 0u;
+                for (int i = 0; i < ts.num_cells; ++i) {
+                    ms += static_cast<uint32_t>(d[ts.stab_perms[1][i]]) * pow3[static_cast<size_t>(i)];
+                }
+                const uint32_t cid0 = hmap.raw_to_canon[ts.w_offset + s];
+                const uint32_t cid1 = hmap.raw_to_canon[ts.w_offset + ms];
+                for (int st = 0; st < ns; ++st) {
+                    const float v0 = res.w_mlp[static_cast<size_t>(st) * C_c + cid0];
+                    const float v1 = res.w_mlp[static_cast<size_t>(st) * C_c + cid1];
+                    assert(std::abs(v0 - v1) < 1.0e-6f);
+                }
+            }
+        }
+    }
+
+    // 3. Tapered De-Shrunk EB formula: n == 0 -> 100% MLP; n > 32 -> bit-identical to w_folded
+    {
+        const float p_prior  = 1.25f;
+        const float w_mlp    = -2.75f;
+        const float lc       = 6.0f;
+        const float kappa    = 12.0f;
+        // n == 0: w_folded == p_prior => exact 100% MLP output
+        const float v0 = P2CoreV2Trainer::tapered_deshrunk_eb(p_prior, p_prior, w_mlp, 0u, lc, true, kappa);
+        assert(std::abs(v0 - w_mlp) < 1.0e-6f);
+        // n > 32: bit-identical to w_folded
+        const float w_freq = 3.1415926f;
+        const float v33 = P2CoreV2Trainer::tapered_deshrunk_eb(w_freq, p_prior, w_mlp, 33u, lc, true, kappa);
+        assert(std::memcmp(&v33, &w_freq, sizeof(float)) == 0);
+        // small type: bit-identical to w_folded
+        const float v_sm = P2CoreV2Trainer::tapered_deshrunk_eb(w_freq, p_prior, w_mlp, 0u, lc, false, kappa);
+        assert(std::memcmp(&v_sm, &w_freq, sizeof(float)) == 0);
+        // kappa == 0: bit-identical to w_folded
+        const float v_k0 = P2CoreV2Trainer::tapered_deshrunk_eb(w_freq, p_prior, w_mlp, 0u, lc, true, 0.0f);
+        assert(std::memcmp(&v_k0, &w_freq, sizeof(float)) == 0);
+        // n == 21 (midpoint taper = 0.5)
+        const float w_mid = 2.0f;
+        const float v21 = P2CoreV2Trainer::tapered_deshrunk_eb(w_mid, p_prior, w_mlp, 21u, lc, true, kappa);
+        const float exp_deshrunk = ((21.0f + lc) * w_mid - lc * p_prior + kappa * w_mlp) / (21.0f + kappa);
+        const float exp21 = 0.5f * w_mid + 0.5f * exp_deshrunk;
+        assert(std::abs(v21 - exp21) < 1.0e-5f);
+    }
+
+    // 4. 60-stage P2CoreV2 Hier-IRLS-PCG + --mlp-complete + 1-pass MAP PCG E2E smoke
+    {
+        const std::string ring_p = "/tmp/p2c_test_e15b_mlp.ring";
+        const std::string out_p  = "/tmp/p2c_test_e15b_mlp.p2z";
+        std::remove(ring_p.c_str());
+        std::remove(out_p.c_str());
+
+        MmapRingBufferV2 ring;
+        assert(ring.open(ring_p, 4096, true, false));
+        std::mt19937_64 rng(0xE15B3001ULL);
+        constexpr uint64_t kCorners = 0x8100000000000081ULL;
+        auto synth_val = [&](uint64_t P, uint64_t O) -> double {
+            const int dc = bb::popcount(P & kCorners) - bb::popcount(O & kCorners);
+            const int dd = bb::popcount(P) - bb::popcount(O);
+            return std::clamp(6.0 * dc + 0.5 * dd, -30.0, 30.0);
+        };
+
+        std::vector<Sample32> singles;
+        std::vector<std::pair<Sample32, Sample32>> pairs;
+        for (int g = 0; g < 60; ++g) {
+            Board b = Board::initial();
+            for (int ply = 0; ply < 56; ++ply) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (m == 0ULL) {
+                    if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                const double v = synth_val(b.P, b.O);
+                if ((ply % 3) == 0) {
+                    Sample32 s{};
+                    s.P            = b.P;
+                    s.O            = b.O;
+                    s.leaf_val_q8  = discs_to_q8(v);
+                    s.td_anchor_q8 = discs_to_q8(v);
+                    s.weight_q8    = 256u;
+                    s.ply          = static_cast<uint8_t>(ply);
+                    s.depth_eff    = (ply >= 42) ? 64u : 10u;
+                    s.flags        = (ply >= 42) ? S32_ENDGAME_EXACT : S32_NONE;
+                    singles.push_back(s);
+                }
+                const int cnt = bb::popcount(m);
+                int pick = static_cast<int>(rng() % static_cast<uint64_t>(cnt));
+                int sq = 0;
+                while (m) { sq = bb::ctz(m); m &= (m - 1); if (pick-- == 0) break; }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+        }
+        ring.append_samples(singles, pairs);
+
+        P2CoreTrainConfig mcfg{};
+        mcfg.num_threads     = 2;
+        mcfg.num_stages      = 60;
+        mcfg.use_pcg         = true;
+        mcfg.pcg_hier        = true;
+        mcfg.pcg_outer       = 3;
+        mcfg.pcg_inner       = 8;
+        mcfg.mlp_complete    = true;
+        mcfg.mlp_hidden      = 16;
+        mcfg.mlp_epochs      = 3;
+        mcfg.mlp_min_obs     = 3;
+        mcfg.mlp_kappa       = -1.0f;
+        mcfg.mlp_map_pcg     = true;
+        mcfg.mlp_map_inner   = 6;
+        mcfg.train_nl_head   = false;
+        mcfg.train_sigma     = true;
+        mcfg.sigma_epochs    = 2;
+        mcfg.seed            = 0xE15B3002ULL;
+
+        P2CoreV2Trainer tr(mcfg.seed);
+        const auto rep = tr.train_from_ring_v2(ring, out_p, mcfg);
+        assert(rep.saved);
+        assert(rep.quant_passed && rep.quant_rms_discs < 0.05);
+
+        auto w = std::make_shared<eval::P2CoreV2Eval::Weights>();
+        assert(w->load(out_p) && w->num_stages() == 60);
+        auto w_sym = std::make_shared<eval::P2CoreV2Eval::Weights>(*w);
+        w_sym->symmetrize();
+        for (int st = 0; st < 60; ++st) {
+            const auto& t1 = w->stages[static_cast<size_t>(st)];
+            const auto& t2 = w_sym->stages[static_cast<size_t>(st)];
+            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            const uint8_t* vp = w->var_ptr(st);
+            for (int i = 0; i < eval::P2CoreV2Eval::kVarStates; ++i) {
+                assert(vp[i] >= 1u);
+            }
+        }
+        ring.close();
+        std::remove(ring_p.c_str());
+        std::remove(out_p.c_str());
+        std::printf("[PASS] Phase E15-B P2CoreV2 MLP-Complete + Tapered EB + MAP-PCG (FD<1e-3, D4-sym, EB n=0/n>32, QuantRMS=%.4f)\n",
+                    rep.quant_rms_discs);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3879,6 +4133,7 @@ int main() {
     test_clean_v3_selfplay();
     test_clean_v4_selfplay();
     test_p2core_v2_hier_pcg();
+    test_p2core_v2_mlp_complete();
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }

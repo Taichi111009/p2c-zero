@@ -2026,6 +2026,13 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.extra_weight         = static_cast<float>(ap.get_double("--extra-weight", 1.0));
     cfg.extra_skip_d4_leaves = ap.has_flag("--extra-skip-d4-leaves");
     cfg.no_d4_leaf_boost     = ap.has_flag("--no-d4-leaf-boost");
+    cfg.mlp_complete         = ap.has_flag("--mlp-complete");
+    cfg.mlp_hidden           = ap.get_int("--mlp-hidden", 48);
+    cfg.mlp_epochs           = ap.get_int("--mlp-epochs", 25);
+    cfg.mlp_min_obs          = ap.get_int("--mlp-min-obs", 5);
+    cfg.mlp_kappa            = static_cast<float>(ap.get_double("--mlp-kappa", -1.0));
+    cfg.mlp_map_pcg          = !ap.has_flag("--no-mlp-map-pcg");
+    cfg.mlp_map_inner        = ap.get_int("--mlp-map-inner", 10);
     cfg.seed                 = ap.get_u64("--seed", 0xC0DE6401ULL);
 
     p2c::train::P2CorePipelineReport rep{};

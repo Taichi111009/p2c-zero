@@ -62,6 +62,7 @@ TRAIN_HDRS := \
 	src/train/selfplay.hpp \
 	src/train/trainer.hpp \
 	src/train/trainer_eofm.hpp \
+	src/train/mlp_complete.hpp \
 	src/train/trainer_p2core.hpp \
 	src/train/quantize.hpp \
 	src/train/mpc_calibrator.hpp \
