@@ -3983,9 +3983,11 @@ static void test_p2core_v2_mlp_complete() {
         const float w_mlp    = -2.75f;
         const float lc       = 6.0f;
         const float kappa    = 12.0f;
-        // n == 0: w_folded == p_prior => exact 100% MLP output
+        // n == 0: exact 100% MLP output (even when neighbor stage-smoothness makes w_folded != p_prior)
         const float v0 = P2CoreV2Trainer::tapered_deshrunk_eb(p_prior, p_prior, w_mlp, 0u, lc, true, kappa);
         assert(std::abs(v0 - w_mlp) < 1.0e-6f);
+        const float v0_sm = P2CoreV2Trainer::tapered_deshrunk_eb(p_prior + 1.5f, p_prior, w_mlp, 0u, lc, true, 4.0f);
+        assert(std::abs(v0_sm - w_mlp) < 1.0e-6f);
         // n > 32: bit-identical to w_folded
         const float w_freq = 3.1415926f;
         const float v33 = P2CoreV2Trainer::tapered_deshrunk_eb(w_freq, p_prior, w_mlp, 33u, lc, true, kappa);

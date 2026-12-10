@@ -144,6 +144,9 @@ public:
         if (n > 32u || !is_large || kappa <= 0.0f) {
             return w_folded;
         }
+        if (n == 0u) {
+            return std::clamp(w_mlp, -31.5f, 31.5f);
+        }
         const float nf = static_cast<float>(n);
         const float w_deshrunk = ((nf + lc) * w_folded - lc * p_prior + kappa * w_mlp) / (nf + kappa);
         const float taper = (n <= 10u) ? 1.0f : std::clamp(1.0f - static_cast<float>(n - 10u) / 22.0f, 0.0f, 1.0f);
@@ -2311,15 +2314,19 @@ public:
                         for (int st = s0; st < s1; ++st) {
                             const size_t off = static_cast<size_t>(st) * C_c;
                             for (size_t c = 0u; c < C_c; ++c) {
-                                float le = cfg.pcg_lam0_small;
+                                float le = lam0_c[c];
                                 if (hmap.canon_is_large[c] != 0u) {
                                     const uint32_t n = child_obs_cnt[off + c];
                                     const float kc   = canon_is_cliff[c] ? kappa_cliff : kappa_smooth;
-                                    if (n <= 10u) {
+                                    if (kc <= 0.0f) {
+                                        le = lam0_c[c];
+                                    } else if (n <= 10u) {
                                         le = kc;
                                     } else if (n <= 32u) {
                                         const float taper = std::clamp(1.0f - static_cast<float>(n - 10u) / 22.0f, 0.0f, 1.0f);
                                         le = kc * taper + cfg.pcg_lam0_small * (1.0f - taper);
+                                    } else {
+                                        le = cfg.pcg_lam0_small;
                                     }
                                 }
                                 lam_eb[off + c] = std::max(1.0e-3f, le);
