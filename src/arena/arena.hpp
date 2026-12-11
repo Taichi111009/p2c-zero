@@ -26,7 +26,7 @@ struct ArenaConfig {
     int        endgame_empties          = 12;
     int        endgame_mpc_empties      = 0;
     float      endgame_mpc_t            = 1.85f;
-    int        endgame_mpc_leaf_exact   = 16;
+    int        endgame_mpc_leaf_exact   = 12;
     int        cand_endgame_wld_empties = 0;
     int        base_endgame_wld_empties = 0;
     bool       cand_multi_stage_mpc     = false;

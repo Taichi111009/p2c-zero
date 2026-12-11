@@ -311,7 +311,7 @@ struct EdaxBenchConfig {
     int         endgame_wld_empties    = 0;
     int         endgame_mpc_empties    = 0;
     float       endgame_mpc_t          = 1.85f;
-    int         endgame_mpc_leaf_exact = 16;
+    int         endgame_mpc_leaf_exact = 12;
     int         num_threads            = 4;
     size_t      tt_mb               = 32;
     bool        mpc_enabled         = false;

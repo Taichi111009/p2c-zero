@@ -537,16 +537,21 @@ static void test_mpc_d16_and_eg_csv_roundtrip(const std::vector<XotOpening>& ope
     namespace fs = std::filesystem;
     for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
         const int ds = eg_mpc_shallow_depth(e);
-        CHECK(ds >= 2 && ds < e);
+        CHECK(ds >= 1 && ds < e);
         CHECK(((e - ds) & 1) == 0);
     }
-    CHECK(eg_mpc_shallow_depth(15) == 3);
-    CHECK(eg_mpc_shallow_depth(19) == 5);
-    CHECK(eg_mpc_shallow_depth(22) == 6);
-    CHECK(eg_mpc_shallow_depth(27) == 7);
-    CHECK(eg_mpc_shallow_depth(29) == 7);
-    CHECK(eg_mpc_shallow_depth(30) == 8);
+    CHECK(MpcTable::kEgMpcMinEmpties == 13);
     CHECK(MpcTable::kEgMpcMaxEmpties == 30);
+    CHECK(eg_mpc_shallow_depth(13) == 1);
+    CHECK(eg_mpc_shallow_depth(14) == 2);
+    CHECK(eg_mpc_shallow_depth(15) == 3);
+    CHECK(eg_mpc_shallow_depth(16) == 2);
+    CHECK(eg_mpc_shallow_depth(19) == 3);
+    CHECK(eg_mpc_shallow_depth(22) == 4);
+    CHECK(eg_mpc_shallow_depth(24) == 4);
+    CHECK(eg_mpc_shallow_depth(27) == 5);
+    CHECK(eg_mpc_shallow_depth(29) == 5);
+    CHECK(eg_mpc_shallow_depth(30) == 6);
 
     std::vector<TrainingSample> pool;
     uint64_t rng = 0xD16E6001ULL;
@@ -721,7 +726,7 @@ static void test_mpc_two_stage_d12_and_d15_recursive_probe(const std::vector<Xot
             CHECK(ee.sigma >= ee_prev.sigma);
         }
     }
-    CHECK(reloaded.eg_sigma_units(30, 6) > reloaded.eg_sigma_units(16, 4));
+    CHECK(reloaded.eg_sigma_units(30, 6) > reloaded.eg_sigma_units(16, 2));
 
     // Verify recursive midgame probe (d=15 -> ds=7 -> ds'=3) terminates cleanly & returns legal move
     TranspositionTable tt(8);
@@ -1808,16 +1813,17 @@ static void test_phase_e7a_eofm_selfplay_dcr_smoke() {
 }
 
 static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOpening>& openings) {
-    // 1. E13-C slimmed endgame ladder schedule + WLD stage verification
+    // 1. E16-C slimmed endgame ladder schedule + WLD stage verification
     CHECK((build_eg_ladder_stages(16, true) == std::vector<uint8_t>{kLadderStageExact}));
     CHECK((build_eg_ladder_stages(17, true) == std::vector<uint8_t>{kLadderStageExact}));
     CHECK((build_eg_ladder_stages(18, true) == std::vector<uint8_t>{kLadderStageExact}));
-    CHECK((build_eg_ladder_stages(20, true, 180) == std::vector<uint8_t>{5, kLadderStageExact}));
-    CHECK((build_eg_ladder_stages(20, true, 179) == std::vector<uint8_t>{5, 2, kLadderStageExact}));
-    CHECK((build_eg_ladder_stages(21, true) == std::vector<uint8_t>{5, 2, kLadderStageWld, kLadderStageExact}));
-    CHECK((build_eg_ladder_stages(22, true) == std::vector<uint8_t>{5, 2, kLadderStageWld, kLadderStageExact}));
-    CHECK((build_eg_ladder_stages(23, true) == std::vector<uint8_t>{5, 3, 2, kLadderStageWld, kLadderStageExact}));
-    CHECK((build_eg_ladder_stages(24, true) == std::vector<uint8_t>{5, 3, 2, kLadderStageWld, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(19, true) == std::vector<uint8_t>{kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(20, true, 150) == std::vector<uint8_t>{5, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(20, true, 149) == std::vector<uint8_t>{5, 3, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(21, true) == std::vector<uint8_t>{5, 3, kLadderStageWld, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(22, true) == std::vector<uint8_t>{5, 3, kLadderStageWld, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(23, true) == std::vector<uint8_t>{5, 4, 3}));
+    CHECK((build_eg_ladder_stages(24, true) == std::vector<uint8_t>{5, 4, 3}));
     CHECK((build_eg_ladder_stages(22, false) == std::vector<uint8_t>{kLadderStageExact}));
 
     // 2. Calibrated estimate_solvable_depth & budget concentration
@@ -1904,6 +1910,88 @@ static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOp
                 sd3000, sd1000);
 }
 
+static void test_phase_e16c_sel_eg_nws_and_budget(const std::vector<XotOpening>& openings) {
+    // 1. Endgame neural_scale clamp [0.90, 1.25] in calc_eg_margin & override_param_eg_c0
+    MpcTable mpc;
+    mpc.set_mean_leaf_sigma(4, 640.0f);
+    mpc.override_param_eg_c0(3.50f, 1.0f);
+    CHECK(mpc.has_param_eg());
+    CHECK(std::abs(mpc.param_eg().c0 - 3.50f) < 1e-4f);
+    CHECK(std::abs(mpc.param_eg().k_eg - 1.00f) < 1e-4f);
+    for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
+        MpcEntry ee{};
+        CHECK(mpc.get_eg_entry(e, ee));
+        CHECK(ee.valid && ee.sigma > 0.0f);
+    }
+    const MpcEntry unit_e{1.0f, 0.0f, 1000.0f, true};
+    const int m_low  = mpc.calc_eg_margin(unit_e, 1.0f, 40, 100u);   // clamped to 0.90 -> 900
+    const int m_mid  = mpc.calc_eg_margin(unit_e, 1.0f, 40, 640u);   // 1.00 -> 1000
+    const int m_high = mpc.calc_eg_margin(unit_e, 1.0f, 40, 5000u);  // clamped to 1.25 -> 1250
+    CHECK(m_low == 900);
+    CHECK(m_mid == 1000);
+    CHECK(m_high == 1250);
+
+    // 2. Iterative even-disc NWS selective endgame convergence (20..22e strict, 23..24e timed ladder safety)
+    mpc.set_param_mid(MpcTable::ParamMid{});
+    TranspositionTable tt(8);
+    SearchEngine<eval::MobilityEval> eng(tt, &mpc, eval::MobilityEval{});
+    int tested_emp = 0;
+    int converged_nws = 0;
+    for (int target_e = 20; target_e <= 24; ++target_e) {
+        int ply = 0;
+        const Board b = find_rollout_board(openings, static_cast<size_t>(target_e - 18), target_e, ply);
+        if (b.empties() != target_e || bb::get_moves(b.P, b.O) == 0ULL) continue;
+        const uint64_t leg = bb::get_moves(b.P, b.O);
+        SearchConfig sc{};
+        sc.max_depth              = 60;
+        sc.endgame_exact_empties  = 12;
+        sc.endgame_mpc_empties    = 24;
+        sc.endgame_mpc_leaf_exact = 12;
+        sc.num_threads            = 2;
+        sc.mpc_enabled            = true;
+        sc.multi_stage_mpc        = true;
+        sc.static_mpc             = true;
+        sc.endgame_ladder         = true;
+        sc.remaining_game_ms      = 4000;
+        sc.soft_time_limit_ms     = (target_e <= 22) ? 400 : 300;
+        sc.time_limit_ms          = (target_e <= 22) ? 2500 : 900;
+        tt.clear();
+        const auto res = eng.search(b.P, b.O, ply, sc);
+        CHECK(res.best_move >= 0 && res.best_move < 64 && ((leg >> res.best_move) & 1ULL));
+        CHECK(res.score >= -SCORE_MAX && res.score <= SCORE_MAX);
+        CHECK(res.completed_depth >= 1);
+        if (target_e <= 22) {
+            CHECK(res.completed_depth == target_e);
+        }
+        if (res.completed_depth == target_e && !res.exact_endgame) {
+            CHECK((res.score % (2 * SCORE_UNIT)) == 0);
+            ++converged_nws;
+        }
+        ++tested_emp;
+    }
+    CHECK(tested_emp == 5);
+    CHECK(converged_nws >= 2);
+
+    // 3. Symmetric game-clock budget (Black even vs White odd) & 24..21e concentration
+    const int sym_evens[] = {52, 44, 30, 26, 24, 22, 20, 18};
+    for (int e : sym_evens) {
+        int sb = 0, hb = 0, sw = 0, hw = 0;
+        compute_move_time_budget(3000, e, sb, hb);
+        compute_move_time_budget(3000, e - 1, sw, hw);
+        CHECK(std::abs(sb - sw) <= 2);
+        CHECK(std::abs(hb - hw) <= 2);
+    }
+    int s30 = 0, h30 = 0, s24 = 0, h24 = 0, s22 = 0, h22 = 0;
+    compute_move_time_budget(3000, 30, s30, h30);
+    compute_move_time_budget(3000, 24, s24, h24);
+    compute_move_time_budget(3000, 22, s22, h22);
+    CHECK(s24 > s30);
+    CHECK(s22 > s24);
+    CHECK(h24 > s24 && h22 > s22);
+
+    std::printf("[PASS] Phase E16-C EG-MPC [0.90,1.25] scale, override_param_eg_c0, sel_eg NWS (20..24e) & symmetric budget\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -1929,6 +2017,7 @@ int main() {
     test_phase_e6c_mpc_level_tag_regression(openings);
     test_phase_e7a_eofm_selfplay_dcr_smoke();
     test_phase_e7c_skip_ladder_and_partial_proof(openings);
+    test_phase_e16c_sel_eg_nws_and_budget(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);

@@ -17,13 +17,16 @@ inline constexpr int eg_d2_shallow_depth(int d) noexcept {
     return 2 * (d / 4) + (d & 1);
 }
 
-// Parity-matched shallow depth schedule for selective endgame search (15..28 empties).
+// Parity-matched shallow depth schedule for selective endgame search (13..30 empties).
 // Preserves (empties - ds) % 2 == 0 so side-to-move at leaf matches parity.
-// Produces: 15->3, 16->4, 17->3, 18->4, 19->5, 20->4, 21->5, 22->6, 23->5, 24->6, 25->5, 26->6, 27->7, 28->6.
+// Produces: 13->1, 14->2, 15->3, 16->2, 17->3, 18->2, 19->3, 20->4, 21->3, 22->4,
+//           23->5, 24->4, 25->5, 26->6, 27->5, 28->6, 29->5, 30->6.
 inline constexpr int eg_mpc_shallow_depth(int empties) noexcept {
-    const int q = (empties + 2) / 4;
-    const int ds = q - ((q ^ empties) & 1);
-    return (ds >= 2) ? ds : ((empties & 1) ? 3 : 2);
+    if (empties <= 14) return (empties & 1) ? 1 : 2;
+    if (empties <= 18) return (empties & 1) ? 3 : 2;
+    if (empties <= 22) return (empties & 1) ? 3 : 4;
+    if (empties <= 25) return (empties & 1) ? 5 : 4;
+    return (empties & 1) ? 5 : 6;
 }
 
 struct MpcEntry {
@@ -47,7 +50,7 @@ public:
     static constexpr int kNumBuckets      = 6;  // ply / 10 clamped to [0, 5]
     static constexpr int kMinDepth        = 2;
     static constexpr int kMaxDepth        = 24;
-    static constexpr int kEgMpcMinEmpties = 15;
+    static constexpr int kEgMpcMinEmpties = 13;
     static constexpr int kEgMpcMaxEmpties = 30;
 
     struct ParamMid {
@@ -60,10 +63,10 @@ public:
     };
 
     struct ParamEg {
-        float c0     = 4.50f;
+        float c0     = 3.50f;
         float gamma1 = 0.50f;
         float gamma2 = 0.15f;
-        float k_eg   = 1.05f;
+        float k_eg   = 1.00f;
     };
 
     static constexpr float selectivity_t(uint8_t lvl) noexcept {
@@ -231,6 +234,17 @@ public:
 
     void set_param_mid(const ParamMid& pm) noexcept { param_mid_ = pm; has_param_mid_ = true; }
     void set_param_eg(const ParamEg& pe) noexcept   { param_eg_ = pe; has_param_eg_ = true; }
+    void override_param_eg_c0(float c0, float k_eg = 1.0f) noexcept {
+        if (c0 <= 0.05f || k_eg <= 0.1f) return;
+        param_eg_.c0 = c0;
+        param_eg_.k_eg = k_eg;
+        has_param_eg_ = true;
+        for (int e = kEgMpcMinEmpties; e <= kEgMpcMaxEmpties; ++e) {
+            const int ds = eg_mpc_shallow_depth(e);
+            const float sig = eval_param_eg_units(param_eg_, e, ds);
+            eg_entries_[e] = MpcEntry{1.0f, 0.0f, sig, true};
+        }
+    }
     bool has_param_mid() const noexcept { return has_param_mid_; }
     bool has_param_eg() const noexcept  { return has_param_eg_; }
     const ParamMid& param_mid() const noexcept { return param_mid_; }
@@ -485,7 +499,12 @@ public:
 
     int calc_eg_margin(const MpcEntry& e, float eg_t, int ply,
                        uint16_t leaf_sigma = 0) const noexcept {
-        const float scale = neural_scale(leaf_sigma, ply);
+        float scale = 1.0f;
+        if (leaf_sigma > 0) {
+            const int pb = std::clamp(ply / 10, 0, kNumBuckets - 1);
+            const float mean_s = (mean_leaf_sigma_[pb] > 1.0f) ? mean_leaf_sigma_[pb] : 640.0f;
+            scale = std::clamp(static_cast<float>(leaf_sigma) / mean_s, 0.90f, 1.25f);
+        }
         return static_cast<int>(std::ceil(eg_t * scale * e.sigma));
     }
 

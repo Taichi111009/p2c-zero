@@ -804,6 +804,7 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
     mcfg.calibrate_endgame    = !ap.has_flag("--no-eg-calib");
     mcfg.eg_max_empties       = ap.get_int("--eg-max", 22);
     mcfg.eg_samples_per_empty = ap.get_int("--eg-samples", 192);
+    mcfg.eg_k_scale           = static_cast<float>(ap.get_double("--eg-k-scale", 0.72));
 
     bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
         const auto cr = p2c::train::calibrate_mpc(ev, pool, out_csv, mcfg);
@@ -1359,7 +1360,7 @@ inline int cmd_train_eg_mo_v3(const ArgParser& ap) {
             if (emp < 10 || emp > 28) continue;
 
             const uint64_t key = p2c::hash_board(s.P, s.O);
-            const bool is_val = ((key % 20ULL) == 0ULL);
+            const bool is_val = (((key >> 1) % 20ULL) == 0ULL);
             if (is_val) {
                 if (val_samples.size() >= kMaxVal) continue;
             } else {
@@ -2485,10 +2486,16 @@ inline int cmd_arena(const ArgParser& ap) {
     p2c::search::MpcTable cand_mpc, base_mpc;
     const p2c::search::MpcTable* cand_mpc_ptr = nullptr;
     const p2c::search::MpcTable* base_mpc_ptr = nullptr;
+    const double shared_eg_c0 = ap.get_double("--eg-mpc-c0", 0.0);
+    const double cand_eg_c0   = ap.get_double("--cand-eg-mpc-c0", shared_eg_c0);
+    const double base_eg_c0   = ap.get_double("--base-eg-mpc-c0", shared_eg_c0);
     if (!cand_mpc_p.empty()) {
         if (!p2c::train::load_calibrated_mpc(cand_mpc_p, cand_mpc)) {
             std::fprintf(stderr, "Error: failed to load candidate MPC CSV '%s'\n", cand_mpc_p.c_str());
             return 1;
+        }
+        if (cand_eg_c0 > 0.0) {
+            cand_mpc.override_param_eg_c0(static_cast<float>(cand_eg_c0), 1.0f);
         }
         cand_mpc_ptr = &cand_mpc;
     }
@@ -2496,6 +2503,9 @@ inline int cmd_arena(const ArgParser& ap) {
         if (!p2c::train::load_calibrated_mpc(base_mpc_p, base_mpc)) {
             std::fprintf(stderr, "Error: failed to load baseline MPC CSV '%s'\n", base_mpc_p.c_str());
             return 1;
+        }
+        if (base_eg_c0 > 0.0) {
+            base_mpc.override_param_eg_c0(static_cast<float>(base_eg_c0), 1.0f);
         }
         base_mpc_ptr = &base_mpc;
     }
@@ -2514,7 +2524,7 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.endgame_empties          = ap.get_int("--endgame", 12);
     cfg.endgame_mpc_empties      = ap.get_int("--endgame-mpc", 0);
     cfg.endgame_mpc_t            = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
-    cfg.endgame_mpc_leaf_exact   = ap.get_int("--endgame-mpc-leaf", 16);
+    cfg.endgame_mpc_leaf_exact   = ap.get_int("--endgame-mpc-leaf", 12);
     cfg.cand_endgame_wld_empties = ap.get_int("--cand-endgame-wld", shared_wld);
     cfg.base_endgame_wld_empties = ap.get_int("--base-endgame-wld", shared_wld);
     cfg.cand_multi_stage_mpc     = shared_mmpc || ap.has_flag("--cand-multi-mpc");
@@ -2600,7 +2610,11 @@ inline int cmd_bench_edax(const ArgParser& ap) {
 
     p2c::search::MpcTable mpc;
     const p2c::search::MpcTable* mpc_ptr = nullptr;
+    const double eg_mpc_c0 = ap.get_double("--eg-mpc-c0", 0.0);
     if (!mpc_p.empty() && p2c::train::load_calibrated_mpc(mpc_p, mpc)) {
+        if (eg_mpc_c0 > 0.0) {
+            mpc.override_param_eg_c0(static_cast<float>(eg_mpc_c0), 1.0f);
+        }
         mpc_ptr = &mpc;
     }
 
@@ -2635,7 +2649,7 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.endgame_wld_empties    = ap.get_int("--endgame-wld", 0);
     cfg.endgame_mpc_empties    = ap.get_int("--endgame-mpc", 0);
     cfg.endgame_mpc_t          = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
-    cfg.endgame_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", 16);
+    cfg.endgame_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", 12);
     cfg.num_threads            = ap.get_int("--threads", 4);
     cfg.tt_mb               = static_cast<size_t>(ap.get_int("--tt-mb", 32));
     cfg.mpc_enabled         = (mpc_ptr != nullptr);
@@ -2711,7 +2725,7 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     const int eg_wld            = ap.get_int("--endgame-wld", 0);
     const int eg_mpc_empties    = ap.get_int("--endgame-mpc", 0);
     const float eg_mpc_t        = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
-    const int eg_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", 16);
+    const int eg_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", 12);
     const int threads           = std::max(1, ap.get_int("--threads", 4));
     const size_t tt_mb          = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 256)));
     const bool run_exact        = ap.has_flag("--exact");
@@ -2762,7 +2776,11 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
 
     p2c::search::MpcTable mpc;
     const p2c::search::MpcTable* mpc_ptr = nullptr;
+    const double eg_mpc_c0 = ap.get_double("--eg-mpc-c0", 0.0);
     if (!mpc_p.empty() && p2c::train::load_calibrated_mpc(mpc_p, mpc)) {
+        if (eg_mpc_c0 > 0.0) {
+            mpc.override_param_eg_c0(static_cast<float>(eg_mpc_c0), 1.0f);
+        }
         mpc_ptr = &mpc;
     }
 

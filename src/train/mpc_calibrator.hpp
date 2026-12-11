@@ -34,6 +34,7 @@ struct MpcCalibConfig {
     bool     calibrate_endgame    = true;
     int      eg_max_empties       = 22;
     int      eg_samples_per_empty = 192;
+    float    eg_k_scale           = 0.72f;
 };
 
 struct MpcCalibResult {
@@ -146,7 +147,7 @@ inline double compute_eg_sigma_target_discs(std::vector<double>& errs_discs) noe
     std::sort(errs_discs.begin(), errs_discs.end());
     const double q875_pos = quantile_sorted(errs_discs, 0.875);
     const double q875_neg = -quantile_sorted(errs_discs, 0.125);
-    const double sig_q = std::max(q875_pos, q875_neg) / 1.15035;
+    const double sig_q = 0.5 * (q875_pos + q875_neg) / 1.15035;
     return std::max(0.25, sig_q);
 }
 
@@ -600,8 +601,8 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
     }
 
     if (cfg.calibrate_endgame && !eg_cells.empty()) {
-        constexpr double best_g1 = 0.45;
-        constexpr double best_g2 = 0.20;
+        constexpr double best_g1 = 0.50;
+        constexpr double best_g2 = 0.15;
         double num = 0.0, den = 0.0;
         for (const auto& ec : eg_cells) {
             const double f = std::pow(static_cast<double>(std::max(1, ec.emp - ec.ds)) / 12.0, best_g1)
@@ -609,7 +610,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
             num += f * ec.target;
             den += f * f;
         }
-        const double best_c0 = (den > 1.0e-12) ? std::max(0.5, num / den) : 4.5;
+        const double best_c0 = (den > 1.0e-12) ? std::max(0.5, num / den) : 3.5;
         double best_sse = 0.0;
         for (const auto& ec : eg_cells) {
             const double f = std::pow(static_cast<double>(std::max(1, ec.emp - ec.ds)) / 12.0, best_g1)
@@ -631,7 +632,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
             static_cast<float>(best_c0),
             static_cast<float>(best_g1),
             static_cast<float>(best_g2),
-            1.00f
+            std::clamp(cfg.eg_k_scale, 0.25f, 2.0f)
         };
         table.set_param_eg(res.param_eg);
 
@@ -664,7 +665,8 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
         std::printf("MPC ParamEg:  c0=%.3f gamma1=%.3f gamma2=%.3f k_eg=%.2f R2=%.4f (cells=%d)\n",
                     res.param_eg.c0, res.param_eg.gamma1, res.param_eg.gamma2,
                     res.param_eg.k_eg, res.eg_r2, res.eg_pairs_fitted);
-        std::printf("  eg16=%.2f eg18=%.2f eg20=%.2f eg22=%.2f eg26=%.2f eg30=%.2f discs\n",
+        std::printf("  eg14=%.2f eg16=%.2f eg18=%.2f eg20=%.2f eg22=%.2f eg26=%.2f eg30=%.2f discs\n",
+                    table.eg_sigma_units(14, search::eg_mpc_shallow_depth(14)) / 128.0f,
                     table.eg_sigma_units(16, search::eg_mpc_shallow_depth(16)) / 128.0f,
                     table.eg_sigma_units(18, search::eg_mpc_shallow_depth(18)) / 128.0f,
                     table.eg_sigma_units(20, search::eg_mpc_shallow_depth(20)) / 128.0f,
