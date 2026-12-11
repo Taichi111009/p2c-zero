@@ -2732,14 +2732,19 @@ private:
                         if (back_moves == 0ULL) {
                             child_sc = final_disc_diff(cP, cO) * SCORE_UNIT;
                         } else {
-                            if constexpr (Eval::kIncremental) {
-                                eval.make_move(P, O, sq, fl);
-                                eval.make_pass();
-                            }
-                            const eval::EvalOutput eo = eval.evaluate_with_moves(cO, cP, ply + 1, back_moves);
-                            if constexpr (Eval::kIncremental) {
-                                eval.unmake_pass();
-                                eval.unmake_move(P, O, sq, fl);
+                            eval::EvalOutput eo;
+                            if (pre_d1_st != nullptr) {
+                                eo = eval.evaluate_stateless(cO, cP, ply + 1);
+                            } else {
+                                if constexpr (Eval::kIncremental) {
+                                    eval.make_move(P, O, sq, fl);
+                                    eval.make_pass();
+                                }
+                                eo = eval.evaluate_with_moves(cO, cP, ply + 1, back_moves);
+                                if constexpr (Eval::kIncremental) {
+                                    eval.unmake_pass();
+                                    eval.unmake_move(P, O, sq, fl);
+                                }
                             }
                             child_sc = -std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
                         }
