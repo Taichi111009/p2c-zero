@@ -1981,15 +1981,47 @@ static void test_phase_e16c_sel_eg_nws_and_budget(const std::vector<XotOpening>&
         CHECK(std::abs(sb - sw) <= 2);
         CHECK(std::abs(hb - hw) <= 2);
     }
-    int s30 = 0, h30 = 0, s24 = 0, h24 = 0, s22 = 0, h22 = 0;
+    int s48 = 0, h48 = 0, s30 = 0, h30 = 0, s24 = 0, h24 = 0, s22 = 0, h22 = 0, s20 = 0, h20 = 0;
+    compute_move_time_budget(3000, 48, s48, h48);
     compute_move_time_budget(3000, 30, s30, h30);
     compute_move_time_budget(3000, 24, s24, h24);
     compute_move_time_budget(3000, 22, s22, h22);
+    compute_move_time_budget(3000, 20, s20, h20);
     CHECK(s24 > s30);
     CHECK(s22 > s24);
+    CHECK(s20 > 3 * s48);
     CHECK(h24 > s24 && h22 > s22);
 
-    std::printf("[PASS] Phase E16-C EG-MPC [0.90,1.25] scale, override_param_eg_c0, sel_eg NWS (20..24e) & symmetric budget\n");
+    // 4. Phase E16-C2 regression: partial-bound exact TT hit (score_lo != score_hi, MOVE_NONE) must NEVER return d=0
+    {
+        int ply20 = 0;
+        const Board b20 = find_rollout_board(openings, 2, 20, ply20);
+        CHECK(b20.empties() == 20);
+        const uint64_t leg20 = bb::get_moves(b20.P, b20.O);
+        CHECK(leg20 != 0ULL);
+        tt.clear();
+        tt.store(hash_board(b20.P, b20.O), 20, true, 0,
+                 static_cast<int16_t>(-SCORE_INF), static_cast<int16_t>(0),
+                 MOVE_NONE, 0, 1);
+        SearchConfig sc20{};
+        sc20.max_depth              = 60;
+        sc20.endgame_exact_empties  = 12;
+        sc20.endgame_mpc_empties    = 24;
+        sc20.endgame_mpc_leaf_exact = 12;
+        sc20.num_threads            = 2;
+        sc20.mpc_enabled            = true;
+        sc20.multi_stage_mpc        = true;
+        sc20.static_mpc             = true;
+        sc20.endgame_ladder         = true;
+        sc20.remaining_game_ms      = 500;
+        sc20.soft_time_limit_ms     = 40;
+        sc20.time_limit_ms          = 60;
+        const auto res20 = eng.search(b20.P, b20.O, ply20, sc20);
+        CHECK(res20.completed_depth >= 1);
+        CHECK(res20.best_move >= 0 && res20.best_move < 64 && ((leg20 >> res20.best_move) & 1ULL));
+    }
+
+    std::printf("[PASS] Phase E16-C/C2 EG-MPC [0.90,1.25] scale, override_param_eg_c0, sel_eg NWS (20..24e), partial-TT non-d0 & symmetric budget\n");
 }
 
 int main() {
