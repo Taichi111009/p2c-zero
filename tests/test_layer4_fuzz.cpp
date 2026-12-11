@@ -504,7 +504,178 @@ static void test_e13b_midgame_exact_p2core() {
     std::printf("[PASS] Phase E13-B P2Core d=9 non-MPC exact match (pv_tt_, 1-ply MO, PV-IID, adaptive Aspiration)\n");
 }
 
+
+static void test_e16a_endgame_helpers() {
+    using namespace p2c::search::detail;
+    uint64_t rng = 0xE16A000012345678ULL;
+    auto next_u64 = [&]() -> uint64_t {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        return rng * 2685821657736338717ULL;
+    };
+
+    // 1. bb::popcount_corners on 10,000 random bitboards (+ edge cases)
+    const uint64_t kCornerMask = 0x8100000000000081ULL;
+    for (int i = 0; i < 16; ++i) {
+        uint64_t b = 0ULL;
+        if (i & 1) b |= (1ULL << 0);
+        if (i & 2) b |= (1ULL << 7);
+        if (i & 4) b |= (1ULL << 56);
+        if (i & 8) b |= (1ULL << 63);
+        assert(bb::popcount_corners(b) == bb::popcount(b & kCornerMask));
+    }
+    for (int i = 0; i < 10000; ++i) {
+        const uint64_t b = next_u64();
+        assert(bb::popcount_corners(b) == bb::popcount(b & kCornerMask));
+    }
+
+    // 2. solve_1_nws on 10,000 random 1-empty boards (normal, pass, double-pass)
+    auto oracle_solve_1 = [](uint64_t P, int pos) -> int {
+        const uint64_t O = ~(P | (1ULL << pos));
+        const int base = 2 * bb::popcount(P) - 64;
+        const int p_flips = bb::count_last_flip_fast(P, pos);
+        if (p_flips > 0) {
+            return base + 2 * p_flips + 2;
+        }
+        const int o_flips = bb::count_last_flip_fast(O, pos);
+        if (o_flips > 0) {
+            return base - 2 * o_flips;
+        }
+        const int p_cnt = bb::popcount(P);
+        const int o_cnt = 63 - p_cnt;
+        if (p_cnt > o_cnt) return p_cnt - o_cnt + 1;
+        if (p_cnt < o_cnt) return p_cnt - o_cnt - 1;
+        return 0;
+    };
+
+    int tested_normal = 0, tested_pass = 0, tested_double_pass = 0;
+    for (int i = 0; i < 10000; ++i) {
+        const int pos = static_cast<int>(next_u64() & 63ULL);
+        const uint64_t emp_bit = 1ULL << pos;
+        uint64_t P = next_u64() & ~emp_bit;
+        // Bias some cases toward sparse P, dense P, and monochromatic (double-pass) boards
+        if ((i % 50) == 0) P = 0ULL;
+        else if ((i % 50) == 1) P = ~emp_bit;
+        else if ((i % 5) == 0) P &= next_u64() & next_u64();
+        else if ((i % 5) == 1) P |= (next_u64() | next_u64()) & ~emp_bit;
+        const uint64_t O = ~(P | emp_bit);
+        const int pf = bb::count_last_flip_fast(P, pos);
+        const int of = bb::count_last_flip_fast(O, pos);
+        if (pf > 0) ++tested_normal;
+        else if (of > 0) ++tested_pass;
+        else ++tested_double_pass;
+
+        const int exact = oracle_solve_1(P, pos);
+        uint64_t nodes = 0;
+        // Full-window check (alpha = -65)
+        const int sc_full = solve_1_nws(P, -65, pos, nodes);
+        assert(sc_full == exact);
+        // NWS alpha-bound checks around exact score
+        for (int delta : {-2, -1, 0, 1}) {
+            const int alpha = exact + delta;
+            const int sc_nws = solve_1_nws(P, alpha, pos, nodes);
+            if (exact > alpha) {
+                assert(sc_nws > alpha);
+            } else {
+                assert(sc_nws <= alpha);
+            }
+            // When pass path doesn't early-cut or normal path runs, exactness holds
+            if (pf > 0 || sc_nws > alpha) {
+                assert(sc_nws == exact);
+            }
+        }
+    }
+    assert(tested_normal > 1000 && tested_pass > 1000 && tested_double_pass > 100);
+
+    // 3. decode_qcnt_masks across all 495 partitions of 0..8 empties + remove_empty_64 / find_empty_idx_64
+    int partition_count = 0;
+    for (int q0 = 0; q0 <= 8; ++q0) {
+        for (int q1 = 0; q0 + q1 <= 8; ++q1) {
+            for (int q2 = 0; q0 + q1 + q2 <= 8; ++q2) {
+                for (int q3 = 0; q0 + q1 + q2 + q3 <= 8; ++q3) {
+                    ++partition_count;
+                    const uint32_t qcnt = static_cast<uint32_t>(q0)
+                                        | (static_cast<uint32_t>(q1) << 4)
+                                        | (static_cast<uint32_t>(q2) << 8)
+                                        | (static_cast<uint32_t>(q3) << 12);
+                    uint32_t odd_m = 0u, lone_m = 0u;
+                    decode_qcnt_masks(qcnt, odd_m, lone_m);
+                    const uint32_t exp_odd = static_cast<uint32_t>(
+                        ((q0 & 1) << 0) | ((q1 & 1) << 1) | ((q2 & 1) << 2) | ((q3 & 1) << 3));
+                    const uint32_t exp_lone = static_cast<uint32_t>(
+                        ((q0 == 1 ? 1 : 0) << 0) | ((q1 == 1 ? 1 : 0) << 1) |
+                        ((q2 == 1 ? 1 : 0) << 2) | ((q3 == 1 ? 1 : 0) << 3));
+                    assert(odd_m == exp_odd);
+                    assert(lone_m == exp_lone);
+                }
+            }
+        }
+    }
+    assert(partition_count == 495);
+
+    // Random build_empties_64 + find_empty_idx_64 + remove_empty_64 sequence down to 0
+    for (int t = 0; t < 2000; ++t) {
+        const int n_init = 1 + static_cast<int>(next_u64() % 8ULL);
+        uint64_t emp_mask = 0ULL;
+        while (bb::popcount(emp_mask) < n_init) {
+            emp_mask |= (1ULL << (next_u64() & 63ULL));
+        }
+        uint64_t el = 0ULL;
+        uint32_t qcnt = 0u;
+        build_empties_64(emp_mask, el, qcnt);
+
+        std::vector<int> vec;
+        for (int i = 0; i < n_init; ++i) {
+            vec.push_back(static_cast<int>((el >> (i * 8)) & 0xFFu));
+        }
+        // Verify sorted by EG_SQUARE_VALUE descending and exact bitmask match
+        uint64_t recon = 0ULL;
+        int q_exp[4] = {0, 0, 0, 0};
+        for (int i = 0; i < n_init; ++i) {
+            recon |= (1ULL << vec[i]);
+            ++q_exp[QUADRANT_ID[vec[i]]];
+            if (i > 0) assert(EG_SQUARE_VALUE[vec[i - 1]] >= EG_SQUARE_VALUE[vec[i]]);
+        }
+        assert(recon == emp_mask);
+        const uint32_t exp_qcnt = static_cast<uint32_t>(q_exp[0])
+                                | (static_cast<uint32_t>(q_exp[1]) << 4)
+                                | (static_cast<uint32_t>(q_exp[2]) << 8)
+                                | (static_cast<uint32_t>(q_exp[3]) << 12);
+        assert(qcnt == exp_qcnt);
+
+        while (!vec.empty()) {
+            const int pick = static_cast<int>(next_u64() % vec.size());
+            const int sq = vec[pick];
+            const int found_idx = find_empty_idx_64(el, sq);
+            assert(found_idx == pick);
+            el = remove_empty_64(el, found_idx);
+            qcnt -= QUADRANT_DEC[sq];
+            --q_exp[QUADRANT_ID[sq]];
+            vec.erase(vec.begin() + pick);
+
+            for (size_t i = 0; i < vec.size(); ++i) {
+                assert(static_cast<int>((el >> (i * 8)) & 0xFFu) == vec[i]);
+            }
+            const uint32_t cur_exp_qcnt = static_cast<uint32_t>(q_exp[0])
+                                        | (static_cast<uint32_t>(q_exp[1]) << 4)
+                                        | (static_cast<uint32_t>(q_exp[2]) << 8)
+                                        | (static_cast<uint32_t>(q_exp[3]) << 12);
+            assert(qcnt == cur_exp_qcnt);
+            uint32_t om = 0u, lm = 0u;
+            decode_qcnt_masks(qcnt, om, lm);
+            for (int q = 0; q < 4; ++q) {
+                assert(((om >> q) & 1u) == static_cast<uint32_t>(q_exp[q] & 1));
+                assert(((lm >> q) & 1u) == static_cast<uint32_t>(q_exp[q] == 1 ? 1 : 0));
+            }
+        }
+    }
+
+    std::printf("[PASS] Phase E16-A endgame helpers (popcount_corners, solve_1_nws, EmptiesList64/qcnt16)\n");
+}
+
 int main() {
+    test_e16a_endgame_helpers();
     test_mpc_eg_d2_and_csv();
     test_e13b_midgame_exact_p2core();
     test_exact_endgame_trigger();
