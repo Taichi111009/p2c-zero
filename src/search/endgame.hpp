@@ -1577,16 +1577,29 @@ public:
             if (b.way[0].key == k) { merge_entry(b.way[0]); return; }
             if (b.way[1].key == k) { merge_entry(b.way[1]); return; }
 
-            const bool empty0 = (b.way[0].key == 0ULL);
-            const bool exact0 = (!empty0 && b.way[0].lo > -65 && b.way[0].lo == b.way[0].hi);
-            const int victim  = empty0 ? 0 : (exact0 ? 1 : 0);
+            LocalTTEntry* dst = nullptr;
+            if (b.way[0].key == 0ULL) {
+                dst = &b.way[0];
+            } else if (b.way[1].key == 0ULL) {
+                dst = &b.way[1];
+            } else {
+                const bool exact0 = (b.way[0].lo > -65 && b.way[0].lo == b.way[0].hi);
+                const bool exact1 = (b.way[1].lo > -65 && b.way[1].lo == b.way[1].hi);
+                if (exact0 && !exact1) {
+                    dst = &b.way[1];
+                } else if (!exact0 && exact1) {
+                    dst = &b.way[0];
+                } else {
+                    b.way[1] = b.way[0];
+                    dst = &b.way[0];
+                }
+            }
 
-            LocalTTEntry& dst = b.way[victim];
-            dst.key         = k;
-            dst.lo          = lo8;
-            dst.hi          = hi8;
-            dst.best_move   = (best_m < 64) ? best_m : MOVE_NONE;
-            dst.second_move = MOVE_NONE;
+            dst->key         = k;
+            dst->lo          = lo8;
+            dst->hi          = hi8;
+            dst->best_move   = (best_m < 64) ? best_m : MOVE_NONE;
+            dst->second_move = MOVE_NONE;
         }
     }
 

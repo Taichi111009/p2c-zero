@@ -671,7 +671,43 @@ static void test_e16a_endgame_helpers() {
         }
     }
 
-    std::printf("[PASS] Phase E16-A endgame helpers (popcount_corners, solve_1_nws, EmptiesList64/qcnt16)\n");
+    // 4. LocalEndgameTT 2-way bucket utilization, LRU shift, exact protection & key==0 normalization
+    {
+        p2c::search::LocalEndgameTT ltt;
+        int lo = 0, hi = 0;
+        uint8_t bm = p2c::MOVE_NONE;
+
+        // Same bucket idx (bits 1..10 identical) for 3 distinct non-exact keys at 8e
+        const uint64_t k1 = (1ULL << 16) | 0x2Au;
+        const uint64_t k2 = (2ULL << 16) | 0x2Au;
+        const uint64_t k3 = (3ULL << 16) | 0x2Au;
+        ltt.store(k1, 8, 2, 65, 10);
+        ltt.store(k2, 8, -65, -4, 11);
+        // Both way[0] and way[1] must be populated and hit
+        assert(ltt.probe(k1, 8, lo, hi, bm) && lo == 2 && hi == 65 && bm == 10);
+        assert(ltt.probe(k2, 8, lo, hi, bm) && lo == -65 && hi == -4 && bm == 11);
+
+        // 3rd non-exact key evicts older way[1] via LRU shift (k1 kept in way[1], k3 in way[0])
+        ltt.store(k3, 8, 6, 65, 12);
+        assert(ltt.probe(k3, 8, lo, hi, bm) && lo == 6 && hi == 65 && bm == 12);
+        assert(ltt.probe(k1, 8, lo, hi, bm) && lo == 2 && hi == 65 && bm == 10);
+        assert(!ltt.probe(k2, 8, lo, hi, bm));
+
+        // Exact entry protection: upgrade k1 to exact, then store k2 -> k3 (non-exact) evicted, k1 preserved
+        ltt.store(k1, 8, 2, 2, 10);
+        ltt.store(k2, 8, -65, -4, 11);
+        assert(ltt.probe(k1, 8, lo, hi, bm) && lo == 2 && hi == 2);
+        assert(ltt.probe(k2, 8, lo, hi, bm) && lo == -65 && hi == -4);
+        assert(!ltt.probe(k3, 8, lo, hi, bm));
+
+        // key == 0ULL normalization at 7e and 9e
+        ltt.store(0ULL, 7, 4, 4, 20);
+        assert(ltt.probe(0ULL, 7, lo, hi, bm) && lo == 4 && hi == 4 && bm == 20);
+        ltt.store(0ULL, 9, -2, 65, 21);
+        assert(ltt.probe(0ULL, 9, lo, hi, bm) && lo == -2 && hi == 65 && bm == 21);
+    }
+
+    std::printf("[PASS] Phase E16-A endgame helpers (popcount_corners, solve_1_nws, EmptiesList64/qcnt16, LocalTT 2-way)\n");
 }
 
 int main() {
