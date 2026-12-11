@@ -708,6 +708,10 @@ struct DcrSelfPlayConfig {
     float    deviate_prob      = 0.30f; // Probability of close 2nd-best deviation per game (v4)
     int      deviate_max_gap_disc = 2;  // Max score gap in discs for close 2nd-best deviation (v4)
     float    pair_prob         = 0.25f; // Probability of recording 1-ply sibling PairRank pair on close midgame (v4)
+    bool     clean_v5          = false; // Wide-Diversity Clean Self-Play v5 (6..44 open + eg OOD probe)
+    int      min_record_ply    = 0;     // Skip recording midgame root/pair samples with ply < min_record_ply
+    bool     eg_ood_probe      = false; // Warm-TT endgame OOD branch probe (auto-true in clean_v5)
+    float    eg_ood_prob       = 0.35f; // Trigger probability at empties in {16, 12, 8}
     uint16_t gen_id            = 0;
     uint64_t seed              = 0xD0C20001ULL;
     std::shared_ptr<const eval::EndgameMoEval> mo_eval;
@@ -722,6 +726,7 @@ struct DcrSelfPlayStats {
     uint64_t ood_leaf_samples  = 0;
     uint64_t pair_count        = 0;
     uint64_t exact_samples     = 0;
+    uint64_t eg_ood_samples    = 0;
     uint64_t fork_starts       = 0;
     uint64_t pool_games        = 0;
     uint64_t pass_samples      = 0;
@@ -762,6 +767,20 @@ inline int sample_clean_v3_open_plies(Rng64& rng, bool& out_is_deep_open) noexce
     return static_cast<int>(rng.next() % 6ULL);               // U[0, 5] (10%)
 }
 
+inline int sample_clean_v5_open_plies(Rng64& rng, int& out_band) noexcept {
+    const double u = rng.next_unit();
+    if (u < 0.30) {
+        out_band = 0;
+        return 6 + static_cast<int>(rng.next() % 11ULL);      // U[6, 16] (30%)
+    }
+    if (u < 0.70) {
+        out_band = 1;
+        return 17 + static_cast<int>(rng.next() % 14ULL);     // U[17, 30] (40%)
+    }
+    out_band = 2;
+    return 31 + static_cast<int>(rng.next() % 14ULL);         // U[31, 44] (30%)
+}
+
 template <typename Eval>
 inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
                           search::TranspositionTable& tt,
@@ -792,7 +811,45 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     int n_rand = 0;
     int consec_pass = 0;
 
-    if (cfg.clean_v3 || cfg.clean_v4) {
+    if (cfg.clean_v5) {
+        int open_band = 0;
+        n_rand = sample_clean_v5_open_plies(rng, open_band);
+        const int max_attempts = (open_band == 0) ? 1 : 5;
+        const int max_abs_eval = (open_band == 1) ? (18 * SCORE_UNIT) : (24 * SCORE_UNIT);
+        for (int attempt = 0; attempt < max_attempts; ++attempt) {
+            b = Board::initial();
+            ply = 0;
+            stm_is_black = true;
+            consec_pass = 0;
+            for (int rstep = 0; rstep < n_rand && consec_pass < 2; ) {
+                const int empties = b.empties();
+                if (empties <= 10 || empties == 0) break;
+                const uint64_t moves = bb::get_moves(b.P, b.O);
+                if (moves == 0ULL) {
+                    if (bb::get_moves(b.O, b.P) == 0ULL) {
+                        consec_pass = 2;
+                        break;
+                    }
+                    b = apply_pass(b);
+                    stm_is_black = !stm_is_black;
+                    ++consec_pass;
+                    continue;
+                }
+                consec_pass = 0;
+                const int sq = pick_random_legal_sq(moves, rng);
+                const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+                b = apply_move(b, sq, fl);
+                stm_is_black = !stm_is_black;
+                ++ply;
+                ++rstep;
+            }
+            if (open_band == 0) break;
+            if (consec_pass < 2 && b.empties() > 10) {
+                const auto eo = local_ev.evaluate_stateless(b.P, b.O, std::clamp(ply, 0, 59));
+                if (std::abs(eo.score) <= max_abs_eval) break;
+            }
+        }
+    } else if (cfg.clean_v3 || cfg.clean_v4) {
         bool is_deep_open = false;
         n_rand = sample_clean_v3_open_plies(rng, is_deep_open);
         const int max_attempts = is_deep_open ? 5 : 1; // initial + up to 4 retries for U[17, 26]
@@ -871,7 +928,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     bool use_pool = false;
     bool pool_plays_black = false;
     search::SearchEngine<Eval>* opp_engine = nullptr;
-    if (!cfg.clean_v3 && !cfg.clean_v4 && !pool_engines.empty() && cfg.pool_prob > 0.0f && rng.next_unit() < static_cast<double>(cfg.pool_prob)) {
+    if (!cfg.clean_v3 && !cfg.clean_v4 && !cfg.clean_v5 && !pool_engines.empty() && cfg.pool_prob > 0.0f && rng.next_unit() < static_cast<double>(cfg.pool_prob)) {
         use_pool = true;
         pool_plays_black = ((rng.next() & 1ULL) == 0ULL);
         const size_t pidx = static_cast<size_t>(rng.next() % static_cast<uint64_t>(pool_engines.size()));
@@ -922,7 +979,147 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     int ood_recorded = 0;
     bool early_aborted = false;
 
-    if (cfg.clean_v4) {
+    if (cfg.clean_v5) {
+        const bool want_deviate = (cfg.deviate_prob > 0.0f) &&
+                                  (rng.next_unit() < static_cast<double>(cfg.deviate_prob));
+        const int dev_lo = std::max(12, n_rand);
+        const int dev_hi = 38;
+        const int deviate_ply = (dev_lo <= dev_hi)
+            ? (dev_lo + static_cast<int>(rng.next() % static_cast<uint64_t>(dev_hi - dev_lo + 1)))
+            : (dev_hi + 1);
+        bool deviated = false;
+        int consec_lopsided = 0;
+
+        // Wide-Diversity Clean Self-Play v5 Midgame phase (empties > cfg.eg_anchor_empties)
+        while (consec_pass < 2) {
+            const int empties = b.empties();
+            if (empties == 0 || empties <= cfg.eg_anchor_empties) break;
+
+            const uint64_t moves = bb::get_moves(b.P, b.O);
+            if (moves == 0ULL) {
+                if (bb::get_moves(b.O, b.P) == 0ULL) {
+                    consec_pass = 2;
+                    break;
+                }
+                b = apply_pass(b);
+                stm_is_black = !stm_is_black;
+                ++consec_pass;
+                continue;
+            }
+            consec_pass = 0;
+
+            const bool use_deep = (cfg.p_deep > 0.0f) && (rng.next_unit() < static_cast<double>(cfg.p_deep));
+            const auto& active_cfg = use_deep ? deep_cfg : mid_cfg;
+            const auto res = champ_engine.search(b.P, b.O, std::clamp(ply, 0, 59), active_cfg);
+            worker_stats.total_nodes += res.nodes;
+
+            if (cfg.early_abort_diff > 0 && std::abs(res.score) >= cfg.early_abort_diff * SCORE_UNIT) {
+                ++consec_lopsided;
+                if (consec_lopsided >= 2) {
+                    early_aborted = true;
+                    break;
+                }
+            } else {
+                consec_lopsided = 0;
+            }
+
+            int best_sq = res.best_move;
+            if (best_sq < 0 || best_sq >= 64 || !((moves >> best_sq) & 1ULL)) {
+                best_sq = bb::ctz(moves);
+            }
+            int chosen_sq = best_sq;
+            const int used_depth = (res.completed_depth > 0) ? res.completed_depth : active_cfg.max_depth;
+
+            const bool check_dev = want_deviate && !deviated && ply >= deviate_ply && ply <= 38;
+            const bool check_pair = (cfg.pair_prob > 0.0f) &&
+                                    (ply >= cfg.min_record_ply) &&
+                                    (std::abs(res.score) <= 12 * SCORE_UNIT) &&
+                                    (rng.next_unit() < static_cast<double>(cfg.pair_prob));
+
+            bool did_deviate = false;
+            if ((check_dev || check_pair) && (moves & ~(1ULL << best_sq)) != 0ULL) {
+                const int probe_depth = std::max(4, used_depth - 4);
+                int sq2 = MOVE_NONE;
+                int sc2 = -SCORE_INF;
+                if (champ_engine.find_second_best_move(
+                        b.P, b.O, std::clamp(ply, 0, 59), best_sq, res.score,
+                        probe_depth, 1.65f, active_cfg, sq2, sc2, worker_stats.total_nodes)) {
+                    const int gap = res.score - sc2;
+                    if (check_dev && gap <= cfg.deviate_max_gap_disc * SCORE_UNIT) {
+                        chosen_sq = sq2;
+                        deviated = true;
+                        did_deviate = true;
+                    }
+                    if (ply >= cfg.min_record_ply &&
+                        std::abs(res.score) <= 12 * SCORE_UNIT &&
+                        gap >= 1 * SCORE_UNIT && gap <= 6 * SCORE_UNIT &&
+                        ply + 1 <= 59) {
+                        const uint64_t fl1 = bb::calc_flip(b.P, b.O, best_sq);
+                        const uint64_t fl2 = bb::calc_flip(b.P, b.O, sq2);
+                        const Board c1 = apply_move(b, best_sq, fl1);
+                        const Board c2 = apply_move(b, sq2, fl2);
+                        const int c1_score = std::clamp(-res.score, -SCORE_MAX, SCORE_MAX);
+                        const int c2_score = std::clamp(-sc2, -SCORE_MAX, SCORE_MAX);
+                        const int r1_score = std::clamp(res.score, -SCORE_MAX, SCORE_MAX);
+                        const int r2_score = std::clamp(sc2, -SCORE_MAX, SCORE_MAX);
+                        const int16_t rq1 = score128_to_q8(r1_score);
+                        const int16_t rq2 = score128_to_q8(r2_score);
+                        if (std::abs(static_cast<int>(rq1) - static_cast<int>(rq2)) >= 256) {
+                            Sample32 s1{};
+                            s1.P            = c1.P;
+                            s1.O            = c1.O;
+                            s1.leaf_val_q8  = score128_to_q8(c1_score);
+                            s1.td_anchor_q8 = s1.leaf_val_q8;
+                            s1.root_q_q8    = rq1;
+                            s1.weight_q8    = 256u;
+                            s1.ply          = static_cast<uint8_t>(ply + 1);
+                            s1.flags        = S32_ROOT_SIGN_NEG;
+                            s1.depth_eff    = static_cast<uint8_t>(std::clamp(used_depth - 1, 1, 63));
+                            s1.lambda_q8    = 255u;
+                            s1.gen_id       = cfg.gen_id;
+                            s1.pair_salt    = 1u;
+
+                            Sample32 s2{};
+                            s2.P            = c2.P;
+                            s2.O            = c2.O;
+                            s2.leaf_val_q8  = score128_to_q8(c2_score);
+                            s2.td_anchor_q8 = s2.leaf_val_q8;
+                            s2.root_q_q8    = rq2;
+                            s2.weight_q8    = 256u;
+                            s2.ply          = static_cast<uint8_t>(ply + 1);
+                            s2.flags        = static_cast<uint8_t>(S32_ROOT_SIGN_NEG | S32_PAIR_SECOND);
+                            s2.depth_eff    = static_cast<uint8_t>(std::clamp(probe_depth, 1, 63));
+                            s2.lambda_q8    = 255u;
+                            s2.gen_id       = cfg.gen_id;
+                            s2.pair_salt    = 1u;
+
+                            out_pairs.emplace_back(s1, s2);
+                            ++worker_stats.pair_count;
+                        }
+                    }
+                }
+            }
+
+            DcrTraceEntry te{};
+            te.P               = b.P;
+            te.O               = b.O;
+            te.ply             = static_cast<uint8_t>(std::clamp(ply, 0, 59));
+            te.stm_is_black    = stm_is_black;
+            te.is_deep         = true;
+            te.offpolicy_after = did_deviate;
+            te.deep_score128   = std::clamp(res.score, -SCORE_MAX, SCORE_MAX);
+            te.depth_eff       = static_cast<uint8_t>(std::clamp(used_depth, 1, 63));
+            te.flags           = S32_NONE;
+            te.lambda_q8       = dcr_root_lambda_q8(ply);
+            te.weight_q8       = (ply < n_rand + 4) ? 320u : 256u;
+            trace.push_back(te);
+
+            const uint64_t fl = bb::calc_flip(b.P, b.O, chosen_sq);
+            b = apply_move(b, chosen_sq, fl);
+            stm_is_black = !stm_is_black;
+            ++ply;
+        }
+    } else if (cfg.clean_v4) {
         const bool want_deviate = (cfg.deviate_prob > 0.0f) &&
                                   (rng.next_unit() < static_cast<double>(cfg.deviate_prob));
         const int deviate_ply = 12 + static_cast<int>(rng.next() % 23ULL); // U[12, 34]
@@ -1360,7 +1557,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     }
 
     // Exact endgame playout (empties <= cfg.eg_anchor_empties)
-    const bool do_reuse_eg_tt = (cfg.reuse_eg_tt || cfg.clean_v3 || cfg.clean_v4);
+    const bool do_reuse_eg_tt = (cfg.reuse_eg_tt || cfg.clean_v3 || cfg.clean_v4 || cfg.clean_v5);
     if (!early_aborted) {
         if (do_reuse_eg_tt) {
             tt_gen = static_cast<uint8_t>((tt_gen + 1) & 0x7F);
@@ -1399,10 +1596,12 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
                 eg_anchor_stm = stm_is_black;
             }
 
-            const bool record_eg = cfg.clean_v4
-                ? ((empties > 6) || ((rng.next() & 1ULL) == 0ULL))
-                : ((!cfg.clean_v3) || (empties > 6) || ((rng.next() & 3ULL) == 0ULL));
-            if (record_eg) {
+            const bool record_eg = cfg.clean_v5
+                ? true
+                : (cfg.clean_v4
+                       ? ((empties > 6) || ((rng.next() & 1ULL) == 0ULL))
+                       : ((!cfg.clean_v3) || (empties > 6) || ((rng.next() & 3ULL) == 0ULL)));
+            if (record_eg && ply >= cfg.min_record_ply) {
                 Sample32 es{};
                 es.P            = b.P;
                 es.O            = b.O;
@@ -1420,6 +1619,85 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
                 ++worker_stats.exact_samples;
             }
 
+            if ((cfg.eg_ood_probe || cfg.clean_v5) &&
+                (empties == 16 || empties == 12 || empties == 8) &&
+                cfg.eg_ood_prob > 0.0f) {
+                const uint64_t alt_moves = moves & ~(1ULL << best_sq);
+                if (alt_moves != 0ULL && rng.next_unit() < static_cast<double>(cfg.eg_ood_prob)) {
+                    const int alt_sq = pick_random_legal_sq(alt_moves, rng);
+                    const uint64_t alt_fl = bb::calc_flip(b.P, b.O, alt_sq);
+                    const Board alt_c = apply_move(b, alt_sq, alt_fl);
+                    int alt_child_diff = 0;
+                    if (alt_c.P == 0ULL) {
+                        alt_child_diff = -64;
+                    } else {
+                        int dummy_sq = MOVE_NONE;
+                        uint64_t ood_nodes = 0ULL;
+                        alt_child_diff = search::solve_endgame_nws(
+                            alt_c.P, alt_c.O, tt, tt_gen, dummy_sq, ood_nodes, 0, cfg.mo_eval.get(), true);
+                        worker_stats.total_nodes += ood_nodes;
+                    }
+                    const int child_ply = std::clamp(ply + 1, 0, 59);
+                    if (child_ply >= cfg.min_record_ply) {
+                        Sample32 os{};
+                        os.P            = alt_c.P;
+                        os.O            = alt_c.O;
+                        os.leaf_val_q8  = discs_to_q8(static_cast<double>(alt_child_diff));
+                        os.td_anchor_q8 = os.leaf_val_q8;
+                        os.root_q_q8    = 0;
+                        os.weight_q8    = 256u;
+                        os.ply          = static_cast<uint8_t>(child_ply);
+                        os.flags        = static_cast<uint8_t>(S32_ENDGAME_EXACT | S32_IS_FORK);
+                        os.depth_eff    = 64u;
+                        os.lambda_q8    = 0u;
+                        os.gen_id       = cfg.gen_id;
+                        os.pair_salt    = 0u;
+                        out_singles.push_back(os);
+                        ++worker_stats.eg_ood_samples;
+
+                        const int gap = eg_diff - (-alt_child_diff);
+                        if (gap >= 1 && gap <= 8 && std::abs(eg_diff) <= 16 && ply + 1 <= 59) {
+                            const uint64_t fl_best = bb::calc_flip(b.P, b.O, best_sq);
+                            const Board best_c = apply_move(b, best_sq, fl_best);
+                            const int16_t rq1 = discs_to_q8(static_cast<double>(eg_diff));
+                            const int16_t rq2 = discs_to_q8(static_cast<double>(-alt_child_diff));
+                            if (std::abs(static_cast<int>(rq1) - static_cast<int>(rq2)) >= 256) {
+                                Sample32 s1{};
+                                s1.P            = best_c.P;
+                                s1.O            = best_c.O;
+                                s1.leaf_val_q8  = discs_to_q8(static_cast<double>(-eg_diff));
+                                s1.td_anchor_q8 = s1.leaf_val_q8;
+                                s1.root_q_q8    = rq1;
+                                s1.weight_q8    = 256u;
+                                s1.ply          = static_cast<uint8_t>(ply + 1);
+                                s1.flags        = static_cast<uint8_t>(S32_ROOT_SIGN_NEG | S32_ENDGAME_EXACT);
+                                s1.depth_eff    = 64u;
+                                s1.lambda_q8    = 0u;
+                                s1.gen_id       = cfg.gen_id;
+                                s1.pair_salt    = 1u;
+
+                                Sample32 s2{};
+                                s2.P            = alt_c.P;
+                                s2.O            = alt_c.O;
+                                s2.leaf_val_q8  = discs_to_q8(static_cast<double>(alt_child_diff));
+                                s2.td_anchor_q8 = s2.leaf_val_q8;
+                                s2.root_q_q8    = rq2;
+                                s2.weight_q8    = 256u;
+                                s2.ply          = static_cast<uint8_t>(ply + 1);
+                                s2.flags        = static_cast<uint8_t>(S32_ROOT_SIGN_NEG | S32_ENDGAME_EXACT | S32_PAIR_SECOND);
+                                s2.depth_eff    = 64u;
+                                s2.lambda_q8    = 0u;
+                                s2.gen_id       = cfg.gen_id;
+                                s2.pair_salt    = 1u;
+
+                                out_pairs.emplace_back(s1, s2);
+                                ++worker_stats.pair_count;
+                            }
+                        }
+                    }
+                }
+            }
+
             const uint64_t fl = bb::calc_flip(b.P, b.O, best_sq);
             b = apply_move(b, best_sq, fl);
             stm_is_black = !stm_is_black;
@@ -1432,7 +1710,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
         eg_anchor_stm = stm_is_black;
     }
 
-    if (cfg.raw_td_target || cfg.clean_v3 || cfg.clean_v4) {
+    if (cfg.raw_td_target || cfg.clean_v3 || cfg.clean_v4 || cfg.clean_v5) {
         backfill_dcr_raw_final(trace, eg_anchor_diff, eg_anchor_stm, early_aborted);
     } else {
         backfill_dcr_td_lambda(trace, eg_anchor_diff, eg_anchor_stm, static_cast<double>(cfg.td_lambda));
@@ -1440,6 +1718,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
 
     for (const auto& te : trace) {
         if (!te.is_deep) continue;
+        if (cfg.min_record_ply > 0 && static_cast<int>(te.ply) < cfg.min_record_ply) continue;
         Sample32 rs{};
         rs.P            = te.P;
         rs.O            = te.O;
@@ -1531,6 +1810,7 @@ inline DcrSelfPlayStats run_selfplay_dcr(const Eval& base_eval,
         total.ood_leaf_samples  += s.ood_leaf_samples;
         total.pair_count        += s.pair_count;
         total.exact_samples     += s.exact_samples;
+        total.eg_ood_samples    += s.eg_ood_samples;
         total.fork_starts       += s.fork_starts;
         total.pool_games        += s.pool_games;
         total.pass_samples      += s.pass_samples;

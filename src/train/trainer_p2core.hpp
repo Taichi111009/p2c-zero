@@ -76,6 +76,9 @@ struct P2CoreTrainConfig {
     float    extra_weight         = 1.0f;
     bool     extra_skip_d4_leaves = false;
     bool     no_d4_leaf_boost     = false;
+    // Phase E17: 3rd ring (opening DAG) integration
+    float    dag_weight           = 1.0f;
+    int      dag_replace_ply      = 9;
     // Phase E15-B: Table-domain small MLP rare-state completion + MAP PCG refit
     bool     mlp_complete         = false;
     int      mlp_hidden           = 48;
@@ -685,7 +688,8 @@ public:
     P2CorePipelineReport train_from_ring_v2(const MmapRingBufferV2& ring,
                                             const std::string& out_path,
                                             const P2CoreTrainConfig& cfg,
-                                            const MmapRingBufferV2* extra_ring = nullptr) {
+                                            const MmapRingBufferV2* extra_ring = nullptr,
+                                            const MmapRingBufferV2* dag_ring = nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
         P2CorePipelineReport rep{};
 
@@ -694,19 +698,28 @@ public:
         const uint64_t start2 = (N2 > 0ULL && cfg.extra_tail_window > 0ULL && N2 > cfg.extra_tail_window)
             ? ((N2 - cfg.extra_tail_window) & ~1ULL) : 0ULL;
         const uint64_t N2_eff = (N2 > start2) ? (N2 - start2) : 0ULL;
-        const uint64_t total_n = N1 + N2_eff;
+        const uint64_t N12 = N1 + N2_eff;
+        const uint64_t N3 = (dag_ring != nullptr) ? dag_ring->size() : 0ULL;
+        const uint64_t total_n = N12 + N3;
         if (total_n < 16ULL) return rep;
 
         auto at_merged = [&](uint64_t gidx) -> const Sample32& {
-            return (gidx < N1) ? ring.at(gidx) : extra_ring->at(start2 + (gidx - N1));
+            if (gidx < N1)  return ring.at(gidx);
+            if (gidx < N12) return extra_ring->at(start2 + (gidx - N1));
+            return dag_ring->at(gidx - N12);
         };
         auto is_extra_idx = [&](uint64_t gidx) noexcept -> bool {
-            return gidx >= N1;
+            return gidx >= N1 && gidx < N12;
+        };
+        auto is_dag_idx = [&](uint64_t gidx) noexcept -> bool {
+            return gidx >= N12;
         };
         auto sample_weight_and_target = [&](uint64_t gidx, const Sample32& s, double& target_d) noexcept -> double {
             double wt = compute_p2core_sample_weight_and_target(s, target_d);
             if (is_extra_idx(gidx)) {
                 wt *= static_cast<double>(cfg.extra_weight);
+            } else if (is_dag_idx(gidx)) {
+                wt *= static_cast<double>(cfg.dag_weight);
             }
             return wt;
         };
@@ -823,12 +836,16 @@ public:
             const Sample32& s = at_merged(i);
             if (s.weight_q8 == 0u || (s.P == 0ULL && s.O == 0ULL)) continue;
             const bool from_extra = is_extra_idx(i);
+            const bool from_dag   = is_dag_idx(i);
             const uint64_t pair_id = from_extra
                 ? (((N1 + 1ULL) >> 1) + ((start2 + (i - N1)) >> 1))
                 : (i >> 1);
             const uint64_t h = splitmix64(pair_id ^ 0x9E3779B97F4A7C15ULL);
-            const bool is_val = ((h % 20ULL) == 0ULL);
-            const bool skip_single = from_extra && cfg.extra_skip_d4_leaves && ((s.flags & S32_IS_LEAF_RESEARCH) != 0u);
+            const bool is_val = from_dag ? false : ((h % 20ULL) == 0ULL);
+            const bool replace_by_dag = (!from_dag && N3 > 0ULL && cfg.dag_replace_ply > 0 &&
+                                         static_cast<int>(s.ply) < cfg.dag_replace_ply);
+            const bool skip_single = (from_extra && cfg.extra_skip_d4_leaves && ((s.flags & S32_IS_LEAF_RESEARCH) != 0u)) ||
+                                     (!is_val && replace_by_dag);
             if (!skip_single) {
                 if (is_val) {
                     val_idx.push_back(i);
@@ -839,22 +856,29 @@ public:
                 }
             }
             // Detect valid Sample32Pair at even index within its own ring (never cross ring boundary)
-            const bool is_even_in_ring  = from_extra ? (((start2 + (i - N1)) & 1ULL) == 0ULL) : ((i & 1ULL) == 0ULL);
-            const bool has_next_in_ring = from_extra ? (i + 1ULL < total_n) : (i + 1ULL < N1);
+            const bool is_even_in_ring = from_dag
+                ? (((i - N12) & 1ULL) == 0ULL)
+                : (from_extra ? (((start2 + (i - N1)) & 1ULL) == 0ULL) : ((i & 1ULL) == 0ULL));
+            const bool has_next_in_ring = from_dag
+                ? (i + 1ULL < total_n)
+                : (from_extra ? (i + 1ULL < N12) : (i + 1ULL < N1));
             if (is_even_in_ring && has_next_in_ring && s.pair_salt != 0u) {
                 const Sample32& s2 = at_merged(i + 1ULL);
                 if (s2.weight_q8 > 0u && s2.pair_salt == s.pair_salt &&
                     s.ply == s2.ply && std::abs(static_cast<int>(s.root_q_q8) - static_cast<int>(s2.root_q_q8)) >= 256) {
                     if (is_val) val_pairs.push_back(i);
-                    else        train_pairs.push_back(i);
+                    else if (!replace_by_dag) train_pairs.push_back(i);
                 }
             }
         }
-        std::printf("TrainP2CoreData: primary=%llu extra=%llu (skip_d4=%d extra_w=%.2f) train=%llu val=%llu pairs=%llu\n",
+        std::printf("TrainP2CoreData: primary=%llu extra=%llu (skip_d4=%d extra_w=%.2f) dag=%llu (dag_w=%.2f replace_ply=%d) train=%llu val=%llu pairs=%llu\n",
                     static_cast<unsigned long long>(N1),
                     static_cast<unsigned long long>(N2_eff),
                     cfg.extra_skip_d4_leaves ? 1 : 0,
                     static_cast<double>(cfg.extra_weight),
+                    static_cast<unsigned long long>(N3),
+                    static_cast<double>(cfg.dag_weight),
+                    cfg.dag_replace_ply,
                     static_cast<unsigned long long>(train_idx.size()),
                     static_cast<unsigned long long>(val_idx.size()),
                     static_cast<unsigned long long>(train_pairs.size() + val_pairs.size()));
@@ -1190,6 +1214,8 @@ public:
                         }
                         if (is_extra_idx(idx)) {
                             wt *= static_cast<double>(cfg.extra_weight);
+                        } else if (is_dag_idx(idx)) {
+                            wt *= static_cast<double>(cfg.dag_weight);
                         }
                         if (is_old) {
                             wt *= static_cast<double>(cfg.old_weight);
@@ -1277,7 +1303,8 @@ public:
                         const int ply = std::clamp<int>(static_cast<int>(sw.ply), 0, EvalT::kNumPlies - 1);
                         const int st_id = stage_of(ply);
                         float pw = cfg.pcg_pair_weight * ((ply >= 24 && ply <= 44) ? 1.5f : 1.0f);
-                        if (is_extra_idx(idx)) pw *= cfg.extra_weight;
+                        if (is_extra_idx(idx))    pw *= cfg.extra_weight;
+                        else if (is_dag_idx(idx)) pw *= cfg.dag_weight;
                         if (is_old)            pw *= cfg.old_weight;
                         if (pw <= 0.0f) continue;
 
@@ -2925,8 +2952,11 @@ public:
                         const float margin = y_sign * (sg1 * p1 - sg2 * p2) * 0.5f;
                         const float prob_err = 1.0f / (1.0f + std::exp(std::clamp(margin, -12.0f, 12.0f)));
                         // dL/dp1 = -0.5 * y_sign * sg1 * prob_err, dL/dp2 = +0.5 * y_sign * sg2 * prob_err
-                        const float gp1 = -0.5f * cfg.pair_weight * y_sign * sg1 * prob_err;
-                        const float gp2 =  0.5f * cfg.pair_weight * y_sign * sg2 * prob_err;
+                        float pw = cfg.pair_weight;
+                        if (is_extra_idx(idx))    pw *= cfg.extra_weight;
+                        else if (is_dag_idx(idx)) pw *= cfg.dag_weight;
+                        const float gp1 = -0.5f * pw * y_sign * sg1 * prob_err;
+                        const float gp2 =  0.5f * pw * y_sign * sg2 * prob_err;
                         if constexpr (kHasSurplus) {
                             if (dp1 != dp2 || sg1 != sg2) {
                                 out0.push_back(GradRec{static_cast<uint8_t>(st_id), 2u, static_cast<uint32_t>(dp1), gp1});

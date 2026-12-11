@@ -28,6 +28,7 @@
 #include "train/fastgate_calibrator.hpp"
 #include "train/mpc_calibrator.hpp"
 #include "train/quantize.hpp"
+#include "train/open_dag.hpp"
 #include "train/ring_buffer.hpp"
 #include "train/selfplay.hpp"
 #include "train/trainer.hpp"
@@ -371,10 +372,15 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
     dcfg.ood_leaves_per_game = ap.get_int("--ood-leaves", 0);
     dcfg.clean_v3             = ap.has_flag("--clean-v3");
     dcfg.clean_v4             = ap.has_flag("--clean-v4");
-    dcfg.early_abort_diff     = ap.get_int("--early-abort-diff", dcfg.clean_v4 ? 36 : 28);
-    dcfg.deviate_prob         = static_cast<float>(ap.get_double("--deviate-prob", 0.30));
-    dcfg.deviate_max_gap_disc = ap.get_int("--deviate-max-gap", 2);
-    dcfg.pair_prob            = static_cast<float>(ap.get_double("--pair-prob", 0.25));
+    dcfg.clean_v5             = ap.has_flag("--clean-v5");
+    dcfg.early_abort_diff     = ap.get_int("--early-abort-diff", (dcfg.clean_v4 || dcfg.clean_v5) ? 36 : 28);
+    dcfg.deviate_prob         = static_cast<float>(ap.get_double("--deviate-prob", dcfg.clean_v5 ? 0.35 : 0.30));
+    dcfg.deviate_max_gap_disc = ap.get_int("--deviate-max-gap", dcfg.clean_v5 ? 3 : 2);
+    dcfg.pair_prob            = static_cast<float>(ap.get_double("--pair-prob", dcfg.clean_v5 ? 0.30 : 0.25));
+    dcfg.min_record_ply       = ap.get_int("--min-record-ply", dcfg.clean_v5 ? 9 : 0);
+    const bool no_eg_ood      = ap.has_flag("--no-eg-ood");
+    dcfg.eg_ood_probe         = (!no_eg_ood) && dcfg.clean_v5;
+    dcfg.eg_ood_prob          = no_eg_ood ? 0.0f : static_cast<float>(ap.get_double("--eg-ood-prob", 0.35));
     dcfg.reuse_eg_tt          = ap.has_flag("--reuse-eg-tt");
     dcfg.raw_td_target        = ap.has_flag("--raw-td-target");
     dcfg.gen_id            = static_cast<uint16_t>(ap.get_int("--gen", 0));
@@ -389,18 +395,81 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
         ring_v2.sync();
         const double mnps = (st.elapsed_sec > 0.0)
             ? (static_cast<double>(st.total_nodes) / (st.elapsed_sec * 1.0e6)) : 0.0;
-        std::printf("SelfPlayDCR[%s]: games=%llu samples=%llu (deep_root=%llu leaf=%llu ood=%llu pairs=%llu exact=%llu fork=%llu) | ring_size=%llu | %.2f games/s, %.0f samples/s, %.2f MNPS (%.2fs)\n",
+        std::printf("SelfPlayDCR[%s]: games=%llu samples=%llu (deep_root=%llu leaf=%llu ood=%llu eg_ood=%llu pairs=%llu exact=%llu fork=%llu) | ring_size=%llu | %.2f games/s, %.0f samples/s, %.2f MNPS (%.2fs)\n",
                     model_kind_name(mk),
                     static_cast<unsigned long long>(st.games_completed),
                     static_cast<unsigned long long>(st.samples_written),
                     static_cast<unsigned long long>(st.deep_root_samples),
                     static_cast<unsigned long long>(st.leaf_samples),
                     static_cast<unsigned long long>(st.ood_leaf_samples),
+                    static_cast<unsigned long long>(st.eg_ood_samples),
                     static_cast<unsigned long long>(st.pair_count),
                     static_cast<unsigned long long>(st.exact_samples),
                     static_cast<unsigned long long>(st.fork_starts),
                     static_cast<unsigned long long>(ring_v2.size()),
                     st.games_per_sec(), st.samples_per_sec(), mnps, st.elapsed_sec);
+    }, pwl_csv, fg_csv);
+    ring_v2.close();
+    return ok ? 0 : 1;
+}
+
+inline int cmd_gen_open_dag(const ArgParser& ap) {
+    ModelKind mk = ModelKind::P2CoreV2;
+    const std::string model_str = ap.get_str("--model", "p2core_v2");
+    if (!parse_model_kind(model_str, mk)) {
+        std::fprintf(stderr, "Unknown --model '%s'\n", model_str.c_str());
+        return 1;
+    }
+
+    const std::string ring_v2_path = ap.get_str("--ring-v2", "open_dag.ring");
+    const uint64_t    ring_cap     = ap.get_u64("--ring-cap", 500000ULL);
+    const bool        truncate     = !ap.has_flag("--no-truncate");
+    const std::string weights      = ap.get_str("--weights", "");
+    const std::string mpc_csv      = ap.get_str("--mpc-csv", "");
+    const std::string pwl_csv      = ap.get_str("--pwl-csv", "");
+    const std::string fg_csv       = ap.get_str("--fg-csv", "");
+
+    if (fs::path(ring_v2_path).has_parent_path()) {
+        fs::create_directories(fs::path(ring_v2_path).parent_path());
+    }
+    const uint64_t open_cap = (fs::exists(ring_v2_path) && !truncate) ? 0ULL : ring_cap;
+    p2c::train::MmapRingBufferV2 ring_v2;
+    if (!ring_v2.open(ring_v2_path, open_cap, truncate, false)) {
+        std::fprintf(stderr, "Error: cannot open v2 ring buffer '%s'\n", ring_v2_path.c_str());
+        return 1;
+    }
+
+    p2c::search::MpcTable mpc;
+    const p2c::search::MpcTable* mpc_ptr = nullptr;
+    if (!mpc_csv.empty() && p2c::train::load_calibrated_mpc(mpc_csv, mpc)) {
+        mpc_ptr = &mpc;
+    }
+
+    p2c::train::OpenDagConfig dcfg{};
+    dcfg.max_ply          = ap.get_int("--max-ply", 8);
+    dcfg.leaf_depth       = ap.get_int("--depth", 12);
+    dcfg.mpc_t            = static_cast<float>(ap.get_double("--mpc-t", 2.0));
+    dcfg.disable_lmr      = !ap.has_flag("--enable-lmr");
+    dcfg.num_threads      = ap.get_int("--threads", 4);
+    dcfg.tt_mb_per_thread = static_cast<size_t>(ap.get_int("--tt-mb", 64));
+    dcfg.gen_id           = static_cast<uint16_t>(ap.get_int("--gen", 9));
+
+    bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
+        const auto st = p2c::train::generate_open_dag_ring(ev, mpc_ptr, ring_v2, dcfg);
+        ring_v2.sync();
+        const double mnps = (st.elapsed_sec > 0.0)
+            ? (static_cast<double>(st.total_nodes_searched) / (st.elapsed_sec * 1.0e6)) : 0.0;
+        std::printf("OpenDAG[%s]: max_ply=%d nodes=%llu (internal=%llu leaves=%llu) pairs=%llu | d=%d mpc_t=%.2f | %.2f MNPS (%.2fs)\n",
+                    model_kind_name(mk),
+                    st.max_ply,
+                    static_cast<unsigned long long>(st.total_nodes),
+                    static_cast<unsigned long long>(st.internal_nodes),
+                    static_cast<unsigned long long>(st.leaf_nodes),
+                    static_cast<unsigned long long>(st.pair_count),
+                    dcfg.leaf_depth,
+                    static_cast<double>(dcfg.mpc_t),
+                    mnps,
+                    st.elapsed_sec);
     }, pwl_csv, fg_csv);
     ring_v2.close();
     return ok ? 0 : 1;
@@ -2242,6 +2311,7 @@ inline int cmd_train_eofm(const ArgParser& ap) {
 inline int cmd_train_p2core(const ArgParser& ap) {
     const std::string ring_v2_p       = ap.get_str("--ring-v2", "");
     const std::string ring_v2_extra_p = ap.get_str("--ring-v2-extra", "");
+    const std::string ring_v2_dag_p   = ap.get_str("--ring-v2-dag", "");
     const std::string arch            = ap.get_str("--arch", "v1");
     const std::string out_p2z         = ap.get_str("--out", "p2core_v1.p2z");
     const uint64_t    ring_cap        = ap.get_u64("--ring-cap", 0ULL);
@@ -2266,6 +2336,15 @@ inline int cmd_train_p2core(const ArgParser& ap) {
             return 1;
         }
         extra_ptr = &ring_v2_extra;
+    }
+    p2c::train::MmapRingBufferV2 ring_v2_dag;
+    const p2c::train::MmapRingBufferV2* dag_ptr = nullptr;
+    if (!ring_v2_dag_p.empty()) {
+        if (!ring_v2_dag.open(ring_v2_dag_p, 0ULL, false, true) || ring_v2_dag.size() == 0) {
+            std::fprintf(stderr, "Error: failed to open dag v2 ring buffer '%s'\n", ring_v2_dag_p.c_str());
+            return 1;
+        }
+        dag_ptr = &ring_v2_dag;
     }
     if (fs::path(out_p2z).has_parent_path()) {
         fs::create_directories(fs::path(out_p2z).parent_path());
@@ -2321,6 +2400,8 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.extra_weight         = static_cast<float>(ap.get_double("--extra-weight", 1.0));
     cfg.extra_skip_d4_leaves = ap.has_flag("--extra-skip-d4-leaves");
     cfg.no_d4_leaf_boost     = ap.has_flag("--no-d4-leaf-boost");
+    cfg.dag_weight           = static_cast<float>(ap.get_double("--dag-weight", 1.0));
+    cfg.dag_replace_ply      = ap.get_int("--dag-replace-ply", 9);
     cfg.mlp_complete         = ap.has_flag("--mlp-complete");
     cfg.mlp_hidden           = ap.get_int("--mlp-hidden", 48);
     cfg.mlp_epochs           = ap.get_int("--mlp-epochs", 25);
@@ -2333,10 +2414,10 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     p2c::train::P2CorePipelineReport rep{};
     if (arch == "v2") {
         p2c::train::P2CoreV2Trainer trainer(cfg.seed);
-        rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr);
+        rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr, dag_ptr);
     } else {
         p2c::train::P2CoreTrainer trainer(cfg.seed);
-        rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr);
+        rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr, dag_ptr);
     }
     const int report_stages = (cfg.num_stages == 60) ? 60 : p2c::eval::P2CoreEval::kDefaultStages;
     std::printf("TrainP2Core: Train=%llu Val=%llu | P1(MAE=%.3f mid20_30=%.3f) -> P2(MAE=%.3f mid20_30=%.3f PairAcc=%.4f nl_stages=%d/%d) | SigRMSE=%.3f | QuantRMS=%.4f (%s) saved=%d (%.1fs)\n",
@@ -3726,6 +3807,7 @@ int main(int argc, char** argv) {
     const std::string sub = argv[1];
     if (sub == "selfplay")           return cmd_selfplay(ap);
     if (sub == "selfplay-dcr")       return cmd_selfplay_dcr(ap);
+    if (sub == "gen-open-dag")       return cmd_gen_open_dag(ap);
     if (sub == "train")              return cmd_train(ap);
     if (sub == "train-eofm")         return cmd_train_eofm(ap);
     if (sub == "train-p2core")       return cmd_train_p2core(ap);

@@ -59,6 +59,7 @@ SEARCH_HDRS := \
 
 TRAIN_HDRS := \
 	src/train/ring_buffer.hpp \
+	src/train/open_dag.hpp \
 	src/train/selfplay.hpp \
 	src/train/trainer.hpp \
 	src/train/trainer_eofm.hpp \

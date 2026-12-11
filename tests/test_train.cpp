@@ -16,6 +16,7 @@
 #include "eval/eval_l2_hybrid.hpp"
 #include "eval/eval_ntuple.hpp"
 #include "train/mpc_calibrator.hpp"
+#include "train/open_dag.hpp"
 #include "train/quantize.hpp"
 #include "train/ring_buffer.hpp"
 #include "train/selfplay.hpp"
@@ -4101,6 +4102,257 @@ static void test_p2core_v2_mlp_complete() {
     }
 }
 
+
+static void test_phase_e17_open_dag_and_clean_v5() {
+    // 1. Exact D4-BFS node counts through ply 6: 1, 1, 3, 14, 60, 322, 1773 (total = 2,174)
+    {
+        const OpenDag dag6 = build_open_dag(6);
+        const std::array<size_t, 7> exp_counts = {1u, 1u, 3u, 14u, 60u, 322u, 1773u};
+        assert(dag6.layers.size() == 7u);
+        for (size_t d = 0; d < exp_counts.size(); ++d) {
+            assert(dag6.layers[d].size() == exp_counts[d]);
+        }
+        assert(dag6.total_nodes() == 2174ULL);
+        assert(dag6.leaf_nodes() == 1773ULL);
+        assert(dag6.internal_nodes() == 401ULL);
+    }
+
+    // Create a small randomized D4-symmetric P2CoreV2Eval for DAG labeling & clean_v5
+    auto ev_w = std::make_shared<eval::P2CoreV2Eval::Weights>(60);
+    {
+        Rng64 rng(0xE17DA601ULL);
+        for (int st = 0; st < 60; ++st) {
+            auto& sw = ev_w->stages[static_cast<size_t>(st)];
+            for (int i = 0; i < eval::P2CoreV2Eval::kTotalStates; ++i) {
+                sw.w[i] = static_cast<int16_t>((static_cast<int>(rng.next() % 41ULL) - 20) * 8);
+            }
+            for (int i = 0; i < eval::P2CoreV2Eval::kSurplusStates; ++i) {
+                sw.surplus[i] = static_cast<int16_t>((i - 32) * 4);
+            }
+        }
+        ev_w->symmetrize();
+    }
+    eval::P2CoreV2Eval p2v2_ev(ev_w);
+
+    // 2. 4T parallel frontier leaf labeling (max_ply=4, 60 leaves, d=4) + exact negamax backprop + Ring V2
+    const std::string dag_ring_p = "/tmp/p2c_test_e17_dag.ring";
+    std::remove(dag_ring_p.c_str());
+    {
+        MmapRingBufferV2 dag_ring;
+        assert(dag_ring.open(dag_ring_p, 8192ULL, true, false));
+        OpenDagConfig dcfg{};
+        dcfg.max_ply          = 4;
+        dcfg.leaf_depth       = 4;
+        dcfg.mpc_t            = 0.0f;
+        dcfg.disable_lmr      = true;
+        dcfg.num_threads      = 4;
+        dcfg.tt_mb_per_thread = 4;
+        dcfg.gen_id           = 9;
+
+        OpenDag dag4{};
+        const auto dst = generate_open_dag_ring(p2v2_ev, nullptr, dag_ring, dcfg, &dag4);
+        assert(dst.total_nodes == 79ULL);
+        assert(dst.internal_nodes == 19ULL);
+        assert(dst.leaf_nodes == 60ULL);
+        assert(dag_ring.size() >= 79ULL);
+
+        // Verify exact negamax invariant val[u] == max(-val[c]) for every internal node
+        for (int d = 0; d < dag4.max_ply; ++d) {
+            const auto& cur_layer = dag4.layers[static_cast<size_t>(d)];
+            const auto& nxt_layer = dag4.layers[static_cast<size_t>(d + 1)];
+            const auto& cur_edges = dag4.layer_edges[static_cast<size_t>(d)];
+            for (const auto& u : cur_layer) {
+                assert(!u.is_terminal && u.edge_begin < u.edge_end);
+                int32_t expected_max = -SCORE_INF;
+                for (uint32_t ei = u.edge_begin; ei < u.edge_end; ++ei) {
+                    const int32_t sc = std::clamp(-nxt_layer[cur_edges[ei].child_idx].val_score128, -SCORE_MAX, SCORE_MAX);
+                    if (sc > expected_max) expected_max = sc;
+                }
+                assert(u.val_score128 == expected_max);
+            }
+        }
+        dag_ring.close();
+    }
+
+    // 3. clean_v5 4T smoke (30 games) + 1T determinism (8 games)
+    const std::string v5_ring_p   = "/tmp/p2c_test_e17_v5.ring";
+    const std::string v5_det1_p   = "/tmp/p2c_test_e17_v5_det1.ring";
+    const std::string v5_det2_p   = "/tmp/p2c_test_e17_v5_det2.ring";
+    const std::string extra_ring_p = "/tmp/p2c_test_e17_extra.ring";
+    const std::string out_p2z_p   = "/tmp/p2c_test_e17_out.p2z";
+    std::remove(v5_ring_p.c_str());
+    std::remove(v5_det1_p.c_str());
+    std::remove(v5_det2_p.c_str());
+    std::remove(extra_ring_p.c_str());
+    std::remove(out_p2z_p.c_str());
+
+    DcrSelfPlayStats v5_st{};
+    {
+        MmapRingBufferV2 v5_ring;
+        assert(v5_ring.open(v5_ring_p, 65536ULL, true, false));
+        DcrSelfPlayConfig scfg{};
+        scfg.num_threads          = 4;
+        scfg.num_games            = 30;
+        scfg.tt_mb_per_thread     = 4;
+        scfg.d_mid                = 6;
+        scfg.d_deep               = 8;
+        scfg.p_deep               = 0.25f;
+        scfg.eg_anchor_empties    = 12;
+        scfg.clean_v5             = true;
+        scfg.min_record_ply       = 9;
+        scfg.early_abort_diff     = 36;
+        scfg.deviate_prob         = 0.35f;
+        scfg.deviate_max_gap_disc = 3;
+        scfg.pair_prob            = 0.35f;
+        scfg.eg_ood_prob          = 0.35f;
+        scfg.gen_id               = 9;
+        scfg.seed                 = 0xE17C5001ULL;
+
+        std::vector<eval::P2CoreV2Eval> empty_pool;
+        v5_st = run_selfplay_dcr(p2v2_ev, empty_pool, nullptr, v5_ring, nullptr, scfg);
+        assert(v5_st.games_completed == 30ULL);
+        assert(v5_st.leaf_samples == 0ULL && v5_st.ood_leaf_samples == 0ULL);
+        assert(v5_st.eg_ood_samples > 0ULL);
+        assert(v5_st.pair_count > 0ULL);
+        assert(v5_ring.size() > 0ULL);
+
+        for (uint64_t i = 0; i < v5_ring.size(); ++i) {
+            const Sample32& s = v5_ring.at(i);
+            if (s.weight_q8 == 0u || (s.P == 0ULL && s.O == 0ULL)) continue;
+            assert(static_cast<int>(s.ply) >= 9);
+        }
+        v5_ring.close();
+    }
+
+    // 1T 8-game byte-exact determinism for clean_v5
+    {
+        MmapRingBufferV2 r1, r2;
+        assert(r1.open(v5_det1_p, 16384ULL, true, false));
+        assert(r2.open(v5_det2_p, 16384ULL, true, false));
+        DcrSelfPlayConfig dcfg{};
+        dcfg.num_threads          = 1;
+        dcfg.num_games            = 8;
+        dcfg.tt_mb_per_thread     = 4;
+        dcfg.d_mid                = 6;
+        dcfg.d_deep               = 8;
+        dcfg.p_deep               = 0.25f;
+        dcfg.eg_anchor_empties    = 12;
+        dcfg.clean_v5             = true;
+        dcfg.min_record_ply       = 9;
+        dcfg.early_abort_diff     = 36;
+        dcfg.deviate_prob         = 0.35f;
+        dcfg.deviate_max_gap_disc = 3;
+        dcfg.pair_prob            = 0.35f;
+        dcfg.eg_ood_prob          = 0.35f;
+        dcfg.gen_id               = 9;
+        dcfg.seed                 = 0xE17DE701ULL;
+
+        std::vector<eval::P2CoreV2Eval> empty_pool;
+        const auto s1 = run_selfplay_dcr(p2v2_ev, empty_pool, nullptr, r1, nullptr, dcfg);
+        const auto s2 = run_selfplay_dcr(p2v2_ev, empty_pool, nullptr, r2, nullptr, dcfg);
+        assert(s1.samples_written == s2.samples_written);
+        assert(r1.size() == r2.size() && r1.size() > 0ULL);
+        for (uint64_t i = 0; i < r1.size(); ++i) {
+            assert(std::memcmp(&r1.at(i), &r2.at(i), sizeof(Sample32)) == 0);
+        }
+        r1.close();
+        r2.close();
+    }
+
+    // 4. 3-ring integrated Hier-IRLS-PCG E2E smoke (primary v5 + extra + dag_ring, dag_replace_ply=9)
+    {
+        // Build a small extra ring with opening + midgame samples (including ply < 9 to exercise dag_replace_ply)
+        MmapRingBufferV2 extra_ring;
+        assert(extra_ring.open(extra_ring_p, 8192ULL, true, false));
+        {
+            std::vector<Sample32> singles;
+            std::vector<std::pair<Sample32, Sample32>> pairs;
+            Rng64 rng(0xE17E87A1ULL);
+            for (int g = 0; g < 16; ++g) {
+                Board b = Board::initial();
+                for (int ply = 0; ply < 50; ++ply) {
+                    uint64_t m = bb::get_moves(b.P, b.O);
+                    if (m == 0ULL) {
+                        if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                        b = apply_pass(b);
+                        continue;
+                    }
+                    const double v = static_cast<double>(p2v2_ev.evaluate_stateless(b.P, b.O, ply).score) / static_cast<double>(SCORE_UNIT);
+                    Sample32 s{};
+                    s.P            = b.P;
+                    s.O            = b.O;
+                    s.leaf_val_q8  = discs_to_q8(v);
+                    s.td_anchor_q8 = discs_to_q8(v);
+                    s.weight_q8    = 256u;
+                    s.ply          = static_cast<uint8_t>(ply);
+                    s.depth_eff    = (ply >= 42) ? 64u : 10u;
+                    s.flags        = (ply >= 42) ? S32_ENDGAME_EXACT : S32_NONE;
+                    singles.push_back(s);
+                    const int cnt = bb::popcount(m);
+                    int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                    int sq = 0;
+                    while (m) { sq = bb::ctz(m); m &= (m - 1); if (pick-- == 0) break; }
+                    b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                }
+            }
+            extra_ring.append_samples(singles, pairs);
+        }
+
+        MmapRingBufferV2 primary_ring, dag_ring;
+        assert(primary_ring.open(v5_ring_p, 0ULL, false, true));
+        assert(dag_ring.open(dag_ring_p, 0ULL, false, true));
+
+        P2CoreTrainConfig tcfg{};
+        tcfg.num_threads     = 2;
+        tcfg.num_stages      = 60;
+        tcfg.use_pcg         = true;
+        tcfg.pcg_hier        = true;
+        tcfg.pcg_outer       = 3;
+        tcfg.pcg_inner       = 8;
+        tcfg.extra_weight    = 0.85f;
+        tcfg.dag_weight      = 1.25f;
+        tcfg.dag_replace_ply = 9;
+        tcfg.train_nl_head   = false;
+        tcfg.train_sigma     = true;
+        tcfg.sigma_epochs    = 2;
+        tcfg.seed            = 0xE17C6001ULL;
+
+        P2CoreV2Trainer tr(tcfg.seed);
+        const auto rep = tr.train_from_ring_v2(primary_ring, out_p2z_p, tcfg, &extra_ring, &dag_ring);
+        assert(rep.saved);
+        assert(rep.quant_passed && rep.quant_rms_discs < 0.05);
+
+        auto w = std::make_shared<eval::P2CoreV2Eval::Weights>();
+        assert(w->load(out_p2z_p) && w->num_stages() == 60);
+        auto w_sym = std::make_shared<eval::P2CoreV2Eval::Weights>(*w);
+        w_sym->symmetrize();
+        for (int st = 0; st < 60; ++st) {
+            const auto& t1 = w->stages[static_cast<size_t>(st)];
+            const auto& t2 = w_sym->stages[static_cast<size_t>(st)];
+            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            const uint8_t* vp = w->var_ptr(st);
+            for (int i = 0; i < eval::P2CoreV2Eval::kVarStates; ++i) {
+                assert(vp[i] >= 1u);
+            }
+        }
+        primary_ring.close();
+        extra_ring.close();
+        dag_ring.close();
+
+        std::printf("[PASS] Phase E17 OpenDAG (ply6=2174, ply4 negamax exact) + clean_v5 (eg_ood=%llu pairs=%llu 1T-det) + 3-ring PCG (QuantRMS=%.4f)\n",
+                    static_cast<unsigned long long>(v5_st.eg_ood_samples),
+                    static_cast<unsigned long long>(v5_st.pair_count),
+                    rep.quant_rms_discs);
+    }
+
+    std::remove(dag_ring_p.c_str());
+    std::remove(v5_ring_p.c_str());
+    std::remove(v5_det1_p.c_str());
+    std::remove(v5_det2_p.c_str());
+    std::remove(extra_ring_p.c_str());
+    std::remove(out_p2z_p.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -4136,6 +4388,7 @@ int main() {
     test_clean_v4_selfplay();
     test_p2core_v2_hier_pcg();
     test_p2core_v2_mlp_complete();
+    test_phase_e17_open_dag_and_clean_v5();
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }
