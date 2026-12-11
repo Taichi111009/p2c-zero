@@ -48,6 +48,9 @@ struct ArenaConfig {
     bool       base_mpc_no_recursive    = false;
     bool       cand_mid_mpc_recursive   = false;
     bool       base_mid_mpc_recursive   = false;
+    int        d1_skip_moves_empties    = 20;
+    bool       d2_tt_probe              = true;
+    float      static_mpc_d2_t_offset   = 0.35f;
     std::shared_ptr<const eval::EndgameMoEval> cand_mo_eval;
     std::shared_ptr<const eval::EndgameMoEval> base_mo_eval;
     int        num_threads              = 4;
@@ -209,7 +212,10 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
         scfg.endgame_ladder        = is_cand ? cfg.cand_endgame_ladder : cfg.base_endgame_ladder;
         scfg.disable_lmr           = is_cand ? cfg.cand_disable_lmr : cfg.base_disable_lmr;
         scfg.mpc_no_recursive      = is_cand ? cfg.cand_mpc_no_recursive : cfg.base_mpc_no_recursive;
-        scfg.mid_mpc_recursive     = is_cand ? cfg.cand_mid_mpc_recursive : cfg.base_mid_mpc_recursive;
+        scfg.mid_mpc_recursive      = is_cand ? cfg.cand_mid_mpc_recursive : cfg.base_mid_mpc_recursive;
+        scfg.d1_skip_moves_empties  = cfg.d1_skip_moves_empties;
+        scfg.d2_tt_probe            = cfg.d2_tt_probe;
+        scfg.static_mpc_d2_t_offset = cfg.static_mpc_d2_t_offset;
         return scfg;
     };
 

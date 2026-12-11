@@ -2634,6 +2634,9 @@ inline int cmd_arena(const ArgParser& ap) {
     const bool shared_mid_rec    = ap.has_flag("--mid-mpc-rec");
     cfg.cand_mid_mpc_recursive   = shared_mid_rec || ap.has_flag("--cand-mid-mpc-rec");
     cfg.base_mid_mpc_recursive   = shared_mid_rec || ap.has_flag("--base-mid-mpc-rec");
+    cfg.d1_skip_moves_empties    = ap.get_int("--d1-skip-moves-emp", 20);
+    cfg.d2_tt_probe              = !ap.has_flag("--no-d2-tt-probe");
+    cfg.static_mpc_d2_t_offset   = static_cast<float>(ap.get_double("--d2-mpc-offset", 0.35));
     cfg.cand_mo_eval             = cand_mo;
     cfg.base_mo_eval             = base_mo;
     cfg.num_threads              = ap.get_int("--threads", 4);
@@ -2745,8 +2748,11 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     const bool enable_lmr   = cfg.midgame_lmr_v2 || ap.has_flag("--enable-lmr");
     cfg.disable_lmr         = ap.has_flag("--no-lmr") ? true : !enable_lmr;
     cfg.mpc_no_recursive      = ap.has_flag("--mpc-no-rec");
-    cfg.mid_mpc_recursive     = ap.has_flag("--mid-mpc-rec");
-    cfg.edax_restart_per_game = ap.has_flag("--edax-restart-per-game");
+    cfg.mid_mpc_recursive      = ap.has_flag("--mid-mpc-rec");
+    cfg.d1_skip_moves_empties  = ap.get_int("--d1-skip-moves-emp", 20);
+    cfg.d2_tt_probe            = !ap.has_flag("--no-d2-tt-probe");
+    cfg.static_mpc_d2_t_offset = static_cast<float>(ap.get_double("--d2-mpc-offset", 0.35));
+    cfg.edax_restart_per_game  = ap.has_flag("--edax-restart-per-game");
     cfg.mo_eval               = mo_eval;
     cfg.log_csv             = ap.get_str("--log", "");
     cfg.trace_csv           = ap.get_str("--trace-csv", "");
@@ -2823,6 +2829,9 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     const bool mpc_no_rec       = ap.has_flag("--mpc-no-rec");
     const bool mid_mpc_rec      = ap.has_flag("--mid-mpc-rec");
     const float mpc_t_base      = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
+    const int d1_skip_moves_emp = ap.get_int("--d1-skip-moves-emp", 20);
+    const bool d2_tt_probe      = !ap.has_flag("--no-d2-tt-probe");
+    const float d2_mpc_offset   = static_cast<float>(ap.get_double("--d2-mpc-offset", 0.35));
 
     bool mo_ok = true;
     auto mo_eval = load_eg_mo_file(mo_p, mo_ok);
@@ -2908,8 +2917,11 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             sc.endgame_ladder        = eg_ladder;
             sc.disable_lmr           = no_lmr;
             sc.mpc_no_recursive      = mpc_no_rec;
-            sc.mid_mpc_recursive     = mid_mpc_rec;
-            sc.use_local_tt          = use_local_tt;
+            sc.mid_mpc_recursive      = mid_mpc_rec;
+            sc.d1_skip_moves_empties  = d1_skip_moves_emp;
+            sc.d2_tt_probe            = d2_tt_probe;
+            sc.static_mpc_d2_t_offset = d2_mpc_offset;
+            sc.use_local_tt           = use_local_tt;
             const auto t0 = std::chrono::steady_clock::now();
             const auto er = engine.search(b.P, b.O, ply, sc);
             const auto t1 = std::chrono::steady_clock::now();

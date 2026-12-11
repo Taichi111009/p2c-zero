@@ -19,12 +19,12 @@ inline constexpr int eg_d2_shallow_depth(int d) noexcept {
 
 // Parity-matched shallow depth schedule for selective endgame search (13..30 empties).
 // Preserves (empties - ds) % 2 == 0 so side-to-move at leaf matches parity.
-// Produces: 13->1, 14->2, 15->3, 16->2, 17->3, 18->2, 19->3, 20->4, 21->3, 22->4,
+// Produces: 13->1, 14->2, 15->3, 16->2, 17->3, 18->2, 19->3, 20->4, 21->5, 22->4,
 //           23->5, 24->4, 25->5, 26->6, 27->5, 28->6, 29->5, 30->6.
 inline constexpr int eg_mpc_shallow_depth(int empties) noexcept {
     if (empties <= 14) return (empties & 1) ? 1 : 2;
     if (empties <= 18) return (empties & 1) ? 3 : 2;
-    if (empties <= 22) return (empties & 1) ? 3 : 4;
+    if (empties <= 20) return (empties & 1) ? 3 : 4;
     if (empties <= 25) return (empties & 1) ? 5 : 4;
     return (empties & 1) ? 5 : 6;
 }
@@ -106,6 +106,9 @@ public:
         std::array<MpcEntry, kEgMpcMaxEmpties + 1> eg_tmp{};
         std::array<float, kNumBuckets> fg_tmp{};
         fg_tmp.fill(640.0f);
+        std::array<float, kNumBuckets> mls_tmp{};
+        mls_tmp.fill(640.0f);
+        bool has_mls = false;
         std::vector<EofmFgCsvRow> eofm_fg_tmp;
         ParamMid pmid_tmp{};
         ParamEg  peg_tmp{};
@@ -124,6 +127,7 @@ public:
             if (line[first_ns] == '#') {
                 const std::string eg_prefix      = "# eg_mpc:";
                 const std::string fg_prefix      = "# fast_gate_sigma:";
+                const std::string mls_prefix     = "# mean_leaf_sigma:";
                 const std::string eofm_fg_prefix = "# eofm_fg:";
                 const std::string pmid_prefix    = "# param_mid:";
                 const std::string peg_prefix     = "# param_eg:";
@@ -172,6 +176,15 @@ public:
                         if (!(fiss >> val)) break;
                         if (val > 1.0f) fg_tmp[pb] = val;
                     }
+                } else if (line.compare(first_ns, mls_prefix.size(), mls_prefix) == 0) {
+                    std::string rest = line.substr(first_ns + mls_prefix.size());
+                    for (char& ch : rest) if (ch == ',') ch = ' ';
+                    std::istringstream miss(rest);
+                    for (int pb = 0; pb < kNumBuckets; ++pb) {
+                        float val = 0.0f;
+                        if (!(miss >> val)) break;
+                        if (val > 1.0f) { mls_tmp[pb] = val; has_mls = true; }
+                    }
                 } else if (line.compare(first_ns, eofm_fg_prefix.size(), eofm_fg_prefix) == 0) {
                     std::string rest = line.substr(first_ns + eofm_fg_prefix.size());
                     for (char& ch : rest) {
@@ -215,6 +228,7 @@ public:
         entries_ = tmp;
         eg_entries_ = eg_tmp;
         fast_gate_sigma_ = fg_tmp;
+        if (has_mls) mean_leaf_sigma_ = mls_tmp;
         eofm_fg_rows_ = std::move(eofm_fg_tmp);
         param_mid_ = pmid_tmp;
         param_eg_  = peg_tmp;

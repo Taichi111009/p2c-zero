@@ -19,6 +19,7 @@
 #include "eval/eval_baseline.hpp"
 #include "eval/eval_eofm.hpp"
 #include "eval/eval_l2_hybrid.hpp"
+#include "eval/eval_p2core.hpp"
 #include "search/mpc.hpp"
 #include "train/fastgate_calibrator.hpp"
 #include "train/mpc_calibrator.hpp"
@@ -547,6 +548,8 @@ static void test_mpc_d16_and_eg_csv_roundtrip(const std::vector<XotOpening>& ope
     CHECK(eg_mpc_shallow_depth(15) == 3);
     CHECK(eg_mpc_shallow_depth(16) == 2);
     CHECK(eg_mpc_shallow_depth(19) == 3);
+    CHECK(eg_mpc_shallow_depth(20) == 4);
+    CHECK(eg_mpc_shallow_depth(21) == 5);
     CHECK(eg_mpc_shallow_depth(22) == 4);
     CHECK(eg_mpc_shallow_depth(24) == 4);
     CHECK(eg_mpc_shallow_depth(27) == 5);
@@ -1813,17 +1816,18 @@ static void test_phase_e7a_eofm_selfplay_dcr_smoke() {
 }
 
 static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOpening>& openings) {
-    // 1. E16-C slimmed endgame ladder schedule + WLD stage verification
+    // 1. E18-A white-symmetric endgame ladder schedule + WLD stage verification
     CHECK((build_eg_ladder_stages(16, true) == std::vector<uint8_t>{kLadderStageExact}));
     CHECK((build_eg_ladder_stages(17, true) == std::vector<uint8_t>{kLadderStageExact}));
-    CHECK((build_eg_ladder_stages(18, true) == std::vector<uint8_t>{kLadderStageExact}));
-    CHECK((build_eg_ladder_stages(19, true) == std::vector<uint8_t>{kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(18, true) == std::vector<uint8_t>{5, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(19, true) == std::vector<uint8_t>{5, kLadderStageExact}));
     CHECK((build_eg_ladder_stages(20, true, 150) == std::vector<uint8_t>{5, kLadderStageExact}));
     CHECK((build_eg_ladder_stages(20, true, 149) == std::vector<uint8_t>{5, 3, kLadderStageExact}));
     CHECK((build_eg_ladder_stages(21, true) == std::vector<uint8_t>{5, 3, kLadderStageWld, kLadderStageExact}));
     CHECK((build_eg_ladder_stages(22, true) == std::vector<uint8_t>{5, 3, kLadderStageWld, kLadderStageExact}));
-    CHECK((build_eg_ladder_stages(23, true) == std::vector<uint8_t>{5, 4, 3}));
-    CHECK((build_eg_ladder_stages(24, true) == std::vector<uint8_t>{5, 4, 3}));
+    CHECK((build_eg_ladder_stages(23, true) == std::vector<uint8_t>{5, 4, 3, 2, kLadderStageWld}));
+    CHECK((build_eg_ladder_stages(24, true) == std::vector<uint8_t>{5, 4, 3, 2, kLadderStageWld}));
+    CHECK((build_eg_ladder_stages(25, true) == std::vector<uint8_t>{5, 4, 3}));
     CHECK((build_eg_ladder_stages(22, false) == std::vector<uint8_t>{kLadderStageExact}));
 
     // 2. Calibrated estimate_solvable_depth & budget concentration
@@ -2024,6 +2028,102 @@ static void test_phase_e16c_sel_eg_nws_and_budget(const std::vector<XotOpening>&
     std::printf("[PASS] Phase E16-C/C2 EG-MPC [0.90,1.25] scale, override_param_eg_c0, sel_eg NWS (20..24e), partial-TT non-d0 & symmetric budget\n");
 }
 
+static void test_phase_e18a_d2_static_mpc_and_parity_lock(const std::vector<XotOpening>& openings) {
+    // 1. eg_mpc_shallow_depth(21) == 5 and # mean_leaf_sigma: CSV parsing
+    CHECK(eg_mpc_shallow_depth(20) == 4);
+    CHECK(eg_mpc_shallow_depth(21) == 5);
+    CHECK(eg_mpc_shallow_depth(22) == 4);
+    {
+        const std::string csv_p = "/tmp/p2c_test_e18a_mls.csv";
+        {
+            std::ofstream ofs(csv_p);
+            ofs << "# mean_leaf_sigma: 410.0 420.0 430.0 440.0 450.0 460.0\n"
+                << "ply_bucket,depth,d_shallow,a,b,sigma\n"
+                << "0,4,2,1.0,0.0,300.0\n";
+        }
+        MpcTable mt;
+        CHECK(mt.load_csv(csv_p));
+        std::remove(csv_p.c_str());
+        CHECK(std::abs(mt.mean_leaf_sigma(0) - 410.0f) < 0.1f);
+        CHECK(std::abs(mt.mean_leaf_sigma(5) - 460.0f) < 0.1f);
+    }
+
+    // 2. d==2 static_mpc node reduction & midgame even-depth parity lock (no +1 odd tail)
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+    auto w2 = std::make_shared<eval::P2CoreV2Eval::Weights>(eval::P2CoreV2Eval::kMaxStages);
+    uint64_t seed = 0xE18A1234ULL;
+    auto next_u64 = [&]() noexcept -> uint64_t {
+        seed += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = seed;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+    for (int st = 0; st < eval::P2CoreV2Eval::kMaxStages; ++st) {
+        auto& tab = w2->stages[static_cast<size_t>(st)];
+        tab.linear_bias = static_cast<int32_t>((st - 30) * 11);
+        for (int dp = 0; dp < eval::P2CoreV2Eval::kSurplusStates; ++dp) {
+            tab.surplus[dp] = static_cast<int16_t>((dp - 32) * 23);
+        }
+        for (int k = 0; k < 256; ++k) {
+            const uint32_t idx = static_cast<uint32_t>(next_u64() % eval::P2CoreV2Eval::kTotalStates);
+            tab.w[idx] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 1025ULL) - 512);
+        }
+        tab.nl_enabled = 1u;
+    }
+    w2->symmetrize();
+    eval::P2CoreV2Eval ev(w2, true, false);
+
+    int ply_mid = 0;
+    const Board b_mid = find_rollout_board(openings, 0, 36, ply_mid);
+    CHECK(b_mid.empties() == 36);
+    const uint64_t leg = bb::get_moves(b_mid.P, b_mid.O);
+    CHECK(leg != 0ULL);
+
+    TranspositionTable tt(8);
+    SearchEngine<eval::P2CoreV2Eval> eng(tt, &mpc, ev);
+
+    SearchConfig sc_off{};
+    sc_off.max_depth = 6;
+    sc_off.endgame_exact_empties = 12;
+    sc_off.num_threads = 1;
+    sc_off.mpc_enabled = true;
+    sc_off.static_mpc = false;
+    sc_off.d1_skip_moves_empties = 20;
+    sc_off.d2_tt_probe = true;
+    sc_off.static_mpc_d2_t_offset = 0.35f;
+    tt.clear();
+    eng.clear_aux_tt();
+    const auto r_off = eng.search(b_mid.P, b_mid.O, ply_mid, sc_off);
+    CHECK(r_off.best_move >= 0 && r_off.best_move < 64 && ((leg >> r_off.best_move) & 1ULL));
+
+    SearchConfig sc_on = sc_off;
+    sc_on.static_mpc = true;
+    tt.clear();
+    eng.clear_aux_tt();
+    const auto r_on = eng.search(b_mid.P, b_mid.O, ply_mid, sc_on);
+    CHECK(r_on.best_move >= 0 && r_on.best_move < 64 && ((leg >> r_on.best_move) & 1ULL));
+    CHECK(r_on.nodes <= r_off.nodes);
+
+    // Timed midgame search with soft_time_limit_ms > 0 must stay strictly even depth (parity lock)
+    SearchConfig sc_timed = sc_on;
+    sc_timed.max_depth = 60;
+    sc_timed.soft_time_limit_ms = 25;
+    sc_timed.time_limit_ms = 80;
+    sc_timed.remaining_game_ms = 1000;
+    tt.clear();
+    eng.clear_aux_tt();
+    const auto r_timed = eng.search(b_mid.P, b_mid.O, ply_mid, sc_timed);
+    CHECK(r_timed.best_move >= 0 && r_timed.best_move < 64 && ((leg >> r_timed.best_move) & 1ULL));
+    CHECK(r_timed.completed_depth >= 2 && (r_timed.completed_depth & 1) == 0);
+
+    std::printf("[PASS] Phase E18-A d==2 static_mpc (nodes %llu -> %llu), mean_leaf_sigma CSV & even-parity lock (d=%d)\n",
+                static_cast<unsigned long long>(r_off.nodes),
+                static_cast<unsigned long long>(r_on.nodes),
+                r_timed.completed_depth);
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -2050,6 +2150,7 @@ int main() {
     test_phase_e7a_eofm_selfplay_dcr_smoke();
     test_phase_e7c_skip_ladder_and_partial_proof(openings);
     test_phase_e16c_sel_eg_nws_and_budget(openings);
+    test_phase_e18a_d2_static_mpc_and_parity_lock(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);

@@ -166,10 +166,17 @@ inline uint64_t get_potential_mobility_bb(uint64_t P, uint64_t O) noexcept {
     return adj & ~(P | O);
 }
 
+// Pure GPR 5-instruction corner bit count (0x8100000000000081ULL -> 0..4).
+// Avoids GPR<->NEON crossing and ASIMD V1 pipe contention on ARM64 Neoverse N1.
+inline int popcount_corners(uint64_t b) noexcept {
+    const uint64_t c = b & 0x8100000000000081ULL;
+    const uint64_t t = (c >> 56) + (c & 0xFFULL); // bits 0 and 7 each hold 0..2
+    return static_cast<int>((t & 3ULL) + (t >> 7));
+}
+
 inline int get_weighted_potential_mobility(uint64_t P, uint64_t O) noexcept {
-    constexpr uint64_t kCorners = 0x8100000000000081ULL;
     const uint64_t pot = get_potential_mobility_bb(P, O);
-    return __builtin_popcountll(pot) + __builtin_popcountll(pot & kCorners);
+    return __builtin_popcountll(pot) + popcount_corners(pot);
 }
 
 // -----------------------------------------------------------------------------
@@ -530,14 +537,6 @@ inline int popcount(uint64_t x) noexcept {
 #else
     return scalar::popcount(x);
 #endif
-}
-
-// Pure GPR 5-instruction corner bit count (0x8100000000000081ULL -> 0..4).
-// Avoids GPR<->NEON crossing and ASIMD V1 pipe contention on ARM64 Neoverse N1.
-inline int popcount_corners(uint64_t b) noexcept {
-    const uint64_t c = b & 0x8100000000000081ULL;
-    const uint64_t t = (c >> 56) + (c & 0xFFULL); // bits 0 and 7 each hold 0..2
-    return static_cast<int>((t & 3ULL) + (t >> 7));
 }
 
 inline uint64_t get_moves(uint64_t P, uint64_t O) noexcept {

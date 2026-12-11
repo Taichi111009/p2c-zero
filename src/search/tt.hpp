@@ -238,6 +238,13 @@ private:
                       (d_clamped == old.depth && (old_age >= 2 || mpc_clamped <= old.mpc_level))));
 
                 if (!overwrite) {
+                    if (old.best_move >= 64 && move < 64 && is_lower_proved) {
+                        const uint64_t packed = pack(old.score_lo, old.score_hi, old.depth,
+                                                     old.is_exact, old.mpc_level, move,
+                                                     old.second_move, old.gen, old.cost);
+                        store_u64<Atomic>(&b.data[w], packed);
+                        store_u64<Atomic>(&b.key_xor_data[w], key ^ packed);
+                    }
                     return;
                 }
 
@@ -280,7 +287,7 @@ private:
             const int     v_cost  = static_cast<int>((raw_d >> 58) & 0x1FULL);
             const int     v_mpc   = static_cast<int>((raw_d >> 37) & 0x7ULL);
             const int     v_age   = static_cast<int>((g - v_gen) & 0x0Fu);
-            const int     age_pts = (4 - std::min(4, v_age)) * 24;
+            const int     age_pts = (v_age == 0) ? 128 : ((v_age == 1) ? 88 : ((v_age == 2) ? 32 : -96));
             const int prio = (v_exact ? 2048 : 0) +
                              age_pts +
                              v_depth * 8 +
@@ -295,11 +302,11 @@ private:
 
         if (!has_empty) {
             const int new_prio = (is_exact ? 2048 : 0) +
-                                 96 +
+                                 128 +
                                  static_cast<int>(d_clamped) * 8 +
                                  static_cast<int>(cost_clamped) * 6 -
                                  static_cast<int>(mpc_clamped) * 4;
-            if (!is_exact && d_clamped <= 4u && victim_age < 3 && (new_prio + 16 < min_prio)) {
+            if (!is_exact && d_clamped <= 4u && victim_age < 2 && (new_prio + 16 < min_prio)) {
                 return;
             }
         }

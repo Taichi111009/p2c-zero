@@ -1666,6 +1666,152 @@ int main() {
                     static_cast<double>(sizeof(P2CoreV2Eval::StageTable)) / 1024.0, v2_checks);
     }
 
+    // Phase E18-A: Copy-on-Make 8-Q ply stack (6-ply make/pass/unmake), fused out_nf,
+    // evaluate_score_only, eval_score_from_d2_state, EGMO v2/v3 direct lane extract, popcount_corners
+    {
+        auto w2 = std::make_shared<P2CoreV2Eval::Weights>(P2CoreV2Eval::kMaxStages);
+        Rng64 mrng(0xE18A0001ULL);
+        for (int st = 0; st < P2CoreV2Eval::kMaxStages; ++st) {
+            auto& tab = w2->stages[static_cast<size_t>(st)];
+            tab.linear_bias = static_cast<int32_t>((st - 30) * 13);
+            for (int dp = 0; dp < P2CoreV2Eval::kSurplusStates; ++dp) {
+                tab.surplus[dp] = static_cast<int16_t>((dp - 32) * 29 + (st - 30) * 3);
+            }
+            for (int k = 0; k < 512; ++k) {
+                const uint32_t idx = static_cast<uint32_t>(mrng.next() % P2CoreV2Eval::kTotalStates);
+                tab.w[idx] = static_cast<int16_t>(static_cast<int64_t>(mrng.next() % 1025ULL) - 512);
+            }
+            tab.nl_enabled = 1u;
+            for (int j = 0; j < P2CoreV2Eval::kNlHidden; ++j) {
+                tab.nl_b1[j] = static_cast<int32_t>(static_cast<int64_t>(mrng.next() % 1025ULL) - 512);
+                tab.nl_w2[j] = static_cast<int16_t>(static_cast<int64_t>(mrng.next() % 257ULL) - 128);
+                for (int g = 0; g < P2CoreV2Eval::kNumGroups; ++g) {
+                    tab.nl_w1[j][g] = static_cast<int16_t>(static_cast<int64_t>(mrng.next() % 257ULL) - 128);
+                }
+            }
+            auto& vtab = w2->var_stages[static_cast<size_t>(st)];
+            for (int k = 0; k < 256; ++k) {
+                const uint32_t vi = static_cast<uint32_t>(mrng.next() % P2CoreV2Eval::kVarStates);
+                vtab.var[vi] = static_cast<uint8_t>(1u + (mrng.next() % 120u));
+            }
+        }
+        w2->symmetrize();
+        P2CoreV2Eval ev_sig(w2, true, true);
+        P2CoreV2Eval ev_nosig(w2, true, false);
+        P2CoreV2Eval ev_lin(w2, false, false);
+
+        EndgameMoEval mo_v2;
+        mo_v2.version = 2;
+        mo_v2.weights_v2.resize(static_cast<size_t>(EndgameMoEval::kV2NumStages) * EndgameMoEval::kV2NumStates);
+        for (auto& v : mo_v2.weights_v2) v = static_cast<int8_t>(static_cast<int>(mrng.next() % 121) - 60);
+        for (int s = 0; s < EndgameMoEval::kV2NumStages; ++s) mo_v2.bias_v2[s] = static_cast<int32_t>(s * 5 - 10);
+
+        EndgameMoEval mo_v3;
+        mo_v3.version = 3;
+        mo_v3.num_stages_v3 = 2;
+        mo_v3.weights_v3.resize(static_cast<size_t>(2) * EndgameMoEval::kV3NumStates);
+        for (auto& v : mo_v3.weights_v3) v = static_cast<int8_t>(static_cast<int>(mrng.next() % 121) - 60);
+        mo_v3.bias_v3[0] = -7;
+        mo_v3.bias_v3[1] = 11;
+
+        size_t e18a_checks = 0;
+        const size_t n_boards = std::min<size_t>(500, positions.size());
+        for (size_t i = 0; i < n_boards; ++i) {
+            const auto& pos = positions[i];
+            // popcount_corners & get_weighted_potential_mobility bit-exact
+            constexpr uint64_t kC = 0x8100000000000081ULL;
+            assert(bb::popcount_corners(pos.P) == __builtin_popcountll(pos.P & kC));
+            assert(bb::popcount_corners(pos.O) == __builtin_popcountll(pos.O & kC));
+            const uint64_t pot = bb::get_potential_mobility_bb(pos.P, pos.O);
+            assert(bb::get_weighted_potential_mobility(pos.P, pos.O) ==
+                   __builtin_popcountll(pot) + __builtin_popcountll(pot & kC));
+
+            ev_sig.reset(pos.P, pos.O);
+            ev_nosig.reset(pos.P, pos.O);
+            ev_lin.reset(pos.P, pos.O);
+
+            const EvalOutput ref_sig = ev_sig.evaluate_stateless(pos.P, pos.O, pos.ply);
+            const EvalOutput ref_nos = ev_nosig.evaluate_stateless(pos.P, pos.O, pos.ply);
+            assert(ref_sig.score == ref_nos.score);
+            assert(ev_sig.evaluate_score_only(pos.ply) == ref_sig.score);
+            assert(ev_nosig.evaluate(pos.P, pos.O, pos.ply).score == ref_nos.score);
+            assert(ev_nosig.evaluate(pos.P, pos.O, pos.ply).sigma == 0u);
+
+            P2CoreV2Eval::PreInvertedState d2_st{};
+            ev_sig.prepare_d2_state(d2_st);
+            assert(ev_sig.eval_score_from_d2_state(pos.ply, d2_st) == ref_sig.score);
+            ++e18a_checks;
+
+            // 6-ply make_move / make_pass / unmake_pass / unmake_move stack round-trip
+            struct StepRec { uint64_t P, O, fl; int sq; bool is_pass; };
+            std::vector<StepRec> path;
+            uint64_t curP = pos.P, curO = pos.O;
+            int cur_ply = pos.ply;
+            for (int depth = 0; depth < 6; ++depth) {
+                const uint64_t m = bb::get_moves(curP, curO);
+                if (m == 0ULL) {
+                    if (bb::get_moves(curO, curP) == 0ULL) break;
+                    ev_sig.make_pass();
+                    ev_nosig.make_pass();
+                    path.push_back(StepRec{curP, curO, 0ULL, -1, true});
+                    std::swap(curP, curO);
+                } else {
+                    const int sq = bb::ctz(m);
+                    const uint64_t fl = bb::calc_flip(curP, curO, sq);
+                    ev_sig.make_move(curP, curO, sq, fl);
+                    ev_nosig.make_move(curP, curO, sq, fl);
+                    path.push_back(StepRec{curP, curO, fl, sq, false});
+                    const uint64_t nP = curO ^ fl;
+                    const uint64_t nO = curP ^ fl ^ (1ULL << sq);
+                    curP = nP;
+                    curO = nO;
+                    cur_ply = std::min(59, cur_ply + 1);
+                }
+                const EvalOutput inc_s = ev_sig.evaluate(curP, curO, cur_ply);
+                const EvalOutput ref_s = ev_sig.evaluate_stateless(curP, curO, cur_ply);
+                assert(inc_s.score == ref_s.score && inc_s.sigma == ref_s.sigma);
+                assert(ev_nosig.evaluate_score_only(cur_ply) == ref_s.score);
+                ++e18a_checks;
+            }
+            for (auto it = path.rbegin(); it != path.rend(); ++it) {
+                if (it->is_pass) {
+                    ev_sig.unmake_pass();
+                    ev_nosig.unmake_pass();
+                } else {
+                    ev_sig.unmake_move(it->P, it->O, it->sq, it->fl);
+                    ev_nosig.unmake_move(it->P, it->O, it->sq, it->fl);
+                }
+            }
+            const EvalOutput unwound = ev_sig.evaluate(pos.P, pos.O, pos.ply);
+            assert(unwound.score == ref_sig.score && unwound.sigma == ref_sig.sigma);
+            assert(ev_nosig.evaluate_score_only(pos.ply) == ref_sig.score);
+
+            // EGMO v2 & v3 direct register extraction bit-exact check
+            const uint64_t mP = bb::get_moves(pos.P, pos.O);
+            if (mP != 0ULL) {
+                const int emp = 64 - bb::popcount(pos.P | pos.O);
+                EndgameMoEval::D1State v2_st{};
+                EndgameMoEval::prepare_d1_state(pos.P, pos.O, v2_st);
+                const auto v3_inv = EndgameMoEval::invert_v3(EndgameMoEval::init_state_v3(pos.P, pos.O));
+                uint64_t mm = mP;
+                while (mm) {
+                    const int sq = bb::ctz(mm);
+                    mm &= (mm - 1ULL);
+                    const uint64_t fl = bb::calc_flip(pos.P, pos.O, sq);
+                    const uint64_t cP = pos.O ^ fl;
+                    const uint64_t cO = pos.P ^ fl ^ (1ULL << sq);
+                    const int cemp = emp - 1;
+                    assert(mo_v2.evaluate_d1_child(v2_st, sq, fl, cemp) == mo_v2.evaluate(cP, cO, cemp));
+                    const auto c_v3 = EndgameMoEval::step_from_inv_v3(v3_inv, sq, fl);
+                    assert(mo_v3.evaluate_state_v3(c_v3, cemp) == mo_v3.evaluate(cP, cO, cemp));
+                    ++e18a_checks;
+                }
+            }
+        }
+        std::printf("[PASS] Phase E18-A bit-exact (500 boards, 6-ply stack, fused out_nf, score_only, d2_state, EGMO v2/v3, %zu checks)\n",
+                    e18a_checks);
+    }
+
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;
 }

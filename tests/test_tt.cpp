@@ -274,7 +274,49 @@ static void test_tt_semantics() {
         assert(got.depth == 14 && got.best_move == 19);
     }
 
-    std::printf("[PASS] TranspositionTable lock-free 64B SoA bucket, ST NEON probe, cost5, gen4, Exact protection\n");
+    // 12. Phase E18-A: !overwrite best_move rescue & updated age-decay / victim_age < 2 gate
+    {
+        TranspositionTable ett = TranspositionTable::with_buckets(16);
+        const uint64_t k_fl = hash_board(0x0000182424180000ULL, 0x0018000000001800ULL);
+        // Deep fail-low entry with MOVE_NONE
+        ett.store_st(k_fl, 12, false, 1, static_cast<int16_t>(-SCORE_INF), -100, MOVE_NONE, 5, 10);
+        TTData got{};
+        assert(ett.probe_st(k_fl, got));
+        assert(got.depth == 12 && got.best_move == MOVE_NONE && got.score_hi == -100);
+
+        // Shallower fail-low (not lower-proved) must NOT rescue best_move
+        ett.store_st(k_fl, 8, false, 1, static_cast<int16_t>(-SCORE_INF), -80, 12, 5, 4);
+        assert(ett.probe_st(k_fl, got));
+        assert(got.depth == 12 && got.best_move == MOVE_NONE && got.score_hi == -100);
+
+        // Shallower lower-bound (is_lower_proved) under !overwrite MUST patch ONLY best_move
+        ett.store_st(k_fl, 8, false, 1, -200, static_cast<int16_t>(SCORE_INF), 19, 5, 4);
+        assert(ett.probe_st(k_fl, got));
+        assert(got.depth == 12 && got.score_lo == -SCORE_INF && got.score_hi == -100 &&
+               got.gen == 5 && got.cost == 10 && got.best_move == 19);
+
+        // Once best_move is valid (< 64), another !overwrite lower-bound must NOT clobber it
+        ett.store_st(k_fl, 8, false, 1, -150, static_cast<int16_t>(SCORE_INF), 27, 5, 4);
+        assert(ett.probe_st(k_fl, got));
+        assert(got.depth == 12 && got.best_move == 19);
+
+        // victim_age == 2 is no longer blocked by shallow admission gate (victim_age < 2)
+        const size_t tbkt = ett.bucket_index(k_fl);
+        std::vector<uint64_t> sb;
+        for (uint64_t x = 1; sb.size() < 4; ++x) {
+            const uint64_t hk = hash_board(x * 0x30005ULL, ~x & 0x00FF00FF00FF00FFULL);
+            if (hk != k_fl && ett.bucket_index(hk) == tbkt) sb.push_back(hk);
+        }
+        ett.store_st(sb[0], 10, false, 1, -200, 200, 20, 5, 10);
+        ett.store_st(sb[1], 10, false, 1, -200, 200, 21, 5, 10);
+        ett.store_st(sb[2], 10, false, 1, -200, 200, 22, 5, 10);
+        // At gen=7 (v_age == 2), shallow d=2 entry enters by evicting a gen=5 victim
+        ett.store_st(sb[3], 2, false, 0, -50, 50, 23, 7, 0);
+        assert(ett.probe_st(sb[3], got));
+        assert(got.depth == 2 && got.best_move == 23);
+    }
+
+    std::printf("[PASS] TranspositionTable lock-free 64B SoA bucket, ST NEON probe, cost5, gen4, Exact protection, E18-A rescue\n");
 }
 
 int main() {
