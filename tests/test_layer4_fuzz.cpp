@@ -710,8 +710,124 @@ static void test_e16a_endgame_helpers() {
     std::printf("[PASS] Phase E16-A endgame helpers (popcount_corners, solve_1_nws, EmptiesList64/qcnt16, LocalTT 2-way)\n");
 }
 
+static void test_e16b_egmo3_endgame_exact() {
+    // Verify 100% bit-exact endgame disc diff with EGMO3 (1-stage & 2-parity),
+    // covering 15e->14e transition, 20..21e top-4 1-ply MO refinement, and warmup_endgame_tt.
+    auto make_rand_v3 = [](int stages, uint64_t seed) {
+        auto mo = std::make_shared<p2c::eval::EndgameMoEval>();
+        mo->init_v3(stages);
+        const auto& cmap = p2c::eval::EndgameMoEval::tables_v3().canon_map;
+        uint64_t rng = seed;
+        auto nxt = [&]() -> uint64_t {
+            uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        mo->bias_v3[0] = static_cast<int32_t>(nxt() % 17u) - 8;
+        mo->bias_v3[1] = static_cast<int32_t>(nxt() % 17u) - 8;
+        for (int st = 0; st < stages; ++st) {
+            int8_t* wp = mo->weights_v3.data() + static_cast<size_t>(st) * p2c::eval::EndgameMoEval::kV3NumStates;
+            for (int s = 0; s < p2c::eval::EndgameMoEval::kV3NumStates; ++s) {
+                if (cmap[static_cast<size_t>(s)] == static_cast<uint32_t>(s)) {
+                    wp[s] = static_cast<int8_t>(static_cast<int>(nxt() % 65u) - 32);
+                }
+            }
+        }
+        mo->symmetrize();
+        mo->loaded = true;
+        return mo;
+    };
+
+    auto mo_v3_1s = make_rand_v3(1, 0xE16B0001ULL);
+    auto mo_v3_2s = make_rand_v3(2, 0xE16B0002ULL);
+
+    TranspositionTable tt_ref(16), tt_v3(16);
+    LocalEndgameTT ltt_ref, ltt_v3;
+    std::atomic<bool> stop_flag{false};
+    p2c::search::AbortGuard abort{};
+    abort.stop = &stop_flag;
+
+    // Generate random endgame positions at empties in [15, 21] (including 20e & 21e for top-4 1-ply path)
+    uint64_t rng = 0xE16B55551234ULL;
+    auto nxt = [&]() -> uint64_t {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        return rng * 2685821657736338717ULL;
+    };
+
+    int checked_pos = 0;
+    const int target_empties[] = {15, 16, 17, 18, 19, 20, 21};
+    for (int emp_target : target_empties) {
+        int found = 0;
+        for (int attempt = 0; attempt < 200 && found < 2; ++attempt) {
+            Board b = Board::initial();
+            int consec_pass = 0;
+            while (64 - bb::popcount(b.P | b.O) > emp_target && consec_pass < 2) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (m == 0ULL) {
+                    b = apply_pass(b);
+                    ++consec_pass;
+                    continue;
+                }
+                consec_pass = 0;
+                const int cnt = bb::popcount(m);
+                int pick = static_cast<int>(nxt() % static_cast<uint64_t>(cnt));
+                for (int k = 0; k < pick; ++k) m &= (m - 1);
+                const int sq = bb::ctz(m);
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+            const int emp = 64 - bb::popcount(b.P | b.O);
+            if (emp != emp_target || bb::get_moves(b.P, b.O) == 0ULL) continue;
+            const uint8_t par = p2c::compute_parity(b.P, b.O);
+
+            // Reference exact score (no MO)
+            tt_ref.clear();
+            ltt_ref.clear();
+            uint64_t n_ref = 0;
+            int bm_ref = MOVE_NONE;
+            const int exact_ref = p2c::search::detail::solve_endgame_root_window_abort<true>(
+                b.P, b.O, -64, 64, par, emp, tt_ref, 1, bm_ref, n_ref, abort, 0, &ltt_ref, nullptr
+            );
+
+            // EGMO3 1-stage + warmup_endgame_tt
+            tt_v3.clear();
+            ltt_v3.clear();
+            uint64_t n_v3 = 0;
+            if (emp >= 18) {
+                (void)p2c::search::detail::warmup_endgame_tt<true>(
+                    b.P, b.O, 3, -SCORE_MAX, SCORE_MAX, emp, tt_v3, 1, n_v3, mo_v3_1s.get()
+                );
+            }
+            int bm_1s = MOVE_NONE;
+            const int exact_1s = p2c::search::detail::solve_endgame_root_window_abort<true>(
+                b.P, b.O, -64, 64, par, emp, tt_v3, 1, bm_1s, n_v3, abort, 0, &ltt_v3, mo_v3_1s.get()
+            );
+            assert(exact_1s == exact_ref);
+            assert(bm_1s >= 0 && bm_1s < 64 && (((bb::get_moves(b.P, b.O) >> bm_1s) & 1ULL) != 0ULL));
+
+            // EGMO3 2-parity (direct solve_endgame_tt_abort entry)
+            tt_v3.clear();
+            ltt_v3.clear();
+            uint64_t n_2s = 0;
+            const int exact_2s = p2c::search::detail::solve_endgame_tt_abort<true>(
+                b.P, b.O, -64, 64, par, emp, tt_v3, 1, n_2s, abort, 0, &ltt_v3, mo_v3_2s.get()
+            );
+            assert(exact_2s == exact_ref);
+
+            ++found;
+            ++checked_pos;
+        }
+    }
+    assert(checked_pos >= 12);
+    std::printf("[PASS] Phase E16-B EGMO3 bit-exact endgame solver (%d pos across 15e..21e, 1-stage + 2-parity + warmup)\n",
+                checked_pos);
+}
+
 int main() {
     test_e16a_endgame_helpers();
+    test_e16b_egmo3_endgame_exact();
     test_mpc_eg_d2_and_csv();
     test_e13b_midgame_exact_p2core();
     test_exact_endgame_trigger();

@@ -3493,10 +3493,15 @@ private:
                 const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
                 const bool use_eval_mo = (depth >= 5) || (is_pv && depth >= 4);
                 const bool use_eg_mo = (use_eval_mo && depth >= empties && mo_eval_ != nullptr && mo_eval_->loaded);
-                const bool use_eg_mo_v2 = (use_eg_mo && mo_eval_->is_v2());
+                const bool use_eg_mo_v3 = (use_eg_mo && mo_eval_->is_v3());
+                const bool use_eg_mo_v2 = (use_eg_mo && !use_eg_mo_v3 && mo_eval_->is_v2());
                 const bool use_1ply_mo = detail::has_d2_to_d1_v<Eval> && detail::has_mo_delta_v<Eval> &&
                                          !use_eg_mo && (depth < empties) && (n >= 3) &&
                                          (depth >= (is_pv ? 9 : 10));
+                eval::EndgameMoEval::MoState3 eg_mo_inv3{};
+                if (use_eg_mo_v3) {
+                    eg_mo_inv3 = eval::EndgameMoEval::invert_v3(eval::EndgameMoEval::init_state_v3(P, O));
+                }
                 eval::EndgameMoEval::D1State eg_mo_st{};
                 if (use_eg_mo_v2) {
                     eval::EndgameMoEval::prepare_d1_state(P, O, eg_mo_st);
@@ -3538,9 +3543,12 @@ private:
                     int ord;
                     if (use_eval_mo) {
                         if (use_eg_mo) {
-                            const int child_eval = use_eg_mo_v2
-                                ? mo_eval_->evaluate_d1_child(eg_mo_st, sq, list[i].fl, empties - 1)
-                                : mo_eval_->evaluate(list[i].cP, list[i].cO, empties - 1);
+                            const int child_eval = use_eg_mo_v3
+                                ? mo_eval_->evaluate_state_v3(
+                                      eval::EndgameMoEval::step_from_inv_v3(eg_mo_inv3, sq, list[i].fl), empties - 1)
+                                : (use_eg_mo_v2
+                                    ? mo_eval_->evaluate_d1_child(eg_mo_st, sq, list[i].fl, empties - 1)
+                                    : mo_eval_->evaluate(list[i].cP, list[i].cO, empties - 1));
                             ord = -child_eval + (base >> 2);
                         } else if constexpr (detail::has_d2_to_d1_v<Eval> && detail::has_mo_delta_v<Eval>) {
                             if (use_1ply_mo) {

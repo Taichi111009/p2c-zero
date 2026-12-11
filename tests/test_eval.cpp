@@ -746,6 +746,134 @@ void test_egmo_v2(const std::vector<SamplePos>& positions) {
                 d1_checked, d2_checked);
 }
 
+void test_egmo_v3(const std::vector<SamplePos>& positions) {
+    static_assert(EndgameMoEval::kV3NumTypes == 4);
+    static_assert(EndgameMoEval::kV3NumPatterns == 14);
+    static_assert(EndgameMoEval::kV3PaddedLanes == 16);
+    static_assert(EndgameMoEval::kV3NumStates == 91854);
+    static_assert(EndgameMoEval::kV3Scale == 8);
+
+    const auto& cmap = EndgameMoEval::tables_v3().canon_map;
+    uint64_t rng = 0xE6303026ULL;
+    auto next_u64 = [&]() -> uint64_t {
+        uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+
+    size_t d1_tot = 0, d2_tot = 0, pass_tot = 0;
+    for (int stages : {1, 2}) {
+        EndgameMoEval mo;
+        mo.init_v3(stages);
+        assert(mo.is_v3() && !mo.is_v2());
+        assert(mo.num_stages_v3 == stages);
+        assert(mo.weights_v3.byte_size() == static_cast<size_t>(stages) * 91854u);
+
+        mo.bias_v3[0] = static_cast<int32_t>(next_u64() % 25u) - 12;
+        mo.bias_v3[1] = static_cast<int32_t>(next_u64() % 25u) - 12;
+        for (int st = 0; st < stages; ++st) {
+            int8_t* wp = mo.weights_v3.data() + static_cast<size_t>(st) * EndgameMoEval::kV3NumStates;
+            for (int s = 0; s < EndgameMoEval::kV3NumStates; ++s) {
+                if (cmap[static_cast<size_t>(s)] == static_cast<uint32_t>(s)) {
+                    wp[s] = static_cast<int8_t>(static_cast<int>(next_u64() % 255u) - 127);
+                }
+            }
+        }
+        mo.symmetrize();
+        mo.loaded = true;
+
+        // 1. 16-symmetry invariance: 8 D4 on (P, O) and 8 D4 on (O, P) across 1,000 positions
+        for (size_t i = 0; i < 1000u; ++i) {
+            const auto& pos = positions[i];
+            const int emp = 60 - pos.ply;
+            const int32_t ref_p = mo.evaluate(pos.P, pos.O, emp);
+            const int32_t ref_o = mo.evaluate(pos.O, pos.P, emp);
+            for (int sym = 0; sym < 8; ++sym) {
+                const uint64_t Ps = transform_bb(pos.P, sym);
+                const uint64_t Os = transform_bb(pos.O, sym);
+                assert(mo.evaluate(Ps, Os, emp) == ref_p);
+                assert(mo.evaluate(Os, Ps, emp) == ref_o);
+            }
+        }
+
+        // 2. evaluate() == evaluate_scalar_ref() on 10,000 positions
+        for (size_t i = 0; i < 10000u; ++i) {
+            const auto& pos = positions[i];
+            const int emp = 60 - pos.ply;
+            assert(mo.evaluate(pos.P, pos.O, emp) == mo.evaluate_scalar_ref(pos.P, pos.O, emp));
+        }
+
+        // 3. 2-Q tree-incremental init_state_v3 / invert_v3 / step_from_inv_v3 (1-ply, 2-ply, pass) vs stateless
+        for (size_t i = 0; i < 2000u; ++i) {
+            const auto& pos = positions[i];
+            const int emp = 60 - pos.ply;
+            if (emp < 3) continue;
+            const auto st0 = EndgameMoEval::init_state_v3(pos.P, pos.O);
+            assert(mo.evaluate_state_v3(st0, emp) == mo.evaluate(pos.P, pos.O, emp));
+            const auto inv0 = EndgameMoEval::invert_v3(st0);
+            assert(mo.evaluate_state_v3(inv0, emp) == mo.evaluate(pos.O, pos.P, emp));
+            ++pass_tot;
+
+            uint64_t m1 = bb::get_moves(pos.P, pos.O);
+            while (m1) {
+                const int sq1 = bb::ctz(m1);
+                m1 &= (m1 - 1);
+                const uint64_t fl1 = bb::calc_flip(pos.P, pos.O, sq1);
+                const uint64_t cP1 = pos.O ^ fl1;
+                const uint64_t cO1 = pos.P ^ fl1 ^ (1ULL << sq1);
+                const auto st1 = EndgameMoEval::step_from_inv_v3(inv0, sq1, fl1);
+                assert(mo.evaluate_state_v3(st1, emp - 1) == mo.evaluate(cP1, cO1, emp - 1));
+                ++d1_tot;
+
+                if (d1_tot % 4u == 0u && cP1 != 0ULL) {
+                    const auto inv1 = EndgameMoEval::invert_v3(st1);
+                    uint64_t m2 = bb::get_moves(cP1, cO1);
+                    while (m2) {
+                        const int sq2 = bb::ctz(m2);
+                        m2 &= (m2 - 1);
+                        const uint64_t fl2 = bb::calc_flip(cP1, cO1, sq2);
+                        const uint64_t cP2 = cO1 ^ fl2;
+                        const uint64_t cO2 = cP1 ^ fl2 ^ (1ULL << sq2);
+                        const auto st2 = EndgameMoEval::step_from_inv_v3(inv1, sq2, fl2);
+                        assert(mo.evaluate_state_v3(st2, emp - 2) == mo.evaluate(cP2, cO2, emp - 2));
+                        ++d2_tot;
+                    }
+                }
+            }
+        }
+
+        // 4. EGMO3 save/load round-trip (auto-detect stages) & FNV-1a corruption rejection
+        const std::string v3_p = (stages == 1) ? "/tmp/p2c_test_egmo_v3_1s.egmo" : "/tmp/p2c_test_egmo_v3_2s.egmo";
+        assert(mo.save(v3_p));
+        EndgameMoEval mo_reload;
+        assert(mo_reload.load(v3_p) && mo_reload.is_v3() && mo_reload.num_stages_v3 == stages && mo_reload.loaded);
+        assert(mo_reload.bias_v3[0] == mo.bias_v3[0] && mo_reload.bias_v3[1] == mo.bias_v3[1]);
+        for (size_t i = 0; i < 200u; ++i) {
+            const auto& pos = positions[i];
+            const int emp = 60 - pos.ply;
+            assert(mo_reload.evaluate(pos.P, pos.O, emp) == mo.evaluate(pos.P, pos.O, emp));
+        }
+        {
+            std::fstream fs(v3_p, std::ios::in | std::ios::out | std::ios::binary);
+            assert(static_cast<bool>(fs));
+            fs.seekg(64);
+            char c = 0;
+            fs.read(&c, 1);
+            c ^= 0x5A;
+            fs.seekp(64);
+            fs.write(&c, 1);
+            fs.flush();
+        }
+        EndgameMoEval mo_bad;
+        assert(!mo_bad.load(v3_p));
+        std::remove(v3_p.c_str());
+    }
+    assert(d1_tot > 5000u && d2_tot > 5000u && pass_tot > 3000u);
+    std::printf("[PASS] EndgameMoEval v3 (EGMO3 1-stage 89.7 KiB + 2-parity 179.4 KiB, 16-sym, 2-Q tree delta 1p=%zu 2p=%zu, FNV-1a)\n",
+                d1_tot, d2_tot);
+}
+
 } // namespace
 
 
@@ -1323,6 +1451,7 @@ int main() {
 
     test_eofm_all(positions);
     test_egmo_v2(positions);
+    test_egmo_v3(positions);
     test_p2core_eval(positions);
 
     // P2Core-60 (60-stage) init, symmetrize, save/load, NEON vs scalar, and d=2->d=1 exact match

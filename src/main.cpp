@@ -1289,7 +1289,292 @@ inline int cmd_train_eg_mo_v1(const ArgParser& ap) {
     return 0;
 }
 
+inline int cmd_train_eg_mo_v3(const ArgParser& ap) {
+    const std::string ring_v2_p       = ap.get_str("--ring-v2", "");
+    const std::string ring_v2_extra_p = ap.get_str("--ring-v2-extra", "");
+    const uint64_t    ring_cap        = ap.get_u64("--ring-cap", 50000000ULL);
+    const std::string out_path        = ap.get_str("--out", "eg_mo_v3.egmo");
+    const int         num_stages      = (ap.get_int("--v3-stages", 1) == 2) ? 2 : 1;
+    const uint64_t    max_samples     = std::max<uint64_t>(256ULL, ap.get_u64("--max-samples", 2500000ULL));
+    const int         epochs          = std::clamp(ap.get_int("--epochs", 30), 1, 500);
+    const double      base_lr         = std::clamp(ap.get_double("--lr", 0.08), 1e-4, 2.0);
+    const double      huber_delta     = std::clamp(ap.get_double("--huber-delta", 4.0), 0.5, 32.0);
+    const int         nthreads        = std::max(1, ap.get_int("--threads", 4));
+
+    if (ring_v2_p.empty()) {
+        std::fprintf(stderr, "Error: train-eg-mo --v3 requires --ring-v2 <path>\n");
+        return 1;
+    }
+
+    const uint64_t v2_cap = ap.has_flag("--ring-cap") ? ring_cap : 0ULL;
+    std::vector<std::string> ring_paths;
+    ring_paths.push_back(ring_v2_p);
+    if (!ring_v2_extra_p.empty()) {
+        ring_paths.push_back(ring_v2_extra_p);
+    }
+
+    constexpr int kStates = p2c::eval::EndgameMoEval::kV3NumStates;
+    constexpr int kPats   = p2c::eval::EndgameMoEval::kV3NumPatterns;
+    const auto& tbl  = p2c::eval::EndgameMoEval::tables_v3();
+    const auto& cmap = tbl.canon_map;
+    const auto& po   = tbl.pat_offset;
+
+    struct alignas(32) CompactSampleV3 {
+        uint16_t local_c[kPats];
+        int8_t   y_q2;
+        uint8_t  empties;
+        uint8_t  weight_q6;
+        uint8_t  pad;
+    };
+    static_assert(sizeof(CompactSampleV3) == 32, "CompactSampleV3 must be 32 bytes");
+
+    constexpr size_t kMaxVal = 100000u;
+    std::vector<CompactSampleV3> train_samples;
+    std::vector<CompactSampleV3> val_samples;
+    train_samples.reserve(static_cast<size_t>(std::min<uint64_t>(max_samples, 2500000ULL)));
+    val_samples.reserve(std::min<size_t>(kMaxVal, 100000u));
+
+    std::unordered_set<uint64_t> seen_keys;
+    seen_keys.reserve(static_cast<size_t>(std::min<uint64_t>(max_samples + kMaxVal, 2600000ULL)));
+
+    const auto t0 = std::chrono::steady_clock::now();
+    uint64_t scanned_total = 0;
+    uint64_t outliers_skipped = 0;
+
+    for (const auto& rpath : ring_paths) {
+        if (train_samples.size() >= max_samples && val_samples.size() >= kMaxVal) break;
+
+        p2c::train::MmapRingBufferV2 ring;
+        if (!ring.open(rpath, v2_cap, false, true) || ring.size() == 0) {
+            std::fprintf(stderr, "Error: v2 ring buffer '%s' missing or empty\n", rpath.c_str());
+            return 1;
+        }
+        const uint64_t rsz = ring.size();
+        for (uint64_t idx = 0; idx < rsz; ++idx) {
+            if (train_samples.size() >= max_samples && val_samples.size() >= kMaxVal) break;
+            ++scanned_total;
+            const auto& s = ring.at(idx);
+            if (s.weight_q8 == 0u || (s.flags & p2c::S32_IS_LEAF_RESEARCH) != 0u) continue;
+            const int emp = 64 - p2c::bb::popcount(s.P | s.O);
+            if (emp < 10 || emp > 28) continue;
+
+            const uint64_t key = p2c::hash_board(s.P, s.O);
+            const bool is_val = ((key % 20ULL) == 0ULL);
+            if (is_val) {
+                if (val_samples.size() >= kMaxVal) continue;
+            } else {
+                if (train_samples.size() >= max_samples) continue;
+            }
+
+            const bool is_exact = ((s.flags & p2c::S32_ENDGAME_EXACT) != 0u) || (s.depth_eff >= 64u);
+            double y = 0.0;
+            if (is_exact || emp <= 20) {
+                y = std::clamp(p2c::q8_to_discs(s.td_anchor_q8), -64.0, 64.0);
+            } else {
+                const double leaf_d = std::clamp(p2c::q8_to_discs(s.leaf_val_q8), -64.0, 64.0);
+                const double td_d   = std::clamp(p2c::q8_to_discs(s.td_anchor_q8), -64.0, 64.0);
+                const bool is_offpol = (s.flags & p2c::S32_OFFPOLICY_TRUNC) != 0u;
+                if (!is_offpol && std::abs(leaf_d - td_d) > 14.0) {
+                    ++outliers_skipped;
+                    continue;
+                }
+                y = is_offpol ? leaf_d : (0.7 * leaf_d + 0.3 * td_d);
+            }
+
+            if (!seen_keys.insert(key).second) continue;
+
+            uint32_t off[kPats];
+            p2c::eval::EndgameMoEval::compute_offsets_v3(s.P, s.O, off);
+            CompactSampleV3 cs{};
+            for (int p = 0; p < kPats; ++p) {
+                cs.local_c[p] = static_cast<uint16_t>(cmap[off[p]] - po[static_cast<size_t>(p)]);
+            }
+            cs.y_q2 = static_cast<int8_t>(std::clamp<long>(std::lround(y * 2.0), -127L, 127L));
+            cs.empties = static_cast<uint8_t>(emp);
+            const double w_band = (emp >= 12 && emp <= 24) ? 1.0 : 0.5;
+            const double close_w = 1.0 / (1.0 + (y / 16.0) * (y / 16.0));
+            cs.weight_q6 = static_cast<uint8_t>(std::clamp<long>(std::lround(w_band * close_w * 64.0), 1L, 255L));
+            cs.pad = 0u;
+
+            if (is_val) {
+                val_samples.push_back(cs);
+            } else {
+                train_samples.push_back(cs);
+            }
+        }
+    }
+
+    if (train_samples.size() < 64u) {
+        std::fprintf(stderr, "Error: insufficient endgame [10..28] samples (train=%zu, val=%zu)\n",
+                     train_samples.size(), val_samples.size());
+        return 1;
+    }
+
+    const double extract_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("TrainEgMo v3 (stages=%d): train=%zu val=%zu (scanned=%llu, outliers=%llu, %.2fs)\n",
+                num_stages, train_samples.size(), val_samples.size(),
+                static_cast<unsigned long long>(scanned_total),
+                static_cast<unsigned long long>(outliers_skipped),
+                extract_sec);
+
+    const size_t total_w = static_cast<size_t>(num_stages) * static_cast<size_t>(kStates);
+    std::vector<float> w_fp(total_w, 0.0f);
+    std::vector<float> g2_fp(total_w, 0.0f);
+    float b_fp[2]{0.0f, 0.0f};
+    float g2_b[2]{0.0f, 0.0f};
+
+    const float lr_f    = static_cast<float>(base_lr);
+    const float delta_f = static_cast<float>(huber_delta);
+    constexpr float kL2 = 1e-5f;
+
+    auto eval_val_fp = [&](double& out_mae, double& out_rmse) {
+        if (val_samples.empty()) { out_mae = 0.0; out_rmse = 0.0; return; }
+        double abs_s = 0.0, sq_s = 0.0;
+        for (const auto& s : val_samples) {
+            const int par   = s.empties & 1;
+            const int stage = (num_stages == 2) ? par : 0;
+            const float* w  = w_fp.data() + static_cast<size_t>(stage) * static_cast<size_t>(kStates);
+            float pred = b_fp[par];
+            for (int p = 0; p < kPats; ++p) {
+                pred += w[po[static_cast<size_t>(p)] + s.local_c[p]];
+            }
+            const double d = static_cast<double>(pred) - static_cast<double>(s.y_q2) * 0.5;
+            abs_s += std::abs(d);
+            sq_s  += d * d;
+        }
+        const double inv = 1.0 / static_cast<double>(val_samples.size());
+        out_mae  = abs_s * inv;
+        out_rmse = std::sqrt(sq_s * inv);
+    };
+
+    std::vector<uint32_t> order(train_samples.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<uint32_t>(i);
+
+    const auto t_train0 = std::chrono::steady_clock::now();
+    for (int ep = 1; ep <= epochs; ++ep) {
+        std::mt19937_64 rng(0xE6300300ULL + static_cast<uint64_t>(ep) * 0x9E3779B97F4A7C15ULL);
+        std::shuffle(order.begin(), order.end(), rng);
+
+        auto run_slice = [&](size_t i0, size_t i1) {
+            for (size_t k = i0; k < i1; ++k) {
+                const auto& s = train_samples[order[k]];
+                const int par   = s.empties & 1;
+                const int stage = (num_stages == 2) ? par : 0;
+                float* w  = w_fp.data() + static_cast<size_t>(stage) * static_cast<size_t>(kStates);
+                float* g2 = g2_fp.data() + static_cast<size_t>(stage) * static_cast<size_t>(kStates);
+
+                float pred = b_fp[par];
+                for (int p = 0; p < kPats; ++p) {
+                    pred += w[po[static_cast<size_t>(p)] + s.local_c[p]];
+                }
+                const float y     = static_cast<float>(s.y_q2) * 0.5f;
+                const float w_s   = static_cast<float>(s.weight_q6) * (1.0f / 64.0f);
+                const float diff  = pred - y;
+                const float adiff = std::abs(diff);
+                const float h_g   = (adiff <= delta_f) ? diff : (diff > 0.0f ? delta_f : -delta_f);
+                const float g_b   = w_s * h_g;
+
+                const float gb2 = g2_b[par] + g_b * g_b;
+                g2_b[par] = gb2;
+                b_fp[par] -= lr_f * g_b / std::sqrt(gb2 + 1e-6f);
+
+                for (int p = 0; p < kPats; ++p) {
+                    const uint32_t idx = po[static_cast<size_t>(p)] + s.local_c[p];
+                    const float wi  = w[idx];
+                    const float gi  = g_b + kL2 * wi;
+                    const float acc = g2[idx] + gi * gi;
+                    g2[idx] = acc;
+                    w[idx]  = wi - lr_f * gi / std::sqrt(acc + 1e-6f);
+                }
+            }
+        };
+
+        const int tw = (train_samples.size() >= 8192u) ? std::min<int>(nthreads, 4) : 1;
+        if (tw <= 1) {
+            run_slice(0, order.size());
+        } else {
+            std::vector<std::thread> ths;
+            ths.reserve(static_cast<size_t>(tw - 1));
+            for (int t = 1; t < tw; ++t) {
+                const size_t i0 = (order.size() * static_cast<size_t>(t)) / static_cast<size_t>(tw);
+                const size_t i1 = (order.size() * static_cast<size_t>(t + 1)) / static_cast<size_t>(tw);
+                ths.emplace_back(run_slice, i0, i1);
+            }
+            run_slice(0, order.size() / static_cast<size_t>(tw));
+            for (auto& th : ths) th.join();
+        }
+
+        if (ep == 1 || ep == epochs || (ep % 5) == 0) {
+            double mae = 0.0, rmse = 0.0;
+            eval_val_fp(mae, rmse);
+            std::printf("  [ep %2d/%2d] val_MAE=%.3f val_RMSE=%.3f bias=[%.3f, %.3f]\n",
+                        ep, epochs, mae, rmse, b_fp[0], b_fp[1]);
+        }
+    }
+
+    p2c::eval::EndgameMoEval mo;
+    mo.init_v3(num_stages);
+    mo.bias_v3[0] = static_cast<int32_t>(std::lround(static_cast<double>(b_fp[0]) * 8.0));
+    mo.bias_v3[1] = static_cast<int32_t>(std::lround(static_cast<double>(b_fp[1]) * 8.0));
+    for (int st = 0; st < num_stages; ++st) {
+        const float* src_w = w_fp.data() + static_cast<size_t>(st) * static_cast<size_t>(kStates);
+        int8_t* dst_w = mo.weights_v3.data() + static_cast<size_t>(st) * static_cast<size_t>(kStates);
+        for (int s = 0; s < kStates; ++s) {
+            if (cmap[static_cast<size_t>(s)] == static_cast<uint32_t>(s)) {
+                const long q = std::lround(static_cast<double>(src_w[s]) * 8.0);
+                dst_w[s] = static_cast<int8_t>(std::clamp<long>(q, -127L, 127L));
+            }
+        }
+    }
+    mo.symmetrize();
+    mo.loaded = true;
+
+    double q_mae = 0.0, q_rmse = 0.0, qg_rms = 0.0;
+    if (!val_samples.empty()) {
+        double abs_s = 0.0, sq_s = 0.0, qdiff_sq = 0.0;
+        for (const auto& s : val_samples) {
+            const int par   = s.empties & 1;
+            const int stage = (num_stages == 2) ? par : 0;
+            const float* wf = w_fp.data() + static_cast<size_t>(stage) * static_cast<size_t>(kStates);
+            const int8_t* wq = mo.weights_v3.data() + static_cast<size_t>(stage) * static_cast<size_t>(kStates);
+            float pred_fp = b_fp[par];
+            int32_t sum_q = mo.bias_v3[par];
+            for (int p = 0; p < kPats; ++p) {
+                const uint32_t idx = po[static_cast<size_t>(p)] + s.local_c[p];
+                pred_fp += wf[idx];
+                sum_q   += static_cast<int32_t>(wq[idx]);
+            }
+            const double pred_q = static_cast<double>(std::clamp<int32_t>(sum_q * 16, -p2c::SCORE_MAX, p2c::SCORE_MAX))
+                                / static_cast<double>(p2c::SCORE_UNIT);
+            const double y = static_cast<double>(s.y_q2) * 0.5;
+            const double err = pred_q - y;
+            const double qd  = pred_q - static_cast<double>(pred_fp);
+            abs_s    += std::abs(err);
+            sq_s     += err * err;
+            qdiff_sq += qd * qd;
+        }
+        const double inv = 1.0 / static_cast<double>(val_samples.size());
+        q_mae  = abs_s * inv;
+        q_rmse = std::sqrt(sq_s * inv);
+        qg_rms = std::sqrt(qdiff_sq * inv);
+    }
+
+    if (!mo.save(out_path)) {
+        std::fprintf(stderr, "Error: failed to save EGMO3 to '%s'\n", out_path.c_str());
+        return 1;
+    }
+
+    const double train_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_train0).count();
+    std::printf("Saved EGMO3 (%d-stage, %.2f KiB) to '%s' | quant_val_MAE=%.3f quant_val_RMSE=%.3f QuantGate_RMS=%.4f discs (%.2fs)\n",
+                num_stages, static_cast<double>(mo.weights_v3.byte_size()) / 1024.0,
+                out_path.c_str(), q_mae, q_rmse, qg_rms, train_sec);
+    return 0;
+}
+
 inline int cmd_train_eg_mo(const ArgParser& ap) {
+    if (ap.has_flag("--v3")) {
+        return cmd_train_eg_mo_v3(ap);
+    }
     if (ap.has_flag("--v1")) {
         return cmd_train_eg_mo_v1(ap);
     }
