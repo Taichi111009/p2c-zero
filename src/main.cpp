@@ -1420,8 +1420,11 @@ inline int cmd_train_eg_mo_v3(const ArgParser& ap) {
     const size_t total_w = static_cast<size_t>(num_stages) * static_cast<size_t>(kStates);
     std::vector<float> w_fp(total_w, 0.0f);
     std::vector<float> g2_fp(total_w, 0.0f);
-    float b_fp[2]{0.0f, 0.0f};
-    float g2_b[2]{0.0f, 0.0f};
+    struct alignas(64) ParityBias {
+        float b  = 0.0f;
+        float g2 = 0.0f;
+    };
+    ParityBias pb[2]{};
 
     const float lr_f    = static_cast<float>(base_lr);
     const float delta_f = static_cast<float>(huber_delta);
@@ -1434,7 +1437,7 @@ inline int cmd_train_eg_mo_v3(const ArgParser& ap) {
             const int par   = s.empties & 1;
             const int stage = (num_stages == 2) ? par : 0;
             const float* w  = w_fp.data() + static_cast<size_t>(stage) * static_cast<size_t>(kStates);
-            float pred = b_fp[par];
+            float pred = pb[par].b;
             for (int p = 0; p < kPats; ++p) {
                 pred += w[po[static_cast<size_t>(p)] + s.local_c[p]];
             }
@@ -1447,75 +1450,81 @@ inline int cmd_train_eg_mo_v3(const ArgParser& ap) {
         out_rmse = std::sqrt(sq_s * inv);
     };
 
-    std::vector<uint32_t> order(train_samples.size());
-    for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<uint32_t>(i);
+    const bool parallel_parity = (num_stages == 2 && nthreads >= 2);
+    std::vector<uint32_t> order;
+    std::vector<uint32_t> order_par[2];
+    if (parallel_parity) {
+        for (size_t i = 0; i < train_samples.size(); ++i) {
+            order_par[train_samples[i].empties & 1].push_back(static_cast<uint32_t>(i));
+        }
+    } else {
+        order.resize(train_samples.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<uint32_t>(i);
+    }
+
+    auto run_order = [&](const std::vector<uint32_t>& ord_vec) {
+        for (uint32_t sidx : ord_vec) {
+            const auto& s = train_samples[sidx];
+            const int par   = s.empties & 1;
+            const int stage = (num_stages == 2) ? par : 0;
+            float* w  = w_fp.data() + static_cast<size_t>(stage) * static_cast<size_t>(kStates);
+            float* g2 = g2_fp.data() + static_cast<size_t>(stage) * static_cast<size_t>(kStates);
+
+            float pred = pb[par].b;
+            for (int p = 0; p < kPats; ++p) {
+                pred += w[po[static_cast<size_t>(p)] + s.local_c[p]];
+            }
+            const float y     = static_cast<float>(s.y_q2) * 0.5f;
+            const float w_s   = static_cast<float>(s.weight_q6) * (1.0f / 64.0f);
+            const float diff  = pred - y;
+            const float adiff = std::abs(diff);
+            const float h_g   = (adiff <= delta_f) ? diff : (diff > 0.0f ? delta_f : -delta_f);
+            const float g_b   = w_s * h_g;
+
+            const float gb2 = pb[par].g2 + g_b * g_b;
+            pb[par].g2 = gb2;
+            pb[par].b -= lr_f * g_b / std::sqrt(gb2 + 1e-6f);
+
+            for (int p = 0; p < kPats; ++p) {
+                const uint32_t idx = po[static_cast<size_t>(p)] + s.local_c[p];
+                const float wi  = w[idx];
+                const float gi  = g_b + kL2 * wi;
+                const float acc = g2[idx] + gi * gi;
+                g2[idx] = acc;
+                w[idx]  = wi - lr_f * gi / std::sqrt(acc + 1e-6f);
+            }
+        }
+    };
 
     const auto t_train0 = std::chrono::steady_clock::now();
     for (int ep = 1; ep <= epochs; ++ep) {
-        std::mt19937_64 rng(0xE6300300ULL + static_cast<uint64_t>(ep) * 0x9E3779B97F4A7C15ULL);
-        std::shuffle(order.begin(), order.end(), rng);
-
-        auto run_slice = [&](size_t i0, size_t i1) {
-            for (size_t k = i0; k < i1; ++k) {
-                const auto& s = train_samples[order[k]];
-                const int par   = s.empties & 1;
-                const int stage = (num_stages == 2) ? par : 0;
-                float* w  = w_fp.data() + static_cast<size_t>(stage) * static_cast<size_t>(kStates);
-                float* g2 = g2_fp.data() + static_cast<size_t>(stage) * static_cast<size_t>(kStates);
-
-                float pred = b_fp[par];
-                for (int p = 0; p < kPats; ++p) {
-                    pred += w[po[static_cast<size_t>(p)] + s.local_c[p]];
-                }
-                const float y     = static_cast<float>(s.y_q2) * 0.5f;
-                const float w_s   = static_cast<float>(s.weight_q6) * (1.0f / 64.0f);
-                const float diff  = pred - y;
-                const float adiff = std::abs(diff);
-                const float h_g   = (adiff <= delta_f) ? diff : (diff > 0.0f ? delta_f : -delta_f);
-                const float g_b   = w_s * h_g;
-
-                const float gb2 = g2_b[par] + g_b * g_b;
-                g2_b[par] = gb2;
-                b_fp[par] -= lr_f * g_b / std::sqrt(gb2 + 1e-6f);
-
-                for (int p = 0; p < kPats; ++p) {
-                    const uint32_t idx = po[static_cast<size_t>(p)] + s.local_c[p];
-                    const float wi  = w[idx];
-                    const float gi  = g_b + kL2 * wi;
-                    const float acc = g2[idx] + gi * gi;
-                    g2[idx] = acc;
-                    w[idx]  = wi - lr_f * gi / std::sqrt(acc + 1e-6f);
-                }
-            }
-        };
-
-        const int tw = (train_samples.size() >= 8192u) ? std::min<int>(nthreads, 4) : 1;
-        if (tw <= 1) {
-            run_slice(0, order.size());
+        const uint64_t seed = 0xE6300300ULL + static_cast<uint64_t>(ep) * 0x9E3779B97F4A7C15ULL;
+        if (parallel_parity) {
+            std::mt19937_64 rng0(seed);
+            std::mt19937_64 rng1(seed ^ 0xD1B54A32D192ED03ULL);
+            std::shuffle(order_par[0].begin(), order_par[0].end(), rng0);
+            std::shuffle(order_par[1].begin(), order_par[1].end(), rng1);
+            std::thread th1([&]() { run_order(order_par[1]); });
+            run_order(order_par[0]);
+            th1.join();
         } else {
-            std::vector<std::thread> ths;
-            ths.reserve(static_cast<size_t>(tw - 1));
-            for (int t = 1; t < tw; ++t) {
-                const size_t i0 = (order.size() * static_cast<size_t>(t)) / static_cast<size_t>(tw);
-                const size_t i1 = (order.size() * static_cast<size_t>(t + 1)) / static_cast<size_t>(tw);
-                ths.emplace_back(run_slice, i0, i1);
-            }
-            run_slice(0, order.size() / static_cast<size_t>(tw));
-            for (auto& th : ths) th.join();
+            std::mt19937_64 rng(seed);
+            std::shuffle(order.begin(), order.end(), rng);
+            run_order(order);
         }
 
         if (ep == 1 || ep == epochs || (ep % 5) == 0) {
             double mae = 0.0, rmse = 0.0;
             eval_val_fp(mae, rmse);
             std::printf("  [ep %2d/%2d] val_MAE=%.3f val_RMSE=%.3f bias=[%.3f, %.3f]\n",
-                        ep, epochs, mae, rmse, b_fp[0], b_fp[1]);
+                        ep, epochs, mae, rmse, pb[0].b, pb[1].b);
         }
     }
 
     p2c::eval::EndgameMoEval mo;
     mo.init_v3(num_stages);
-    mo.bias_v3[0] = static_cast<int32_t>(std::lround(static_cast<double>(b_fp[0]) * 8.0));
-    mo.bias_v3[1] = static_cast<int32_t>(std::lround(static_cast<double>(b_fp[1]) * 8.0));
+    mo.bias_v3[0] = static_cast<int32_t>(std::lround(static_cast<double>(pb[0].b) * 8.0));
+    mo.bias_v3[1] = static_cast<int32_t>(std::lround(static_cast<double>(pb[1].b) * 8.0));
     for (int st = 0; st < num_stages; ++st) {
         const float* src_w = w_fp.data() + static_cast<size_t>(st) * static_cast<size_t>(kStates);
         int8_t* dst_w = mo.weights_v3.data() + static_cast<size_t>(st) * static_cast<size_t>(kStates);
@@ -1537,7 +1546,7 @@ inline int cmd_train_eg_mo_v3(const ArgParser& ap) {
             const int stage = (num_stages == 2) ? par : 0;
             const float* wf = w_fp.data() + static_cast<size_t>(stage) * static_cast<size_t>(kStates);
             const int8_t* wq = mo.weights_v3.data() + static_cast<size_t>(stage) * static_cast<size_t>(kStates);
-            float pred_fp = b_fp[par];
+            float pred_fp = pb[par].b;
             int32_t sum_q = mo.bias_v3[par];
             for (int p = 0; p < kPats; ++p) {
                 const uint32_t idx = po[static_cast<size_t>(p)] + s.local_c[p];

@@ -2744,35 +2744,39 @@ inline int solve_endgame_tt_abort_impl(uint64_t P, uint64_t O, int alpha, int be
             }
 
             if (!cutoff && n > 0) {
-                eval::EndgameMoEval::MoState3 child_mo[32];
-                if constexpr (HasMo3) {
-                    score_endgame_moves_abort(list, n, P, O, alpha, tt_upper, parity, empties, nodes, tid, mo_eval,
-                                              &get_inv(), child_mo);
-                } else {
-                    score_endgame_moves_abort(list, n, P, O, alpha, tt_upper, parity, empties, nodes, tid, mo_eval);
-                }
-
-                uint8_t ord[32];
-                for (int i = 0; i < n; ++i) ord[i] = static_cast<uint8_t>(i);
-                for (int i = 0; i < n; ++i) {
-                    int best_idx = i;
-                    int best_ks = list[ord[i]].key_score;
-                    for (int j = i + 1; j < n; ++j) {
-                        const int ks = list[ord[j]].key_score;
-                        if (ks < best_ks) {
-                            best_ks = ks;
-                            best_idx = j;
+                auto search_ordered = [&](const eval::EndgameMoEval::MoState3* cmo_arr) noexcept -> bool {
+                    uint8_t ord[32];
+                    for (int i = 0; i < n; ++i) ord[i] = static_cast<uint8_t>(i);
+                    for (int i = 0; i < n; ++i) {
+                        int best_idx = i;
+                        int best_ks = list[ord[i]].key_score;
+                        for (int j = i + 1; j < n; ++j) {
+                            const int ks = list[ord[j]].key_score;
+                            if (ks < best_ks) {
+                                best_ks = ks;
+                                best_idx = j;
+                            }
+                        }
+                        if (best_idx != i) {
+                            std::swap(ord[i], ord[best_idx]);
+                        }
+                        const auto& e = list[ord[i]];
+                        const eval::EndgameMoEval::MoState3* cmo = (cmo_arr != nullptr) ? &cmo_arr[ord[i]] : nullptr;
+                        if (try_child(e.sq, e.cP, e.cO, e.opp_moves, false, cmo)) {
+                            if (aborted) return true;
+                            break;
                         }
                     }
-                    if (best_idx != i) {
-                        std::swap(ord[i], ord[best_idx]);
-                    }
-                    const auto& e = list[ord[i]];
-                    const eval::EndgameMoEval::MoState3* cmo = HasMo3 ? &child_mo[ord[i]] : nullptr;
-                    if (try_child(e.sq, e.cP, e.cO, e.opp_moves, false, cmo)) {
-                        if (aborted) return SCORE_ABORT;
-                        break;
-                    }
+                    return false;
+                };
+                if constexpr (HasMo3) {
+                    eval::EndgameMoEval::MoState3 child_mo[32];
+                    score_endgame_moves_abort(list, n, P, O, alpha, tt_upper, parity, empties, nodes, tid, mo_eval,
+                                              &get_inv(), child_mo);
+                    if (search_ordered(child_mo)) return SCORE_ABORT;
+                } else {
+                    score_endgame_moves_abort(list, n, P, O, alpha, tt_upper, parity, empties, nodes, tid, mo_eval);
+                    if (search_ordered(nullptr)) return SCORE_ABORT;
                 }
             }
         }
