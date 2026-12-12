@@ -1974,7 +1974,7 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
 
     bool cutoff = false;
     int idx_tt = -1;
-    if (tt_m1 < 64) {
+    if (tt_m1 < 64 && (((~(P | O)) >> tt_m1) & 1ULL) != 0ULL) {
         const int cand = find_empty_idx_64(el64, tt_m1);
         if (cand < empties) {
             idx_tt = cand;
