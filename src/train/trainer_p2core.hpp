@@ -2,14 +2,18 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "eval/eval_p2core.hpp"
@@ -18,6 +22,107 @@
 #include "train/trainer_eofm.hpp"
 
 namespace p2c::train {
+
+namespace detail {
+
+// Phase E19-C: Lightweight, zero-allocation, deadlock-free persistent thread pool.
+// Main thread executes tid=0; workers execute tid=1..n_threads-1.
+class LocalTrainerPool {
+public:
+    explicit LocalTrainerPool(int n_threads)
+        : n_threads_(std::max(1, n_threads)) {
+        if (n_threads_ > 1) {
+            workers_.reserve(static_cast<size_t>(n_threads_ - 1));
+            for (int tid = 1; tid < n_threads_; ++tid) {
+                workers_.emplace_back([this, tid]() { worker_loop(tid); });
+            }
+        }
+    }
+
+    ~LocalTrainerPool() {
+        if (!workers_.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                stop_ = true;
+            }
+            cv_start_.notify_all();
+            for (auto& th : workers_) {
+                if (th.joinable()) th.join();
+            }
+        }
+    }
+
+    LocalTrainerPool(const LocalTrainerPool&) = delete;
+    LocalTrainerPool& operator=(const LocalTrainerPool&) = delete;
+
+    int num_threads() const noexcept { return n_threads_; }
+
+    template <typename Fn>
+    void run(Fn&& fn) {
+        if (n_threads_ <= 1) {
+            fn(0);
+            return;
+        }
+        using FnT = std::remove_reference_t<Fn>;
+        auto trampoline = [](void* ctx, int tid) {
+            (*static_cast<FnT*>(ctx))(tid);
+        };
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            task_fn_  = trampoline;
+            task_ctx_ = static_cast<void*>(&fn);
+            active_   = n_threads_ - 1;
+            ++epoch_;
+        }
+        cv_start_.notify_all();
+        fn(0);
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_done_.wait(lk, [this]() { return active_ == 0; });
+            task_fn_  = nullptr;
+            task_ctx_ = nullptr;
+        }
+    }
+
+private:
+    void worker_loop(int tid) {
+        uint64_t seen_epoch = 0;
+        for (;;) {
+            void (*fn)(void*, int) = nullptr;
+            void* ctx = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_start_.wait(lk, [this, seen_epoch]() {
+                    return stop_ || epoch_ != seen_epoch;
+                });
+                if (stop_ && epoch_ == seen_epoch) return;
+                seen_epoch = epoch_;
+                fn  = task_fn_;
+                ctx = task_ctx_;
+            }
+            fn(ctx, tid);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (--active_ == 0) {
+                    cv_done_.notify_one();
+                }
+            }
+        }
+    }
+
+    int n_threads_ = 1;
+    std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::condition_variable cv_start_;
+    std::condition_variable cv_done_;
+    uint64_t epoch_ = 0;
+    int active_ = 0;
+    bool stop_ = false;
+    void (*task_fn_)(void*, int) = nullptr;
+    void* task_ctx_ = nullptr;
+};
+
+} // namespace detail
 
 struct P2CoreTrainConfig {
     int      num_threads    = 4;
@@ -1370,6 +1475,7 @@ public:
         // Phase 1: P2-HPF Hierarchical Residual + Sparse Mini-Batch AdamW + PairRank
         // ---------------------------------------------------------------------
         const int n_threads = std::max(1, cfg.num_threads);
+        std::unique_ptr<detail::LocalTrainerPool> trainer_pool;
         constexpr float kBeta1 = 0.90f;
         constexpr float kBeta2 = 0.999f;
         constexpr float kEps   = 1.0e-6f;
@@ -3456,6 +3562,10 @@ public:
             }
             hier_folded = true;
         } else {
+        // Phase E19-C: Persistent thread pool & fully 4T-parallel parameter-partitioned AdamW
+        trainer_pool = std::make_unique<detail::LocalTrainerPool>(n_threads);
+        auto& pool = *trainer_pool;
+
         // Reusable sparse gradient accumulators per stage / mid-22 / coarse-6 / global-1
         std::vector<std::vector<float>> acc_w(static_cast<size_t>(n_stages), std::vector<float>(kTotalStates, 0.0f));
         std::vector<std::vector<uint32_t>> cnt_w(static_cast<size_t>(n_stages), std::vector<uint32_t>(kTotalStates, 0u));
@@ -3484,24 +3594,70 @@ public:
 
         std::vector<float> acc_w_glob(kTotalStates, 0.0f);
         std::vector<uint32_t> cnt_w_glob(kTotalStates, 0u);
-        std::vector<uint32_t> touched_w_glob;
+        std::vector<std::vector<uint32_t>> touched_w_glob_t(static_cast<size_t>(n_threads));
         std::vector<float> acc_p_glob(P_STATES, 0.0f);
         std::vector<uint32_t> cnt_p_glob(P_STATES, 0u);
-        std::vector<uint32_t> touched_p_glob;
+        std::vector<std::vector<uint32_t>> touched_p_glob_t(static_cast<size_t>(n_threads));
 
-        std::vector<std::array<float, kSurplusStates>>    acc_s(static_cast<size_t>(n_stages));
-        std::vector<std::array<uint32_t, kSurplusStates>> cnt_s(static_cast<size_t>(n_stages));
-        std::vector<std::array<float, kSurplusStates>>    acc_s_m22(is_60 ? EvalT::kDefaultStages : 0);
-        std::vector<std::array<uint32_t, kSurplusStates>> cnt_s_m22(is_60 ? EvalT::kDefaultStages : 0);
-        std::vector<std::array<float, kSurplusStates>>    acc_s_c6(kNumCoarse);
-        std::vector<std::array<uint32_t, kSurplusStates>> cnt_s_c6(kNumCoarse);
-        std::array<float, kSurplusStates>    acc_s_glob{};
-        std::array<uint32_t, kSurplusStates> cnt_s_glob{};
+        // 64B cache-line aligned Surplus accumulators to eliminate false sharing across adjacent stages
+        struct alignas(64) AlignedSurplusAcc {
+            float    acc[kSurplusStates]{};
+            uint32_t cnt[kSurplusStates]{};
+        };
+        std::vector<AlignedSurplusAcc> surp_fine(static_cast<size_t>(n_stages));
+        std::vector<AlignedSurplusAcc> surp_m22(is_60 ? EvalT::kDefaultStages : 0);
+        std::vector<AlignedSurplusAcc> surp_c6(kNumCoarse);
+        AlignedSurplusAcc surp_glob{};
+
+        // Precomputed fast LUTs for stage -> mid22 / coarse6
+        uint8_t mid22_of_lut[64]{};
+        uint8_t coarse_of_lut[64]{};
+        for (int st = 0; st < n_stages && st < 64; ++st) {
+            mid22_of_lut[st]  = static_cast<uint8_t>(mid22_of(st));
+            coarse_of_lut[st] = static_cast<uint8_t>(coarse_of_st(st));
+        }
+
+        // 64B (16-float) aligned contiguous partitioning of Global-1 offsets across threads
+        std::vector<uint32_t> gw_beg(static_cast<size_t>(n_threads), 0u), gw_end(static_cast<size_t>(n_threads), 0u);
+        std::vector<uint32_t> gp_beg(static_cast<size_t>(n_threads), 0u), gp_end(static_cast<size_t>(n_threads), 0u);
+        for (int t = 0; t < n_threads; ++t) {
+            gw_beg[static_cast<size_t>(t)] = (t == 0)
+                ? 0u
+                : (static_cast<uint32_t>((static_cast<uint64_t>(kTotalStates) * static_cast<uint64_t>(t)) / static_cast<uint64_t>(n_threads)) & ~15u);
+            gw_end[static_cast<size_t>(t)] = (t + 1 == n_threads)
+                ? static_cast<uint32_t>(kTotalStates)
+                : (static_cast<uint32_t>((static_cast<uint64_t>(kTotalStates) * static_cast<uint64_t>(t + 1)) / static_cast<uint64_t>(n_threads)) & ~15u);
+            gp_beg[static_cast<size_t>(t)] = (t == 0)
+                ? 0u
+                : (static_cast<uint32_t>((static_cast<uint64_t>(P_STATES) * static_cast<uint64_t>(t)) / static_cast<uint64_t>(n_threads)) & ~15u);
+            gp_end[static_cast<size_t>(t)] = (t + 1 == n_threads)
+                ? P_STATES
+                : (static_cast<uint32_t>((static_cast<uint64_t>(P_STATES) * static_cast<uint64_t>(t + 1)) / static_cast<uint64_t>(n_threads)) & ~15u);
+        }
+
+        // Pre-allocated per-thread gradient & bias buffers reused across all epochs & batches
+        struct GradRec { uint8_t st; uint8_t is_parent; uint32_t off; float g; };
+        std::vector<std::vector<GradRec>> t_grads(static_cast<size_t>(n_threads));
+        std::vector<std::vector<GradRec>> t_pair_grads(static_cast<size_t>(n_threads));
+        std::vector<std::vector<double>>  t_bias(static_cast<size_t>(n_threads), std::vector<double>(static_cast<size_t>(n_stages), 0.0));
+        std::vector<std::vector<uint32_t>> t_bcnt(static_cast<size_t>(n_threads), std::vector<uint32_t>(static_cast<size_t>(n_stages), 0u));
+        for (int t = 0; t < n_threads; ++t) {
+            t_grads[static_cast<size_t>(t)].reserve((step_sz / static_cast<size_t>(n_threads) + 16u) * (kNumPatterns + 36u));
+            t_pair_grads[static_cast<size_t>(t)].reserve((256u / static_cast<size_t>(n_threads) + 8u) * 2u * (kNumPatterns + 36u));
+        }
+
+        // Reusable epoch-end smoothing snapshot buffers
+        std::vector<std::vector<float>> prev_w(static_cast<size_t>(n_stages)), prev_p(static_cast<size_t>(n_stages));
+        std::vector<std::array<float, kSurplusStates>> prev_s(static_cast<size_t>(n_stages));
+        std::vector<std::vector<float>> pm_w(is_60 ? EvalT::kDefaultStages : 0), pm_p(is_60 ? EvalT::kDefaultStages : 0);
+        std::vector<std::array<float, kSurplusStates>> pm_s(is_60 ? EvalT::kDefaultStages : 0);
 
         std::vector<uint64_t> porder = train_pairs;
         size_t pair_cursor = 0;
         const size_t total_batches  = static_cast<size_t>(std::max(1, cfg.phase1_epochs)) * batches_per_ep;
         size_t global_batch = 0;
+        const float fine_wd   = is_60 ? cfg.wd_fine60   : cfg.l2_reg;
+        const float fine_p_wd = is_60 ? cfg.wd_p_fine60 : cfg.parent_l2_reg;
 
         for (int ep = 0; ep < cfg.phase1_epochs; ++ep) {
             build_epoch_order(order);
@@ -3516,19 +3672,19 @@ public:
                 const float lr = cfg.p1_lr_end + (cfg.p1_lr_start - cfg.p1_lr_end) * cos_f;
                 ++global_batch;
 
-                struct GradRec { uint8_t st; uint8_t is_parent; uint32_t off; float g; };
-                std::vector<std::vector<GradRec>> t_grads(static_cast<size_t>(n_threads));
-                std::vector<std::vector<float>> t_bias(static_cast<size_t>(n_threads), std::vector<float>(static_cast<size_t>(n_stages), 0.0f));
-                std::vector<std::vector<uint32_t>> t_bcnt(static_cast<size_t>(n_threads), std::vector<uint32_t>(static_cast<size_t>(n_stages), 0u));
+                const size_t n_pr = (cfg.pair_weight > 0.0f && !porder.empty())
+                    ? std::min<size_t>(256u, porder.size()) : 0u;
+                const size_t batch_pair_cursor = pair_cursor;
 
-                auto worker = [&](int tid) {
+                // Phase A (pool.run #1): 4T Forward + 4T PairRank
+                pool.run([&](int tid) {
                     const size_t s0 = b0 + (bn * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
                     const size_t s1 = b0 + (bn * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
                     auto& out = t_grads[static_cast<size_t>(tid)];
-                    out.reserve((s1 - s0) * (kNumPatterns + 36u));
+                    out.clear();
                     auto& bg = t_bias[static_cast<size_t>(tid)];
                     auto& bc = t_bcnt[static_cast<size_t>(tid)];
-                    std::fill(bg.begin(), bg.end(), 0.0f);
+                    std::fill(bg.begin(), bg.end(), 0.0);
                     std::fill(bc.begin(), bc.end(), 0u);
 
                     for (size_t i = s0; i < s1; ++i) {
@@ -3544,7 +3700,7 @@ public:
                         float g[kNumGroups];
                         const float pred = forward_hpf_linear(st_id, eff, g, dp);
                         const float g_val = wt * loss_grad_scalar(st_id, pred, static_cast<float>(target_d));
-                        bg[static_cast<size_t>(st_id)] += g_val;
+                        bg[static_cast<size_t>(st_id)] += static_cast<double>(g_val);
                         bc[static_cast<size_t>(st_id)] += 1u;
                         if constexpr (kHasSurplus) {
                             out.push_back(GradRec{static_cast<uint8_t>(st_id), 2u, static_cast<uint32_t>(dp), g_val});
@@ -3559,373 +3715,417 @@ public:
                             }
                         }
                     }
-                };
 
-                if (n_threads == 1) {
-                    worker(0);
-                } else {
-                    std::vector<std::thread> ths;
-                    ths.reserve(static_cast<size_t>(n_threads));
-                    for (int t = 0; t < n_threads; ++t) ths.emplace_back(worker, t);
-                    for (auto& th : ths) th.join();
-                }
-
-                // PairRank auxiliary gradient on Sample32 pairs (256 pairs per batch)
-                if (cfg.pair_weight > 0.0f && !porder.empty()) {
-                    const size_t n_pr = std::min<size_t>(256u, porder.size());
-                    auto& out0 = t_grads[0];
-                    for (size_t k = 0; k < n_pr; ++k) {
-                        const uint64_t idx = porder[pair_cursor];
-                        pair_cursor = (pair_cursor + 1u) % porder.size();
-                        const Sample32& s1 = at_merged(idx);
-                        const Sample32& s2 = at_merged(idx + 1ULL);
-                        const int ply = std::clamp<int>(static_cast<int>(s1.ply), 0, EvalT::kNumPlies - 1);
-                        const int st_id = stage_of(ply);
-                        const int dp1 = bb::popcount(s1.P);
-                        const int dp2 = bb::popcount(s2.P);
-                        uint16_t e1[kNumPatterns], e2[kNumPatterns];
-                        EvalT::extract_indices(s1.P, s1.O, e1);
-                        EvalT::extract_indices(s2.P, s2.O, e2);
-                        float g1[kNumGroups], g2[kNumGroups];
-                        const float p1 = forward_hpf_linear(st_id, e1, g1, dp1);
-                        const float p2 = forward_hpf_linear(st_id, e2, g2, dp2);
-                        // L = log(1 + exp(-y_sign * (sg1*p1 - sg2*p2) * 0.5))
-                        const float sg1 = ((s1.flags & S32_ROOT_SIGN_NEG) != 0u) ? -1.0f : 1.0f;
-                        const float sg2 = ((s2.flags & S32_ROOT_SIGN_NEG) != 0u) ? -1.0f : 1.0f;
-                        const float y_sign = (s1.root_q_q8 > s2.root_q_q8) ? 1.0f : -1.0f;
-                        const float margin = y_sign * (sg1 * p1 - sg2 * p2) * 0.5f;
-                        const float prob_err = 1.0f / (1.0f + std::exp(std::clamp(margin, -12.0f, 12.0f)));
-                        // dL/dp1 = -0.5 * y_sign * sg1 * prob_err, dL/dp2 = +0.5 * y_sign * sg2 * prob_err
-                        float pw = cfg.pair_weight;
-                        if (is_extra_idx(idx))    pw *= cfg.extra_weight;
-                        else if (is_dag_idx(idx)) pw *= cfg.dag_weight;
-                        const float gp1 = -0.5f * pw * y_sign * sg1 * prob_err;
-                        const float gp2 =  0.5f * pw * y_sign * sg2 * prob_err;
-                        if constexpr (kHasSurplus) {
-                            if (dp1 != dp2 || sg1 != sg2) {
-                                out0.push_back(GradRec{static_cast<uint8_t>(st_id), 2u, static_cast<uint32_t>(dp1), gp1});
-                                out0.push_back(GradRec{static_cast<uint8_t>(st_id), 2u, static_cast<uint32_t>(dp2), gp2});
+                    // PairRank auxiliary gradient on Sample32 pairs (4T partitioned, deterministic)
+                    auto& pout = t_pair_grads[static_cast<size_t>(tid)];
+                    pout.clear();
+                    if (n_pr > 0u) {
+                        const size_t pk0 = (n_pr * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
+                        const size_t pk1 = (n_pr * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
+                        const size_t psz = porder.size();
+                        for (size_t k = pk0; k < pk1; ++k) {
+                            const uint64_t idx = porder[(batch_pair_cursor + k) % psz];
+                            const Sample32& s1 = at_merged(idx);
+                            const Sample32& s2 = at_merged(idx + 1ULL);
+                            const int ply = std::clamp<int>(static_cast<int>(s1.ply), 0, EvalT::kNumPlies - 1);
+                            const int st_id = stage_of(ply);
+                            const int dp1 = bb::popcount(s1.P);
+                            const int dp2 = bb::popcount(s2.P);
+                            uint16_t e1[kNumPatterns], e2[kNumPatterns];
+                            EvalT::extract_indices(s1.P, s1.O, e1);
+                            EvalT::extract_indices(s2.P, s2.O, e2);
+                            float g1[kNumGroups], g2[kNumGroups];
+                            const float p1 = forward_hpf_linear(st_id, e1, g1, dp1);
+                            const float p2 = forward_hpf_linear(st_id, e2, g2, dp2);
+                            // L = log(1 + exp(-y_sign * (sg1*p1 - sg2*p2) * 0.5))
+                            const float sg1 = ((s1.flags & S32_ROOT_SIGN_NEG) != 0u) ? -1.0f : 1.0f;
+                            const float sg2 = ((s2.flags & S32_ROOT_SIGN_NEG) != 0u) ? -1.0f : 1.0f;
+                            const float y_sign = (s1.root_q_q8 > s2.root_q_q8) ? 1.0f : -1.0f;
+                            const float margin = y_sign * (sg1 * p1 - sg2 * p2) * 0.5f;
+                            const float prob_err = 1.0f / (1.0f + std::exp(std::clamp(margin, -12.0f, 12.0f)));
+                            // dL/dp1 = -0.5 * y_sign * sg1 * prob_err, dL/dp2 = +0.5 * y_sign * sg2 * prob_err
+                            float pw = cfg.pair_weight;
+                            if (is_extra_idx(idx))       pw *= cfg.extra_weight;
+                            else if (is_extra2_idx(idx)) pw *= cfg.extra2_weight;
+                            else if (is_dag_idx(idx))    pw *= cfg.dag_weight;
+                            const float gp1 = -0.5f * pw * y_sign * sg1 * prob_err;
+                            const float gp2 =  0.5f * pw * y_sign * sg2 * prob_err;
+                            if constexpr (kHasSurplus) {
+                                if (dp1 != dp2 || sg1 != sg2) {
+                                    pout.push_back(GradRec{static_cast<uint8_t>(st_id), 2u, static_cast<uint32_t>(dp1), gp1});
+                                    pout.push_back(GradRec{static_cast<uint8_t>(st_id), 2u, static_cast<uint32_t>(dp2), gp2});
+                                }
                             }
-                        }
-                        for (int p = 0; p < kNumPatterns; ++p) {
-                            if (e1[p] == e2[p] && sg1 == sg2) continue;
-                            out0.push_back(GradRec{static_cast<uint8_t>(st_id), 0u, tbl.w_off[static_cast<size_t>(p)] + e1[p], gp1});
-                            out0.push_back(GradRec{static_cast<uint8_t>(st_id), 0u, tbl.w_off[static_cast<size_t>(p)] + e2[p], gp2});
-                            if (pmap.pat_has_p[static_cast<size_t>(p)]) {
-                                const uint8_t ptid = pmap.pat_tid[static_cast<size_t>(p)];
-                                const uint32_t po1 = pmap.pat_p_off[static_cast<size_t>(p)] + pmap.proj[ptid][e1[p]];
-                                const uint32_t po2 = pmap.pat_p_off[static_cast<size_t>(p)] + pmap.proj[ptid][e2[p]];
-                                if (po1 != po2 || sg1 != sg2) {
-                                    out0.push_back(GradRec{static_cast<uint8_t>(st_id), 1u, po1, gp1});
-                                    out0.push_back(GradRec{static_cast<uint8_t>(st_id), 1u, po2, gp2});
+                            for (int p = 0; p < kNumPatterns; ++p) {
+                                if (e1[p] == e2[p] && sg1 == sg2) continue;
+                                pout.push_back(GradRec{static_cast<uint8_t>(st_id), 0u, tbl.w_off[static_cast<size_t>(p)] + e1[p], gp1});
+                                pout.push_back(GradRec{static_cast<uint8_t>(st_id), 0u, tbl.w_off[static_cast<size_t>(p)] + e2[p], gp2});
+                                if (pmap.pat_has_p[static_cast<size_t>(p)]) {
+                                    const uint8_t ptid = pmap.pat_tid[static_cast<size_t>(p)];
+                                    const uint32_t po1 = pmap.pat_p_off[static_cast<size_t>(p)] + pmap.proj[ptid][e1[p]];
+                                    const uint32_t po2 = pmap.pat_p_off[static_cast<size_t>(p)] + pmap.proj[ptid][e2[p]];
+                                    if (po1 != po2 || sg1 != sg2) {
+                                        pout.push_back(GradRec{static_cast<uint8_t>(st_id), 1u, po1, gp1});
+                                        pout.push_back(GradRec{static_cast<uint8_t>(st_id), 1u, po2, gp2});
+                                    }
                                 }
                             }
                         }
                     }
+                });
+
+                if (n_pr > 0u) {
+                    pair_cursor = (pair_cursor + n_pr) % porder.size();
                 }
 
-                // Aggregate per-state gradients deterministically, then apply 1 AdamW step per touched state
-                for (int st = 0; st < n_stages; ++st) {
-                    float gb = 0.0f; uint32_t gc = 0u;
+                // Phase B (pool.run #2): 4T disjoint parameter-space aggregation + AdamW update
+                // Strict bit-determinism: scan t=0..n_threads-1 of t_grads[t], then t_pair_grads[t].
+                pool.run([&](int tid) {
+                    const uint32_t my_gw_b = gw_beg[static_cast<size_t>(tid)];
+                    const uint32_t my_gw_e = gw_end[static_cast<size_t>(tid)];
+                    const uint32_t my_gp_b = gp_beg[static_cast<size_t>(tid)];
+                    const uint32_t my_gp_e = gp_end[static_cast<size_t>(tid)];
+                    auto& my_tw_glob = touched_w_glob_t[static_cast<size_t>(tid)];
+                    auto& my_tp_glob = touched_p_glob_t[static_cast<size_t>(tid)];
+                    my_tw_glob.clear();
+                    my_tp_glob.clear();
+
+                    for (int st = tid; st < n_stages; st += n_threads) {
+                        double gb = 0.0;
+                        uint32_t gc = 0u;
+                        for (int t = 0; t < n_threads; ++t) {
+                            gb += t_bias[static_cast<size_t>(t)][static_cast<size_t>(st)];
+                            gc += t_bcnt[static_cast<size_t>(t)][static_cast<size_t>(st)];
+                        }
+                        if (gc > 0u) {
+                            auto& S = stages[static_cast<size_t>(st)];
+                            adamw_update(S.bias, S.bias_m, S.bias_v, S.bias_step,
+                                         static_cast<float>(gb / static_cast<double>(gc)), lr, 0.0f, 32.0f);
+                        }
+                        touched_w[static_cast<size_t>(st)].clear();
+                        touched_p[static_cast<size_t>(st)].clear();
+                    }
+                    if (is_60) {
+                        for (int m = tid; m < EvalT::kDefaultStages; m += n_threads) {
+                            touched_w_m22[static_cast<size_t>(m)].clear();
+                            touched_p_m22[static_cast<size_t>(m)].clear();
+                        }
+                    }
+                    for (int c = tid; c < kNumCoarse; c += n_threads) {
+                        touched_w_c6[static_cast<size_t>(c)].clear();
+                        touched_p_c6[static_cast<size_t>(c)].clear();
+                    }
+
+                    auto consume_vec = [&](const std::vector<GradRec>& vec) {
+                        for (const auto& gr : vec) {
+                            const int st_i = static_cast<int>(gr.st);
+                            const int c6   = static_cast<int>(coarse_of_lut[gr.st]);
+                            const int m22  = static_cast<int>(mid22_of_lut[gr.st]);
+                            const bool own_fine = ((st_i % n_threads) == tid);
+                            const bool own_m22  = is_60 && ((m22 % n_threads) == tid);
+                            const bool own_c6   = ((c6 % n_threads) == tid);
+                            if (gr.is_parent == 0u) {
+                                if (own_fine) {
+                                    if (cnt_w[gr.st][gr.off] == 0u) touched_w[gr.st].push_back(gr.off);
+                                    acc_w[gr.st][gr.off] += gr.g;
+                                    cnt_w[gr.st][gr.off] += 1u;
+                                }
+                                if (own_m22) {
+                                    if (cnt_w_m22[static_cast<size_t>(m22)][gr.off] == 0u) touched_w_m22[static_cast<size_t>(m22)].push_back(gr.off);
+                                    acc_w_m22[static_cast<size_t>(m22)][gr.off] += gr.g;
+                                    cnt_w_m22[static_cast<size_t>(m22)][gr.off] += 1u;
+                                }
+                                if (own_c6) {
+                                    if (cnt_w_c6[static_cast<size_t>(c6)][gr.off] == 0u) touched_w_c6[static_cast<size_t>(c6)].push_back(gr.off);
+                                    acc_w_c6[static_cast<size_t>(c6)][gr.off] += gr.g;
+                                    cnt_w_c6[static_cast<size_t>(c6)][gr.off] += 1u;
+                                }
+                                if (gr.off >= my_gw_b && gr.off < my_gw_e) {
+                                    if (cnt_w_glob[gr.off] == 0u) my_tw_glob.push_back(gr.off);
+                                    acc_w_glob[gr.off] += gr.g;
+                                    cnt_w_glob[gr.off] += 1u;
+                                }
+                            } else if (gr.is_parent == 1u) {
+                                if (own_fine) {
+                                    if (cnt_p[gr.st][gr.off] == 0u) touched_p[gr.st].push_back(gr.off);
+                                    acc_p[gr.st][gr.off] += gr.g;
+                                    cnt_p[gr.st][gr.off] += 1u;
+                                }
+                                if (own_m22) {
+                                    if (cnt_p_m22[static_cast<size_t>(m22)][gr.off] == 0u) touched_p_m22[static_cast<size_t>(m22)].push_back(gr.off);
+                                    acc_p_m22[static_cast<size_t>(m22)][gr.off] += gr.g;
+                                    cnt_p_m22[static_cast<size_t>(m22)][gr.off] += 1u;
+                                }
+                                if (own_c6) {
+                                    if (cnt_p_c6[static_cast<size_t>(c6)][gr.off] == 0u) touched_p_c6[static_cast<size_t>(c6)].push_back(gr.off);
+                                    acc_p_c6[static_cast<size_t>(c6)][gr.off] += gr.g;
+                                    cnt_p_c6[static_cast<size_t>(c6)][gr.off] += 1u;
+                                }
+                                if (gr.off >= my_gp_b && gr.off < my_gp_e) {
+                                    if (cnt_p_glob[gr.off] == 0u) my_tp_glob.push_back(gr.off);
+                                    acc_p_glob[gr.off] += gr.g;
+                                    cnt_p_glob[gr.off] += 1u;
+                                }
+                            } else if constexpr (kHasSurplus) {
+                                if (own_fine) {
+                                    surp_fine[gr.st].acc[gr.off] += gr.g;
+                                    surp_fine[gr.st].cnt[gr.off] += 1u;
+                                }
+                                if (own_m22) {
+                                    surp_m22[static_cast<size_t>(m22)].acc[gr.off] += gr.g;
+                                    surp_m22[static_cast<size_t>(m22)].cnt[gr.off] += 1u;
+                                }
+                                if (own_c6) {
+                                    surp_c6[static_cast<size_t>(c6)].acc[gr.off] += gr.g;
+                                    surp_c6[static_cast<size_t>(c6)].cnt[gr.off] += 1u;
+                                }
+                                if (tid == 0) {
+                                    surp_glob.acc[gr.off] += gr.g;
+                                    surp_glob.cnt[gr.off] += 1u;
+                                }
+                            }
+                        }
+                    };
+
                     for (int t = 0; t < n_threads; ++t) {
-                        gb += t_bias[static_cast<size_t>(t)][static_cast<size_t>(st)];
-                        gc += t_bcnt[static_cast<size_t>(t)][static_cast<size_t>(st)];
+                        consume_vec(t_grads[static_cast<size_t>(t)]);
                     }
-                    if (gc > 0u) {
-                        auto& S = stages[static_cast<size_t>(st)];
-                        adamw_update(S.bias, S.bias_m, S.bias_v, S.bias_step, gb / static_cast<float>(gc), lr, 0.0f, 32.0f);
-                    }
-                    touched_w[static_cast<size_t>(st)].clear();
-                    touched_p[static_cast<size_t>(st)].clear();
-                }
-
-                if (is_60) {
-                    for (int m = 0; m < EvalT::kDefaultStages; ++m) {
-                        touched_w_m22[static_cast<size_t>(m)].clear();
-                        touched_p_m22[static_cast<size_t>(m)].clear();
-                    }
-                }
-                for (int c = 0; c < kNumCoarse; ++c) {
-                    touched_w_c6[static_cast<size_t>(c)].clear();
-                    touched_p_c6[static_cast<size_t>(c)].clear();
-                }
-                touched_w_glob.clear();
-                touched_p_glob.clear();
-
-                for (int t = 0; t < n_threads; ++t) {
-                    for (const auto& gr : t_grads[static_cast<size_t>(t)]) {
-                        const int c6 = coarse_of_st(static_cast<int>(gr.st));
-                        const int m22 = mid22_of(static_cast<int>(gr.st));
-                        if (gr.is_parent == 0u) {
-                            if (cnt_w[gr.st][gr.off] == 0u) touched_w[gr.st].push_back(gr.off);
-                            acc_w[gr.st][gr.off] += gr.g;
-                            cnt_w[gr.st][gr.off] += 1u;
-
-                            if (is_60) {
-                                if (cnt_w_m22[m22][gr.off] == 0u) touched_w_m22[m22].push_back(gr.off);
-                                acc_w_m22[m22][gr.off] += gr.g;
-                                cnt_w_m22[m22][gr.off] += 1u;
-                            }
-
-                            if (cnt_w_c6[c6][gr.off] == 0u) touched_w_c6[c6].push_back(gr.off);
-                            acc_w_c6[c6][gr.off] += gr.g;
-                            cnt_w_c6[c6][gr.off] += 1u;
-
-                            if (cnt_w_glob[gr.off] == 0u) touched_w_glob.push_back(gr.off);
-                            acc_w_glob[gr.off] += gr.g;
-                            cnt_w_glob[gr.off] += 1u;
-                        } else if (gr.is_parent == 1u) {
-                            if (cnt_p[gr.st][gr.off] == 0u) touched_p[gr.st].push_back(gr.off);
-                            acc_p[gr.st][gr.off] += gr.g;
-                            cnt_p[gr.st][gr.off] += 1u;
-
-                            if (is_60) {
-                                if (cnt_p_m22[m22][gr.off] == 0u) touched_p_m22[m22].push_back(gr.off);
-                                acc_p_m22[m22][gr.off] += gr.g;
-                                cnt_p_m22[m22][gr.off] += 1u;
-                            }
-
-                            if (cnt_p_c6[c6][gr.off] == 0u) touched_p_c6[c6].push_back(gr.off);
-                            acc_p_c6[c6][gr.off] += gr.g;
-                            cnt_p_c6[c6][gr.off] += 1u;
-
-                            if (cnt_p_glob[gr.off] == 0u) touched_p_glob.push_back(gr.off);
-                            acc_p_glob[gr.off] += gr.g;
-                            cnt_p_glob[gr.off] += 1u;
-                        } else if constexpr (kHasSurplus) {
-                            acc_s[gr.st][gr.off] += gr.g;
-                            cnt_s[gr.st][gr.off] += 1u;
-                            if (is_60) {
-                                acc_s_m22[m22][gr.off] += gr.g;
-                                cnt_s_m22[m22][gr.off] += 1u;
-                            }
-                            acc_s_c6[c6][gr.off] += gr.g;
-                            cnt_s_c6[c6][gr.off] += 1u;
-                            acc_s_glob[gr.off] += gr.g;
-                            cnt_s_glob[gr.off] += 1u;
+                    if (n_pr > 0u) {
+                        for (int t = 0; t < n_threads; ++t) {
+                            consume_vec(t_pair_grads[static_cast<size_t>(t)]);
                         }
                     }
-                }
 
-                for (uint32_t off : touched_w_glob) {
-                    const float g_avg = acc_w_glob[off] / static_cast<float>(cnt_w_glob[off]);
-                    acc_w_glob[off] = 0.0f;
-                    cnt_w_glob[off] = 0u;
-                    adamw_update(glob_lvl.w[off], glob_lvl.w_m[off], glob_lvl.w_v[off], glob_lvl.w_step[off], g_avg, lr, cfg.wd_glob, 24.0f);
-                }
-                for (uint32_t off : touched_p_glob) {
-                    const float g_avg = acc_p_glob[off] / static_cast<float>(cnt_p_glob[off]);
-                    acc_p_glob[off] = 0.0f;
-                    cnt_p_glob[off] = 0u;
-                    adamw_update(glob_lvl.pw[off], glob_lvl.pw_m[off], glob_lvl.pw_v[off], glob_lvl.pw_step[off], g_avg, lr, cfg.wd_p_glob, 24.0f);
-                }
-                for (int c = 0; c < kNumCoarse; ++c) {
-                    auto& cl = c6_lvls[static_cast<size_t>(c)];
-                    for (uint32_t off : touched_w_c6[static_cast<size_t>(c)]) {
-                        const float g_avg = acc_w_c6[static_cast<size_t>(c)][off] / static_cast<float>(cnt_w_c6[static_cast<size_t>(c)][off]);
-                        acc_w_c6[static_cast<size_t>(c)][off] = 0.0f;
-                        cnt_w_c6[static_cast<size_t>(c)][off] = 0u;
-                        adamw_update(cl.w[off], cl.w_m[off], cl.w_v[off], cl.w_step[off], g_avg, lr, cfg.wd_c6, 24.0f);
+                    // Apply AdamW updates on owned Global-1 slices
+                    for (uint32_t off : my_tw_glob) {
+                        const float g_avg = acc_w_glob[off] / static_cast<float>(cnt_w_glob[off]);
+                        acc_w_glob[off] = 0.0f;
+                        cnt_w_glob[off] = 0u;
+                        adamw_update(glob_lvl.w[off], glob_lvl.w_m[off], glob_lvl.w_v[off], glob_lvl.w_step[off], g_avg, lr, cfg.wd_glob, 24.0f);
                     }
-                    for (uint32_t off : touched_p_c6[static_cast<size_t>(c)]) {
-                        const float g_avg = acc_p_c6[static_cast<size_t>(c)][off] / static_cast<float>(cnt_p_c6[static_cast<size_t>(c)][off]);
-                        acc_p_c6[static_cast<size_t>(c)][off] = 0.0f;
-                        cnt_p_c6[static_cast<size_t>(c)][off] = 0u;
-                        adamw_update(cl.pw[off], cl.pw_m[off], cl.pw_v[off], cl.pw_step[off], g_avg, lr, cfg.wd_p_c6, 24.0f);
-                    }
-                }
-                if (is_60) {
-                    for (int m = 0; m < EvalT::kDefaultStages; ++m) {
-                        auto& ml = mid22_lvls[static_cast<size_t>(m)];
-                        for (uint32_t off : touched_w_m22[static_cast<size_t>(m)]) {
-                            const float g_avg = acc_w_m22[static_cast<size_t>(m)][off] / static_cast<float>(cnt_w_m22[static_cast<size_t>(m)][off]);
-                            acc_w_m22[static_cast<size_t>(m)][off] = 0.0f;
-                            cnt_w_m22[static_cast<size_t>(m)][off] = 0u;
-                            adamw_update(ml.w[off], ml.w_m[off], ml.w_v[off], ml.w_step[off], g_avg, lr, cfg.wd_mid22, 24.0f);
-                        }
-                        for (uint32_t off : touched_p_m22[static_cast<size_t>(m)]) {
-                            const float g_avg = acc_p_m22[static_cast<size_t>(m)][off] / static_cast<float>(cnt_p_m22[static_cast<size_t>(m)][off]);
-                            acc_p_m22[static_cast<size_t>(m)][off] = 0.0f;
-                            cnt_p_m22[static_cast<size_t>(m)][off] = 0u;
-                            adamw_update(ml.pw[off], ml.pw_m[off], ml.pw_v[off], ml.pw_step[off], g_avg, lr, cfg.wd_p_mid22, 24.0f);
-                        }
-                    }
-                }
-                const float fine_wd   = is_60 ? cfg.wd_fine60   : cfg.l2_reg;
-                const float fine_p_wd = is_60 ? cfg.wd_p_fine60 : cfg.parent_l2_reg;
-                for (int st = 0; st < n_stages; ++st) {
-                    auto& S = stages[static_cast<size_t>(st)];
-                    for (uint32_t off : touched_w[static_cast<size_t>(st)]) {
-                        const float g_avg = acc_w[static_cast<size_t>(st)][off] / static_cast<float>(cnt_w[static_cast<size_t>(st)][off]);
-                        acc_w[static_cast<size_t>(st)][off] = 0.0f;
-                        cnt_w[static_cast<size_t>(st)][off] = 0u;
-                        adamw_update(S.w[off], S.w_m[off], S.w_v[off], S.w_step[off], g_avg, lr, fine_wd, 24.0f);
-                    }
-                    for (uint32_t off : touched_p[static_cast<size_t>(st)]) {
-                        const float g_avg = acc_p[static_cast<size_t>(st)][off] / static_cast<float>(cnt_p[static_cast<size_t>(st)][off]);
-                        acc_p[static_cast<size_t>(st)][off] = 0.0f;
-                        cnt_p[static_cast<size_t>(st)][off] = 0u;
-                        adamw_update(S.pw[off], S.pw_m[off], S.pw_v[off], S.pw_step[off], g_avg, lr, fine_p_wd, 24.0f);
+                    for (uint32_t off : my_tp_glob) {
+                        const float g_avg = acc_p_glob[off] / static_cast<float>(cnt_p_glob[off]);
+                        acc_p_glob[off] = 0.0f;
+                        cnt_p_glob[off] = 0u;
+                        adamw_update(glob_lvl.pw[off], glob_lvl.pw_m[off], glob_lvl.pw_v[off], glob_lvl.pw_step[off], g_avg, lr, cfg.wd_p_glob, 24.0f);
                     }
                     if constexpr (kHasSurplus) {
-                        for (size_t dp = 0; dp < kSurplusStates; ++dp) {
-                            const uint32_t sc = cnt_s[static_cast<size_t>(st)][dp];
-                            if (sc == 0u) continue;
-                            const float g_avg = acc_s[static_cast<size_t>(st)][dp] / static_cast<float>(sc);
-                            acc_s[static_cast<size_t>(st)][dp] = 0.0f;
-                            cnt_s[static_cast<size_t>(st)][dp] = 0u;
-                            adamw_update(S.surplus[dp], S.surplus_m[dp], S.surplus_v[dp], S.surplus_step[dp], g_avg, lr, fine_wd, 24.0f);
+                        if (tid == 0) {
+                            for (size_t dp = 0; dp < kSurplusStates; ++dp) {
+                                const uint32_t sc = surp_glob.cnt[dp];
+                                if (sc == 0u) continue;
+                                const float g_avg = surp_glob.acc[dp] / static_cast<float>(sc);
+                                surp_glob.acc[dp] = 0.0f;
+                                surp_glob.cnt[dp] = 0u;
+                                adamw_update(glob_lvl.surplus[dp], glob_lvl.surplus_m[dp], glob_lvl.surplus_v[dp], glob_lvl.surplus_step[dp], g_avg, lr, cfg.wd_glob, 24.0f);
+                            }
                         }
+                    }
+
+                    // Apply AdamW updates on owned Coarse-6 stages
+                    for (int c = tid; c < kNumCoarse; c += n_threads) {
+                        auto& cl = c6_lvls[static_cast<size_t>(c)];
+                        for (uint32_t off : touched_w_c6[static_cast<size_t>(c)]) {
+                            const float g_avg = acc_w_c6[static_cast<size_t>(c)][off] / static_cast<float>(cnt_w_c6[static_cast<size_t>(c)][off]);
+                            acc_w_c6[static_cast<size_t>(c)][off] = 0.0f;
+                            cnt_w_c6[static_cast<size_t>(c)][off] = 0u;
+                            adamw_update(cl.w[off], cl.w_m[off], cl.w_v[off], cl.w_step[off], g_avg, lr, cfg.wd_c6, 24.0f);
+                        }
+                        for (uint32_t off : touched_p_c6[static_cast<size_t>(c)]) {
+                            const float g_avg = acc_p_c6[static_cast<size_t>(c)][off] / static_cast<float>(cnt_p_c6[static_cast<size_t>(c)][off]);
+                            acc_p_c6[static_cast<size_t>(c)][off] = 0.0f;
+                            cnt_p_c6[static_cast<size_t>(c)][off] = 0u;
+                            adamw_update(cl.pw[off], cl.pw_m[off], cl.pw_v[off], cl.pw_step[off], g_avg, lr, cfg.wd_p_c6, 24.0f);
+                        }
+                        if constexpr (kHasSurplus) {
+                            auto& sa = surp_c6[static_cast<size_t>(c)];
+                            for (size_t dp = 0; dp < kSurplusStates; ++dp) {
+                                const uint32_t sc = sa.cnt[dp];
+                                if (sc == 0u) continue;
+                                const float g_avg = sa.acc[dp] / static_cast<float>(sc);
+                                sa.acc[dp] = 0.0f;
+                                sa.cnt[dp] = 0u;
+                                adamw_update(cl.surplus[dp], cl.surplus_m[dp], cl.surplus_v[dp], cl.surplus_step[dp], g_avg, lr, cfg.wd_c6, 24.0f);
+                            }
+                        }
+                    }
+
+                    // Apply AdamW updates on owned Mid-22 stages
+                    if (is_60) {
+                        for (int m = tid; m < EvalT::kDefaultStages; m += n_threads) {
+                            auto& ml = mid22_lvls[static_cast<size_t>(m)];
+                            for (uint32_t off : touched_w_m22[static_cast<size_t>(m)]) {
+                                const float g_avg = acc_w_m22[static_cast<size_t>(m)][off] / static_cast<float>(cnt_w_m22[static_cast<size_t>(m)][off]);
+                                acc_w_m22[static_cast<size_t>(m)][off] = 0.0f;
+                                cnt_w_m22[static_cast<size_t>(m)][off] = 0u;
+                                adamw_update(ml.w[off], ml.w_m[off], ml.w_v[off], ml.w_step[off], g_avg, lr, cfg.wd_mid22, 24.0f);
+                            }
+                            for (uint32_t off : touched_p_m22[static_cast<size_t>(m)]) {
+                                const float g_avg = acc_p_m22[static_cast<size_t>(m)][off] / static_cast<float>(cnt_p_m22[static_cast<size_t>(m)][off]);
+                                acc_p_m22[static_cast<size_t>(m)][off] = 0.0f;
+                                cnt_p_m22[static_cast<size_t>(m)][off] = 0u;
+                                adamw_update(ml.pw[off], ml.pw_m[off], ml.pw_v[off], ml.pw_step[off], g_avg, lr, cfg.wd_p_mid22, 24.0f);
+                            }
+                            if constexpr (kHasSurplus) {
+                                auto& sa = surp_m22[static_cast<size_t>(m)];
+                                for (size_t dp = 0; dp < kSurplusStates; ++dp) {
+                                    const uint32_t sc = sa.cnt[dp];
+                                    if (sc == 0u) continue;
+                                    const float g_avg = sa.acc[dp] / static_cast<float>(sc);
+                                    sa.acc[dp] = 0.0f;
+                                    sa.cnt[dp] = 0u;
+                                    adamw_update(ml.surplus[dp], ml.surplus_m[dp], ml.surplus_v[dp], ml.surplus_step[dp], g_avg, lr, cfg.wd_mid22, 24.0f);
+                                }
+                            }
+                        }
+                    }
+
+                    // Apply AdamW updates on owned Fine stages
+                    for (int st = tid; st < n_stages; st += n_threads) {
+                        auto& S = stages[static_cast<size_t>(st)];
+                        for (uint32_t off : touched_w[static_cast<size_t>(st)]) {
+                            const float g_avg = acc_w[static_cast<size_t>(st)][off] / static_cast<float>(cnt_w[static_cast<size_t>(st)][off]);
+                            acc_w[static_cast<size_t>(st)][off] = 0.0f;
+                            cnt_w[static_cast<size_t>(st)][off] = 0u;
+                            adamw_update(S.w[off], S.w_m[off], S.w_v[off], S.w_step[off], g_avg, lr, fine_wd, 24.0f);
+                        }
+                        for (uint32_t off : touched_p[static_cast<size_t>(st)]) {
+                            const float g_avg = acc_p[static_cast<size_t>(st)][off] / static_cast<float>(cnt_p[static_cast<size_t>(st)][off]);
+                            acc_p[static_cast<size_t>(st)][off] = 0.0f;
+                            cnt_p[static_cast<size_t>(st)][off] = 0u;
+                            adamw_update(S.pw[off], S.pw_m[off], S.pw_v[off], S.pw_step[off], g_avg, lr, fine_p_wd, 24.0f);
+                        }
+                        if constexpr (kHasSurplus) {
+                            auto& sa = surp_fine[static_cast<size_t>(st)];
+                            for (size_t dp = 0; dp < kSurplusStates; ++dp) {
+                                const uint32_t sc = sa.cnt[dp];
+                                if (sc == 0u) continue;
+                                const float g_avg = sa.acc[dp] / static_cast<float>(sc);
+                                sa.acc[dp] = 0.0f;
+                                sa.cnt[dp] = 0u;
+                                adamw_update(S.surplus[dp], S.surplus_m[dp], S.surplus_v[dp], S.surplus_step[dp], g_avg, lr, fine_wd, 24.0f);
+                            }
+                        }
+                    }
+                });
+            }
+
+            // Same-parity adjacent stage smoothing on both parent and child residual tables (4T parallel)
+            const float alpha_adj = is_60
+                ? ((ep + 1 < cfg.phase1_epochs) ? 0.08f : 0.03f)
+                : ((ep + 1 < cfg.phase1_epochs) ? 0.06f : 0.02f);
+            pool.run([&](int tid) {
+                for (int st = tid; st < n_stages; st += n_threads) {
+                    prev_w[static_cast<size_t>(st)] = stages[static_cast<size_t>(st)].w;
+                    prev_p[static_cast<size_t>(st)] = stages[static_cast<size_t>(st)].pw;
+                    if constexpr (kHasSurplus) prev_s[static_cast<size_t>(st)] = stages[static_cast<size_t>(st)].surplus;
+                }
+                if (is_60) {
+                    for (int m = tid; m < EvalT::kDefaultStages; m += n_threads) {
+                        pm_w[static_cast<size_t>(m)] = mid22_lvls[static_cast<size_t>(m)].w;
+                        pm_p[static_cast<size_t>(m)] = mid22_lvls[static_cast<size_t>(m)].pw;
+                        if constexpr (kHasSurplus) pm_s[static_cast<size_t>(m)] = mid22_lvls[static_cast<size_t>(m)].surplus;
+                    }
+                }
+            });
+            const float alpha_m22 = (ep + 1 < cfg.phase1_epochs) ? 0.06f : 0.02f;
+            pool.run([&](int tid) {
+                for (int st = tid; st < n_stages; st += n_threads) {
+                    const bool has_lo = (st >= 2), has_hi = (st + 2 < n_stages);
+                    if (!has_lo && !has_hi) continue;
+                    const float inv_c = (has_lo && has_hi) ? 0.5f : 1.0f;
+                    auto& dw = stages[static_cast<size_t>(st)].w;
+                    for (int i = 0; i < kTotalStates; ++i) {
+                        float nb = 0.0f;
+                        if (has_lo) nb += prev_w[static_cast<size_t>(st - 2)][static_cast<size_t>(i)];
+                        if (has_hi) nb += prev_w[static_cast<size_t>(st + 2)][static_cast<size_t>(i)];
+                        dw[static_cast<size_t>(i)] = (1.0f - alpha_adj) * prev_w[static_cast<size_t>(st)][static_cast<size_t>(i)] + alpha_adj * (nb * inv_c);
+                    }
+                    auto& dp = stages[static_cast<size_t>(st)].pw;
+                    for (uint32_t i = 0; i < P_STATES; ++i) {
+                        float nb = 0.0f;
+                        if (has_lo) nb += prev_p[static_cast<size_t>(st - 2)][i];
+                        if (has_hi) nb += prev_p[static_cast<size_t>(st + 2)][i];
+                        dp[i] = (1.0f - alpha_adj) * prev_p[static_cast<size_t>(st)][i] + alpha_adj * (nb * inv_c);
+                    }
+                    if constexpr (kHasSurplus) {
+                        auto& ds = stages[static_cast<size_t>(st)].surplus;
+                        for (size_t i = 0; i < kSurplusStates; ++i) {
+                            float nb = 0.0f;
+                            if (has_lo) nb += prev_s[static_cast<size_t>(st - 2)][i];
+                            if (has_hi) nb += prev_s[static_cast<size_t>(st + 2)][i];
+                            ds[i] = (1.0f - alpha_adj) * prev_s[static_cast<size_t>(st)][i] + alpha_adj * (nb * inv_c);
+                        }
+                    }
+                }
+                if (is_60) {
+                    for (int m = tid; m < EvalT::kDefaultStages; m += n_threads) {
+                        const bool has_lo = (m >= 2), has_hi = (m + 2 < EvalT::kDefaultStages);
+                        if (!has_lo && !has_hi) continue;
+                        const float inv_c = (has_lo && has_hi) ? 0.5f : 1.0f;
+                        auto& dw = mid22_lvls[static_cast<size_t>(m)].w;
+                        for (int i = 0; i < kTotalStates; ++i) {
+                            float nb = 0.0f;
+                            if (has_lo) nb += pm_w[static_cast<size_t>(m - 2)][static_cast<size_t>(i)];
+                            if (has_hi) nb += pm_w[static_cast<size_t>(m + 2)][static_cast<size_t>(i)];
+                            dw[static_cast<size_t>(i)] = (1.0f - alpha_m22) * pm_w[static_cast<size_t>(m)][static_cast<size_t>(i)] + alpha_m22 * (nb * inv_c);
+                        }
+                        auto& dp = mid22_lvls[static_cast<size_t>(m)].pw;
+                        for (uint32_t i = 0; i < P_STATES; ++i) {
+                            float nb = 0.0f;
+                            if (has_lo) nb += pm_p[static_cast<size_t>(m - 2)][i];
+                            if (has_hi) nb += pm_p[static_cast<size_t>(m + 2)][i];
+                            dp[i] = (1.0f - alpha_m22) * pm_p[static_cast<size_t>(m)][i] + alpha_m22 * (nb * inv_c);
+                        }
+                        if constexpr (kHasSurplus) {
+                            auto& ds = mid22_lvls[static_cast<size_t>(m)].surplus;
+                            for (size_t i = 0; i < kSurplusStates; ++i) {
+                                float nb = 0.0f;
+                                if (has_lo) nb += pm_s[static_cast<size_t>(m - 2)][i];
+                                if (has_hi) nb += pm_s[static_cast<size_t>(m + 2)][i];
+                                ds[i] = (1.0f - alpha_m22) * pm_s[static_cast<size_t>(m)][i] + alpha_m22 * (nb * inv_c);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // Merge Global-1 + Coarse-6 (+ Mid-22) + Fine + P2-HPF parent weights into child tables (4T parallel)
+        pool.run([&](int tid) {
+            for (int st = tid; st < n_stages; st += n_threads) {
+                auto& S = stages[static_cast<size_t>(st)];
+                const int c6 = static_cast<int>(coarse_of_lut[st]);
+                const auto& cl = c6_lvls[static_cast<size_t>(c6)];
+                const int m22 = static_cast<int>(mid22_of_lut[st]);
+                for (int i = 0; i < kTotalStates; ++i) {
+                    float sum_w = S.w[static_cast<size_t>(i)] + glob_lvl.w[static_cast<size_t>(i)] + cl.w[static_cast<size_t>(i)];
+                    if (is_60) sum_w += mid22_lvls[static_cast<size_t>(m22)].w[static_cast<size_t>(i)];
+                    S.w[static_cast<size_t>(i)] = std::clamp(sum_w, -31.5f, 31.5f);
+                }
+                for (int type_id = 0; type_id < kNumTypes; ++type_id) {
+                    if (!pmap.type_has_p[static_cast<size_t>(type_id)]) continue;
+                    const auto& ts = tbl.types[static_cast<size_t>(type_id)];
+                    const uint32_t poff = pmap.type_p_off[static_cast<size_t>(type_id)];
+                    const auto& pr = pmap.proj[static_cast<size_t>(type_id)];
+                    float* wp = S.w.data() + ts.w_offset;
+                    for (uint32_t s = 0; s < ts.state_count; ++s) {
+                        const uint32_t pi = poff + pr[s];
+                        float psum = S.pw[pi] + glob_lvl.pw[pi] + cl.pw[pi];
+                        if (is_60) psum += mid22_lvls[static_cast<size_t>(m22)].pw[pi];
+                        wp[s] = std::clamp(wp[s] + psum, -31.5f, 31.5f);
                     }
                 }
                 if constexpr (kHasSurplus) {
                     for (size_t dp = 0; dp < kSurplusStates; ++dp) {
-                        const uint32_t sc = cnt_s_glob[dp];
-                        if (sc == 0u) continue;
-                        const float g_avg = acc_s_glob[dp] / static_cast<float>(sc);
-                        acc_s_glob[dp] = 0.0f;
-                        cnt_s_glob[dp] = 0u;
-                        adamw_update(glob_lvl.surplus[dp], glob_lvl.surplus_m[dp], glob_lvl.surplus_v[dp], glob_lvl.surplus_step[dp], g_avg, lr, cfg.wd_glob, 24.0f);
-                    }
-                    for (int c = 0; c < kNumCoarse; ++c) {
-                        auto& cl = c6_lvls[static_cast<size_t>(c)];
-                        for (size_t dp = 0; dp < kSurplusStates; ++dp) {
-                            const uint32_t sc = cnt_s_c6[static_cast<size_t>(c)][dp];
-                            if (sc == 0u) continue;
-                            const float g_avg = acc_s_c6[static_cast<size_t>(c)][dp] / static_cast<float>(sc);
-                            acc_s_c6[static_cast<size_t>(c)][dp] = 0.0f;
-                            cnt_s_c6[static_cast<size_t>(c)][dp] = 0u;
-                            adamw_update(cl.surplus[dp], cl.surplus_m[dp], cl.surplus_v[dp], cl.surplus_step[dp], g_avg, lr, cfg.wd_c6, 24.0f);
-                        }
-                    }
-                    if (is_60) {
-                        for (int m = 0; m < EvalT::kDefaultStages; ++m) {
-                            auto& ml = mid22_lvls[static_cast<size_t>(m)];
-                            for (size_t dp = 0; dp < kSurplusStates; ++dp) {
-                                const uint32_t sc = cnt_s_m22[static_cast<size_t>(m)][dp];
-                                if (sc == 0u) continue;
-                                const float g_avg = acc_s_m22[static_cast<size_t>(m)][dp] / static_cast<float>(sc);
-                                acc_s_m22[static_cast<size_t>(m)][dp] = 0.0f;
-                                cnt_s_m22[static_cast<size_t>(m)][dp] = 0u;
-                                adamw_update(ml.surplus[dp], ml.surplus_m[dp], ml.surplus_v[dp], ml.surplus_step[dp], g_avg, lr, cfg.wd_mid22, 24.0f);
-                            }
-                        }
+                        float ss_v = S.surplus[dp] + glob_lvl.surplus[dp] + cl.surplus[dp];
+                        if (is_60) ss_v += mid22_lvls[static_cast<size_t>(m22)].surplus[dp];
+                        S.surplus[dp] = std::clamp(ss_v, -31.5f, 31.5f);
                     }
                 }
+                std::fill(S.pw.begin(), S.pw.end(), 0.0f);
             }
-
-            // Same-parity adjacent stage smoothing on both parent and child residual tables
-            const float alpha_adj = is_60
-                ? ((ep + 1 < cfg.phase1_epochs) ? 0.08f : 0.03f)
-                : ((ep + 1 < cfg.phase1_epochs) ? 0.06f : 0.02f);
-            std::vector<std::vector<float>> prev_w(static_cast<size_t>(n_stages)), prev_p(static_cast<size_t>(n_stages));
-            std::vector<std::array<float, kSurplusStates>> prev_s(static_cast<size_t>(n_stages));
-            for (int st = 0; st < n_stages; ++st) {
-                prev_w[static_cast<size_t>(st)] = stages[static_cast<size_t>(st)].w;
-                prev_p[static_cast<size_t>(st)] = stages[static_cast<size_t>(st)].pw;
-                if constexpr (kHasSurplus) prev_s[static_cast<size_t>(st)] = stages[static_cast<size_t>(st)].surplus;
-            }
-            for (int st = 0; st < n_stages; ++st) {
-                const bool has_lo = (st >= 2), has_hi = (st + 2 < n_stages);
-                if (!has_lo && !has_hi) continue;
-                const float inv_c = (has_lo && has_hi) ? 0.5f : 1.0f;
-                auto& dw = stages[static_cast<size_t>(st)].w;
-                for (int i = 0; i < kTotalStates; ++i) {
-                    float nb = 0.0f;
-                    if (has_lo) nb += prev_w[static_cast<size_t>(st - 2)][static_cast<size_t>(i)];
-                    if (has_hi) nb += prev_w[static_cast<size_t>(st + 2)][static_cast<size_t>(i)];
-                    dw[static_cast<size_t>(i)] = (1.0f - alpha_adj) * prev_w[static_cast<size_t>(st)][static_cast<size_t>(i)] + alpha_adj * (nb * inv_c);
-                }
-                auto& dp = stages[static_cast<size_t>(st)].pw;
-                for (uint32_t i = 0; i < P_STATES; ++i) {
-                    float nb = 0.0f;
-                    if (has_lo) nb += prev_p[static_cast<size_t>(st - 2)][i];
-                    if (has_hi) nb += prev_p[static_cast<size_t>(st + 2)][i];
-                    dp[i] = (1.0f - alpha_adj) * prev_p[static_cast<size_t>(st)][i] + alpha_adj * (nb * inv_c);
-                }
-                if constexpr (kHasSurplus) {
-                    auto& ds = stages[static_cast<size_t>(st)].surplus;
-                    for (size_t i = 0; i < kSurplusStates; ++i) {
-                        float nb = 0.0f;
-                        if (has_lo) nb += prev_s[static_cast<size_t>(st - 2)][i];
-                        if (has_hi) nb += prev_s[static_cast<size_t>(st + 2)][i];
-                        ds[i] = (1.0f - alpha_adj) * prev_s[static_cast<size_t>(st)][i] + alpha_adj * (nb * inv_c);
-                    }
-                }
-            }
-            if (is_60) {
-                const float alpha_m22 = (ep + 1 < cfg.phase1_epochs) ? 0.06f : 0.02f;
-                std::vector<std::vector<float>> pm_w(EvalT::kDefaultStages), pm_p(EvalT::kDefaultStages);
-                std::vector<std::array<float, kSurplusStates>> pm_s(EvalT::kDefaultStages);
-                for (int m = 0; m < EvalT::kDefaultStages; ++m) {
-                    pm_w[static_cast<size_t>(m)] = mid22_lvls[static_cast<size_t>(m)].w;
-                    pm_p[static_cast<size_t>(m)] = mid22_lvls[static_cast<size_t>(m)].pw;
-                    if constexpr (kHasSurplus) pm_s[static_cast<size_t>(m)] = mid22_lvls[static_cast<size_t>(m)].surplus;
-                }
-                for (int m = 0; m < EvalT::kDefaultStages; ++m) {
-                    const bool has_lo = (m >= 2), has_hi = (m + 2 < EvalT::kDefaultStages);
-                    if (!has_lo && !has_hi) continue;
-                    const float inv_c = (has_lo && has_hi) ? 0.5f : 1.0f;
-                    auto& dw = mid22_lvls[static_cast<size_t>(m)].w;
-                    for (int i = 0; i < kTotalStates; ++i) {
-                        float nb = 0.0f;
-                        if (has_lo) nb += pm_w[static_cast<size_t>(m - 2)][static_cast<size_t>(i)];
-                        if (has_hi) nb += pm_w[static_cast<size_t>(m + 2)][static_cast<size_t>(i)];
-                        dw[static_cast<size_t>(i)] = (1.0f - alpha_m22) * pm_w[static_cast<size_t>(m)][static_cast<size_t>(i)] + alpha_m22 * (nb * inv_c);
-                    }
-                    auto& dp = mid22_lvls[static_cast<size_t>(m)].pw;
-                    for (uint32_t i = 0; i < P_STATES; ++i) {
-                        float nb = 0.0f;
-                        if (has_lo) nb += pm_p[static_cast<size_t>(m - 2)][i];
-                        if (has_hi) nb += pm_p[static_cast<size_t>(m + 2)][i];
-                        dp[i] = (1.0f - alpha_m22) * pm_p[static_cast<size_t>(m)][i] + alpha_m22 * (nb * inv_c);
-                    }
-                    if constexpr (kHasSurplus) {
-                        auto& ds = mid22_lvls[static_cast<size_t>(m)].surplus;
-                        for (size_t i = 0; i < kSurplusStates; ++i) {
-                            float nb = 0.0f;
-                            if (has_lo) nb += pm_s[static_cast<size_t>(m - 2)][i];
-                            if (has_hi) nb += pm_s[static_cast<size_t>(m + 2)][i];
-                            ds[i] = (1.0f - alpha_m22) * pm_s[static_cast<size_t>(m)][i] + alpha_m22 * (nb * inv_c);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Merge Global-1 + Coarse-6 (+ Mid-22) + Fine + P2-HPF parent weights into child tables (zero inference overhead!)
-        for (int st = 0; st < n_stages; ++st) {
-            auto& S = stages[static_cast<size_t>(st)];
-            const int c6 = coarse_of_st(st);
-            const auto& cl = c6_lvls[static_cast<size_t>(c6)];
-            const int m22 = mid22_of(st);
-            for (int i = 0; i < kTotalStates; ++i) {
-                float sum_w = S.w[static_cast<size_t>(i)] + glob_lvl.w[static_cast<size_t>(i)] + cl.w[static_cast<size_t>(i)];
-                if (is_60) sum_w += mid22_lvls[static_cast<size_t>(m22)].w[static_cast<size_t>(i)];
-                S.w[static_cast<size_t>(i)] = std::clamp(sum_w, -31.5f, 31.5f);
-            }
-            for (int tid = 0; tid < kNumTypes; ++tid) {
-                if (!pmap.type_has_p[static_cast<size_t>(tid)]) continue;
-                const auto& ts = tbl.types[static_cast<size_t>(tid)];
-                const uint32_t poff = pmap.type_p_off[static_cast<size_t>(tid)];
-                const auto& pr = pmap.proj[static_cast<size_t>(tid)];
-                float* wp = S.w.data() + ts.w_offset;
-                for (uint32_t s = 0; s < ts.state_count; ++s) {
-                    const uint32_t pi = poff + pr[s];
-                    float psum = S.pw[pi] + glob_lvl.pw[pi] + cl.pw[pi];
-                    if (is_60) psum += mid22_lvls[static_cast<size_t>(m22)].pw[pi];
-                    wp[s] = std::clamp(wp[s] + psum, -31.5f, 31.5f);
-                }
-            }
-            if constexpr (kHasSurplus) {
-                for (size_t dp = 0; dp < kSurplusStates; ++dp) {
-                    float ss_v = S.surplus[dp] + glob_lvl.surplus[dp] + cl.surplus[dp];
-                    if (is_60) ss_v += mid22_lvls[static_cast<size_t>(m22)].surplus[dp];
-                    S.surplus[dp] = std::clamp(ss_v, -31.5f, 31.5f);
-                }
-            }
-            std::fill(S.pw.begin(), S.pw.end(), 0.0f);
-        }
+        });
         std::fill(glob_lvl.w.begin(), glob_lvl.w.end(), 0.0f);
         std::fill(glob_lvl.pw.begin(), glob_lvl.pw.end(), 0.0f);
         glob_lvl.surplus.fill(0.0f);
@@ -3943,13 +4143,13 @@ public:
         }
         hier_folded = true;
 
-        // D4 symmetrize merged FP32 weights
+        // D4 symmetrize merged FP32 weights (4T parallel across stages)
         {
             uint32_t pow3_arr[11];
             pow3_arr[0] = 1;
             for (int i = 1; i <= 10; ++i) pow3_arr[i] = pow3_arr[i - 1] * 3u;
-            for (int tid = 0; tid < kNumTypes; ++tid) {
-                const auto& ts = tbl.types[static_cast<size_t>(tid)];
+            for (int type_id = 0; type_id < kNumTypes; ++type_id) {
+                const auto& ts = tbl.types[static_cast<size_t>(type_id)];
                 if (ts.num_stab <= 1) continue;
                 const int k = ts.num_cells;
                 const uint32_t sc = ts.state_count;
@@ -3966,15 +4166,17 @@ public:
                     }
                     canon[s] = c;
                 }
-                std::vector<double> w_sum(sc, 0.0);
-                std::vector<uint32_t> w_cnt(sc, 0);
-                for (int st = 0; st < n_stages; ++st) {
-                    float* wp = stages[static_cast<size_t>(st)].w.data() + ts.w_offset;
-                    std::fill(w_sum.begin(), w_sum.end(), 0.0);
-                    std::fill(w_cnt.begin(), w_cnt.end(), 0u);
-                    for (uint32_t s = 0; s < sc; ++s) { w_sum[canon[s]] += wp[s]; w_cnt[canon[s]] += 1u; }
-                    for (uint32_t s = 0; s < sc; ++s) wp[s] = static_cast<float>(w_sum[canon[s]] / w_cnt[canon[s]]);
-                }
+                pool.run([&](int tid) {
+                    std::vector<double> w_sum(sc, 0.0);
+                    std::vector<uint32_t> w_cnt(sc, 0u);
+                    for (int st = tid; st < n_stages; st += n_threads) {
+                        float* wp = stages[static_cast<size_t>(st)].w.data() + ts.w_offset;
+                        std::fill(w_sum.begin(), w_sum.end(), 0.0);
+                        std::fill(w_cnt.begin(), w_cnt.end(), 0u);
+                        for (uint32_t s = 0; s < sc; ++s) { w_sum[canon[s]] += wp[s]; w_cnt[canon[s]] += 1u; }
+                        for (uint32_t s = 0; s < sc; ++s) wp[s] = static_cast<float>(w_sum[canon[s]] / w_cnt[canon[s]]);
+                    }
+                });
             }
         }
 
@@ -4150,71 +4352,88 @@ public:
         // ---------------------------------------------------------------------
         std::vector<std::vector<uint32_t>> var_cnt(static_cast<size_t>(n_stages), std::vector<uint32_t>(kVarStates, 0u));
         if (cfg.train_sigma && cfg.sigma_epochs > 0) {
-            std::vector<uint64_t> sig_order = val_idx;
-            for (int ep = 0; ep < cfg.sigma_epochs; ++ep) {
-                std::shuffle(sig_order.begin(), sig_order.end(), rng_);
-                for (uint64_t idx : sig_order) {
-                    const Sample32& s = at_merged(idx);
-                    double target_d = 0.0;
-                    (void)compute_p2core_sample_weight_and_target(s, target_d, cfg.continuous_w_fin);
-                    const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
-                    const int st_id = stage_of(ply);
-                    uint16_t eff[kNumPatterns];
-                    EvalT::extract_indices(s.P, s.O, eff);
-                    auto& st = stages[static_cast<size_t>(st_id)];
-                    float g[kNumGroups];
-                    float pred = forward_hpf_linear(st_id, eff, g, bb::popcount(s.P));
-                    if (st.nl_enabled) {
-                        float a[kNlHidden], sv[kNlHidden];
-                        pred += forward_nl(st, g, a, sv);
-                    }
-                    const float err = pred - static_cast<float>(target_d);
-                    const float target_var = std::min(err * err, 36.0f);
-
-                    float pred_var = 0.0f;
-                    for (int i = 0; i < kVarInsts; ++i) {
-                        const uint8_t p = tbl.var_pat_idx[static_cast<size_t>(i)];
-                        const uint32_t vo = tbl.var_off[static_cast<size_t>(i)] + eff[p];
-                        pred_var += st.var[vo];
-                        if (ep == 0) var_cnt[static_cast<size_t>(st_id)][vo] += 1u;
-                    }
-                    const float grad = (pred_var - target_var) / static_cast<float>(kVarInsts);
-                    for (int i = 0; i < kVarInsts; ++i) {
-                        const uint8_t p = tbl.var_pat_idx[static_cast<size_t>(i)];
-                        const uint32_t vo = tbl.var_off[static_cast<size_t>(i)] + eff[p];
-                        st.var_g2[vo] += grad * grad;
-                        st.var[vo] = std::clamp(
-                            st.var[vo] - cfg.sigma_lr * grad / std::sqrt(st.var_g2[vo]),
-                            0.0f, 3.98f
-                        );
-                    }
-                }
+            if (!trainer_pool) {
+                trainer_pool = std::make_unique<detail::LocalTrainerPool>(n_threads);
             }
-            double s_sq = 0.0;
+            std::vector<std::vector<uint64_t>> val_by_stage(static_cast<size_t>(n_stages));
             for (uint64_t idx : val_idx) {
                 const Sample32& s = at_merged(idx);
-                double target_d = 0.0;
-                (void)compute_p2core_sample_weight_and_target(s, target_d, cfg.continuous_w_fin);
                 const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
-                const int st_id = stage_of(ply);
-                uint16_t eff[kNumPatterns];
-                EvalT::extract_indices(s.P, s.O, eff);
-                const auto& st = stages[static_cast<size_t>(st_id)];
-                float g[kNumGroups];
-                float pred = forward_hpf_linear(st_id, eff, g, bb::popcount(s.P));
-                if (st.nl_enabled) {
-                    float a[kNlHidden], sv[kNlHidden];
-                    pred += forward_nl(st, g, a, sv);
-                }
-                float pv = 0.0f;
-                for (int i = 0; i < kVarInsts; ++i) {
-                    const uint8_t p = tbl.var_pat_idx[static_cast<size_t>(i)];
-                    pv += st.var[tbl.var_off[static_cast<size_t>(i)] + eff[p]];
-                }
-                const double diff_sig = std::sqrt(std::max(0.0, static_cast<double>(pv))) - std::abs(static_cast<double>(pred) - target_d);
-                s_sq += diff_sig * diff_sig;
+                val_by_stage[static_cast<size_t>(stage_of(ply))].push_back(idx);
             }
-            rep.sigma_rmse_discs = std::sqrt(s_sq / static_cast<double>(val_idx.size()));
+            std::vector<double> stage_s_sq(static_cast<size_t>(n_stages), 0.0);
+            trainer_pool->run([&](int tid) {
+                for (int st_id = tid; st_id < n_stages; st_id += n_threads) {
+                    auto& st_samples = val_by_stage[static_cast<size_t>(st_id)];
+                    if (st_samples.empty()) continue;
+                    auto& st = stages[static_cast<size_t>(st_id)];
+                    for (int ep = 0; ep < cfg.sigma_epochs; ++ep) {
+                        std::mt19937_64 st_rng(
+                            cfg.seed ^ (0x51A00000ULL + static_cast<uint64_t>(st_id) * 0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(ep)));
+                        std::shuffle(st_samples.begin(), st_samples.end(), st_rng);
+                        for (uint64_t idx : st_samples) {
+                            const Sample32& s = at_merged(idx);
+                            double target_d = 0.0;
+                            (void)compute_p2core_sample_weight_and_target(s, target_d, cfg.continuous_w_fin);
+                            uint16_t eff[kNumPatterns];
+                            EvalT::extract_indices(s.P, s.O, eff);
+                            float g[kNumGroups];
+                            float pred = forward_hpf_linear(st_id, eff, g, bb::popcount(s.P));
+                            if (st.nl_enabled) {
+                                float a[kNlHidden], sv[kNlHidden];
+                                pred += forward_nl(st, g, a, sv);
+                            }
+                            const float err = pred - static_cast<float>(target_d);
+                            const float target_var = std::min(err * err, 36.0f);
+
+                            float pred_var = 0.0f;
+                            for (int i = 0; i < kVarInsts; ++i) {
+                                const uint8_t p = tbl.var_pat_idx[static_cast<size_t>(i)];
+                                const uint32_t vo = tbl.var_off[static_cast<size_t>(i)] + eff[p];
+                                pred_var += st.var[vo];
+                                if (ep == 0) var_cnt[static_cast<size_t>(st_id)][vo] += 1u;
+                            }
+                            const float grad = (pred_var - target_var) / static_cast<float>(kVarInsts);
+                            for (int i = 0; i < kVarInsts; ++i) {
+                                const uint8_t p = tbl.var_pat_idx[static_cast<size_t>(i)];
+                                const uint32_t vo = tbl.var_off[static_cast<size_t>(i)] + eff[p];
+                                st.var_g2[vo] += grad * grad;
+                                st.var[vo] = std::clamp(
+                                    st.var[vo] - cfg.sigma_lr * grad / std::sqrt(st.var_g2[vo]),
+                                    0.0f, 3.98f
+                                );
+                            }
+                        }
+                    }
+                    double local_sq = 0.0;
+                    for (uint64_t idx : st_samples) {
+                        const Sample32& s = at_merged(idx);
+                        double target_d = 0.0;
+                        (void)compute_p2core_sample_weight_and_target(s, target_d, cfg.continuous_w_fin);
+                        uint16_t eff[kNumPatterns];
+                        EvalT::extract_indices(s.P, s.O, eff);
+                        float g[kNumGroups];
+                        float pred = forward_hpf_linear(st_id, eff, g, bb::popcount(s.P));
+                        if (st.nl_enabled) {
+                            float a[kNlHidden], sv[kNlHidden];
+                            pred += forward_nl(st, g, a, sv);
+                        }
+                        float pv = 0.0f;
+                        for (int i = 0; i < kVarInsts; ++i) {
+                            const uint8_t p = tbl.var_pat_idx[static_cast<size_t>(i)];
+                            pv += st.var[tbl.var_off[static_cast<size_t>(i)] + eff[p]];
+                        }
+                        const double diff_sig = std::sqrt(std::max(0.0, static_cast<double>(pv))) - std::abs(static_cast<double>(pred) - target_d);
+                        local_sq += diff_sig * diff_sig;
+                    }
+                    stage_s_sq[static_cast<size_t>(st_id)] = local_sq;
+                }
+            });
+            double s_sq = 0.0;
+            for (int st_id = 0; st_id < n_stages; ++st_id) {
+                s_sq += stage_s_sq[static_cast<size_t>(st_id)];
+            }
+            rep.sigma_rmse_discs = val_idx.empty() ? 0.0 : std::sqrt(s_sq / static_cast<double>(val_idx.size()));
         }
 
         // ---------------------------------------------------------------------
