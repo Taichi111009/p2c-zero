@@ -313,6 +313,91 @@ inline int cmd_selfplay(const ArgParser& ap) {
 inline std::shared_ptr<const p2c::eval::EndgameMoEval> load_eg_mo_file(const std::string& path, bool& ok);
 inline std::shared_ptr<const p2c::eval::MidMoEval> load_mid_mo_file(const std::string& path, bool& ok);
 
+template <typename EvalType>
+inline bool append_pool_eval_same_type(ModelKind mk, const std::string& path,
+                                       const std::string& pwl_csv,
+                                       const std::string& fg_csv,
+                                       std::vector<EvalType>& out_pool) {
+    using namespace p2c::eval;
+    (void)mk; (void)pwl_csv; (void)fg_csv;
+    if constexpr (std::is_same_v<EvalType, NullEval>) {
+        (void)path;
+        out_pool.emplace_back();
+        return true;
+    } else if constexpr (std::is_same_v<EvalType, MobilityEval>) {
+        (void)path;
+        out_pool.emplace_back();
+        return true;
+    } else if constexpr (std::is_same_v<EvalType, FusedNTupleEval>) {
+        bool file_nonlin = (mk == ModelKind::CandAFull);
+        auto w = std::make_shared<FusedNTupleEval::Weights>();
+        if (!w->load_p2z(path, &file_nonlin)) {
+            std::fprintf(stderr, "Error: failed to load pool Cand A .p2z from '%s'\n", path.c_str());
+            return false;
+        }
+        const bool nonlin = (mk == ModelKind::CandAAuto) ? file_nonlin : (mk == ModelKind::CandAFull);
+        FusedNTupleEval ev(w, nonlin);
+        if (!pwl_csv.empty() && !ev.load_pwl_csv(pwl_csv)) {
+            std::fprintf(stderr, "Error: failed to load pool PWL CSV from '%s'\n", pwl_csv.c_str());
+            return false;
+        }
+        out_pool.push_back(std::move(ev));
+        return true;
+    } else if constexpr (std::is_same_v<EvalType, L2HybridEval<8>>) {
+        auto w = std::make_shared<L2HybridEval<8>::Weights>();
+        if (!w->load_p2z(path)) {
+            std::fprintf(stderr, "Error: failed to load pool Cand B(32->8) .p2z from '%s'\n", path.c_str());
+            return false;
+        }
+        out_pool.emplace_back(w);
+        return true;
+    } else if constexpr (std::is_same_v<EvalType, L2HybridEval<16>>) {
+        auto w = std::make_shared<L2HybridEval<16>::Weights>();
+        if (!w->load_p2z(path)) {
+            std::fprintf(stderr, "Error: failed to load pool Cand B(32->16) .p2z from '%s'\n", path.c_str());
+            return false;
+        }
+        out_pool.emplace_back(w);
+        return true;
+    } else if constexpr (std::is_same_v<EvalType, EoFmEval>) {
+        auto w = std::make_shared<EoFmEval::Weights>();
+        if (!w->load_p2z(path)) {
+            std::fprintf(stderr, "Error: failed to load pool EO-FM 50 .p2z from '%s'\n", path.c_str());
+            return false;
+        }
+        EoFmEval ev(w);
+        if (!fg_csv.empty() && !ev.load_fast_gate_csv(fg_csv)) {
+            std::fprintf(stderr, "Error: failed to load pool FastGate CSV from '%s'\n", fg_csv.c_str());
+            return false;
+        }
+        out_pool.push_back(std::move(ev));
+        return true;
+    } else if constexpr (std::is_same_v<EvalType, P2CoreEval>) {
+        auto w = std::make_shared<P2CoreEval::Weights>();
+        if (!w->load(path)) {
+            std::fprintf(stderr, "Error: failed to load pool P2Core .p2z from '%s'\n", path.c_str());
+            return false;
+        }
+        const bool use_nl  = (mk == ModelKind::P2Core || mk == ModelKind::P2CoreNl);
+        const bool use_sig = (mk == ModelKind::P2Core || mk == ModelKind::P2CoreSig);
+        out_pool.emplace_back(w, use_nl, use_sig);
+        return true;
+    } else if constexpr (std::is_same_v<EvalType, P2CoreV2Eval>) {
+        auto w = std::make_shared<P2CoreV2Eval::Weights>();
+        if (!w->load(path)) {
+            std::fprintf(stderr, "Error: failed to load pool P2CoreV2 .p2z from '%s'\n", path.c_str());
+            return false;
+        }
+        const bool use_nl  = (mk == ModelKind::P2CoreV2);
+        const bool use_sig = (mk == ModelKind::P2CoreV2);
+        out_pool.emplace_back(w, use_nl, use_sig);
+        return true;
+    } else {
+        (void)path;
+        return false;
+    }
+}
+
 inline int cmd_selfplay_dcr(const ArgParser& ap) {
     ModelKind mk = ModelKind::EoFm50;
     const std::string model_str = ap.get_str("--model", "eofm_50");
@@ -325,6 +410,7 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
     const uint64_t    ring_cap     = ap.get_u64("--ring-cap", 50000000ULL);
     const bool        truncate     = ap.has_flag("--truncate");
     const std::string weights      = ap.get_str("--weights", "");
+    const std::string pool_weights = ap.get_str("--pool-weights", "");
     const std::string mpc_csv      = ap.get_str("--mpc-csv", "");
     const std::string pwl_csv      = ap.get_str("--pwl-csv", "");
     const std::string fg_csv       = ap.get_str("--fg-csv", "");
@@ -368,21 +454,27 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
     dcfg.p_deep            = static_cast<float>(ap.get_double("--p-deep", 0.25));
     dcfg.eg_anchor_empties = ap.get_int("--eg-anchor", 20);
     dcfg.td_lambda         = static_cast<float>(ap.get_double("--td-lambda", 0.75));
-    dcfg.fork_prob         = static_cast<float>(ap.get_double("--fork-prob", 0.25));
-    dcfg.fast_gate         = ap.has_flag("--fast-gate");
-    const bool enable_lmr  = ap.has_flag("--enable-lmr") || ap.has_flag("--mid-lmr");
-    dcfg.disable_lmr       = ap.has_flag("--no-lmr") ? true : !enable_lmr;
-    dcfg.ood_leaves_per_game = ap.get_int("--ood-leaves", 0);
     dcfg.clean_v3             = ap.has_flag("--clean-v3");
     dcfg.clean_v4             = ap.has_flag("--clean-v4");
     dcfg.clean_v5             = ap.has_flag("--clean-v5");
-    dcfg.early_abort_diff     = ap.get_int("--early-abort-diff", (dcfg.clean_v4 || dcfg.clean_v5) ? 36 : 28);
-    dcfg.deviate_prob         = static_cast<float>(ap.get_double("--deviate-prob", dcfg.clean_v5 ? 0.35 : 0.30));
-    dcfg.deviate_max_gap_disc = ap.get_int("--deviate-max-gap", dcfg.clean_v5 ? 3 : 2);
-    dcfg.pair_prob            = static_cast<float>(ap.get_double("--pair-prob", dcfg.clean_v5 ? 0.30 : 0.25));
-    dcfg.min_record_ply       = ap.get_int("--min-record-ply", dcfg.clean_v5 ? 9 : 0);
+    dcfg.clean_v6             = ap.has_flag("--clean-v6");
+    dcfg.fork_prob            = static_cast<float>(ap.get_double("--fork-prob", dcfg.clean_v6 ? 0.20 : 0.25));
+    dcfg.pool_prob            = static_cast<float>(ap.get_double("--pool-prob", dcfg.clean_v6 ? 0.40 : 0.20));
+    dcfg.fast_gate            = ap.has_flag("--fast-gate");
+    const bool enable_lmr     = ap.has_flag("--enable-lmr") || ap.has_flag("--mid-lmr");
+    dcfg.disable_lmr          = ap.has_flag("--no-lmr") ? true : !enable_lmr;
+    dcfg.ood_leaves_per_game  = ap.get_int("--ood-leaves", dcfg.clean_v6 ? 2 : 0);
+    dcfg.mid_ood_depth        = ap.get_int("--mid-ood-depth", 8);
+    dcfg.mid_ood_mpc_t        = static_cast<float>(ap.get_double("--mid-ood-mpc-t", 1.80));
+    dcfg.pv_leaves_per_game   = ap.get_int("--pv-leaves", 2);
+    dcfg.pv_leaf_depth        = ap.get_int("--pv-leaf-depth", 6);
+    dcfg.early_abort_diff     = ap.get_int("--early-abort-diff", (dcfg.clean_v4 || dcfg.clean_v5 || dcfg.clean_v6) ? 36 : 28);
+    dcfg.deviate_prob         = static_cast<float>(ap.get_double("--deviate-prob", dcfg.clean_v6 ? 0.30 : (dcfg.clean_v5 ? 0.35 : 0.30)));
+    dcfg.deviate_max_gap_disc = ap.get_int("--deviate-max-gap", dcfg.clean_v6 ? 2 : (dcfg.clean_v5 ? 3 : 2));
+    dcfg.pair_prob            = static_cast<float>(ap.get_double("--pair-prob", (dcfg.clean_v5 || dcfg.clean_v6) ? 0.30 : 0.25));
+    dcfg.min_record_ply       = ap.get_int("--min-record-ply", (dcfg.clean_v5 || dcfg.clean_v6) ? 9 : 0);
     const bool no_eg_ood      = ap.has_flag("--no-eg-ood");
-    dcfg.eg_ood_probe         = (!no_eg_ood) && dcfg.clean_v5;
+    dcfg.eg_ood_probe         = (!no_eg_ood) && (dcfg.clean_v5 || dcfg.clean_v6);
     dcfg.eg_ood_prob          = no_eg_ood ? 0.0f : static_cast<float>(ap.get_double("--eg-ood-prob", 0.35));
     dcfg.reuse_eg_tt          = ap.has_flag("--reuse-eg-tt");
     dcfg.raw_td_target        = ap.has_flag("--raw-td-target");
@@ -394,15 +486,41 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
     dcfg.mo_eval           = mo_eval;
     dcfg.mid_mo_eval       = mid_mo_eval;
 
+    std::vector<std::string> pool_paths;
+    if (!pool_weights.empty()) {
+        size_t pos = 0;
+        while (pos <= pool_weights.size()) {
+            const size_t comma = pool_weights.find(',', pos);
+            std::string tok = (comma == std::string::npos)
+                ? pool_weights.substr(pos)
+                : pool_weights.substr(pos, comma - pos);
+            const size_t b = tok.find_first_not_of(" \t\r\n");
+            if (b != std::string::npos) {
+                const size_t e = tok.find_last_not_of(" \t\r\n");
+                pool_paths.push_back(tok.substr(b, e - b + 1));
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    }
+
     p2c::train::ForkQueue fork_q;
+    bool pool_ok = true;
     bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
         using EvalType = std::decay_t<decltype(ev)>;
-        std::vector<EvalType> empty_pool;
-        const auto st = p2c::train::run_selfplay_dcr(ev, empty_pool, mpc_ptr, ring_v2, &fork_q, dcfg);
+        std::vector<EvalType> pool_evals;
+        pool_evals.reserve(pool_paths.size());
+        for (const auto& pp : pool_paths) {
+            if (!append_pool_eval_same_type<EvalType>(mk, pp, pwl_csv, fg_csv, pool_evals)) {
+                pool_ok = false;
+                return;
+            }
+        }
+        const auto st = p2c::train::run_selfplay_dcr(ev, pool_evals, mpc_ptr, ring_v2, &fork_q, dcfg);
         ring_v2.sync();
         const double mnps = (st.elapsed_sec > 0.0)
             ? (static_cast<double>(st.total_nodes) / (st.elapsed_sec * 1.0e6)) : 0.0;
-        std::printf("SelfPlayDCR[%s]: games=%llu samples=%llu (deep_root=%llu leaf=%llu ood=%llu eg_ood=%llu pairs=%llu exact=%llu fork=%llu) | ring_size=%llu | %.2f games/s, %.0f samples/s, %.2f MNPS (%.2fs)\n",
+        std::printf("SelfPlayDCR[%s]: games=%llu samples=%llu (deep_root=%llu leaf=%llu ood=%llu eg_ood=%llu pairs=%llu exact=%llu fork=%llu pool=%llu) | ring_size=%llu | %.2f games/s, %.0f samples/s, %.2f MNPS (%.2fs)\n",
                     model_kind_name(mk),
                     static_cast<unsigned long long>(st.games_completed),
                     static_cast<unsigned long long>(st.samples_written),
@@ -413,11 +531,12 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
                     static_cast<unsigned long long>(st.pair_count),
                     static_cast<unsigned long long>(st.exact_samples),
                     static_cast<unsigned long long>(st.fork_starts),
+                    static_cast<unsigned long long>(st.pool_games),
                     static_cast<unsigned long long>(ring_v2.size()),
                     st.games_per_sec(), st.samples_per_sec(), mnps, st.elapsed_sec);
     }, pwl_csv, fg_csv);
     ring_v2.close();
-    return ok ? 0 : 1;
+    return (ok && pool_ok) ? 0 : 1;
 }
 
 inline int cmd_gen_open_dag(const ArgParser& ap) {

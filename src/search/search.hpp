@@ -549,7 +549,8 @@ public:
     // via PVS/NWS, without any leaf re-search.
     bool find_second_best_move(uint64_t P, uint64_t O, int ply, int best_sq, int best_score,
                                int probe_depth, float mpc_t, const SearchConfig& base_cfg,
-                               int& out_sq2, int& out_sc2, uint64_t& out_nodes) noexcept {
+                               int& out_sq2, int& out_sc2, uint64_t& out_nodes,
+                               int alpha_floor = -SCORE_INF) noexcept {
         (void)best_score;
         out_sq2 = MOVE_NONE;
         out_sc2 = -SCORE_INF;
@@ -634,7 +635,7 @@ public:
             list[n++] = AltMove{cP, cO, fl, ord, static_cast<uint8_t>(sq)};
         }
 
-        int alpha = -SCORE_INF;
+        int alpha = std::max(-SCORE_INF, alpha_floor);
         const int beta = SCORE_INF;
         int best_val = -SCORE_INF;
         int best_alt = MOVE_NONE;
@@ -680,6 +681,7 @@ public:
 
         out_nodes += ts.nodes;
         if (best_alt < 0 || best_alt >= 64) return false;
+        if (alpha_floor > -SCORE_INF && best_val <= alpha_floor) return false;
         out_sq2 = best_alt;
         out_sc2 = std::clamp(best_val, -SCORE_MAX, SCORE_MAX);
         return true;
@@ -1887,6 +1889,46 @@ public:
         lcfg.num_threads           = 1;
         lcfg.mpc_enabled           = false;
         lcfg.mpc_level             = 0;
+        const SearchResult lr = search(P, O, std::clamp(ply, 0, 59), lcfg, nullptr);
+        out_nodes += lr.nodes;
+        return std::clamp(lr.score, -SCORE_MAX, SCORE_MAX);
+    }
+
+    // Phase E19-B: Configurable-depth leaf re-evaluation (MPC-off when mpc_t <= 0,
+    // or MPC at mpc_t > 0; exact endgame solve with EGMO when empties <= eg_empties).
+    int eval_leaf_depth_mpcoff(uint64_t P, uint64_t O, int ply, int depth, int eg_empties,
+                               uint64_t& out_nodes, float mpc_t = 0.0f) {
+        const int empties = 64 - bb::popcount(P | O);
+        if (empties == 0) {
+            out_nodes += 1ULL;
+            return final_disc_diff(P, O) * SCORE_UNIT;
+        }
+        const uint64_t moves = bb::get_moves(P, O);
+        if (moves == 0ULL) {
+            if (bb::get_moves(O, P) == 0ULL) {
+                out_nodes += 1ULL;
+                return final_disc_diff(P, O) * SCORE_UNIT;
+            }
+            return -eval_leaf_depth_mpcoff(O, P, ply, depth, eg_empties, out_nodes, mpc_t);
+        }
+        if (empties <= eg_empties) {
+            bump_generation();
+            int dummy_sq = MOVE_NONE;
+            uint64_t eg_nodes = 0;
+            const int eg_diff = solve_endgame_nws(P, O, tt_, gen_, dummy_sq, eg_nodes, 0, mo_eval_.get(), true);
+            out_nodes += eg_nodes;
+            return std::clamp(eg_diff * SCORE_UNIT, -SCORE_MAX, SCORE_MAX);
+        }
+        SearchConfig lcfg{};
+        lcfg.max_depth             = std::max(1, depth);
+        lcfg.endgame_exact_empties = eg_empties;
+        lcfg.time_limit_ms         = 0;
+        lcfg.num_threads           = 1;
+        lcfg.mpc_enabled           = (mpc_ != nullptr && mpc_t > 0.0f);
+        lcfg.mpc_t_base            = mpc_t;
+        lcfg.mpc_level             = lcfg.mpc_enabled ? MpcTable::midgame_mpc_level_for_t(mpc_t) : 0u;
+        lcfg.multi_stage_mpc       = lcfg.mpc_enabled;
+        lcfg.disable_lmr           = true;
         const SearchResult lr = search(P, O, std::clamp(ply, 0, 59), lcfg, nullptr);
         out_nodes += lr.nodes;
         return std::clamp(lr.score, -SCORE_MAX, SCORE_MAX);

@@ -4626,6 +4626,148 @@ static void test_phase_e19a_multiscale_pcg_and_bounded_pair() {
     }
 }
 
+void test_phase_e19b_clean_v6_tabularasa() {
+    auto make_rand_eval = [](uint64_t seed) {
+        auto w = std::make_shared<eval::P2CoreV2Eval::Weights>();
+        Rng64 rng(seed);
+        for (int st = 0; st < eval::P2CoreV2Eval::kNumStages; ++st) {
+            auto& tbl = w->stages[static_cast<size_t>(st)];
+            for (size_t i = 0; i < sizeof(tbl.w) / sizeof(tbl.w[0]); ++i) {
+                tbl.w[i] = static_cast<int16_t>((static_cast<int64_t>(rng.next() % 129ULL) - 64) * 2);
+            }
+        }
+        w->symmetrize();
+        return eval::P2CoreV2Eval(w, false, false);
+    };
+
+    const auto champ_ev = make_rand_eval(0xE19B0001ULL);
+    std::vector<eval::P2CoreV2Eval> pool;
+    pool.push_back(make_rand_eval(0xE19B0002ULL));
+
+    const std::string ring_4t_p = "/tmp/p2c_test_e19b_4t.ring";
+    const std::string ring_1a_p = "/tmp/p2c_test_e19b_1a.ring";
+    const std::string ring_1b_p = "/tmp/p2c_test_e19b_1b.ring";
+
+    // 1. 4T 40-game clean_v6 test: pool + fork + mid_ood + pv_leaf + eg_ood(even/odd) + pair
+    {
+        MmapRingBufferV2 ring;
+        assert(ring.open(ring_4t_p, 65536ULL, true, false));
+
+        DcrSelfPlayConfig dcfg{};
+        dcfg.num_threads          = 4;
+        dcfg.num_games            = 40;
+        dcfg.tt_mb_per_thread     = 4;
+        dcfg.d_mid                = 6;
+        dcfg.d_deep               = 8;
+        dcfg.p_deep               = 0.35f;
+        dcfg.eg_anchor_empties    = 12;
+        dcfg.clean_v6             = true;
+        dcfg.pool_prob            = 0.50f;
+        dcfg.fork_prob            = 0.35f;
+        dcfg.ood_leaves_per_game  = 2;
+        dcfg.mid_ood_depth        = 4;
+        dcfg.mid_ood_mpc_t        = 1.80f;
+        dcfg.pv_leaves_per_game   = 2;
+        dcfg.pv_leaf_depth        = 4;
+        dcfg.min_record_ply       = 9;
+        dcfg.early_abort_diff     = 36;
+        dcfg.deviate_prob         = 0.30f;
+        dcfg.deviate_max_gap_disc = 2;
+        dcfg.pair_prob            = 0.30f;
+        dcfg.eg_ood_probe         = true;
+        dcfg.eg_ood_prob          = 0.35f;
+        dcfg.gen_id               = 19;
+        dcfg.seed                 = 0xE19B4001ULL;
+
+        ForkQueue fork_q;
+        const auto st = run_selfplay_dcr(champ_ev, pool, nullptr, ring, &fork_q, dcfg);
+        assert(st.games_completed == 40ULL);
+        assert(st.samples_written > 0ULL);
+        assert(st.pool_games > 0ULL);
+        assert(st.fork_starts > 0ULL);
+        assert(st.ood_leaf_samples > 0ULL);
+        assert(st.leaf_samples > 0ULL);
+        assert(st.eg_ood_samples > 0ULL);
+        assert(st.pair_count > 0ULL);
+
+        uint64_t eg_ood_even = 0, eg_ood_odd = 0;
+        for (uint64_t i = 0; i < ring.size(); ++i) {
+            const Sample32& s = ring.at(i);
+            assert(s.ply >= 9u);
+            assert((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
+            if ((s.flags & (S32_ENDGAME_EXACT | S32_IS_FORK)) == (S32_ENDGAME_EXACT | S32_IS_FORK)) {
+                if ((s.ply & 1u) == 0u) ++eg_ood_even;
+                else ++eg_ood_odd;
+            }
+        }
+        assert(eg_ood_even > 0ULL && eg_ood_odd > 0ULL);
+        ring.close();
+        std::remove(ring_4t_p.c_str());
+
+        std::printf("[PASS] Phase E19-B clean_v6 4T (games=%llu samples=%llu pool=%llu fork=%llu ood=%llu pv_leaf=%llu eg_ood=%llu [even=%llu odd=%llu] pairs=%llu)\n",
+                    static_cast<unsigned long long>(st.games_completed),
+                    static_cast<unsigned long long>(st.samples_written),
+                    static_cast<unsigned long long>(st.pool_games),
+                    static_cast<unsigned long long>(st.fork_starts),
+                    static_cast<unsigned long long>(st.ood_leaf_samples),
+                    static_cast<unsigned long long>(st.leaf_samples),
+                    static_cast<unsigned long long>(st.eg_ood_samples),
+                    static_cast<unsigned long long>(eg_ood_even),
+                    static_cast<unsigned long long>(eg_ood_odd),
+                    static_cast<unsigned long long>(st.pair_count));
+    }
+
+    // 2. 1T 8-game byte-exact determinism with pool + fork queue
+    {
+        MmapRingBufferV2 r1, r2;
+        assert(r1.open(ring_1a_p, 16384ULL, true, false));
+        assert(r2.open(ring_1b_p, 16384ULL, true, false));
+
+        DcrSelfPlayConfig dcfg{};
+        dcfg.num_threads          = 1;
+        dcfg.num_games            = 8;
+        dcfg.tt_mb_per_thread     = 4;
+        dcfg.d_mid                = 6;
+        dcfg.d_deep               = 8;
+        dcfg.p_deep               = 0.35f;
+        dcfg.eg_anchor_empties    = 12;
+        dcfg.clean_v6             = true;
+        dcfg.pool_prob            = 0.50f;
+        dcfg.fork_prob            = 0.30f;
+        dcfg.ood_leaves_per_game  = 2;
+        dcfg.mid_ood_depth        = 4;
+        dcfg.mid_ood_mpc_t        = 1.80f;
+        dcfg.pv_leaves_per_game   = 2;
+        dcfg.pv_leaf_depth        = 4;
+        dcfg.min_record_ply       = 9;
+        dcfg.early_abort_diff     = 36;
+        dcfg.deviate_prob         = 0.30f;
+        dcfg.deviate_max_gap_disc = 2;
+        dcfg.pair_prob            = 0.30f;
+        dcfg.eg_ood_probe         = true;
+        dcfg.eg_ood_prob          = 0.35f;
+        dcfg.gen_id               = 19;
+        dcfg.seed                 = 0xE19BDE71ULL;
+
+        ForkQueue fq1, fq2;
+        const auto s1 = run_selfplay_dcr(champ_ev, pool, nullptr, r1, &fq1, dcfg);
+        const auto s2 = run_selfplay_dcr(champ_ev, pool, nullptr, r2, &fq2, dcfg);
+        assert(s1.samples_written == s2.samples_written);
+        assert(s1.pool_games == s2.pool_games);
+        assert(s1.fork_starts == s2.fork_starts);
+        assert(r1.size() == r2.size() && r1.size() > 0ULL);
+        for (uint64_t i = 0; i < r1.size(); ++i) {
+            assert(std::memcmp(&r1.at(i), &r2.at(i), sizeof(Sample32)) == 0);
+        }
+        r1.close();
+        r2.close();
+        std::remove(ring_1a_p.c_str());
+        std::remove(ring_1b_p.c_str());
+        std::printf("[PASS] Phase E19-B clean_v6 1T determinism (%llu samples byte-exact)\n",
+                    static_cast<unsigned long long>(s1.samples_written));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4663,6 +4805,7 @@ int main() {
     test_p2core_v2_mlp_complete();
     test_phase_e17_open_dag_and_clean_v5();
     test_phase_e19a_multiscale_pcg_and_bounded_pair();
+    test_phase_e19b_clean_v6_tabularasa();
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }
