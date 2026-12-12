@@ -384,10 +384,90 @@ static void test_hash_dual_basis_rank() {
     std::printf("[PASS] hash_board 64-basis P/O independent rank & odd-bit invariant verified\n");
 }
 
+static void test_tt_phase_e21b_3plus1_and_depth_weight() {
+    // 1. 3+1 bucket protection & 16/4 depth-dominant weight:
+    //    ways 0..2 hold 18..20e Exact (cost=0), way 3 holds 14e Exact (cost=4).
+    //    Storing 11e Exact (cost=10) must NOT evict any 18..20e entry; it routes to way 3.
+    {
+        TranspositionTable tt = TranspositionTable::with_buckets(16);
+        const uint64_t k_base = hash_board(0x0018244242241800ULL, 0x0000181818180000ULL);
+        const size_t tbkt = tt.bucket_index(k_base);
+        std::vector<uint64_t> ks;
+        ks.push_back(k_base);
+        for (uint64_t x = 1; ks.size() < 6; ++x) {
+            const uint64_t hk = hash_board(x * 0x40007ULL, ~x & 0x0F0F0F0F0F0F0F0FULL);
+            if (tt.bucket_index(hk) == tbkt && std::find(ks.begin(), ks.end(), hk) == ks.end()) {
+                ks.push_back(hk);
+            }
+        }
+
+        // Populate ways 0..2 with 18..20e Exact (cost=0), way 3 with 14e Exact (cost=4) in gen=5
+        tt.store_st(ks[0], 20, true, 0, -2, -2, 10, 5, 0);
+        tt.store_st(ks[1], 19, true, 0,  0,  0, 11, 5, 0);
+        tt.store_st(ks[2], 18, true, 0,  2,  2, 12, 5, 0);
+        tt.store_st(ks[3], 14, true, 0,  4,  4, 13, 5, 4);
+
+        // 11e Exact (cost=10): prio(11,10)=2048+128+176+40=2392 < prio(18,0)=2048+128+288=2464
+        // Must route to way 3 (d3=14 < 15), preserving all three 18..20e entries in ways 0..2!
+        tt.store_st(ks[4], 11, true, 0,  6,  6, 14, 5, 10);
+
+        TTData got{};
+        assert(tt.probe_st(ks[0], got) && got.depth == 20 && got.score_lo == -2);
+        assert(tt.probe_st(ks[1], got) && got.depth == 19 && got.score_lo ==  0);
+        assert(tt.probe_st(ks[2], got) && got.depth == 18 && got.score_lo ==  2);
+        assert(tt.probe_st(ks[4], got) && got.depth == 11 && got.score_lo ==  6);
+        assert(!tt.probe_st(ks[3], got)); // way 3 (14e) was replaced
+
+        // If way 3 holds a current-gen d3 >= 15 Exact with higher prio, weaker entry is rejected
+        tt.store_st(ks[5], 16, true, 0,  8,  8, 15, 5, 4); // replaces way 3 (ks[4], 11e)
+        assert(tt.probe_st(ks[5], got) && got.depth == 16);
+        tt.store_st(ks[3], 11, true, 0,  4,  4, 13, 5, 10); // rejected: e3 && d3>=15 && a3==0 && new_prio < p3
+        assert(tt.probe_st(ks[5], got) && got.depth == 16);
+        assert(!tt.probe_st(ks[3], got));
+    }
+
+    // 2. age >= 3 Exact decay (ex_p: 2048 -> 512): old gen=5 deep Exact entries are replaced
+    //    by a current gen=8 (age=3) Exact entry even at shallower depth.
+    {
+        TranspositionTable tt = TranspositionTable::with_buckets(16);
+        const uint64_t k_base = hash_board(0x00003C42423C0000ULL, 0x0018000000001800ULL);
+        const size_t tbkt = tt.bucket_index(k_base);
+        std::vector<uint64_t> ks;
+        ks.push_back(k_base);
+        for (uint64_t x = 1; ks.size() < 5; ++x) {
+            const uint64_t hk = hash_board(x * 0x50009ULL, ~x & 0xF0F0F0F0F0F0F0F0ULL);
+            if (tt.bucket_index(hk) == tbkt && std::find(ks.begin(), ks.end(), hk) == ks.end()) {
+                ks.push_back(hk);
+            }
+        }
+
+        // Fill all 4 ways with gen=5 deep Exact entries (depth=20..23, cost=10)
+        tt.store_st(ks[0], 23, true, 0, -4, -4, 10, 5, 10);
+        tt.store_st(ks[1], 22, true, 0, -2, -2, 11, 5, 10);
+        tt.store_st(ks[2], 21, true, 0,  0,  0, 12, 5, 10);
+        tt.store_st(ks[3], 20, true, 0,  2,  2, 13, 5, 10);
+
+        // At gen=8 (age == 3), old Exact prio decays (ex_p=512, age_p=-96):
+        // old prio(21,10) = 512 - 96 + 336 + 40 = 792 << new prio(12,0) = 2048 + 128 + 192 = 2368
+        tt.store_st(ks[4], 12, true, 0,  6,  6, 14, 8, 0);
+
+        TTData got{};
+        assert(tt.probe_st(ks[4], got) && got.depth == 12 && got.gen == 8 && got.score_lo == 6);
+        // ks[2] (lowest depth among ways 0..2) was evicted; ks[0], ks[1], ks[3] remain
+        assert(!tt.probe_st(ks[2], got));
+        assert(tt.probe_st(ks[0], got) && got.depth == 23);
+        assert(tt.probe_st(ks[1], got) && got.depth == 22);
+        assert(tt.probe_st(ks[3], got) && got.depth == 20);
+    }
+
+    std::printf("[PASS] Phase E21-B TT 3+1 Exact protection, 16/4 depth weight & age>=3 Exact decay\n");
+}
+
 int main() {
     test_hash_1m();
     test_hash_dual_basis_rank();
     test_tt_semantics();
+    test_tt_phase_e21b_3plus1_and_depth_weight();
     std::printf("All test_tt checks PASSED!\n");
     return 0;
 }

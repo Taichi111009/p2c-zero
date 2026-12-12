@@ -9,6 +9,7 @@ namespace p2c::search {
 
 // Verified via FFO #40-47 Neoverse N1 A/B tuning
 inline constexpr bool kUseEdgeStabilityLut = false;
+inline constexpr bool kUseEdgeStabilityLut10Plus = true;
 
 // Minimum |alpha| / |-beta| threshold by empty count before invoking stability_cutoff.
 // Avoids wasting stability computation on emp 4..9 when target bound is unreachable.
@@ -151,10 +152,19 @@ inline uint64_t edge_stable_discs(uint64_t C, uint64_t Opp) noexcept {
     const uint32_t c7_p = pack_col0_byte(C >> 7);
     const uint32_t c7_o = pack_col0_byte(Opp >> 7);
 
-    uint64_t s = static_cast<uint64_t>(lut.table[(r0_p << 8) | r0_o]);
-    s |= (static_cast<uint64_t>(lut.table[(r7_p << 8) | r7_o]) << 56);
-    s |= lut.col0_scatter[lut.table[(c0_p << 8) | c0_o]];
-    s |= (lut.col0_scatter[lut.table[(c7_p << 8) | c7_o]] << 7);
+    uint64_t s = 0ULL;
+    if (r0_p != 0u && ((r0_p | r0_o) != 0xFFu)) {
+        s |= static_cast<uint64_t>(lut.table[(r0_p << 8) | r0_o]);
+    }
+    if (r7_p != 0u && ((r7_p | r7_o) != 0xFFu)) {
+        s |= (static_cast<uint64_t>(lut.table[(r7_p << 8) | r7_o]) << 56);
+    }
+    if (c0_p != 0u && ((c0_p | c0_o) != 0xFFu)) {
+        s |= lut.col0_scatter[lut.table[(c0_p << 8) | c0_o]];
+    }
+    if (c7_p != 0u && ((c7_p | c7_o) != 0xFFu)) {
+        s |= (lut.col0_scatter[lut.table[(c7_p << 8) | c7_o]] << 7);
+    }
     return s;
 }
 
@@ -232,7 +242,8 @@ inline uint64_t seed_edge_runs_zero_lut(uint64_t C, uint64_t full_h, uint64_t fu
 
 // Sound subset of truly stable discs of color C given pre-seeded edge runs (zero overestimation guaranteed).
 inline uint64_t get_stable_discs_seeded(uint64_t C, const FullLines& fl,
-                                        uint64_t edge_seed, uint64_t Opp = 0ULL) noexcept {
+                                        uint64_t edge_seed, uint64_t Opp = 0ULL,
+                                        bool use_edge_lut = false) noexcept {
     constexpr uint64_t kEdgeH    = 0x8181818181818181ULL;
     constexpr uint64_t kEdgeV    = 0xFF000000000000FFULL;
     constexpr uint64_t kEdgeAll  = 0xFF818181818181FFULL;
@@ -242,12 +253,8 @@ inline uint64_t get_stable_discs_seeded(uint64_t C, const FullLines& fl,
                | (C & kEdgeV & fl.h)
                | (C & kEdgeH & fl.v)
                | (C & fl.h & fl.v & fl.d7 & fl.d9);
-    if constexpr (kUseEdgeStabilityLut) {
-        if ((C & kEdgeAll) != 0ULL) {
-            S |= edge_stable_discs(C, Opp);
-        }
-    } else {
-        (void)Opp;
+    if ((kUseEdgeStabilityLut || use_edge_lut) && (C & kEdgeAll) != 0ULL) {
+        S |= edge_stable_discs(C, Opp);
     }
     if (S == 0ULL) {
         return 0ULL;
@@ -311,8 +318,9 @@ inline bool stability_cutoff(uint64_t P, uint64_t O, int alpha, int beta,
     }
 
     const FullLines fl = compute_full_lines(occ);
+    const bool use_elut = (kUseEdgeStabilityLut10Plus && empties >= 10);
     if (can_cut_alpha) {
-        uint64_t sO = get_stable_discs(O, fl, P);
+        uint64_t sO = get_stable_discs_seeded(O, fl, seed_edge_runs_zero_lut(O, 0ULL, 0ULL), P, use_elut);
         int upper = 64 - 2 * bb::popcount(sO);
         if (upper <= alpha) {
             out_score = upper;
@@ -320,7 +328,7 @@ inline bool stability_cutoff(uint64_t P, uint64_t O, int alpha, int beta,
         }
     }
     if (can_cut_beta) {
-        uint64_t sP = get_stable_discs(P, fl, O);
+        uint64_t sP = get_stable_discs_seeded(P, fl, seed_edge_runs_zero_lut(P, 0ULL, 0ULL), O, use_elut);
         int lower = 2 * bb::popcount(sP) - 64;
         if (lower >= beta) {
             out_score = lower;
@@ -350,7 +358,8 @@ inline bool stability_cutoff_nws(uint64_t P, uint64_t O, int alpha,
             out_score = upper_edge;
             return true;
         }
-        const uint64_t sO = get_stable_discs_seeded(O, compute_full_lines(P | O), sO_edge, P);
+        const bool use_elut = (kUseEdgeStabilityLut10Plus && empties >= 10);
+        const uint64_t sO = get_stable_discs_seeded(O, compute_full_lines(P | O), sO_edge, P, use_elut);
         const int upper = 64 - 2 * bb::popcount(sO);
         if (upper <= alpha) {
             out_score = upper;
@@ -370,7 +379,8 @@ inline bool stability_cutoff_nws(uint64_t P, uint64_t O, int alpha,
             out_score = lower_edge;
             return true;
         }
-        const uint64_t sP = get_stable_discs_seeded(P, compute_full_lines(P | O), sP_edge, O);
+        const bool use_elut = (kUseEdgeStabilityLut10Plus && empties >= 10);
+        const uint64_t sP = get_stable_discs_seeded(P, compute_full_lines(P | O), sP_edge, O, use_elut);
         const int lower = 2 * bb::popcount(sP) - 64;
         if (lower > alpha) {
             out_score = lower;

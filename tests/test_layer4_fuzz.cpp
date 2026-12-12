@@ -667,11 +667,13 @@ static void test_e16a_endgame_helpers() {
         }
     }
 
-    // 4. LocalEndgameTT 2-way bucket utilization, LRU shift, exact protection & key==0 normalization
+    // 4. LocalEndgameTT 5..6e probe56/store56, 7e, 8..10e 2-way + sec_m, key==0 normalization & killers
     {
-        p2c::search::LocalEndgameTT ltt;
+        auto ltt_ptr = std::make_unique<p2c::search::LocalEndgameTT>();
+        auto& ltt = *ltt_ptr;
         int lo = 0, hi = 0;
         uint8_t bm = p2c::MOVE_NONE;
+        uint8_t sm = p2c::MOVE_NONE;
 
         // Same bucket idx (bits 1..10 identical) for 3 distinct non-exact keys at 8e
         const uint64_t k1 = (1ULL << 16) | 0x2Au;
@@ -683,24 +685,58 @@ static void test_e16a_endgame_helpers() {
         assert(ltt.probe(k1, 8, lo, hi, bm) && lo == 2 && hi == 65 && bm == 10);
         assert(ltt.probe(k2, 8, lo, hi, bm) && lo == -65 && hi == -4 && bm == 11);
 
+        // 8e 6-arg probe(..., sec_m) after upgrading best_move on k1
+        ltt.store(k1, 8, 4, 65, 15);
+        assert(ltt.probe(k1, 8, lo, hi, bm, sm) && lo == 4 && hi == 65 && bm == 15 && sm == 10);
+
         // 3rd non-exact key evicts older way[1] via LRU shift (k1 kept in way[1], k3 in way[0])
         ltt.store(k3, 8, 6, 65, 12);
         assert(ltt.probe(k3, 8, lo, hi, bm) && lo == 6 && hi == 65 && bm == 12);
-        assert(ltt.probe(k1, 8, lo, hi, bm) && lo == 2 && hi == 65 && bm == 10);
+        assert(ltt.probe(k1, 8, lo, hi, bm) && lo == 4 && hi == 65 && bm == 15);
         assert(!ltt.probe(k2, 8, lo, hi, bm));
 
         // Exact entry protection: upgrade k1 to exact, then store k2 -> k3 (non-exact) evicted, k1 preserved
-        ltt.store(k1, 8, 2, 2, 10);
+        ltt.store(k1, 8, 4, 4, 15);
         ltt.store(k2, 8, -65, -4, 11);
-        assert(ltt.probe(k1, 8, lo, hi, bm) && lo == 2 && hi == 2);
+        assert(ltt.probe(k1, 8, lo, hi, bm) && lo == 4 && hi == 4);
         assert(ltt.probe(k2, 8, lo, hi, bm) && lo == -65 && hi == -4);
         assert(!ltt.probe(k3, 8, lo, hi, bm));
+
+        // Phase E21-B: 5e / 6e probe56 & store56 (bound merge, always-replace, key==0 normalization)
+        for (int emp56 : {5, 6}) {
+            const uint64_t ka = (1ULL << 20) | 0x12Cu;
+            const uint64_t kb = (2ULL << 20) | 0x12Cu; // same 12-bit idx56
+            ltt.store56(ka, emp56, -4, 65, 22);
+            assert(ltt.probe56(ka, emp56, lo, hi, bm) && lo == -4 && hi == 65 && bm == 22);
+            // Bound merge on same key + best_move preservation on fail-low
+            ltt.store56(ka, emp56, -65, 2, 23);
+            assert(ltt.probe56(ka, emp56, lo, hi, bm) && lo == -4 && hi == 2 && bm == 22);
+            // Always-replace on colliding key
+            ltt.store56(kb, emp56, 6, 6, 24);
+            assert(ltt.probe56(kb, emp56, lo, hi, bm) && lo == 6 && hi == 6 && bm == 24);
+            assert(!ltt.probe56(ka, emp56, lo, hi, bm));
+            // key == 0ULL normalization
+            ltt.store56(0ULL, emp56, -2, -2, 25);
+            assert(ltt.probe56(0ULL, emp56, lo, hi, bm) && lo == -2 && hi == -2 && bm == 25);
+        }
 
         // key == 0ULL normalization at 7e and 9e
         ltt.store(0ULL, 7, 4, 4, 20);
         assert(ltt.probe(0ULL, 7, lo, hi, bm) && lo == 4 && hi == 4 && bm == 20);
         ltt.store(0ULL, 9, -2, 65, 21);
         assert(ltt.probe(0ULL, 9, lo, hi, bm) && lo == -2 && hi == 65 && bm == 21);
+
+        // Phase E21-B: Endgame killers (11..31e)
+        assert(ltt.killer0(15) == p2c::MOVE_NONE && ltt.killer1(15) == p2c::MOVE_NONE);
+        assert(ltt.killer0(10) == p2c::MOVE_NONE && ltt.killer0(32) == p2c::MOVE_NONE);
+        ltt.record_killer(15, 19);
+        assert(ltt.killer0(15) == 19 && ltt.killer1(15) == p2c::MOVE_NONE);
+        ltt.record_killer(15, 19); // duplicate ignored
+        assert(ltt.killer0(15) == 19 && ltt.killer1(15) == p2c::MOVE_NONE);
+        ltt.record_killer(15, 26);
+        assert(ltt.killer0(15) == 26 && ltt.killer1(15) == 19);
+        ltt.record_killer(10, 5); // out of range ignored
+        assert(ltt.killer0(10) == p2c::MOVE_NONE);
     }
 
     std::printf("[PASS] Phase E16-A endgame helpers (popcount_corners, solve_1_nws, EmptiesList64/qcnt16, LocalTT 2-way)\n");
@@ -739,7 +775,10 @@ static void test_e16b_egmo3_endgame_exact() {
     auto mo_v3_2s = make_rand_v3(2, 0xE16B0002ULL);
 
     TranspositionTable tt_ref(16), tt_v3(16);
-    LocalEndgameTT ltt_ref, ltt_v3;
+    auto ltt_ref_ptr = std::make_unique<LocalEndgameTT>();
+    auto ltt_v3_ptr  = std::make_unique<LocalEndgameTT>();
+    LocalEndgameTT& ltt_ref = *ltt_ref_ptr;
+    LocalEndgameTT& ltt_v3  = *ltt_v3_ptr;
     std::atomic<bool> stop_flag{false};
     p2c::search::AbortGuard abort{};
     abort.stop = &stop_flag;

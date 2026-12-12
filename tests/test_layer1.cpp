@@ -303,9 +303,23 @@ static void test_stability_zero_lut_and_twosided_nws() {
         assert(st_p == ref_p);
         assert(st_o == ref_o);
 
-        // Two-sided stability_cutoff_nws soundness check
-        const int ub_p = 64 - 2 * bb::popcount(ref_o);
-        const int lb_p = 2 * bb::popcount(ref_p) - 64;
+        // Phase E21-B: Stage-2 edge LUT enabled for empties >= 10 (superset of zero-LUT, subset of color)
+        const auto fl = search::compute_full_lines(occ);
+        const bool use_elut = (search::kUseEdgeStabilityLut10Plus && empties >= 10);
+        const uint64_t st_eff_p = use_elut
+            ? search::get_stable_discs_seeded(P, fl, search::seed_edge_runs_zero_lut(P, 0ULL, 0ULL), O, true)
+            : st_p;
+        const uint64_t st_eff_o = use_elut
+            ? search::get_stable_discs_seeded(O, fl, search::seed_edge_runs_zero_lut(O, 0ULL, 0ULL), P, true)
+            : st_o;
+        assert((st_eff_p & ~P) == 0ULL);
+        assert((st_eff_o & ~O) == 0ULL);
+        assert((ref_p & ~st_eff_p) == 0ULL);
+        assert((ref_o & ~st_eff_o) == 0ULL);
+
+        // Two-sided stability_cutoff_nws soundness check (respecting empties>=10 Stage-2 edge LUT)
+        const int ub_p_eff = 64 - 2 * bb::popcount(st_eff_o);
+        const int lb_p_eff = 2 * bb::popcount(st_eff_p) - 64;
         for (int side = 0; side < 2; ++side) {
             const int alpha = (side == 0)
                 ? static_cast<int>(rng.next() % 65ULL)       // [0..64] -> exercises Fail-Low side
@@ -313,17 +327,17 @@ static void test_stability_zero_lut_and_twosided_nws() {
             int sc = 0;
             if (search::stability_cutoff_nws(P, O, alpha, empties, sc)) {
                 if (sc <= alpha) {
-                    assert(ub_p <= sc && sc <= alpha);
+                    assert(ub_p_eff <= sc && sc <= alpha);
                     ++fail_low_hits;
                 } else {
-                    assert(lb_p >= sc && sc > alpha);
+                    assert(lb_p_eff >= sc && sc > alpha);
                     ++fail_high_hits;
                 }
             }
         }
 
-        // Exact minimax verification on small-empty boards (empties == 4)
-        if (empties == 4 && iter < 500) {
+        // Exact minimax verification on small-empty boards (empties == 5 and empties == 10)
+        if ((empties == 5 && iter < 500) || (empties == 10 && iter < 200)) {
             const int exact = search::solve_minimax_naive(P, O);
             for (int alpha = -64; alpha <= 64; alpha += 8) {
                 int sc = 0;
@@ -338,7 +352,7 @@ static void test_stability_zero_lut_and_twosided_nws() {
         }
     }
     assert(fail_low_hits > 0 && fail_high_hits > 0);
-    std::printf("[PASS] get_stable_discs (zero-LUT) & two-sided stability_cutoff_nws exact across 10k boards (FL=%d, FH=%d)\n",
+    std::printf("[PASS] get_stable_discs (zero-LUT & >=10e edge-LUT) & two-sided stability_cutoff_nws exact across 10k boards (FL=%d, FH=%d)\n",
                 fail_low_hits, fail_high_hits);
 }
 
