@@ -714,7 +714,11 @@ struct DcrSelfPlayConfig {
     float    eg_ood_prob       = 0.35f; // Trigger probability at empties in {16, 12, 8}
     uint16_t gen_id            = 0;
     uint64_t seed              = 0xD0C20001ULL;
+    bool     mid_mpc_d3        = true;
+    int      mo_1ply_top_k     = 5;
+    int      etc_min_depth     = 6;
     std::shared_ptr<const eval::EndgameMoEval> mo_eval;
+    std::shared_ptr<const eval::MidMoEval>     mid_mo_eval;
 };
 
 struct DcrSelfPlayStats {
@@ -948,6 +952,9 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     fast_cfg.mpc_level             = (mpc != nullptr) ? 1u : 0u;
     fast_cfg.fast_gate             = cfg.fast_gate;
     fast_cfg.disable_lmr           = cfg.disable_lmr;
+    fast_cfg.mid_mpc_d3            = cfg.mid_mpc_d3;
+    fast_cfg.mo_1ply_top_k         = cfg.mo_1ply_top_k;
+    fast_cfg.etc_min_depth         = cfg.etc_min_depth;
 
     search::SearchConfig mid_cfg{};
     mid_cfg.max_depth             = cfg.d_mid;
@@ -960,6 +967,9 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     mid_cfg.mpc_level             = mid_cfg.mpc_enabled ? 1u : 0u;
     mid_cfg.fast_gate             = cfg.fast_gate;
     mid_cfg.disable_lmr           = cfg.disable_lmr;
+    mid_cfg.mid_mpc_d3            = cfg.mid_mpc_d3;
+    mid_cfg.mo_1ply_top_k         = cfg.mo_1ply_top_k;
+    mid_cfg.etc_min_depth         = cfg.etc_min_depth;
 
     search::SearchConfig deep_cfg{};
     deep_cfg.max_depth             = cfg.d_deep;
@@ -972,6 +982,9 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     deep_cfg.mpc_level             = deep_cfg.mpc_enabled ? 1u : 0u;
     deep_cfg.fast_gate             = cfg.fast_gate;
     deep_cfg.disable_lmr           = cfg.disable_lmr;
+    deep_cfg.mid_mpc_d3            = cfg.mid_mpc_d3;
+    deep_cfg.mo_1ply_top_k         = cfg.mo_1ply_top_k;
+    deep_cfg.etc_min_depth         = cfg.etc_min_depth;
 
     bool has_eg_anchor = false;
     double eg_anchor_diff = 0.0;
@@ -1759,6 +1772,7 @@ inline DcrSelfPlayStats run_selfplay_dcr(const Eval& base_eval,
             search::TranspositionTable tt(cfg.tt_mb_per_thread);
             search::SearchEngine<Eval> champ_engine(tt, mpc, base_eval);
             champ_engine.set_endgame_mo(cfg.mo_eval);
+            champ_engine.set_midgame_mo(cfg.mid_mo_eval);
             uint8_t tt_gen = 1u;
 
             std::unique_ptr<search::TranspositionTable> pool_tt;
@@ -1769,6 +1783,7 @@ inline DcrSelfPlayStats run_selfplay_dcr(const Eval& base_eval,
                 for (const auto& pe : pool_evals) {
                     auto eng = std::make_unique<search::SearchEngine<Eval>>(*pool_tt, mpc, pe);
                     eng->set_endgame_mo(cfg.mo_eval);
+                    eng->set_midgame_mo(cfg.mid_mo_eval);
                     pool_engines.push_back(std::move(eng));
                 }
             }

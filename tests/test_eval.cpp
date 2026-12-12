@@ -13,6 +13,7 @@
 #include "eval/eval_baseline.hpp"
 #include "eval/eval_common.hpp"
 #include "eval/endgame_mo.hpp"
+#include "eval/midgame_mo.hpp"
 #include "eval/eval_eofm.hpp"
 #include "eval/eval_p2core.hpp"
 #include "eval/eval_l2_hybrid.hpp"
@@ -746,6 +747,135 @@ void test_egmo_v2(const std::vector<SamplePos>& positions) {
                 d1_checked, d2_checked);
 }
 
+
+static void test_mid_mo_v1(const std::vector<SamplePos>& positions) {
+    using p2c::eval::EndgameMoEval;
+    using p2c::eval::MidMoEval;
+
+    MidMoEval mo;
+    mo.init();
+    Rng64 rng(0xE18B0001ULL);
+    for (int st = 0; st < MidMoEval::kNumStages; ++st) {
+        mo.bias[st][0] = static_cast<int32_t>((st - 3) * 7 + 3);
+        mo.bias[st][1] = static_cast<int32_t>((st - 3) * 5 - 4);
+        int8_t* w = mo.weights.data() + static_cast<size_t>(st) * static_cast<size_t>(MidMoEval::kNumStates);
+        for (int k = 0; k < 2048; ++k) {
+            const uint32_t idx = static_cast<uint32_t>(rng.next() % MidMoEval::kNumStates);
+            w[idx] = static_cast<int8_t>(static_cast<int64_t>(rng.next() % 121ULL) - 60);
+        }
+    }
+    mo.symmetrize();
+    mo.loaded = true;
+    assert(mo.is_valid());
+
+    // 1. 2,000 random boards across all 6 stages (ply=0..59): evaluate_state(init_state_v3) == evaluate_scalar_ref
+    const size_t n_chk = std::min<size_t>(2000u, positions.size());
+    assert(n_chk >= 2000u);
+    size_t inc_checks = 0;
+    for (size_t i = 0; i < n_chk; ++i) {
+        const auto& pos = positions[i];
+        const int test_ply = static_cast<int>(i % 60u);
+        const auto st0 = EndgameMoEval::init_state_v3(pos.P, pos.O);
+        const int32_t s_fast = mo.evaluate_state(st0, test_ply);
+        const int32_t s_eval = mo.evaluate(pos.P, pos.O, test_ply);
+        const int32_t s_ref  = mo.evaluate_scalar_ref(pos.P, pos.O, test_ply);
+        assert(s_fast == s_ref);
+        assert(s_eval == s_ref);
+
+        // 2. invert_v3 (pass) + step_from_inv_v3 (1-ply & 2-ply) incremental bit-exact match
+        const auto inv0 = EndgameMoEval::invert_v3(st0);
+        assert(mo.evaluate_state(inv0, test_ply) == mo.evaluate_scalar_ref(pos.O, pos.P, test_ply));
+        ++inc_checks;
+
+        if (i < 400u) {
+            const uint64_t m1 = bb::get_moves(pos.P, pos.O);
+            uint64_t mm = m1;
+            int lim1 = 0;
+            while (mm && lim1 < 4) {
+                const int sq1 = bb::ctz(mm);
+                mm &= (mm - 1ULL);
+                const uint64_t fl1 = bb::calc_flip(pos.P, pos.O, sq1);
+                const uint64_t cP = pos.O ^ fl1;
+                const uint64_t cO = pos.P ^ fl1 ^ (1ULL << sq1);
+                const int ply1 = std::min(59, test_ply + 1);
+                const auto st1 = EndgameMoEval::step_from_inv_v3(inv0, sq1, fl1);
+                assert(mo.evaluate_state(st1, ply1) == mo.evaluate_scalar_ref(cP, cO, ply1));
+                ++inc_checks;
+
+                const auto inv1 = EndgameMoEval::invert_v3(st1);
+                const uint64_t m2 = bb::get_moves(cP, cO);
+                if (m2 != 0ULL) {
+                    const int sq2 = bb::ctz(m2);
+                    const uint64_t fl2 = bb::calc_flip(cP, cO, sq2);
+                    const uint64_t gcP = cO ^ fl2;
+                    const uint64_t gcO = cP ^ fl2 ^ (1ULL << sq2);
+                    const int ply2 = std::min(59, ply1 + 1);
+                    const auto st2 = EndgameMoEval::step_from_inv_v3(inv1, sq2, fl2);
+                    assert(mo.evaluate_state(st2, ply2) == mo.evaluate_scalar_ref(gcP, gcO, ply2));
+                    ++inc_checks;
+                }
+                ++lim1;
+            }
+        }
+    }
+
+    // 3. D4 symmetry (all 8 symmetries) across all 6 stages
+    for (size_t i = 0; i < 120u && i < positions.size(); ++i) {
+        const auto& pos = positions[i];
+        const int test_ply = static_cast<int>((i * 7u) % 60u);
+        const int32_t ref0 = mo.evaluate(pos.P, pos.O, test_ply);
+        for (int sym = 1; sym < 8; ++sym) {
+            const uint64_t sP = transform_bb(pos.P, sym);
+            const uint64_t sO = transform_bb(pos.O, sym);
+            assert(mo.evaluate(sP, sO, test_ply) == ref0);
+        }
+    }
+
+    // 4. save() / load() round-trip + corrupted checksum & bad magic rejection
+    const std::string p_ok = "/tmp/p2c_test_midmo_v1.midmo";
+    assert(mo.save(p_ok));
+    MidMoEval mo_rel;
+    assert(mo_rel.load(p_ok));
+    assert(mo_rel.is_valid());
+    for (size_t i = 0; i < 200u; ++i) {
+        const auto& pos = positions[i];
+        const int test_ply = static_cast<int>(i % 60u);
+        assert(mo_rel.evaluate(pos.P, pos.O, test_ply) == mo.evaluate(pos.P, pos.O, test_ply));
+    }
+    // Corrupt one payload byte -> load must reject
+    {
+        std::fstream fs(p_ok, std::ios::in | std::ios::out | std::ios::binary);
+        assert(static_cast<bool>(fs));
+        fs.seekg(64);
+        char c = 0;
+        fs.get(c);
+        fs.seekp(64);
+        c = static_cast<char>(c ^ 0x55);
+        fs.put(c);
+        fs.flush();
+    }
+    {
+        MidMoEval mo_bad;
+        assert(!mo_bad.load(p_ok));
+    }
+    // Corrupt magic -> load must reject
+    {
+        std::fstream fs(p_ok, std::ios::in | std::ios::out | std::ios::binary);
+        assert(static_cast<bool>(fs));
+        fs.seekp(0);
+        fs.write("BADMAGIC", 8);
+        fs.flush();
+    }
+    {
+        MidMoEval mo_bad2;
+        assert(!mo_bad2.load(p_ok));
+    }
+    std::remove(p_ok.c_str());
+
+    std::printf("[PASS] Phase E18-B MidMoEval v1 (6-stage, %zu boards, %zu inc checks, D4 sym, save/load & checksum)\n",
+                n_chk, inc_checks);
+}
+
 void test_egmo_v3(const std::vector<SamplePos>& positions) {
     static_assert(EndgameMoEval::kV3NumTypes == 4);
     static_assert(EndgameMoEval::kV3NumPatterns == 14);
@@ -1452,6 +1582,7 @@ int main() {
     test_eofm_all(positions);
     test_egmo_v2(positions);
     test_egmo_v3(positions);
+    test_mid_mo_v1(positions);
     test_p2core_eval(positions);
 
     // P2Core-60 (60-stage) init, symmetrize, save/load, NEON vs scalar, and d=2->d=1 exact match

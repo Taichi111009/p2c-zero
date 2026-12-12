@@ -329,8 +329,12 @@ struct EdaxBenchConfig {
     int         d1_skip_moves_empties  = 20;
     bool        d2_tt_probe            = true;
     float       static_mpc_d2_t_offset = 0.35f;
+    bool        mid_mpc_d3             = true;
+    int         mo_1ply_top_k          = 5;
+    int         etc_min_depth          = 6;
     bool        edax_restart_per_game  = false;
     std::shared_ptr<const eval::EndgameMoEval> mo_eval;
+    std::shared_ptr<const eval::MidMoEval>     mid_mo_eval;
     std::string log_csv;
     std::string trace_csv;
     uint32_t    gen_id              = 0;
@@ -666,6 +670,7 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
             search::TranspositionTable tt(cfg.tt_mb);
             search::SearchEngine<Eval> engine(tt, mpc, base_eval);
             engine.set_endgame_mo(cfg.mo_eval);
+            engine.set_midgame_mo(cfg.mid_mo_eval);
             search::SearchConfig scfg{};
             scfg.max_depth             = cfg.engine_depth;
             scfg.time_limit_ms         = cfg.engine_time_ms;
@@ -690,6 +695,9 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
             scfg.d1_skip_moves_empties  = cfg.d1_skip_moves_empties;
             scfg.d2_tt_probe            = cfg.d2_tt_probe;
             scfg.static_mpc_d2_t_offset = cfg.static_mpc_d2_t_offset;
+            scfg.mid_mpc_d3             = cfg.mid_mpc_d3;
+            scfg.mo_1ply_top_k          = cfg.mo_1ply_top_k;
+            scfg.etc_min_depth          = cfg.etc_min_depth;
 
             auto& tstats = thread_stats[static_cast<size_t>(tid)];
             while (true) {

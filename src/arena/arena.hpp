@@ -51,8 +51,13 @@ struct ArenaConfig {
     int        d1_skip_moves_empties    = 20;
     bool       d2_tt_probe              = true;
     float      static_mpc_d2_t_offset   = 0.35f;
+    bool       mid_mpc_d3               = true;
+    int        mo_1ply_top_k            = 5;
+    int        etc_min_depth            = 6;
     std::shared_ptr<const eval::EndgameMoEval> cand_mo_eval;
     std::shared_ptr<const eval::EndgameMoEval> base_mo_eval;
+    std::shared_ptr<const eval::MidMoEval>     cand_mid_mo_eval;
+    std::shared_ptr<const eval::MidMoEval>     base_mid_mo_eval;
     int        num_threads              = 4;
     size_t     tt_mb                    = 32;
     bool       smp                      = false; // false: num_threads parallel pair workers; true: num_threads Lazy SMP per move
@@ -216,6 +221,9 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
         scfg.d1_skip_moves_empties  = cfg.d1_skip_moves_empties;
         scfg.d2_tt_probe            = cfg.d2_tt_probe;
         scfg.static_mpc_d2_t_offset = cfg.static_mpc_d2_t_offset;
+        scfg.mid_mpc_d3             = cfg.mid_mpc_d3;
+        scfg.mo_1ply_top_k          = cfg.mo_1ply_top_k;
+        scfg.etc_min_depth          = cfg.etc_min_depth;
         return scfg;
     };
 
@@ -226,6 +234,8 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
         search::SearchEngine<BaseEval> eng_b(tt_b, base_mpc, base_eval);
         eng_c.set_endgame_mo(cfg.cand_mo_eval);
         eng_b.set_endgame_mo(cfg.base_mo_eval);
+        eng_c.set_midgame_mo(cfg.cand_mid_mo_eval);
+        eng_b.set_midgame_mo(cfg.base_mid_mo_eval);
 
         const int th = std::max(1, cfg.num_threads);
         const search::SearchConfig scfg_c = make_side_cfg(th, true, cand_mpc);
@@ -272,6 +282,8 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
                 search::SearchEngine<BaseEval> eng_b(tt_b, base_mpc, base_eval);
                 eng_c.set_endgame_mo(cfg.cand_mo_eval);
                 eng_b.set_endgame_mo(cfg.base_mo_eval);
+                eng_c.set_midgame_mo(cfg.cand_mid_mo_eval);
+                eng_b.set_midgame_mo(cfg.base_mid_mo_eval);
 
                 const search::SearchConfig scfg_c = make_side_cfg(1, true, cand_mpc);
                 const search::SearchConfig scfg_b = make_side_cfg(1, false, base_mpc);

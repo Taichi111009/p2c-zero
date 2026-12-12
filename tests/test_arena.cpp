@@ -1844,7 +1844,7 @@ static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOp
     int s52 = 0, h52 = 0, s51 = 0, h51 = 0;
     compute_move_time_budget(3000, 52, s52, h52);
     compute_move_time_budget(3000, 51, s51, h51);
-    CHECK(std::abs(s52 - s51) <= 3); // Black (even) vs White (odd) budget symmetry
+    CHECK(s51 >= s52 && (s51 - s52) <= 25); // E18-B: White unused endgame clock reflowed to midgame
 
     // 2b. E13-C: Recalibrated can_borrow_exact & MpcTable::kMaxDepth==24 regression assertions
     CHECK(!can_borrow_exact(18, 79));
@@ -1976,14 +1976,14 @@ static void test_phase_e16c_sel_eg_nws_and_budget(const std::vector<XotOpening>&
     CHECK(tested_emp == 5);
     CHECK(converged_nws >= 2);
 
-    // 3. Symmetric game-clock budget (Black even vs White odd) & 24..21e concentration
-    const int sym_evens[] = {52, 44, 30, 26, 24, 22, 20, 18};
-    for (int e : sym_evens) {
+    // 3. E18-B White unused clock reflow to midgame (51e, 43e, 29e: sw >= sb, bounded diff) & 24..21e concentration
+    const int mid_evens[] = {52, 44, 30};
+    for (int e : mid_evens) {
         int sb = 0, hb = 0, sw = 0, hw = 0;
         compute_move_time_budget(3000, e, sb, hb);
         compute_move_time_budget(3000, e - 1, sw, hw);
-        CHECK(std::abs(sb - sw) <= 2);
-        CHECK(std::abs(hb - hw) <= 2);
+        CHECK(sw >= sb && sw * 100 <= sb * 120);
+        CHECK(hw >= hb && hw * 100 <= hb * 120);
     }
     int s48 = 0, h48 = 0, s30 = 0, h30 = 0, s24 = 0, h24 = 0, s22 = 0, h22 = 0, s20 = 0, h20 = 0;
     compute_move_time_budget(3000, 48, s48, h48);
@@ -2124,6 +2124,111 @@ static void test_phase_e18a_d2_static_mpc_and_parity_lock(const std::vector<XotO
                 r_timed.completed_depth);
 }
 
+
+static void test_phase_e18b_mid_mo_and_mpc_d3(const std::vector<XotOpening>& openings) {
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+
+    // Build synthetic 60-stage P2CoreV2Eval
+    auto w2 = std::make_shared<eval::P2CoreV2Eval::Weights>(eval::P2CoreV2Eval::kMaxStages);
+    uint64_t seed = 0xE18B5678ULL;
+    auto next_u64 = [&]() noexcept -> uint64_t {
+        seed += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = seed;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+    for (int st = 0; st < eval::P2CoreV2Eval::kMaxStages; ++st) {
+        auto& tab = w2->stages[static_cast<size_t>(st)];
+        tab.linear_bias = static_cast<int32_t>((st - 30) * 9);
+        for (int dp = 0; dp < eval::P2CoreV2Eval::kSurplusStates; ++dp) {
+            tab.surplus[dp] = static_cast<int16_t>((dp - 32) * 19);
+        }
+        for (int k = 0; k < 256; ++k) {
+            const uint32_t idx = static_cast<uint32_t>(next_u64() % eval::P2CoreV2Eval::kTotalStates);
+            tab.w[idx] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 1025ULL) - 512);
+        }
+        tab.nl_enabled = 1u;
+    }
+    w2->symmetrize();
+    eval::P2CoreV2Eval ev(w2, true, false);
+
+    // Build synthetic 6-stage MidMoEval
+    auto mid_mo = std::make_shared<eval::MidMoEval>();
+    mid_mo->init();
+    for (int st = 0; st < eval::MidMoEval::kNumStages; ++st) {
+        mid_mo->bias[st][0] = static_cast<int32_t>((st - 3) * 4);
+        mid_mo->bias[st][1] = static_cast<int32_t>((st - 3) * 4 - 2);
+        int8_t* w = mid_mo->weights.data() + static_cast<size_t>(st) * static_cast<size_t>(eval::MidMoEval::kNumStates);
+        for (int k = 0; k < 1024; ++k) {
+            const uint32_t idx = static_cast<uint32_t>(next_u64() % eval::MidMoEval::kNumStates);
+            w[idx] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 65ULL) - 32);
+        }
+    }
+    mid_mo->symmetrize();
+    mid_mo->loaded = true;
+    CHECK(mid_mo->is_valid());
+
+    int ply_mid = 0;
+    const Board b_mid = find_rollout_board(openings, 1, 36, ply_mid);
+    CHECK(b_mid.empties() == 36);
+    const uint64_t leg = bb::get_moves(b_mid.P, b_mid.O);
+    CHECK(leg != 0ULL);
+
+    TranspositionTable tt(8);
+    SearchEngine<eval::P2CoreV2Eval> eng(tt, &mpc, ev);
+    eng.set_midgame_mo(mid_mo);
+    CHECK(eng.midgame_mo() == mid_mo.get());
+
+    // 1. Midgame d=10 search with 6-stage MidMoEval, 1-ply top-K MO, ETC pre_key, mid_mpc_d3, mid_mpc_recursive
+    SearchConfig sc10{};
+    sc10.max_depth = 10;
+    sc10.endgame_exact_empties = 12;
+    sc10.num_threads = 1;
+    sc10.mpc_enabled = true;
+    sc10.multi_stage_mpc = true;
+    sc10.static_mpc = true;
+    sc10.mid_mpc_recursive = true;
+    sc10.mid_mpc_d3 = true;
+    sc10.mo_1ply_top_k = 5;
+    sc10.etc_min_depth = 6;
+    tt.clear();
+    eng.clear_aux_tt();
+    const auto r10 = eng.search(b_mid.P, b_mid.O, ply_mid, sc10);
+    CHECK(r10.best_move >= 0 && r10.best_move < 64 && ((leg >> r10.best_move) & 1ULL));
+    CHECK(r10.completed_depth == 10);
+    CHECK(r10.score >= -SCORE_MAX && r10.score <= SCORE_MAX);
+
+    // 2. mid_mpc_d3 = true reduces (or matches) node count vs mid_mpc_d3 = false at d=7
+    SearchConfig sc_d3_off{};
+    sc_d3_off.max_depth = 7;
+    sc_d3_off.endgame_exact_empties = 12;
+    sc_d3_off.num_threads = 1;
+    sc_d3_off.mpc_enabled = true;
+    sc_d3_off.static_mpc = true;
+    sc_d3_off.mid_mpc_d3 = false;
+    sc_d3_off.mo_1ply_top_k = 5;
+    sc_d3_off.etc_min_depth = 6;
+    tt.clear();
+    eng.clear_aux_tt();
+    const auto r_d3_off = eng.search(b_mid.P, b_mid.O, ply_mid, sc_d3_off);
+    CHECK(r_d3_off.best_move >= 0 && r_d3_off.best_move < 64 && ((leg >> r_d3_off.best_move) & 1ULL));
+
+    SearchConfig sc_d3_on = sc_d3_off;
+    sc_d3_on.mid_mpc_d3 = true;
+    tt.clear();
+    eng.clear_aux_tt();
+    const auto r_d3_on = eng.search(b_mid.P, b_mid.O, ply_mid, sc_d3_on);
+    CHECK(r_d3_on.best_move >= 0 && r_d3_on.best_move < 64 && ((leg >> r_d3_on.best_move) & 1ULL));
+    CHECK(r_d3_on.nodes <= r_d3_off.nodes);
+
+    std::printf("[PASS] Phase E18-B MidMoEval d=10 (nodes=%llu) & mid_mpc_d3 (nodes %llu -> %llu)\n",
+                static_cast<unsigned long long>(r10.nodes),
+                static_cast<unsigned long long>(r_d3_off.nodes),
+                static_cast<unsigned long long>(r_d3_on.nodes));
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -2151,6 +2256,7 @@ int main() {
     test_phase_e7c_skip_ladder_and_partial_proof(openings);
     test_phase_e16c_sel_eg_nws_and_budget(openings);
     test_phase_e18a_d2_static_mpc_and_parity_lock(openings);
+    test_phase_e18b_mid_mo_and_mpc_d3(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);
