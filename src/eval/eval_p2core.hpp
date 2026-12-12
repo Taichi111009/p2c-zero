@@ -72,10 +72,17 @@ inline uint64_t p2core_fnv1a64_update(uint64_t h, const void* data, size_t len) 
 template <int PatternVer = 1>
 class P2CoreEvalBase {
 public:
-    static_assert(PatternVer == 1 || PatternVer == 2, "P2CoreEvalBase supports PatternVer 1 or 2");
+    static_assert(PatternVer == 1 || PatternVer == 2 || PatternVer == 3,
+                  "P2CoreEvalBase supports PatternVer 1, 2, or 3");
     static constexpr int  kPatternVer         = PatternVer;
     static constexpr bool kHasSurplus         = (PatternVer >= 2);
+    static constexpr bool kHasGlobalFeats     = (PatternVer >= 3);
+    static constexpr bool kHasQuadBilinear    = (PatternVer >= 3);
     static constexpr int  kSurplusStates      = 65;
+    static constexpr int  kParityStates       = 16;
+    static constexpr int  kPotMobStates       = 65;
+    static constexpr int  kEdgeStabStates     = 33;
+    static constexpr int  kQuadBilinearDim    = 8;
 
     static constexpr bool kIncremental        = true;
     static constexpr bool kHasSigma           = true;
@@ -109,20 +116,47 @@ public:
     //   Group 5 (CenterMain):  Line4(6561) + Diag8(6561) + Center2x4(6561)         =  19,683
     //   Group 6 (LongDiags):   Diag7(2187) + Diag6(729)                            =   2,916
     //   Group 7 (ShortDiags):  Diag5(243) + Diag4(81)                              =     324
-    static constexpr int kTotalStates    = (PatternVer == 1) ? 370656 : 468990;
+    static constexpr int kTotalStates    = (PatternVer == 1) ? 370656
+                                         : ((PatternVer == 2) ? 468990 : 800442);
     static constexpr std::array<uint32_t, kNumTypes> kTypeOff = (PatternVer == 1)
         ? std::array<uint32_t, kNumTypes>{
               0u, 59049u, 118098u, 137781u, 196830u, 255879u, 314928u, 334611u,
               341172u, 347733u, 354294u, 360855u, 367416u, 369603u, 370332u, 370575u}
-        : std::array<uint32_t, kNumTypes>{
-              0u, 59049u, 118098u, 177147u, 236196u, 295245u, 354294u, 373977u,
-              380538u, 387099u, 393660u, 400221u, 406782u, 408969u, 409698u, 409941u};
+        : ((PatternVer == 2)
+            ? std::array<uint32_t, kNumTypes>{
+                  0u, 59049u, 118098u, 177147u, 236196u, 295245u, 354294u, 373977u,
+                  380538u, 387099u, 393660u, 400221u, 406782u, 408969u, 409698u, 409941u}
+            : std::array<uint32_t, kNumTypes>{
+                  0u, 59049u, 118098u, 177147u, 236196u, 295245u, 354294u, 413343u,
+                  472392u, 531441u, 590490u, 649539u, 656100u, 675783u, 682344u, 741393u});
+
+    // v3 mixed int8 / int16 table layout (13 x 10-cell int8 = 767,637 B; 3 x int16 = 32,805 entries)
+    static constexpr int kV3NumI8States  = 13 * 59049; // 767,637
+    static constexpr int kV3NumI16States = 6561 + 19683 + 6561; // 32,805
+    static constexpr std::array<uint32_t, kNumTypes> kV3I8Off = {
+        0u, 59049u, 118098u, 177147u, 236196u, 295245u, 354294u, 413343u,
+        472392u, 531441u, 590490u, 0u, 0u, 0u, 649539u, 708588u
+    };
+    static constexpr std::array<uint32_t, kNumTypes> kV3I16Off = {
+        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+        0u, 0u, 0u, 0u, 6561u, 26244u, 0u, 0u
+    };
+    static constexpr bool v3_is_i16_type(int tid) noexcept {
+        return tid == 11 || tid == 12 || tid == 13;
+    }
+    static constexpr int v3_scale_per_disc(int tid) noexcept {
+        if (tid == 11 || tid == 12 || tid == 13) return 1024;
+        if (tid == 0 || tid == 1 || tid == 3 || tid == 4 || tid == 14) return 8;
+        return 16;
+    }
+
     // Split uint8_t var states:
     //   v1: 8 S1 types, 30 instances = 183,708
     //   v2: 7 S1 types, 26 instances = 164,025 (CornerCross10 has_var=0)
-    static constexpr int kVarTypes       = (PatternVer == 1) ? 8 : 7;
-    static constexpr int kVarInsts       = (PatternVer == 1) ? 30 : 26;
-    static constexpr int kVarStates      = (PatternVer == 1) ? 183708 : 164025;
+    //   v3: 5 S1 types, 18 instances = 150,903 (Edge+2X/2C, Center2x4, Diag7+2Corner, Diag6+2C)
+    static constexpr int kVarTypes       = (PatternVer == 1) ? 8 : ((PatternVer == 2) ? 7 : 5);
+    static constexpr int kVarInsts       = (PatternVer == 1) ? 30 : ((PatternVer == 2) ? 26 : 18);
+    static constexpr int kVarStates      = (PatternVer == 1) ? 183708 : ((PatternVer == 2) ? 164025 : 150903);
 
     static constexpr int kNlHidden       = 4;
     static constexpr int kWeightScaleQ3  = 1024; // 1 disc = 1024 (8 * SCORE_UNIT)
@@ -138,8 +172,10 @@ public:
 
     struct alignas(16) PreInvertedState {
         alignas(16) uint16_t base[kNumPatterns]{};
-        uint8_t my_discs  = 0u;
-        uint8_t opp_discs = 0u;
+        uint8_t  my_discs  = 0u;
+        uint8_t  opp_discs = 0u;
+        uint64_t P         = 0ULL;
+        uint64_t O         = 0ULL;
     };
 
     // v1: Hot linear + L1 nonlinear head placed first; cold split var[] placed last
@@ -167,7 +203,25 @@ public:
         uint8_t  nl_enabled = 0;                       //       1 B
         uint8_t  tail_pad[35]{};                       // exact 64B multiple -> 938,240 B (916.25 KiB)
     };
-    using StageTable = std::conditional_t<PatternVer == 1, StageTableV1, StageTableV2>;
+    // v3: Mixed int8 (13 x 10-cell = 767,637 B) + int16 (3 x 8-9-cell = 65,610 B)
+    //     + surplus[65] + 3 global LUTs + 8-param D4-equivariant 4-quadrant bilinear head
+    //     Total: exact 833,664 B (814.125 KiB < 1 MiB L2).
+    struct alignas(64) StageTableV3 {
+        int8_t   w_i8[kV3NumI8States]{};               // 767,637 B
+        uint8_t  pad_i8[3]{};                          //       3 B -> 767,640
+        int16_t  w_i16[kV3NumI16States]{};             //  65,610 B -> 833,250
+        int16_t  surplus[kSurplusStates]{};            //     130 B -> 833,380
+        int16_t  parity_lut[kParityStates]{};          //      32 B -> 833,412
+        int16_t  potmob_diff[kPotMobStates]{};         //     130 B -> 833,542
+        int16_t  edge_stab_diff[kEdgeStabStates]{};    //      66 B -> 833,608
+        int32_t  linear_bias = 0;                      //       4 B -> 833,612
+        float    qb_w[kQuadBilinearDim]{};             //      32 B -> 833,644
+        uint8_t  qb_enabled = 0;                       //       1 B -> 833,645
+        uint8_t  tail_pad[19]{};                       //      19 B -> 833,664 (814.125 KiB)
+    };
+    static_assert(sizeof(StageTableV3) == 833664, "StageTableV3 must be exactly 833,664 bytes (814.125 KiB)");
+    using StageTable = std::conditional_t<PatternVer == 1, StageTableV1,
+                       std::conditional_t<PatternVer == 2, StageTableV2, StageTableV3>>;
     static_assert(sizeof(StageTable) % 64 == 0, "P2CoreEvalBase::StageTable must be 64-byte aligned");
     static_assert(sizeof(StageTable) < 960 * 1024, "P2CoreEvalBase::StageTable must fit in 960 KiB (< 1 MiB L2)");
 
@@ -324,18 +378,46 @@ public:
                 const int n_stages = num_stages();
                 for (int st = 0; st < n_stages; ++st) {
                     auto& tab = stages[static_cast<size_t>(st)];
-                    int16_t* wp = tab.w + ts.w_offset;
                     std::vector<int64_t> w_sum(sc, 0);
                     std::vector<uint32_t> w_cnt(sc, 0);
-                    for (uint32_t s = 0; s < sc; ++s) {
-                        const uint32_t c = d4_canon[s];
-                        w_sum[c] += wp[s];
-                        w_cnt[c] += 1u;
-                    }
-                    for (uint32_t s = 0; s < sc; ++s) {
-                        const uint32_t c = d4_canon[s];
-                        const int64_t avg = std::llround(static_cast<double>(w_sum[c]) / static_cast<double>(w_cnt[c]));
-                        wp[s] = static_cast<int16_t>(std::clamp<int64_t>(avg, -32767, 32767));
+                    if constexpr (PatternVer == 3) {
+                        if (v3_is_i16_type(tid)) {
+                            int16_t* wp = tab.w_i16 + kV3I16Off[static_cast<size_t>(tid)];
+                            for (uint32_t s = 0; s < sc; ++s) {
+                                const uint32_t c = d4_canon[s];
+                                w_sum[c] += wp[s];
+                                w_cnt[c] += 1u;
+                            }
+                            for (uint32_t s = 0; s < sc; ++s) {
+                                const uint32_t c = d4_canon[s];
+                                const int64_t avg = std::llround(static_cast<double>(w_sum[c]) / static_cast<double>(w_cnt[c]));
+                                wp[s] = static_cast<int16_t>(std::clamp<int64_t>(avg, -32767, 32767));
+                            }
+                        } else {
+                            int8_t* wp = tab.w_i8 + kV3I8Off[static_cast<size_t>(tid)];
+                            for (uint32_t s = 0; s < sc; ++s) {
+                                const uint32_t c = d4_canon[s];
+                                w_sum[c] += wp[s];
+                                w_cnt[c] += 1u;
+                            }
+                            for (uint32_t s = 0; s < sc; ++s) {
+                                const uint32_t c = d4_canon[s];
+                                const int64_t avg = std::llround(static_cast<double>(w_sum[c]) / static_cast<double>(w_cnt[c]));
+                                wp[s] = static_cast<int8_t>(std::clamp<int64_t>(avg, -127, 127));
+                            }
+                        }
+                    } else {
+                        int16_t* wp = tab.w + ts.w_offset;
+                        for (uint32_t s = 0; s < sc; ++s) {
+                            const uint32_t c = d4_canon[s];
+                            w_sum[c] += wp[s];
+                            w_cnt[c] += 1u;
+                        }
+                        for (uint32_t s = 0; s < sc; ++s) {
+                            const uint32_t c = d4_canon[s];
+                            const int64_t avg = std::llround(static_cast<double>(w_sum[c]) / static_cast<double>(w_cnt[c]));
+                            wp[s] = static_cast<int16_t>(std::clamp<int64_t>(avg, -32767, 32767));
+                        }
                     }
 
                     if (ts.has_var) {
@@ -352,6 +434,27 @@ public:
                             const uint64_t avg = (v_sum[c] + v_cnt[c] / 2u) / v_cnt[c];
                             vp[s] = static_cast<uint8_t>(std::min<uint64_t>(avg, 255u));
                         }
+                    }
+                }
+            }
+            if constexpr (PatternVer == 3) {
+                static constexpr uint8_t kParityCanon[kParityStates] = {
+                    0, 1, 1, 3, 1, 5, 3, 7, 1, 3, 5, 7, 3, 7, 7, 15
+                };
+                const int n_stages = num_stages();
+                for (int st = 0; st < n_stages; ++st) {
+                    auto& tab = stages[static_cast<size_t>(st)];
+                    int64_t p_sum[kParityStates]{};
+                    uint32_t p_cnt[kParityStates]{};
+                    for (int m = 0; m < kParityStates; ++m) {
+                        const uint8_t c = kParityCanon[m];
+                        p_sum[c] += tab.parity_lut[m];
+                        p_cnt[c] += 1u;
+                    }
+                    for (int m = 0; m < kParityStates; ++m) {
+                        const uint8_t c = kParityCanon[m];
+                        const int64_t avg = std::llround(static_cast<double>(p_sum[c]) / static_cast<double>(p_cnt[c]));
+                        tab.parity_lut[m] = static_cast<int16_t>(std::clamp<int64_t>(avg, -32767, 32767));
                     }
                 }
             }
@@ -529,6 +632,158 @@ public:
     bool use_sigma() const noexcept       { return use_sigma_; }
     const std::shared_ptr<const Weights>& weights() const noexcept { return weights_; }
 
+    // -------------------------------------------------------------------------
+    // Phase E20 Global Features (strictly D4-invariant, O(1) GPR / NEON)
+    // -------------------------------------------------------------------------
+    static inline uint8_t quad_parity_mask(uint64_t P, uint64_t O) noexcept {
+        constexpr uint64_t kQ0 = 0x000000000F0F0F0FULL; // TL (r 0..3, c 0..3)
+        constexpr uint64_t kQ1 = 0x00000000F0F0F0F0ULL; // TR (r 0..3, c 4..7)
+        constexpr uint64_t kQ2 = 0xF0F0F0F000000000ULL; // BR (r 4..7, c 4..7)
+        constexpr uint64_t kQ3 = 0x0F0F0F0F00000000ULL; // BL (r 4..7, c 0..3)
+        const uint64_t emp = ~(P | O);
+        const uint8_t b0 = static_cast<uint8_t>(bb::popcount(emp & kQ0) & 1);
+        const uint8_t b1 = static_cast<uint8_t>(bb::popcount(emp & kQ1) & 1);
+        const uint8_t b2 = static_cast<uint8_t>(bb::popcount(emp & kQ2) & 1);
+        const uint8_t b3 = static_cast<uint8_t>(bb::popcount(emp & kQ3) & 1);
+        return static_cast<uint8_t>(b0 | (b1 << 1) | (b2 << 2) | (b3 << 3));
+    }
+
+    static inline uint8_t potmob_diff_idx(uint64_t P, uint64_t O) noexcept {
+        const uint64_t pot_P = bb::get_potential_mobility_bb(P, O);
+        const uint64_t pot_O = bb::get_potential_mobility_bb(O, P);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const uint64x2_t v = {pot_P, pot_O};
+        const uint8x16_t c = vcntq_u8(vreinterpretq_u8_u64(v));
+        const int cnt_P = static_cast<int>(vaddlv_u8(vget_low_u8(c)));
+        const int cnt_O = static_cast<int>(vaddlv_u8(vget_high_u8(c)));
+#else
+        const int cnt_P = bb::popcount(pot_P);
+        const int cnt_O = bb::popcount(pot_O);
+#endif
+        return static_cast<uint8_t>(std::clamp(cnt_P - cnt_O + 32, 0, 64));
+    }
+
+    struct EdgeStabLuts {
+        uint8_t prefix[256]{};
+        uint8_t suffix[256]{};
+        uint8_t pop8[256]{};
+    };
+
+    static inline const EdgeStabLuts& edge_stab_luts() noexcept {
+        static const EdgeStabLuts luts = []() {
+            EdgeStabLuts t{};
+            for (int m = 0; m < 256; ++m) {
+                uint8_t pre = 0u;
+                for (int i = 0; i < 8 && ((m >> i) & 1); ++i) pre |= static_cast<uint8_t>(1u << i);
+                uint8_t suf = 0u;
+                for (int i = 7; i >= 0 && ((m >> i) & 1); --i) suf |= static_cast<uint8_t>(1u << i);
+                t.prefix[m] = pre;
+                t.suffix[m] = suf;
+                t.pop8[m]   = static_cast<uint8_t>(__builtin_popcount(static_cast<unsigned>(m)));
+            }
+            return t;
+        }();
+        return luts;
+    }
+
+    static inline int count_edge_stable_discs(uint64_t P, uint64_t O) noexcept {
+        const auto& luts = edge_stab_luts();
+        auto edge_cnt = [&](uint8_t pe, uint8_t oe) noexcept -> int {
+            const uint8_t mask = (static_cast<uint8_t>(pe | oe) == 0xFFu)
+                ? pe
+                : static_cast<uint8_t>(luts.prefix[pe] | luts.suffix[pe]);
+            return static_cast<int>(luts.pop8[mask]);
+        };
+        const uint8_t p_top = static_cast<uint8_t>(P & 0xFFULL);
+        const uint8_t o_top = static_cast<uint8_t>(O & 0xFFULL);
+        const uint8_t p_bot = static_cast<uint8_t>(P >> 56);
+        const uint8_t o_bot = static_cast<uint8_t>(O >> 56);
+        const uint8_t p_lft = static_cast<uint8_t>((((P)       & 0x0101010101010101ULL) * 0x0102040810204080ULL) >> 56);
+        const uint8_t o_lft = static_cast<uint8_t>((((O)       & 0x0101010101010101ULL) * 0x0102040810204080ULL) >> 56);
+        const uint8_t p_rgt = static_cast<uint8_t>((((P >> 7)  & 0x0101010101010101ULL) * 0x0102040810204080ULL) >> 56);
+        const uint8_t o_rgt = static_cast<uint8_t>((((O >> 7)  & 0x0101010101010101ULL) * 0x0102040810204080ULL) >> 56);
+        const int raw = edge_cnt(p_top, o_top) + edge_cnt(p_bot, o_bot)
+                      + edge_cnt(p_lft, o_lft) + edge_cnt(p_rgt, o_rgt);
+        return raw - bb::popcount_corners(P);
+    }
+
+    static inline uint8_t edge_stab_diff_idx(uint64_t P, uint64_t O) noexcept {
+        const int stab_P = count_edge_stable_discs(P, O);
+        const int stab_O = count_edge_stable_discs(O, P);
+        return static_cast<uint8_t>(std::clamp(stab_P - stab_O + 16, 0, 32));
+    }
+
+    // D4-equivariant 4-quadrant bilinear feature vector f[0..7] (computed in exact dyadic double
+    // so sums over q=0..3 are 100% associative and bit-exact across all 8 D4 symmetries).
+    static inline void compute_quad_bilinear_features(const StageTableV3& tab,
+                                                      const uint16_t eff[kNumPatterns],
+                                                      uint8_t pmask,
+                                                      uint8_t disc_p,
+                                                      uint8_t disc_o,
+                                                      double out_f[kQuadBilinearDim]) noexcept {
+        const int8_t*  w8  = tab.w_i8;
+        const int16_t* w16 = tab.w_i16;
+
+        double e_side[4];
+        for (int s = 0; s < 4; ++s) {
+            const int32_t sum8 =
+                static_cast<int32_t>(w8[kV3I8Off[0]  + eff[0  + s]]) +
+                static_cast<int32_t>(w8[kV3I8Off[1]  + eff[4  + s]]) +
+                static_cast<int32_t>(w8[kV3I8Off[14] + eff[56 + s]]);
+            e_side[s] = static_cast<double>(sum8) * 0.125;
+        }
+
+        double vc[4], ve[4], vi[4], vp[4];
+        const double d7_main = static_cast<double>(
+            static_cast<int32_t>(w16[kV3I16Off[12] + eff[48]]) +
+            static_cast<int32_t>(w16[kV3I16Off[12] + eff[50]])) * (0.5 / 1024.0);
+        const double d7_anti = static_cast<double>(
+            static_cast<int32_t>(w16[kV3I16Off[12] + eff[49]]) +
+            static_cast<int32_t>(w16[kV3I16Off[12] + eff[51]])) * (0.5 / 1024.0);
+
+        for (int q = 0; q < 4; ++q) {
+            const int q_prev = (q + 3) & 3;
+            const int32_t c8 =
+                static_cast<int32_t>(w8[kV3I8Off[3] + eff[12 + q]]) +
+                static_cast<int32_t>(w8[kV3I8Off[4] + eff[16 + q]]) +
+                static_cast<int32_t>(w8[kV3I8Off[4] + eff[20 + q_prev]]);
+            const int32_t c16 =
+                static_cast<int32_t>(w8[kV3I8Off[2] + eff[8  + q]]) +
+                static_cast<int32_t>(w8[kV3I8Off[5] + eff[24 + q]]);
+            vc[q] = std::clamp(static_cast<double>(c8) * 0.125 + static_cast<double>(c16) * 0.0625, -16.0, 16.0);
+            ve[q] = std::clamp(0.5 * (e_side[q] + e_side[q_prev]), -16.0, 16.0);
+            const double in_val = static_cast<double>(w8[kV3I8Off[6] + eff[28 + q]]) * 0.0625
+                                + ((q & 1) ? d7_anti : d7_main);
+            vi[q] = std::clamp(in_val, -16.0, 16.0);
+            vp[q] = ((pmask >> q) & 1u) ? 1.0 : -1.0;
+        }
+
+        const double m_ctx = static_cast<double>(static_cast<int>(disc_p) - static_cast<int>(disc_o)) * 0.0625;
+        out_f[0] = 0.25 * (vc[0] * ve[0] + vc[1] * ve[1] + vc[2] * ve[2] + vc[3] * ve[3]);
+        out_f[1] = 0.25 * (vc[0] * vi[0] + vc[1] * vi[1] + vc[2] * vi[2] + vc[3] * vi[3]);
+        out_f[2] = 0.25 * (ve[0] * vi[0] + ve[1] * vi[1] + ve[2] * vi[2] + ve[3] * vi[3]);
+        out_f[3] = 0.25 * (vc[0] * vp[0] + vc[1] * vp[1] + vc[2] * vp[2] + vc[3] * vp[3]);
+        out_f[4] = 0.25 * (ve[0] * vp[0] + ve[1] * vp[1] + ve[2] * vp[2] + ve[3] * vp[3]);
+        out_f[5] = 0.25 * (vc[0] * vc[1] + vc[1] * vc[2] + vc[2] * vc[3] + vc[3] * vc[0]);
+        out_f[6] = 0.50 * (vc[0] * vc[2] + vc[1] * vc[3]);
+        out_f[7] = 0.25 * (vc[0] + vc[1] + vc[2] + vc[3]) * m_ctx;
+    }
+
+    static inline int32_t eval_quad_bilinear_q3(const StageTableV3& tab,
+                                                const uint16_t eff[kNumPatterns],
+                                                uint8_t pmask,
+                                                uint8_t disc_p,
+                                                uint8_t disc_o) noexcept {
+        double f[kQuadBilinearDim];
+        compute_quad_bilinear_features(tab, eff, pmask, disc_p, disc_o, f);
+        double res = 0.0;
+        for (int i = 0; i < kQuadBilinearDim; ++i) {
+            res += static_cast<double>(tab.qb_w[i]) * f[i];
+        }
+        res = std::clamp(res, -12.0, 12.0);
+        return static_cast<int32_t>(std::lround(res * 1024.0));
+    }
+
     void reset(uint64_t P, uint64_t O) noexcept {
         sp_ = 0;
         EvalFrame& cur = stack_[0];
@@ -539,6 +794,10 @@ public:
         } else {
             cur.p_cnt = 0u;
             cur.o_cnt = 0u;
+        }
+        if constexpr (kHasGlobalFeats) {
+            cur.cur_P = P;
+            cur.cur_O = O;
         }
         const auto& tbl = tables();
         for (int p = 0; p < kNumPatterns; ++p) {
@@ -576,6 +835,10 @@ public:
             dst.p_cnt = static_cast<uint8_t>(src.o_cnt - nf);
             dst.o_cnt = static_cast<uint8_t>(src.p_cnt + 1u + nf);
         }
+        if constexpr (kHasGlobalFeats) {
+            dst.cur_P = src.cur_O ^ flipped;
+            dst.cur_O = src.cur_P | (1ULL << sq) | flipped;
+        }
         ++sp_;
     }
 
@@ -597,6 +860,10 @@ public:
         if constexpr (kHasSurplus) {
             dst.p_cnt = src.o_cnt;
             dst.o_cnt = src.p_cnt;
+        }
+        if constexpr (kHasGlobalFeats) {
+            dst.cur_P = src.cur_O;
+            dst.cur_O = src.cur_P;
         }
         ++sp_;
     }
@@ -634,6 +901,10 @@ public:
             st.my_discs  = cur.p_cnt;
             st.opp_discs = cur.o_cnt;
         }
+        if constexpr (kHasGlobalFeats) {
+            st.P = cur.cur_P;
+            st.O = cur.cur_O;
+        }
     }
 
     // Capture current side-to-move effective indices E2 for zero-make d=2 -> d=1 chaining.
@@ -643,6 +914,10 @@ public:
         if constexpr (kHasSurplus) {
             e2.my_discs  = cur.p_cnt;
             e2.opp_discs = cur.o_cnt;
+        }
+        if constexpr (kHasGlobalFeats) {
+            e2.P = cur.cur_P;
+            e2.O = cur.cur_O;
         }
     }
 
@@ -679,6 +954,10 @@ public:
             d1_out.my_discs  = static_cast<uint8_t>(e2.opp_discs - nf);
             d1_out.opp_discs = static_cast<uint8_t>(e2.my_discs + 1u + nf);
         }
+        if constexpr (kHasGlobalFeats) {
+            d1_out.P = e2.O ^ flipped;
+            d1_out.O = e2.P | (1ULL << sq) | flipped;
+        }
     }
 
     // Ultra-fast d=1 NWS leaf evaluator:
@@ -687,7 +966,7 @@ public:
     //   - NEVER reads cold var[] (returns sigma = 0)
     //   - Bit-exact match with evaluate() score (PV/NWS 100% consistent)
     EvalOutput evaluate_d1_child(const PreInvertedState& st, int sq, uint64_t flipped,
-                                 uint64_t /*cP*/, uint64_t /*cO*/, int child_ply,
+                                 uint64_t cP, uint64_t cO, int child_ply,
                                  int /*alpha*/, int /*beta*/, int /*fg_margin*/,
                                  bool /*use_fg*/, uint64_t /*c_moves*/ = ~0ULL) const noexcept {
         uint8_t nf = 0u;
@@ -697,7 +976,10 @@ public:
         const uint8_t child_disc_p = kHasSurplus
             ? static_cast<uint8_t>(st.opp_discs - nf)
             : 0u;
-        const int16_t sc = eval_score_from_regs(child_ply, v, child_disc_p);
+        const uint8_t child_disc_o = kHasGlobalFeats
+            ? static_cast<uint8_t>(st.my_discs + 1u + nf)
+            : 0u;
+        const int16_t sc = eval_score_from_regs(child_ply, v, child_disc_p, child_disc_o, cP, cO);
         return EvalOutput{sc, 0u};
 #else
         alignas(16) uint16_t eff[kNumPatterns];
@@ -705,12 +987,15 @@ public:
         const uint8_t child_disc_p = kHasSurplus
             ? static_cast<uint8_t>(st.opp_discs - nf)
             : 0u;
-        const int16_t sc = eval_score_from_eff(child_ply, eff, child_disc_p);
+        const uint8_t child_disc_o = kHasGlobalFeats
+            ? static_cast<uint8_t>(st.my_discs + 1u + nf)
+            : 0u;
+        const int16_t sc = eval_score_from_eff(child_ply, eff, child_disc_p, child_disc_o, cP, cO);
         return EvalOutput{sc, 0u};
 #endif
     }
 
-    // Fast 1-ply move ordering delta score (linear 64-pattern sum only, zero NL head, zero var)
+    // Fast 1-ply move ordering delta score (linear 64-pattern + surplus sum only, zero NL/QB, zero var)
     int16_t eval_mo_delta_neon(const PreInvertedState& st, int sq, uint64_t flipped,
                                int child_ply) const noexcept {
         uint8_t nf = 0u;
@@ -727,21 +1012,7 @@ public:
         const uint8_t child_disc_p = kHasSurplus
             ? static_cast<uint8_t>(st.opp_discs - nf)
             : 0u;
-        const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(child_ply))];
-        const int16_t*  wp = tab.w;
-        const uint32_t* wo = tables().w_off.data();
-        int32_t s0 = tab.linear_bias, s1 = 0, s2 = 0, s3 = 0;
-        if constexpr (kHasSurplus) {
-            s0 += static_cast<int32_t>(tab.surplus[child_disc_p]);
-        }
-        for (int p = 0; p < kNumPatterns; p += 4) {
-            s0 += static_cast<int32_t>(wp[wo[p + 0] + eff[p + 0]]);
-            s1 += static_cast<int32_t>(wp[wo[p + 1] + eff[p + 1]]);
-            s2 += static_cast<int32_t>(wp[wo[p + 2] + eff[p + 2]]);
-            s3 += static_cast<int32_t>(wp[wo[p + 3] + eff[p + 3]]);
-        }
-        const int32_t sum = (s0 + s1) + (s2 + s3);
-        return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(sum + 4), -SCORE_MAX, SCORE_MAX));
+        return eval_linear_from_eff(child_ply, eff, child_disc_p);
 #endif
     }
 
@@ -761,11 +1032,11 @@ public:
                 v[k] = vsubq_u16(vld1q_u16(mp + off), vld1q_u16(cur.idx + off));
             }
         }
-        return eval_score_from_regs(ply, v, cur.p_cnt);
+        return eval_score_from_regs(ply, v, cur.p_cnt, cur.o_cnt, cur.cur_P, cur.cur_O);
 #else
         alignas(16) uint16_t eff[kNumPatterns];
         compute_current_eff(eff);
-        return eval_score_from_eff(ply, eff, cur.p_cnt);
+        return eval_score_from_eff(ply, eff, cur.p_cnt, cur.o_cnt, cur.cur_P, cur.cur_O);
 #endif
     }
 
@@ -776,9 +1047,9 @@ public:
         for (int k = 0; k < kNumNeonRegs; ++k) {
             v[k] = vld1q_u16(d2_st.base + k * 8);
         }
-        return eval_score_from_regs(ply, v, d2_st.my_discs);
+        return eval_score_from_regs(ply, v, d2_st.my_discs, d2_st.opp_discs, d2_st.P, d2_st.O);
 #else
-        return eval_score_from_eff(ply, d2_st.base, d2_st.my_discs);
+        return eval_score_from_eff(ply, d2_st.base, d2_st.my_discs, d2_st.opp_discs, d2_st.P, d2_st.O);
 #endif
     }
 
@@ -789,7 +1060,8 @@ public:
         }
         alignas(16) uint16_t eff[kNumPatterns];
         compute_current_eff(eff);
-        return eval_full_with_sigma(ply, eff, stack_[sp_].p_cnt);
+        const EvalFrame& cur = stack_[sp_];
+        return eval_full_with_sigma(ply, eff, cur.p_cnt, cur.o_cnt, cur.cur_P, cur.cur_O);
     }
 
     EvalOutput evaluate(uint64_t P, uint64_t O, int ply) const noexcept {
@@ -800,35 +1072,26 @@ public:
         alignas(16) uint16_t eff[kNumPatterns];
         extract_indices(P, O, eff);
         const uint8_t p_cnt = kHasSurplus ? static_cast<uint8_t>(bb::popcount(P)) : 0u;
+        const uint8_t o_cnt = kHasGlobalFeats ? static_cast<uint8_t>(bb::popcount(O)) : 0u;
         if (!use_sigma_) {
 #if defined(__ARM_NEON) || defined(__aarch64__)
             uint16x8_t v[kNumNeonRegs];
             for (int k = 0; k < kNumNeonRegs; ++k) {
                 v[k] = vld1q_u16(eff + k * 8);
             }
-            return EvalOutput{eval_score_from_regs(ply, v, p_cnt), 0u};
+            return EvalOutput{eval_score_from_regs(ply, v, p_cnt, o_cnt, P, O), 0u};
 #else
-            return EvalOutput{eval_score_from_eff(ply, eff, p_cnt), 0u};
+            return EvalOutput{eval_score_from_eff(ply, eff, p_cnt, o_cnt, P, O), 0u};
 #endif
         }
-        return eval_full_with_sigma(ply, eff, p_cnt);
+        return eval_full_with_sigma(ply, eff, p_cnt, o_cnt, P, O);
     }
 
     EvalOutput evaluate_stateless_fast(uint64_t P, uint64_t O, int ply) const noexcept {
         alignas(16) uint16_t eff[kNumPatterns];
         extract_indices(P, O, eff);
-        const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
-        const int16_t*  wp = tab.w;
-        const uint32_t* wo = tables().w_off.data();
-        int32_t sum = tab.linear_bias;
-        if constexpr (kHasSurplus) {
-            sum += static_cast<int32_t>(tab.surplus[static_cast<uint8_t>(bb::popcount(P))]);
-        }
-        for (int p = 0; p < kNumPatterns; ++p) {
-            sum += static_cast<int32_t>(wp[wo[p] + eff[p]]);
-        }
-        const int16_t sc = static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(sum + 4), -SCORE_MAX, SCORE_MAX));
-        return EvalOutput{sc, 0u};
+        const uint8_t p_cnt = kHasSurplus ? static_cast<uint8_t>(bb::popcount(P)) : 0u;
+        return EvalOutput{eval_linear_from_eff(ply, eff, p_cnt), 0u};
     }
 
     EvalOutput evaluate_lazy(uint64_t P, uint64_t O, int ply,
@@ -1088,6 +1351,13 @@ private:
              + static_cast<int32_t>(base[static_cast<uint16_t>(q >> 48)]);
     }
 
+    static inline int32_t sum4_same_type_i8(const int8_t* base, uint64_t q) noexcept {
+        return static_cast<int32_t>(base[static_cast<uint16_t>(q)])
+             + static_cast<int32_t>(base[static_cast<uint16_t>(q >> 16)])
+             + static_cast<int32_t>(base[static_cast<uint16_t>(q >> 32)])
+             + static_cast<int32_t>(base[static_cast<uint16_t>(q >> 48)]);
+    }
+
     static inline int32_t sum4_split22(const int16_t* b0, const int16_t* b1, uint64_t q) noexcept {
         return static_cast<int32_t>(b0[static_cast<uint16_t>(q)])
              + static_cast<int32_t>(b0[static_cast<uint16_t>(q >> 16)])
@@ -1095,7 +1365,8 @@ private:
              + static_cast<int32_t>(b1[static_cast<uint16_t>(q >> 48)]);
     }
 
-    static inline int32_t eval_nl_head_neon(const StageTable& tab, int32x4_t vg0, int32x4_t vg1) noexcept {
+    template <typename TabT>
+    static inline int32_t eval_nl_head_neon(const TabT& tab, int32x4_t vg0, int32x4_t vg1) noexcept {
         const int32x4_t vmin = vdupq_n_s32(-255);
         const int32x4_t vmax = vdupq_n_s32(255);
         const int32x4_t x0 = vminq_s32(vmaxq_s32(vrshrq_n_s32(vg0, 7), vmin), vmax);
@@ -1114,9 +1385,11 @@ private:
         return asr32<4>(nl_q3 + 8);
     }
 
-    inline int16_t eval_linear_from_regs(int ply, const uint16x8_t v[kNumNeonRegs], uint8_t disc_p) const noexcept {
-        const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
-        const int16_t* wp = tab.w;
+    static inline int32_t v3_linear_q3_from_regs(const StageTableV3& tab,
+                                                 const uint16x8_t v[kNumNeonRegs],
+                                                 uint8_t disc_p) noexcept {
+        const int8_t*  w8  = tab.w_i8;
+        const int16_t* w16 = tab.w_i16;
         const uint64x2_t q0 = vreinterpretq_u64_u16(v[0]);
         const uint64x2_t q1 = vreinterpretq_u64_u16(v[1]);
         const uint64x2_t q2 = vreinterpretq_u64_u16(v[2]);
@@ -1126,61 +1399,130 @@ private:
         const uint64x2_t q6 = vreinterpretq_u64_u16(v[6]);
         const uint64x2_t q7 = vreinterpretq_u64_u16(v[7]);
 
-        const int32_t g0    = sum4_same_type(wp + kTypeOff[0],  vgetq_lane_u64(q0, 0)) + sum4_same_type(wp + kTypeOff[1],  vgetq_lane_u64(q0, 1));
-        const int32_t g7_hi = sum4_same_type(wp + kTypeOff[15], vgetq_lane_u64(q7, 1));
-        const int32_t g1    = sum4_same_type(wp + kTypeOff[2],  vgetq_lane_u64(q1, 0)) + sum4_same_type(wp + kTypeOff[3],  vgetq_lane_u64(q1, 1));
-        const int32_t g2    = sum4_same_type(wp + kTypeOff[4],  vgetq_lane_u64(q2, 0)) + sum4_same_type(wp + kTypeOff[4],  vgetq_lane_u64(q2, 1));
-        const int32_t g3    = sum4_same_type(wp + kTypeOff[5],  vgetq_lane_u64(q3, 0)) + sum4_same_type(wp + kTypeOff[6],  vgetq_lane_u64(q3, 1));
-        const int32_t g4    = sum4_same_type(wp + kTypeOff[7],  vgetq_lane_u64(q4, 0)) + sum4_same_type(wp + kTypeOff[8],  vgetq_lane_u64(q4, 1));
-        const int32_t g5    = sum4_same_type(wp + kTypeOff[9],  vgetq_lane_u64(q5, 0)) + sum4_split22(wp + kTypeOff[10], wp + kTypeOff[11], vgetq_lane_u64(q5, 1));
-        const int32_t g6    = sum4_same_type(wp + kTypeOff[12], vgetq_lane_u64(q6, 0)) + sum4_same_type(wp + kTypeOff[13], vgetq_lane_u64(q6, 1));
-        const int32_t g7_lo = sum4_same_type(wp + kTypeOff[14], vgetq_lane_u64(q7, 0));
-        const int32_t g7    = g7_lo + g7_hi;
+        // Scale 8/disc types: 0, 1, 3, 4 (8 insts), 14 -> shift << 7 to Q3 (1024/disc)
+        const int32_t s8_0  = sum4_same_type_i8(w8 + kV3I8Off[0],  vgetq_lane_u64(q0, 0))
+                            + sum4_same_type_i8(w8 + kV3I8Off[1],  vgetq_lane_u64(q0, 1));
+        const int32_t s8_1  = sum4_same_type_i8(w8 + kV3I8Off[3],  vgetq_lane_u64(q1, 1))
+                            + sum4_same_type_i8(w8 + kV3I8Off[14], vgetq_lane_u64(q7, 0));
+        const int32_t s8_2  = sum4_same_type_i8(w8 + kV3I8Off[4],  vgetq_lane_u64(q2, 0))
+                            + sum4_same_type_i8(w8 + kV3I8Off[4],  vgetq_lane_u64(q2, 1));
+        const int32_t sum_i8_8 = s8_0 + s8_1 + s8_2;
 
-        int32_t total_q3 = tab.linear_bias + ((g0 + g1) + (g2 + g3)) + ((g4 + g5) + (g6 + g7));
-        if constexpr (kHasSurplus) {
-            total_q3 += static_cast<int32_t>(tab.surplus[disc_p]);
-        } else {
-            (void)disc_p;
-        }
-        return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
+        // Scale 16/disc types: 2, 5, 6, 7, 8, 9, 10 (2 insts), 15 -> shift << 6 to Q3
+        const uint64_t q5_hi = vgetq_lane_u64(q5, 1);
+        const int32_t s16_0 = sum4_same_type_i8(w8 + kV3I8Off[2],  vgetq_lane_u64(q1, 0))
+                            + sum4_same_type_i8(w8 + kV3I8Off[5],  vgetq_lane_u64(q3, 0));
+        const int32_t s16_1 = sum4_same_type_i8(w8 + kV3I8Off[6],  vgetq_lane_u64(q3, 1))
+                            + sum4_same_type_i8(w8 + kV3I8Off[7],  vgetq_lane_u64(q4, 0));
+        const int32_t s16_2 = sum4_same_type_i8(w8 + kV3I8Off[8],  vgetq_lane_u64(q4, 1))
+                            + sum4_same_type_i8(w8 + kV3I8Off[9],  vgetq_lane_u64(q5, 0));
+        const int32_t s16_3 = sum4_same_type_i8(w8 + kV3I8Off[15], vgetq_lane_u64(q7, 1))
+                            + static_cast<int32_t>(w8[kV3I8Off[10] + static_cast<uint16_t>(q5_hi)])
+                            + static_cast<int32_t>(w8[kV3I8Off[10] + static_cast<uint16_t>(q5_hi >> 16)]);
+        const int32_t sum_i8_16 = (s16_0 + s16_1) + (s16_2 + s16_3);
+
+        // Scale 1024/disc (int16) types: 11 (2 insts), 12 (4 insts), 13 (4 insts)
+        const int32_t sum_i16 =
+              static_cast<int32_t>(w16[kV3I16Off[11] + static_cast<uint16_t>(q5_hi >> 32)])
+            + static_cast<int32_t>(w16[kV3I16Off[11] + static_cast<uint16_t>(q5_hi >> 48)])
+            + sum4_same_type(w16 + kV3I16Off[12], vgetq_lane_u64(q6, 0))
+            + sum4_same_type(w16 + kV3I16Off[13], vgetq_lane_u64(q6, 1));
+
+        return tab.linear_bias + sum_i16 + (sum_i8_8 << 7) + (sum_i8_16 << 6)
+             + static_cast<int32_t>(tab.surplus[disc_p]);
     }
 
-    inline int16_t eval_score_from_regs(int ply, const uint16x8_t v[kNumNeonRegs], uint8_t disc_p) const noexcept {
+    inline int16_t eval_linear_from_regs(int ply, const uint16x8_t v[kNumNeonRegs], uint8_t disc_p) const noexcept {
         const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
-        const int16_t* wp = tab.w;
-        const uint64x2_t q0 = vreinterpretq_u64_u16(v[0]);
-        const uint64x2_t q1 = vreinterpretq_u64_u16(v[1]);
-        const uint64x2_t q2 = vreinterpretq_u64_u16(v[2]);
-        const uint64x2_t q3 = vreinterpretq_u64_u16(v[3]);
-        const uint64x2_t q4 = vreinterpretq_u64_u16(v[4]);
-        const uint64x2_t q5 = vreinterpretq_u64_u16(v[5]);
-        const uint64x2_t q6 = vreinterpretq_u64_u16(v[6]);
-        const uint64x2_t q7 = vreinterpretq_u64_u16(v[7]);
-
-        const int32_t g0    = sum4_same_type(wp + kTypeOff[0],  vgetq_lane_u64(q0, 0)) + sum4_same_type(wp + kTypeOff[1],  vgetq_lane_u64(q0, 1));
-        const int32_t g7_hi = sum4_same_type(wp + kTypeOff[15], vgetq_lane_u64(q7, 1));
-        const int32_t g1    = sum4_same_type(wp + kTypeOff[2],  vgetq_lane_u64(q1, 0)) + sum4_same_type(wp + kTypeOff[3],  vgetq_lane_u64(q1, 1));
-        const int32_t g2    = sum4_same_type(wp + kTypeOff[4],  vgetq_lane_u64(q2, 0)) + sum4_same_type(wp + kTypeOff[4],  vgetq_lane_u64(q2, 1));
-        const int32_t g3    = sum4_same_type(wp + kTypeOff[5],  vgetq_lane_u64(q3, 0)) + sum4_same_type(wp + kTypeOff[6],  vgetq_lane_u64(q3, 1));
-        const int32_t g4    = sum4_same_type(wp + kTypeOff[7],  vgetq_lane_u64(q4, 0)) + sum4_same_type(wp + kTypeOff[8],  vgetq_lane_u64(q4, 1));
-        const int32_t g5    = sum4_same_type(wp + kTypeOff[9],  vgetq_lane_u64(q5, 0)) + sum4_split22(wp + kTypeOff[10], wp + kTypeOff[11], vgetq_lane_u64(q5, 1));
-        const int32_t g6    = sum4_same_type(wp + kTypeOff[12], vgetq_lane_u64(q6, 0)) + sum4_same_type(wp + kTypeOff[13], vgetq_lane_u64(q6, 1));
-        const int32_t g7_lo = sum4_same_type(wp + kTypeOff[14], vgetq_lane_u64(q7, 0));
-        const int32_t g7    = g7_lo + g7_hi;
-
-        int32_t total_q3 = tab.linear_bias + ((g0 + g1) + (g2 + g3)) + ((g4 + g5) + (g6 + g7));
-        if constexpr (kHasSurplus) {
-            total_q3 += static_cast<int32_t>(tab.surplus[disc_p]);
+        if constexpr (PatternVer == 3) {
+            const int32_t total_q3 = v3_linear_q3_from_regs(tab, v, disc_p);
+            return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
         } else {
-            (void)disc_p;
+            const int16_t* wp = tab.w;
+            const uint64x2_t q0 = vreinterpretq_u64_u16(v[0]);
+            const uint64x2_t q1 = vreinterpretq_u64_u16(v[1]);
+            const uint64x2_t q2 = vreinterpretq_u64_u16(v[2]);
+            const uint64x2_t q3 = vreinterpretq_u64_u16(v[3]);
+            const uint64x2_t q4 = vreinterpretq_u64_u16(v[4]);
+            const uint64x2_t q5 = vreinterpretq_u64_u16(v[5]);
+            const uint64x2_t q6 = vreinterpretq_u64_u16(v[6]);
+            const uint64x2_t q7 = vreinterpretq_u64_u16(v[7]);
+
+            const int32_t g0    = sum4_same_type(wp + kTypeOff[0],  vgetq_lane_u64(q0, 0)) + sum4_same_type(wp + kTypeOff[1],  vgetq_lane_u64(q0, 1));
+            const int32_t g7_hi = sum4_same_type(wp + kTypeOff[15], vgetq_lane_u64(q7, 1));
+            const int32_t g1    = sum4_same_type(wp + kTypeOff[2],  vgetq_lane_u64(q1, 0)) + sum4_same_type(wp + kTypeOff[3],  vgetq_lane_u64(q1, 1));
+            const int32_t g2    = sum4_same_type(wp + kTypeOff[4],  vgetq_lane_u64(q2, 0)) + sum4_same_type(wp + kTypeOff[4],  vgetq_lane_u64(q2, 1));
+            const int32_t g3    = sum4_same_type(wp + kTypeOff[5],  vgetq_lane_u64(q3, 0)) + sum4_same_type(wp + kTypeOff[6],  vgetq_lane_u64(q3, 1));
+            const int32_t g4    = sum4_same_type(wp + kTypeOff[7],  vgetq_lane_u64(q4, 0)) + sum4_same_type(wp + kTypeOff[8],  vgetq_lane_u64(q4, 1));
+            const int32_t g5    = sum4_same_type(wp + kTypeOff[9],  vgetq_lane_u64(q5, 0)) + sum4_split22(wp + kTypeOff[10], wp + kTypeOff[11], vgetq_lane_u64(q5, 1));
+            const int32_t g6    = sum4_same_type(wp + kTypeOff[12], vgetq_lane_u64(q6, 0)) + sum4_same_type(wp + kTypeOff[13], vgetq_lane_u64(q6, 1));
+            const int32_t g7_lo = sum4_same_type(wp + kTypeOff[14], vgetq_lane_u64(q7, 0));
+            const int32_t g7    = g7_lo + g7_hi;
+
+            int32_t total_q3 = tab.linear_bias + ((g0 + g1) + (g2 + g3)) + ((g4 + g5) + (g6 + g7));
+            if constexpr (kHasSurplus) {
+                total_q3 += static_cast<int32_t>(tab.surplus[disc_p]);
+            } else {
+                (void)disc_p;
+            }
+            return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
         }
-        if (use_nl_head_ && tab.nl_enabled) {
-            const int32x4_t vg0 = {g0, g1, g2, g3};
-            const int32x4_t vg1 = {g4, g5, g6, g7};
-            total_q3 += eval_nl_head_neon(tab, vg0, vg1);
+    }
+
+    inline int16_t eval_score_from_regs(int ply, const uint16x8_t v[kNumNeonRegs],
+                                        uint8_t disc_p, uint8_t disc_o,
+                                        uint64_t P, uint64_t O) const noexcept {
+        const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
+        if constexpr (PatternVer == 3) {
+            int32_t total_q3 = v3_linear_q3_from_regs(tab, v, disc_p);
+            const uint8_t pmask    = quad_parity_mask(P, O);
+            const uint8_t pot_idx  = potmob_diff_idx(P, O);
+            const uint8_t stab_idx = edge_stab_diff_idx(P, O);
+            total_q3 += static_cast<int32_t>(tab.parity_lut[pmask])
+                      + static_cast<int32_t>(tab.potmob_diff[pot_idx])
+                      + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
+            if (use_nl_head_ && tab.qb_enabled) {
+                alignas(16) uint16_t eff[kNumPatterns];
+                for (int k = 0; k < kNumNeonRegs; ++k) vst1q_u16(eff + k * 8, v[k]);
+                total_q3 += eval_quad_bilinear_q3(tab, eff, pmask, disc_p, disc_o);
+            }
+            return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
+        } else {
+            (void)disc_o; (void)P; (void)O;
+            const int16_t* wp = tab.w;
+            const uint64x2_t q0 = vreinterpretq_u64_u16(v[0]);
+            const uint64x2_t q1 = vreinterpretq_u64_u16(v[1]);
+            const uint64x2_t q2 = vreinterpretq_u64_u16(v[2]);
+            const uint64x2_t q3 = vreinterpretq_u64_u16(v[3]);
+            const uint64x2_t q4 = vreinterpretq_u64_u16(v[4]);
+            const uint64x2_t q5 = vreinterpretq_u64_u16(v[5]);
+            const uint64x2_t q6 = vreinterpretq_u64_u16(v[6]);
+            const uint64x2_t q7 = vreinterpretq_u64_u16(v[7]);
+
+            const int32_t g0    = sum4_same_type(wp + kTypeOff[0],  vgetq_lane_u64(q0, 0)) + sum4_same_type(wp + kTypeOff[1],  vgetq_lane_u64(q0, 1));
+            const int32_t g7_hi = sum4_same_type(wp + kTypeOff[15], vgetq_lane_u64(q7, 1));
+            const int32_t g1    = sum4_same_type(wp + kTypeOff[2],  vgetq_lane_u64(q1, 0)) + sum4_same_type(wp + kTypeOff[3],  vgetq_lane_u64(q1, 1));
+            const int32_t g2    = sum4_same_type(wp + kTypeOff[4],  vgetq_lane_u64(q2, 0)) + sum4_same_type(wp + kTypeOff[4],  vgetq_lane_u64(q2, 1));
+            const int32_t g3    = sum4_same_type(wp + kTypeOff[5],  vgetq_lane_u64(q3, 0)) + sum4_same_type(wp + kTypeOff[6],  vgetq_lane_u64(q3, 1));
+            const int32_t g4    = sum4_same_type(wp + kTypeOff[7],  vgetq_lane_u64(q4, 0)) + sum4_same_type(wp + kTypeOff[8],  vgetq_lane_u64(q4, 1));
+            const int32_t g5    = sum4_same_type(wp + kTypeOff[9],  vgetq_lane_u64(q5, 0)) + sum4_split22(wp + kTypeOff[10], wp + kTypeOff[11], vgetq_lane_u64(q5, 1));
+            const int32_t g6    = sum4_same_type(wp + kTypeOff[12], vgetq_lane_u64(q6, 0)) + sum4_same_type(wp + kTypeOff[13], vgetq_lane_u64(q6, 1));
+            const int32_t g7_lo = sum4_same_type(wp + kTypeOff[14], vgetq_lane_u64(q7, 0));
+            const int32_t g7    = g7_lo + g7_hi;
+
+            int32_t total_q3 = tab.linear_bias + ((g0 + g1) + (g2 + g3)) + ((g4 + g5) + (g6 + g7));
+            if constexpr (kHasSurplus) {
+                total_q3 += static_cast<int32_t>(tab.surplus[disc_p]);
+            } else {
+                (void)disc_p;
+            }
+            if (use_nl_head_ && tab.nl_enabled) {
+                const int32x4_t vg0 = {g0, g1, g2, g3};
+                const int32x4_t vg1 = {g4, g5, g6, g7};
+                total_q3 += eval_nl_head_neon(tab, vg0, vg1);
+            }
+            return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
         }
-        return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
     }
 #endif
 
@@ -1229,8 +1571,9 @@ private:
         out_nf = nf;
     }
 
-    // L1-resident 8 -> 8 (SCReLU) -> 1 residual head (bit-exact NEON & scalar).
-    static inline int32_t eval_nl_head(const StageTable& tab, const int32_t g[kNumGroups]) noexcept {
+    // L1-resident 8 -> 8 (SCReLU) -> 1 residual head (bit-exact NEON & scalar, v1/v2 only).
+    template <typename TabT>
+    static inline int32_t eval_nl_head(const TabT& tab, const int32_t g[kNumGroups]) noexcept {
         alignas(16) int16_t x[kNumGroups];
         for (int k = 0; k < kNumGroups; ++k) {
             x[k] = static_cast<int16_t>(std::clamp<int32_t>(asr32<7>(g[k] + 64), -255, 255));
@@ -1263,17 +1606,41 @@ private:
 #endif
     }
 
-    inline int16_t eval_score_from_eff(int ply, const uint16_t eff[kNumPatterns], uint8_t disc_p) const noexcept {
-        const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
-        const int16_t*  wp = tab.w;
-        const uint32_t* wo = tables().w_off.data();
+    static inline int32_t v3_linear_q3_from_eff(const StageTableV3& tab,
+                                                const uint16_t eff[kNumPatterns],
+                                                uint8_t disc_p) noexcept {
+        const int8_t*  w8  = tab.w_i8;
+        const int16_t* w16 = tab.w_i16;
+        int32_t sum_i8_8  = 0;
+        int32_t sum_i8_16 = 0;
+        int32_t sum_i16   = 0;
+        for (int p = 0;  p < 8;  ++p) sum_i8_8  += w8[kV3I8Off[p < 4 ? 0 : 1] + eff[p]];
+        for (int p = 8;  p < 12; ++p) sum_i8_16 += w8[kV3I8Off[2]  + eff[p]];
+        for (int p = 12; p < 16; ++p) sum_i8_8  += w8[kV3I8Off[3]  + eff[p]];
+        for (int p = 16; p < 24; ++p) sum_i8_8  += w8[kV3I8Off[4]  + eff[p]];
+        for (int p = 24; p < 28; ++p) sum_i8_16 += w8[kV3I8Off[5]  + eff[p]];
+        for (int p = 28; p < 32; ++p) sum_i8_16 += w8[kV3I8Off[6]  + eff[p]];
+        for (int p = 32; p < 36; ++p) sum_i8_16 += w8[kV3I8Off[7]  + eff[p]];
+        for (int p = 36; p < 40; ++p) sum_i8_16 += w8[kV3I8Off[8]  + eff[p]];
+        for (int p = 40; p < 44; ++p) sum_i8_16 += w8[kV3I8Off[9]  + eff[p]];
+        for (int p = 44; p < 46; ++p) sum_i8_16 += w8[kV3I8Off[10] + eff[p]];
+        for (int p = 46; p < 48; ++p) sum_i16   += w16[kV3I16Off[11] + eff[p]];
+        for (int p = 48; p < 52; ++p) sum_i16   += w16[kV3I16Off[12] + eff[p]];
+        for (int p = 52; p < 56; ++p) sum_i16   += w16[kV3I16Off[13] + eff[p]];
+        for (int p = 56; p < 60; ++p) sum_i8_8  += w8[kV3I8Off[14] + eff[p]];
+        for (int p = 60; p < 64; ++p) sum_i8_16 += w8[kV3I8Off[15] + eff[p]];
+        return tab.linear_bias + sum_i16 + (sum_i8_8 << 7) + (sum_i8_16 << 6)
+             + static_cast<int32_t>(tab.surplus[disc_p]);
+    }
 
-        if (!use_nl_head_ || !tab.nl_enabled) {
-            if constexpr (kPrefetchDist > 0) {
-                for (int p = 0; p < kPrefetchDist * 4 && p < kNumPatterns; ++p) {
-                    __builtin_prefetch(wp + wo[p] + eff[p], 0, kPrefetchLoc);
-                }
-            }
+    inline int16_t eval_linear_from_eff(int ply, const uint16_t eff[kNumPatterns], uint8_t disc_p) const noexcept {
+        const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
+        if constexpr (PatternVer == 3) {
+            const int32_t total_q3 = v3_linear_q3_from_eff(tab, eff, disc_p);
+            return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
+        } else {
+            const int16_t*  wp = tab.w;
+            const uint32_t* wo = tables().w_off.data();
             int32_t s0 = tab.linear_bias, s1 = 0, s2 = 0, s3 = 0;
             if constexpr (kHasSurplus) {
                 s0 += static_cast<int32_t>(tab.surplus[disc_p]);
@@ -1281,70 +1648,117 @@ private:
                 (void)disc_p;
             }
             for (int p = 0; p < kNumPatterns; p += 4) {
-                if constexpr (kPrefetchDist > 0) {
-                    const int pf = p + kPrefetchDist * 4;
-                    if (pf < kNumPatterns) {
-                        __builtin_prefetch(wp + wo[pf + 0] + eff[pf + 0], 0, kPrefetchLoc);
-                        __builtin_prefetch(wp + wo[pf + 1] + eff[pf + 1], 0, kPrefetchLoc);
-                        __builtin_prefetch(wp + wo[pf + 2] + eff[pf + 2], 0, kPrefetchLoc);
-                        __builtin_prefetch(wp + wo[pf + 3] + eff[pf + 3], 0, kPrefetchLoc);
-                    }
-                }
                 s0 += static_cast<int32_t>(wp[wo[p + 0] + eff[p + 0]]);
                 s1 += static_cast<int32_t>(wp[wo[p + 1] + eff[p + 1]]);
                 s2 += static_cast<int32_t>(wp[wo[p + 2] + eff[p + 2]]);
                 s3 += static_cast<int32_t>(wp[wo[p + 3] + eff[p + 3]]);
             }
-            const int32_t total_q3 = (s0 + s1) + (s2 + s3);
-            return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
+            const int32_t sum = (s0 + s1) + (s2 + s3);
+            return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(sum + 4), -SCORE_MAX, SCORE_MAX));
         }
+    }
 
-        if constexpr (kPrefetchDist > 0) {
-            for (int grp = 0; grp < kPrefetchDist && grp < kNumGroups; ++grp) {
-                const int pb = grp * kGroupSize;
-                for (int k = 0; k < kGroupSize; ++k) {
-                    __builtin_prefetch(wp + wo[pb + k] + eff[pb + k], 0, kPrefetchLoc);
-                }
+    inline int16_t eval_score_from_eff(int ply, const uint16_t eff[kNumPatterns],
+                                       uint8_t disc_p, uint8_t disc_o,
+                                       uint64_t P, uint64_t O) const noexcept {
+        const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
+        if constexpr (PatternVer == 3) {
+            int32_t total_q3 = v3_linear_q3_from_eff(tab, eff, disc_p);
+            const uint8_t pmask    = quad_parity_mask(P, O);
+            const uint8_t pot_idx  = potmob_diff_idx(P, O);
+            const uint8_t stab_idx = edge_stab_diff_idx(P, O);
+            total_q3 += static_cast<int32_t>(tab.parity_lut[pmask])
+                      + static_cast<int32_t>(tab.potmob_diff[pot_idx])
+                      + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
+            if (use_nl_head_ && tab.qb_enabled) {
+                total_q3 += eval_quad_bilinear_q3(tab, eff, pmask, disc_p, disc_o);
             }
-        }
-
-        int32_t g[kNumGroups];
-        int32_t lin_q3 = tab.linear_bias;
-        if constexpr (kHasSurplus) {
-            lin_q3 += static_cast<int32_t>(tab.surplus[disc_p]);
+            return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
         } else {
-            (void)disc_p;
-        }
-        for (int grp = 0; grp < kNumGroups; ++grp) {
+            (void)disc_o; (void)P; (void)O;
+            const int16_t*  wp = tab.w;
+            const uint32_t* wo = tables().w_off.data();
+
+            if (!use_nl_head_ || !tab.nl_enabled) {
+                if constexpr (kPrefetchDist > 0) {
+                    for (int p = 0; p < kPrefetchDist * 4 && p < kNumPatterns; ++p) {
+                        __builtin_prefetch(wp + wo[p] + eff[p], 0, kPrefetchLoc);
+                    }
+                }
+                int32_t s0 = tab.linear_bias, s1 = 0, s2 = 0, s3 = 0;
+                if constexpr (kHasSurplus) {
+                    s0 += static_cast<int32_t>(tab.surplus[disc_p]);
+                } else {
+                    (void)disc_p;
+                }
+                for (int p = 0; p < kNumPatterns; p += 4) {
+                    if constexpr (kPrefetchDist > 0) {
+                        const int pf = p + kPrefetchDist * 4;
+                        if (pf < kNumPatterns) {
+                            __builtin_prefetch(wp + wo[pf + 0] + eff[pf + 0], 0, kPrefetchLoc);
+                            __builtin_prefetch(wp + wo[pf + 1] + eff[pf + 1], 0, kPrefetchLoc);
+                            __builtin_prefetch(wp + wo[pf + 2] + eff[pf + 2], 0, kPrefetchLoc);
+                            __builtin_prefetch(wp + wo[pf + 3] + eff[pf + 3], 0, kPrefetchLoc);
+                        }
+                    }
+                    s0 += static_cast<int32_t>(wp[wo[p + 0] + eff[p + 0]]);
+                    s1 += static_cast<int32_t>(wp[wo[p + 1] + eff[p + 1]]);
+                    s2 += static_cast<int32_t>(wp[wo[p + 2] + eff[p + 2]]);
+                    s3 += static_cast<int32_t>(wp[wo[p + 3] + eff[p + 3]]);
+                }
+                const int32_t total_q3 = (s0 + s1) + (s2 + s3);
+                return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
+            }
+
             if constexpr (kPrefetchDist > 0) {
-                const int pf_grp = grp + kPrefetchDist;
-                if (pf_grp < kNumGroups) {
-                    const int pb = pf_grp * kGroupSize;
+                for (int grp = 0; grp < kPrefetchDist && grp < kNumGroups; ++grp) {
+                    const int pb = grp * kGroupSize;
                     for (int k = 0; k < kGroupSize; ++k) {
                         __builtin_prefetch(wp + wo[pb + k] + eff[pb + k], 0, kPrefetchLoc);
                     }
                 }
             }
-            const int base = grp * kGroupSize;
-            const int32_t gs =
-                (static_cast<int32_t>(wp[wo[base + 0] + eff[base + 0]]) +
-                 static_cast<int32_t>(wp[wo[base + 1] + eff[base + 1]])) +
-                (static_cast<int32_t>(wp[wo[base + 2] + eff[base + 2]]) +
-                 static_cast<int32_t>(wp[wo[base + 3] + eff[base + 3]])) +
-                (static_cast<int32_t>(wp[wo[base + 4] + eff[base + 4]]) +
-                 static_cast<int32_t>(wp[wo[base + 5] + eff[base + 5]])) +
-                (static_cast<int32_t>(wp[wo[base + 6] + eff[base + 6]]) +
-                 static_cast<int32_t>(wp[wo[base + 7] + eff[base + 7]]));
-            g[grp] = gs;
-            lin_q3 += gs;
-        }
 
-        const int32_t total_q3 = lin_q3 + eval_nl_head(tab, g);
-        return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
+            int32_t g[kNumGroups];
+            int32_t lin_q3 = tab.linear_bias;
+            if constexpr (kHasSurplus) {
+                lin_q3 += static_cast<int32_t>(tab.surplus[disc_p]);
+            } else {
+                (void)disc_p;
+            }
+            for (int grp = 0; grp < kNumGroups; ++grp) {
+                if constexpr (kPrefetchDist > 0) {
+                    const int pf_grp = grp + kPrefetchDist;
+                    if (pf_grp < kNumGroups) {
+                        const int pb = pf_grp * kGroupSize;
+                        for (int k = 0; k < kGroupSize; ++k) {
+                            __builtin_prefetch(wp + wo[pb + k] + eff[pb + k], 0, kPrefetchLoc);
+                        }
+                    }
+                }
+                const int base = grp * kGroupSize;
+                const int32_t gs =
+                    (static_cast<int32_t>(wp[wo[base + 0] + eff[base + 0]]) +
+                     static_cast<int32_t>(wp[wo[base + 1] + eff[base + 1]])) +
+                    (static_cast<int32_t>(wp[wo[base + 2] + eff[base + 2]]) +
+                     static_cast<int32_t>(wp[wo[base + 3] + eff[base + 3]])) +
+                    (static_cast<int32_t>(wp[wo[base + 4] + eff[base + 4]]) +
+                     static_cast<int32_t>(wp[wo[base + 5] + eff[base + 5]])) +
+                    (static_cast<int32_t>(wp[wo[base + 6] + eff[base + 6]]) +
+                     static_cast<int32_t>(wp[wo[base + 7] + eff[base + 7]]));
+                g[grp] = gs;
+                lin_q3 += gs;
+            }
+
+            const int32_t total_q3 = lin_q3 + eval_nl_head(tab, g);
+            return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
+        }
     }
 
-    inline EvalOutput eval_full_with_sigma(int ply, const uint16_t eff[kNumPatterns], uint8_t disc_p) const noexcept {
-        const int16_t sc = eval_score_from_eff(ply, eff, disc_p);
+    inline EvalOutput eval_full_with_sigma(int ply, const uint16_t eff[kNumPatterns],
+                                           uint8_t disc_p, uint8_t disc_o,
+                                           uint64_t P, uint64_t O) const noexcept {
+        const int16_t sc = eval_score_from_eff(ply, eff, disc_p, disc_o, P, O);
         uint16_t sig = 0u;
         if (use_sigma_) {
             const uint8_t*  vp  = weights_->var_ptr(stage_idx(ply));
@@ -1374,36 +1788,63 @@ private:
         };
 
         // 16 pattern types ordered strictly by spatial group (8 groups x 8 instances = 64):
-        const std::array<BaseDef, kNumTypes> bases = {{
-            // Group 0 (8 inst): Edge+2X (4) + Edge+2C (4)
-            {10, 0, 1, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(0,5),c(0,6),c(0,7),c(1,1),c(1,6)}},
-            {10, 0, 1, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(0,5),c(0,6),c(0,7),c(1,2),c(1,5)}},
-            // Group 1 (8 inst): v1=Corner3x3(4) / v2=CornerCross10(4) + Corner3x3+Diag(4)
-            (PatternVer == 1
-                ? BaseDef{ 9, 1, 1, {c(0,0),c(0,1),c(0,2),c(1,0),c(1,1),c(1,2),c(2,0),c(2,1),c(2,2),0}}
-                : BaseDef{10, 1, 0, {c(0,0),c(1,1),c(2,2),c(3,3),c(0,1),c(1,0),c(1,2),c(2,1),c(2,3),c(3,2)}}),
-            {10, 1, 0, {c(0,0),c(0,1),c(0,2),c(1,0),c(1,1),c(1,2),c(2,0),c(2,1),c(2,2),c(3,3)}},
-            // Group 2 (8 inst): Corner2x5 (8)
-            {10, 2, 0, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(1,0),c(1,1),c(1,2),c(1,3),c(1,4)}},
-            // Group 3 (8 inst): Corner10_tri (4) + Inner3x3 (4)
-            {10, 3, 0, {c(0,0),c(0,1),c(0,2),c(0,3),c(1,0),c(1,1),c(1,2),c(2,0),c(2,1),c(3,0)}},
-            { 9, 3, 1, {c(1,1),c(1,2),c(1,3),c(2,1),c(2,2),c(2,3),c(3,1),c(3,2),c(3,3),0}},
-            // Group 4 (8 inst): Line2 (4) + Line3 (4)
-            { 8, 4, 1, {c(1,0),c(1,1),c(1,2),c(1,3),c(1,4),c(1,5),c(1,6),c(1,7),0,0}},
-            { 8, 4, 1, {c(2,0),c(2,1),c(2,2),c(2,3),c(2,4),c(2,5),c(2,6),c(2,7),0,0}},
-            // Group 5 (8 inst): Line4 (4) + Diag8 (2) + Center2x4 (2)
-            { 8, 5, 1, {c(3,0),c(3,1),c(3,2),c(3,3),c(3,4),c(3,5),c(3,6),c(3,7),0,0}},
-            { 8, 5, 1, {c(0,0),c(1,1),c(2,2),c(3,3),c(4,4),c(5,5),c(6,6),c(7,7),0,0}},
-            { 8, 5, 0, {c(2,3),c(2,4),c(3,3),c(3,4),c(4,3),c(4,4),c(5,3),c(5,4),0,0}},
-            // Group 6 (8 inst): Diag7 (4) + Diag6 (4)
-            { 7, 6, 0, {c(0,1),c(1,2),c(2,3),c(3,4),c(4,5),c(5,6),c(6,7),0,0,0}},
-            { 6, 6, 0, {c(0,2),c(1,3),c(2,4),c(3,5),c(4,6),c(5,7),0,0,0,0}},
-            // Group 7 (8 inst): Diag5 (4) + v1=Diag4(4) / v2=MidWedge10(4)
-            { 5, 7, 0, {c(0,3),c(1,4),c(2,5),c(3,6),c(4,7),0,0,0,0,0}},
-            (PatternVer == 1
-                ? BaseDef{ 4, 7, 0, {c(0,4),c(1,5),c(2,6),c(3,7),0,0,0,0,0,0}}
-                : BaseDef{10, 7, 0, {c(1,2),c(1,3),c(1,4),c(1,5),c(2,1),c(2,2),c(2,3),c(2,4),c(2,5),c(2,6)}})
-        }};
+        const std::array<BaseDef, kNumTypes> bases = (PatternVer == 3)
+            ? std::array<BaseDef, kNumTypes>{{
+                // G0 (8): Edge+2X (4, var) + Edge+2C (4, var)
+                {10, 0, 1, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(0,5),c(0,6),c(0,7),c(1,1),c(1,6)}},
+                {10, 0, 1, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(0,5),c(0,6),c(0,7),c(1,2),c(1,5)}},
+                // G1 (8): CornerCross10 (4) + Corner3x3+Diag (4)
+                {10, 1, 0, {c(0,0),c(1,1),c(2,2),c(3,3),c(0,1),c(1,0),c(1,2),c(2,1),c(2,3),c(3,2)}},
+                {10, 1, 0, {c(0,0),c(0,1),c(0,2),c(1,0),c(1,1),c(1,2),c(2,0),c(2,1),c(2,2),c(3,3)}},
+                // G2 (8): Corner2x5 (8)
+                {10, 2, 0, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(1,0),c(1,1),c(1,2),c(1,3),c(1,4)}},
+                // G3 (8): Corner10_tri (4) + Inner3x3+Corner (4)
+                {10, 3, 0, {c(0,0),c(0,1),c(0,2),c(0,3),c(1,0),c(1,1),c(1,2),c(2,0),c(2,1),c(3,0)}},
+                {10, 3, 0, {c(0,0),c(1,1),c(1,2),c(1,3),c(2,1),c(2,2),c(2,3),c(3,1),c(3,2),c(3,3)}},
+                // G4 (8): Line2+2C (4) + Line3+2B (4)
+                {10, 4, 0, {c(1,0),c(1,1),c(1,2),c(1,3),c(1,4),c(1,5),c(1,6),c(1,7),c(0,1),c(0,6)}},
+                {10, 4, 0, {c(2,0),c(2,1),c(2,2),c(2,3),c(2,4),c(2,5),c(2,6),c(2,7),c(1,0),c(1,7)}},
+                // G5 (8): Line4+2B (4) + Diag8+Center2 (2) + Center2x4 (2, var, i16)
+                {10, 5, 0, {c(3,0),c(3,1),c(3,2),c(3,3),c(3,4),c(3,5),c(3,6),c(3,7),c(2,0),c(2,7)}},
+                {10, 5, 0, {c(0,0),c(1,1),c(2,2),c(3,3),c(4,4),c(5,5),c(6,6),c(7,7),c(3,4),c(4,3)}},
+                { 8, 5, 1, {c(2,3),c(2,4),c(3,3),c(3,4),c(4,3),c(4,4),c(5,3),c(5,4),0,0}},
+                // G6 (8): Diag7+2Corner (4, var, i16) + Diag6+2C (4, var, i16)
+                { 9, 6, 1, {c(0,1),c(1,2),c(2,3),c(3,4),c(4,5),c(5,6),c(6,7),c(0,0),c(7,7),0}},
+                { 8, 6, 1, {c(0,2),c(1,3),c(2,4),c(3,5),c(4,6),c(5,7),c(0,1),c(6,7),0,0}},
+                // G7 (8): Edge+2M (4) + MidWedge10 (4)
+                {10, 7, 0, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(0,5),c(0,6),c(0,7),c(1,3),c(1,4)}},
+                {10, 7, 0, {c(1,2),c(1,3),c(1,4),c(1,5),c(2,1),c(2,2),c(2,3),c(2,4),c(2,5),c(2,6)}}
+            }}
+            : std::array<BaseDef, kNumTypes>{{
+                // Group 0 (8 inst): Edge+2X (4) + Edge+2C (4)
+                {10, 0, 1, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(0,5),c(0,6),c(0,7),c(1,1),c(1,6)}},
+                {10, 0, 1, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(0,5),c(0,6),c(0,7),c(1,2),c(1,5)}},
+                // Group 1 (8 inst): v1=Corner3x3(4) / v2=CornerCross10(4) + Corner3x3+Diag(4)
+                (PatternVer == 1
+                    ? BaseDef{ 9, 1, 1, {c(0,0),c(0,1),c(0,2),c(1,0),c(1,1),c(1,2),c(2,0),c(2,1),c(2,2),0}}
+                    : BaseDef{10, 1, 0, {c(0,0),c(1,1),c(2,2),c(3,3),c(0,1),c(1,0),c(1,2),c(2,1),c(2,3),c(3,2)}}),
+                {10, 1, 0, {c(0,0),c(0,1),c(0,2),c(1,0),c(1,1),c(1,2),c(2,0),c(2,1),c(2,2),c(3,3)}},
+                // Group 2 (8 inst): Corner2x5 (8)
+                {10, 2, 0, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(1,0),c(1,1),c(1,2),c(1,3),c(1,4)}},
+                // Group 3 (8 inst): Corner10_tri (4) + Inner3x3 (4)
+                {10, 3, 0, {c(0,0),c(0,1),c(0,2),c(0,3),c(1,0),c(1,1),c(1,2),c(2,0),c(2,1),c(3,0)}},
+                { 9, 3, 1, {c(1,1),c(1,2),c(1,3),c(2,1),c(2,2),c(2,3),c(3,1),c(3,2),c(3,3),0}},
+                // Group 4 (8 inst): Line2 (4) + Line3 (4)
+                { 8, 4, 1, {c(1,0),c(1,1),c(1,2),c(1,3),c(1,4),c(1,5),c(1,6),c(1,7),0,0}},
+                { 8, 4, 1, {c(2,0),c(2,1),c(2,2),c(2,3),c(2,4),c(2,5),c(2,6),c(2,7),0,0}},
+                // Group 5 (8 inst): Line4 (4) + Diag8 (2) + Center2x4 (2)
+                { 8, 5, 1, {c(3,0),c(3,1),c(3,2),c(3,3),c(3,4),c(3,5),c(3,6),c(3,7),0,0}},
+                { 8, 5, 1, {c(0,0),c(1,1),c(2,2),c(3,3),c(4,4),c(5,5),c(6,6),c(7,7),0,0}},
+                { 8, 5, 0, {c(2,3),c(2,4),c(3,3),c(3,4),c(4,3),c(4,4),c(5,3),c(5,4),0,0}},
+                // Group 6 (8 inst): Diag7 (4) + Diag6 (4)
+                { 7, 6, 0, {c(0,1),c(1,2),c(2,3),c(3,4),c(4,5),c(5,6),c(6,7),0,0,0}},
+                { 6, 6, 0, {c(0,2),c(1,3),c(2,4),c(3,5),c(4,6),c(5,7),0,0,0,0}},
+                // Group 7 (8 inst): Diag5 (4) + v1=Diag4(4) / v2=MidWedge10(4)
+                { 5, 7, 0, {c(0,3),c(1,4),c(2,5),c(3,6),c(4,7),0,0,0,0,0}},
+                (PatternVer == 1
+                    ? BaseDef{ 4, 7, 0, {c(0,4),c(1,5),c(2,6),c(3,7),0,0,0,0,0,0}}
+                    : BaseDef{10, 7, 0, {c(1,2),c(1,3),c(1,4),c(1,5),c(2,1),c(2,2),c(2,3),c(2,4),c(2,5),c(2,6)}})
+            }};
 
         uint32_t pow3_arr[11];
         pow3_arr[0] = 1;
@@ -1505,10 +1946,13 @@ private:
     static constexpr int kMaxStackDepth = 96; // 60 plies + generous pass margin
     struct alignas(64) EvalFrame {
         alignas(16) uint16_t idx[kNumPatterns]{};
-        uint8_t stm   = 0u;
-        uint8_t p_cnt = 0u;
-        uint8_t o_cnt = 0u;
+        uint8_t  stm   = 0u;
+        uint8_t  p_cnt = 0u;
+        uint8_t  o_cnt = 0u;
+        uint64_t cur_P = 0ULL;
+        uint64_t cur_O = 0ULL;
     };
+    static_assert(sizeof(EvalFrame) == 192, "EvalFrame must remain 192 bytes");
 
     std::shared_ptr<const Weights> weights_;
     int  num_stages_  = kDefaultStages;
@@ -1520,5 +1964,6 @@ private:
 
 using P2CoreEval   = P2CoreEvalBase<1>;
 using P2CoreV2Eval = P2CoreEvalBase<2>;
+using P2CoreV3Eval = P2CoreEvalBase<3>;
 
 } // namespace p2c::eval

@@ -2362,6 +2362,92 @@ static void test_phase_e19a_pava_eg_mpc(const std::vector<XotOpening>& openings)
     std::printf("[PASS] Phase E19-A Parity-Split Weighted PAVA Endgame MPC & CSV Precedence\n");
 }
 
+
+static void test_phase_e20_p2core_v3_search_smoke(const std::vector<XotOpening>& openings) {
+    using p2c::eval::P2CoreV3Eval;
+    auto w = std::make_shared<P2CoreV3Eval::Weights>(P2CoreV3Eval::kMaxStages);
+    uint64_t rng = 0xE205EA6CULL;
+    auto next_u64 = [&]() -> uint64_t {
+        uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+    for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
+        auto& tab = w->stages[static_cast<size_t>(st)];
+        tab.linear_bias = static_cast<int32_t>((st - 30) * 7);
+        for (int dp = 0; dp < P2CoreV3Eval::kSurplusStates; ++dp) {
+            tab.surplus[dp] = static_cast<int16_t>((dp - 32) * 16);
+        }
+        for (int pm = 0; pm < P2CoreV3Eval::kParityStates; ++pm) {
+            tab.parity_lut[pm] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 121ULL) - 60);
+        }
+        for (int m = 0; m < P2CoreV3Eval::kPotMobStates; ++m) {
+            tab.potmob_diff[m] = static_cast<int16_t>((m - 32) * 12);
+        }
+        for (int e = 0; e < P2CoreV3Eval::kEdgeStabStates; ++e) {
+            tab.edge_stab_diff[e] = static_cast<int16_t>((e - 16) * 20);
+        }
+        for (int k = 0; k < 512; ++k) {
+            tab.w_i8[next_u64() % P2CoreV3Eval::kV3NumI8States] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 121ULL) - 60);
+        }
+        for (int k = 0; k < 256; ++k) {
+            tab.w_i16[next_u64() % P2CoreV3Eval::kV3NumI16States] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 401ULL) - 200);
+        }
+        tab.qb_enabled = 1u;
+        for (int k = 0; k < P2CoreV3Eval::kQuadBilinearDim; ++k) {
+            tab.qb_w[k] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 201ULL) - 100);
+        }
+    }
+    w->symmetrize();
+
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+    TranspositionTable tt(8);
+    SearchEngine<P2CoreV3Eval> engine(tt, &mpc, P2CoreV3Eval(w, true, false));
+
+    // 1. Midgame d=8 (1T & 4T)
+    int ply36 = 0;
+    const Board b36 = find_rollout_board(openings, 3, 36, ply36);
+    SearchConfig sc_mid{};
+    sc_mid.max_depth             = 8;
+    sc_mid.endgame_exact_empties = 14;
+    sc_mid.endgame_mpc_empties   = 0;
+    sc_mid.mpc_enabled           = true;
+    sc_mid.num_threads           = 1;
+    const auto r1 = engine.search(b36.P, b36.O, ply36, sc_mid);
+    CHECK(std::abs(r1.score) < SCORE_ABORT);
+    CHECK(r1.best_move >= 0 && r1.best_move < 64);
+    CHECK(((bb::get_moves(b36.P, b36.O) >> r1.best_move) & 1ULL) != 0ULL);
+
+    tt.clear();
+    sc_mid.num_threads = 4;
+    const auto r4 = engine.search(b36.P, b36.O, ply36, sc_mid);
+    CHECK(std::abs(r4.score) < SCORE_ABORT);
+    CHECK(r4.best_move >= 0 && r4.best_move < 64);
+    CHECK(((bb::get_moves(b36.P, b36.O) >> r4.best_move) & 1ULL) != 0ULL);
+
+    // 2. Exact endgame (empties=14)
+    int ply14 = 0;
+    const Board b14 = find_rollout_board(openings, 7, 14, ply14);
+    SearchConfig sc_eg{};
+    sc_eg.max_depth             = 8;
+    sc_eg.endgame_exact_empties = 14;
+    sc_eg.endgame_mpc_empties   = 0;
+    sc_eg.mpc_enabled           = false;
+    sc_eg.num_threads           = 1;
+    tt.clear();
+    const auto reg = engine.search(b14.P, b14.O, ply14, sc_eg);
+    CHECK(reg.exact_endgame);
+    TranspositionTable ref_tt(8);
+    int ref_mv = MOVE_NONE;
+    uint64_t ref_nodes = 0;
+    const int exact_disc = solve_endgame_nws(b14.P, b14.O, ref_tt, 1, ref_mv, ref_nodes, 0);
+    CHECK(reg.score == exact_disc * SCORE_UNIT);
+
+    std::printf("[PASS] Phase E20 P2CoreV3Eval SearchEngine smoke (midgame d=8 1T/4T + exact endgame e=14)\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -2391,6 +2477,7 @@ int main() {
     test_phase_e18a_d2_static_mpc_and_parity_lock(openings);
     test_phase_e18b_mid_mo_and_mpc_d3(openings);
     test_phase_e19a_pava_eg_mpc(openings);
+    test_phase_e20_p2core_v3_search_smoke(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);

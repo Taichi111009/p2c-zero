@@ -1943,6 +1943,206 @@ int main() {
                     e18a_checks);
     }
 
+
+    // Phase E20: P2CoreV3Eval (16 types / 64 inst / 800,442 states / mixed i8+i16 814.125 KiB L2,
+    // 3 global features + D4-equivariant 4-quadrant bilinear residual head)
+    {
+        using p2c::eval::P2CoreV3Eval;
+        using p2c::eval::EvalOutput;
+        static_assert(sizeof(P2CoreV3Eval::StageTable) == 833664u, "StageTableV3 must be 833,664 B (814.125 KiB)");
+        static_assert(alignof(P2CoreV3Eval::StageTable) >= 64u, "StageTableV3 must be 64B aligned");
+        static_assert(P2CoreV3Eval::kNumTypes == 16);
+        static_assert(P2CoreV3Eval::kNumPatterns == 64);
+        static_assert(P2CoreV3Eval::kTotalStates == 800442);
+        static_assert(P2CoreV3Eval::kV3NumI8States == 767637);
+        static_assert(P2CoreV3Eval::kV3NumI16States == 32805);
+
+        auto w3 = std::make_shared<P2CoreV3Eval::Weights>(P2CoreV3Eval::kMaxStages);
+        Rng64 mrng(0xE2000001ULL);
+        for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
+            auto& tab = w3->stages[static_cast<size_t>(st)];
+            tab.linear_bias = static_cast<int32_t>((st - 30) * 17);
+            for (int dp = 0; dp < P2CoreV3Eval::kSurplusStates; ++dp) {
+                tab.surplus[dp] = static_cast<int16_t>((dp - 32) * 23 + (st - 30) * 2);
+            }
+            for (int pm = 0; pm < P2CoreV3Eval::kParityStates; ++pm) {
+                tab.parity_lut[pm] = static_cast<int16_t>(static_cast<int64_t>(mrng.next() % 401ULL) - 200);
+            }
+            for (int m = 0; m < P2CoreV3Eval::kPotMobStates; ++m) {
+                tab.potmob_diff[m] = static_cast<int16_t>((m - 32) * 19 + (st & 3) * 5);
+            }
+            for (int e = 0; e < P2CoreV3Eval::kEdgeStabStates; ++e) {
+                tab.edge_stab_diff[e] = static_cast<int16_t>((e - 16) * 31 - (st & 3) * 3);
+            }
+            for (int idx = 0; idx < P2CoreV3Eval::kV3NumI8States; ++idx) {
+                tab.w_i8[idx] = static_cast<int8_t>(static_cast<int>((static_cast<uint32_t>(idx * 2654435761u + st * 97u) >> 24) % 121u) - 60);
+            }
+            for (int idx = 0; idx < P2CoreV3Eval::kV3NumI16States; ++idx) {
+                tab.w_i16[idx] = static_cast<int16_t>(static_cast<int>((static_cast<uint32_t>(idx * 2246822519u + st * 131u) >> 20) % 1025u) - 512);
+            }
+            tab.qb_enabled = 1u;
+            for (int k = 0; k < P2CoreV3Eval::kQuadBilinearDim; ++k) {
+                tab.qb_w[k] = static_cast<int16_t>(static_cast<int64_t>(mrng.next() % 601ULL) - 300);
+            }
+            auto& vtab = w3->var_stages[static_cast<size_t>(st)];
+            for (int k = 0; k < 512; ++k) {
+                const uint32_t vi = static_cast<uint32_t>(mrng.next() % P2CoreV3Eval::kVarStates);
+                vtab.var[vi] = static_cast<uint8_t>(1u + (mrng.next() % 120u));
+            }
+        }
+        w3->symmetrize();
+
+        // Save / load round-trip + FNV-1a corruption rejection
+        const std::string p2z_v3 = "/tmp/p2c_test_p2core_v3.p2z";
+        assert(w3->save(p2z_v3));
+        auto w3_rel = std::make_shared<P2CoreV3Eval::Weights>();
+        assert(w3_rel->load(p2z_v3));
+        assert(w3_rel->num_stages() == P2CoreV3Eval::kMaxStages);
+        for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
+            assert(std::memcmp(&w3->stages[static_cast<size_t>(st)],
+                               &w3_rel->stages[static_cast<size_t>(st)],
+                               sizeof(P2CoreV3Eval::StageTable)) == 0);
+            assert(std::memcmp(w3->var_ptr(st), w3_rel->var_ptr(st), P2CoreV3Eval::kVarStates) == 0);
+        }
+        {
+            std::fstream fs(p2z_v3, std::ios::in | std::ios::out | std::ios::binary);
+            assert(static_cast<bool>(fs));
+            fs.seekg(128);
+            char c = 0;
+            fs.read(&c, 1);
+            c ^= 0x3C;
+            fs.seekp(128);
+            fs.write(&c, 1);
+            fs.flush();
+        }
+        auto w3_bad = std::make_shared<P2CoreV3Eval::Weights>();
+        assert(!w3_bad->load(p2z_v3));
+        std::remove(p2z_v3.c_str());
+
+        P2CoreV3Eval ev_full(w3_rel, true, false);
+        P2CoreV3Eval ev_lin(w3_rel, false, false);
+        P2CoreV3Eval ev_sig(w3_rel, true, true);
+
+        size_t v3_checks = 0;
+        size_t qb_diff_cnt = 0;
+        const size_t n_boards = std::min<size_t>(500u, positions.size());
+        for (size_t i = 0; i < n_boards; ++i) {
+            const auto& pos = positions[i];
+            const EvalOutput ref_f    = ev_full.evaluate_stateless(pos.P, pos.O, pos.ply);
+            const EvalOutput ref_l    = ev_lin.evaluate_stateless(pos.P, pos.O, pos.ply);
+            const EvalOutput ref_fast = ev_lin.evaluate_stateless_fast(pos.P, pos.O, pos.ply);
+            const EvalOutput ref_s    = ev_sig.evaluate_stateless(pos.P, pos.O, pos.ply);
+            assert(ref_f.score == ref_s.score);
+            assert(ref_f.sigma == 0u);
+            if (ref_f.score != ref_l.score) ++qb_diff_cnt;
+
+            // Exact 8-way D4 invariance (linear + global features + 4-quadrant bilinear + sigma)
+            for (int sym = 0; sym < 8; ++sym) {
+                const uint64_t Ps = transform_bb(pos.P, sym);
+                const uint64_t Os = transform_bb(pos.O, sym);
+                const EvalOutput ef    = ev_full.evaluate_stateless(Ps, Os, pos.ply);
+                const EvalOutput el    = ev_lin.evaluate_stateless(Ps, Os, pos.ply);
+                const EvalOutput efast = ev_lin.evaluate_stateless_fast(Ps, Os, pos.ply);
+                const EvalOutput es    = ev_sig.evaluate_stateless(Ps, Os, pos.ply);
+                assert(ef.score == ref_f.score && ef.sigma == 0u);
+                assert(el.score == ref_l.score && el.sigma == 0u);
+                assert(efast.score == ref_fast.score && efast.sigma == 0u);
+                assert(es.score == ref_s.score && es.sigma == ref_s.sigma);
+                ++v3_checks;
+            }
+
+            // Incremental / d1 / d2->d1 / MO / score_only / 6-ply make/pass/unmake bit-exactness
+            ev_full.reset(pos.P, pos.O);
+            ev_lin.reset(pos.P, pos.O);
+            ev_sig.reset(pos.P, pos.O);
+            assert(ev_full.evaluate(pos.P, pos.O, pos.ply).score == ref_f.score);
+            assert(ev_full.evaluate_score_only(pos.ply) == ref_f.score);
+            assert(ev_lin.evaluate(pos.P, pos.O, pos.ply).score == ref_l.score);
+            assert(ev_sig.evaluate(pos.P, pos.O, pos.ply).score == ref_s.score);
+            assert(ev_sig.evaluate(pos.P, pos.O, pos.ply).sigma == ref_s.sigma);
+
+            P2CoreV3Eval::PreInvertedState d2_st{};
+            ev_full.prepare_d2_state(d2_st);
+            assert(ev_full.eval_score_from_d2_state(pos.ply, d2_st) == ref_f.score);
+
+            const uint64_t mP = bb::get_moves(pos.P, pos.O);
+            if (mP != 0ULL) {
+                P2CoreV3Eval::PreInvertedState d1_st{};
+                ev_full.prepare_d1_state(d1_st);
+                const int sq = bb::ctz(mP);
+                const uint64_t fl = bb::calc_flip(pos.P, pos.O, sq);
+                const uint64_t cP = pos.O ^ fl;
+                const uint64_t cO = pos.P ^ fl ^ (1ULL << sq);
+                const int cply = std::min(59, pos.ply + 1);
+
+                const EvalOutput e_d1_f = ev_full.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false);
+                const EvalOutput e_d1_l = ev_lin.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false);
+                const int16_t mo_sc = ev_full.eval_mo_delta_neon(d1_st, sq, fl, cply);
+                assert(e_d1_f.score == ev_full.evaluate_stateless(cP, cO, cply).score && e_d1_f.sigma == 0u);
+                assert(e_d1_l.score == ev_lin.evaluate_stateless(cP, cO, cply).score && e_d1_l.sigma == 0u);
+                assert(mo_sc == ev_full.evaluate_stateless_fast(cP, cO, cply).score);
+
+                P2CoreV3Eval::PreInvertedState d1_from_d2{};
+                ev_full.compute_d2_to_d1_state(d2_st, sq, fl, d1_from_d2);
+                const uint64_t cm = bb::get_moves(cP, cO);
+                if (cm != 0ULL) {
+                    const int sq2 = bb::ctz(cm);
+                    const uint64_t fl2 = bb::calc_flip(cP, cO, sq2);
+                    const uint64_t gcP = cO ^ fl2;
+                    const uint64_t gcO = cP ^ fl2 ^ (1ULL << sq2);
+                    const int gcply = std::min(59, cply + 1);
+                    const EvalOutput e_gc = ev_full.evaluate_d1_child(d1_from_d2, sq2, fl2, gcP, gcO, gcply, -SCORE_MAX, SCORE_MAX, 0, false);
+                    assert(e_gc.score == ev_full.evaluate_stateless(gcP, gcO, gcply).score);
+                    ++v3_checks;
+                }
+            }
+
+            // 6-ply make/pass/unmake stack round-trip
+            struct StepRec { uint64_t P, O, fl; int sq; bool is_pass; };
+            std::vector<StepRec> path;
+            uint64_t curP = pos.P, curO = pos.O;
+            int cur_ply = pos.ply;
+            for (int depth = 0; depth < 6; ++depth) {
+                const uint64_t m = bb::get_moves(curP, curO);
+                if (m == 0ULL) {
+                    if (bb::get_moves(curO, curP) == 0ULL) break;
+                    ev_full.make_pass();
+                    ev_sig.make_pass();
+                    path.push_back(StepRec{curP, curO, 0ULL, -1, true});
+                    std::swap(curP, curO);
+                } else {
+                    const int sq = bb::ctz(m);
+                    const uint64_t fl = bb::calc_flip(curP, curO, sq);
+                    ev_full.make_move(curP, curO, sq, fl);
+                    ev_sig.make_move(curP, curO, sq, fl);
+                    path.push_back(StepRec{curP, curO, fl, sq, false});
+                    const uint64_t nP = curO ^ fl;
+                    const uint64_t nO = curP ^ fl ^ (1ULL << sq);
+                    curP = nP;
+                    curO = nO;
+                    cur_ply = std::min(59, cur_ply + 1);
+                }
+                const EvalOutput inc_f = ev_full.evaluate(curP, curO, cur_ply);
+                const EvalOutput st_f  = ev_full.evaluate_stateless(curP, curO, cur_ply);
+                const EvalOutput inc_s = ev_sig.evaluate(curP, curO, cur_ply);
+                const EvalOutput st_s  = ev_sig.evaluate_stateless(curP, curO, cur_ply);
+                assert(inc_f.score == st_f.score && ev_full.evaluate_score_only(cur_ply) == st_f.score);
+                assert(inc_s.score == st_s.score && inc_s.sigma == st_s.sigma);
+                ++v3_checks;
+            }
+            for (auto it = path.rbegin(); it != path.rend(); ++it) {
+                if (it->is_pass) { ev_full.unmake_pass(); ev_sig.unmake_pass(); }
+                else { ev_full.unmake_move(it->P, it->O, it->sq, it->fl); ev_sig.unmake_move(it->P, it->O, it->sq, it->fl); }
+            }
+            assert(ev_full.evaluate_score_only(pos.ply) == ref_f.score);
+            const EvalOutput unw = ev_sig.evaluate(pos.P, pos.O, pos.ply);
+            assert(unw.score == ref_s.score && unw.sigma == ref_s.sigma);
+        }
+        assert(qb_diff_cnt > 100u);
+        std::printf("[PASS] Phase E20 P2CoreV3Eval (%.3f KiB/stage, 16 types/64 inst, 500x8 D4 + 6-ply stack + d1/d2->d1/MO + FNV-1a, %zu checks)\n",
+                    static_cast<double>(sizeof(P2CoreV3Eval::StageTable)) / 1024.0, v3_checks);
+    }
+
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;
 }

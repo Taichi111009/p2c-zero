@@ -53,7 +53,9 @@ enum class ModelKind {
     P2CoreNl,
     P2CoreSig,
     P2CoreV2,
-    P2CoreV2Lin
+    P2CoreV2Lin,
+    P2CoreV3,
+    P2CoreV3Lin
 };
 
 inline bool parse_model_kind(const std::string& s, ModelKind& out) {
@@ -71,6 +73,8 @@ inline bool parse_model_kind(const std::string& s, ModelKind& out) {
     if (s == "p2core_sig")             { out = ModelKind::P2CoreSig; return true; }
     if (s == "p2core_v2")              { out = ModelKind::P2CoreV2; return true; }
     if (s == "p2core_v2_lin")          { out = ModelKind::P2CoreV2Lin; return true; }
+    if (s == "p2core_v3")              { out = ModelKind::P2CoreV3; return true; }
+    if (s == "p2core_v3_lin")          { out = ModelKind::P2CoreV3Lin; return true; }
     return false;
 }
 
@@ -90,6 +94,8 @@ inline const char* model_kind_name(ModelKind mk) noexcept {
         case ModelKind::P2CoreSig:   return "p2core_sig";
         case ModelKind::P2CoreV2:    return "p2core_v2";
         case ModelKind::P2CoreV2Lin: return "p2core_v2_lin";
+        case ModelKind::P2CoreV3:    return "p2core_v3";
+        case ModelKind::P2CoreV3Lin: return "p2core_v3_lin";
     }
     return "unknown";
 }
@@ -245,6 +251,18 @@ inline bool dispatch_eval(ModelKind mk, const std::string& weights_path, Fn&& fn
             fn(P2CoreV2Eval(w, use_nl, use_sig));
             return true;
         }
+        case ModelKind::P2CoreV3:
+        case ModelKind::P2CoreV3Lin: {
+            auto w = std::make_shared<P2CoreV3Eval::Weights>();
+            if (!weights_path.empty() && !w->load(weights_path)) {
+                std::fprintf(stderr, "Error: failed to load P2CoreV3 .p2z from '%s'\n", weights_path.c_str());
+                return false;
+            }
+            const bool use_nl  = (mk == ModelKind::P2CoreV3);
+            const bool use_sig = false;
+            fn(P2CoreV3Eval(w, use_nl, use_sig));
+            return true;
+        }
     }
     return false;
 }
@@ -390,6 +408,16 @@ inline bool append_pool_eval_same_type(ModelKind mk, const std::string& path,
         }
         const bool use_nl  = (mk == ModelKind::P2CoreV2);
         const bool use_sig = (mk == ModelKind::P2CoreV2);
+        out_pool.emplace_back(w, use_nl, use_sig);
+        return true;
+    } else if constexpr (std::is_same_v<EvalType, P2CoreV3Eval>) {
+        auto w = std::make_shared<P2CoreV3Eval::Weights>();
+        if (!w->load(path)) {
+            std::fprintf(stderr, "Error: failed to load pool P2CoreV3 .p2z from '%s'\n", path.c_str());
+            return false;
+        }
+        const bool use_nl  = (mk == ModelKind::P2CoreV3);
+        const bool use_sig = false;
         out_pool.emplace_back(w, use_nl, use_sig);
         return true;
     } else {
@@ -991,7 +1019,7 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
     }
 
     p2c::train::MpcCalibConfig mcfg{};
-    const int def_mpc_d       = (mk == ModelKind::EoFm50 || mk == ModelKind::P2Core || mk == ModelKind::P2CoreLin || mk == ModelKind::P2CoreNl || mk == ModelKind::P2CoreSig || mk == ModelKind::P2CoreV2 || mk == ModelKind::P2CoreV2Lin) ? 16 : 8;
+    const int def_mpc_d       = (mk == ModelKind::EoFm50 || mk == ModelKind::P2Core || mk == ModelKind::P2CoreLin || mk == ModelKind::P2CoreNl || mk == ModelKind::P2CoreSig || mk == ModelKind::P2CoreV2 || mk == ModelKind::P2CoreV2Lin || mk == ModelKind::P2CoreV3 || mk == ModelKind::P2CoreV3Lin) ? 16 : 8;
     mcfg.max_depth            = ap.get_int("--max-depth", def_mpc_d);
     mcfg.samples_per_bucket   = ap.get_int("--samples-per-bucket", 384);
     mcfg.high_depth_samples   = ap.get_int("--high-depth-samples", 0);
@@ -2773,8 +2801,8 @@ inline int cmd_train_p2core(const ArgParser& ap) {
         std::fprintf(stderr, "Error: train-p2core requires --ring-v2 <path>\n");
         return 1;
     }
-    if (arch != "v1" && arch != "v2") {
-        std::fprintf(stderr, "Error: train-p2core --arch must be 'v1' or 'v2' (got '%s')\n", arch.c_str());
+    if (arch != "v1" && arch != "v2" && arch != "v3") {
+        std::fprintf(stderr, "Error: train-p2core --arch must be 'v1', 'v2', or 'v3' (got '%s')\n", arch.c_str());
         return 1;
     }
     p2c::train::MmapRingBufferV2 ring_v2;
@@ -2890,7 +2918,10 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.seed                 = ap.get_u64("--seed", 0xC0DE6401ULL);
 
     p2c::train::P2CorePipelineReport rep{};
-    if (arch == "v2") {
+    if (arch == "v3") {
+        p2c::train::P2CoreV3Trainer trainer(cfg.seed);
+        rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr, dag_ptr, extra2_ptr);
+    } else if (arch == "v2") {
         p2c::train::P2CoreV2Trainer trainer(cfg.seed);
         rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr, dag_ptr, extra2_ptr);
     } else {
