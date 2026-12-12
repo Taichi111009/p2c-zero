@@ -3119,7 +3119,10 @@ public:
                             100.0 * static_cast<double>(unseen_cnt) / denom);
             }
 
-            if (cfg.mlp_complete) {
+            if (cfg.mlp_complete && kHasGlobalFeats) {
+                std::printf("HierPCG: --mlp-complete is not supported for P2CoreV3 (global LUTs); falling back to standard lossless unfold.\n");
+            }
+            if (cfg.mlp_complete && !kHasGlobalFeats) {
                 // =============================================================
                 // Phase E15-B: Table-domain small MLP rare-state completion
                 //   1) Fold shared 8c parent -> w_folded & p_prior
@@ -4575,8 +4578,14 @@ public:
                 const int st_id = stage_of(ply);
                 uint16_t eff[kNumPatterns];
                 EvalT::extract_indices(s.P, s.O, eff);
+                uint8_t pm = 0u, po = 32u, es = 16u;
+                if constexpr (kHasGlobalFeats) {
+                    pm = EvalT::quad_parity_mask(s.P, s.O);
+                    po = EvalT::potmob_diff_idx(s.P, s.O);
+                    es = EvalT::edge_stab_diff_idx(s.P, s.O);
+                }
                 float g[kNumGroups];
-                const double p = static_cast<double>(forward_hpf_linear(st_id, eff, g, bb::popcount(s.P)));
+                const double p = static_cast<double>(forward_hpf_linear(st_id, eff, g, bb::popcount(s.P), pm, po, es));
                 const double wg = 1.0;
                 auto& a = ss[static_cast<size_t>(st_id)];
                 a.sy += wg * y; a.sp += wg * p; a.spp += wg * p * p; a.syp += wg * y * p; a.n += wg;
