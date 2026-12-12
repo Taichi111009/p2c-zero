@@ -2229,6 +2229,139 @@ static void test_phase_e18b_mid_mo_and_mpc_d3(const std::vector<XotOpening>& ope
                 static_cast<unsigned long long>(r_d3_on.nodes));
 }
 
+static void test_phase_e19a_pava_eg_mpc(const std::vector<XotOpening>& openings) {
+    namespace fs = std::filesystem;
+
+    // 1. weighted_pava_nondecreasing: exact values, monotonicity, weighted mean preservation
+    {
+        const std::vector<double> y = {4.0, 2.0, 5.0, 3.0, 6.0};
+        const std::vector<double> w = {1.0, 3.0, 2.0, 2.0, 1.0};
+        const auto fit = p2c::train::detail::weighted_pava_nondecreasing(y, w);
+        CHECK(fit.size() == y.size());
+        const double expected[5] = {2.5, 2.5, 4.0, 4.0, 6.0};
+        double sum_wy = 0.0, sum_wf = 0.0;
+        for (size_t i = 0u; i < y.size(); ++i) {
+            CHECK(std::abs(fit[i] - expected[i]) < 1.0e-12);
+            if (i + 1u < y.size()) CHECK(fit[i] <= fit[i + 1u] + 1.0e-12);
+            sum_wy += w[i] * y[i];
+            sum_wf += w[i] * fit[i];
+        }
+        CHECK(std::abs(sum_wy - sum_wf) < 1.0e-12);
+    }
+
+    // 2. Parity-split weighted PAVA endgame calibration + CSV save/reload preservation (not overwritten by # param_eg:)
+    {
+        std::vector<TrainingSample> pool;
+        uint64_t rng = 0xE19A9A7AULL;
+        auto next_u64 = [&]() -> uint64_t {
+            uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        for (size_t i = 0; i < 120 && !openings.empty(); ++i) {
+            Board b = openings[i % openings.size()].board;
+            int ply = openings[i % openings.size()].ply;
+            while (b.empties() >= 13) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (!m) {
+                    if (!bb::get_moves(b.O, b.P)) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                if (b.empties() <= 50) {
+                    TrainingSample s{};
+                    s.P = b.P;
+                    s.O = b.O;
+                    s.ply = static_cast<uint8_t>(ply);
+                    pool.push_back(s);
+                }
+                const int n = bb::popcount(m);
+                int pick = static_cast<int>(next_u64() % static_cast<uint64_t>(n));
+                int sq = MOVE_NONE;
+                while (m) {
+                    const int s = bb::ctz(m);
+                    m &= (m - 1);
+                    if (pick-- == 0) { sq = s; break; }
+                }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                ++ply;
+            }
+        }
+
+        const std::string csv_path = "/tmp/p2c_test_e19a_pava_eg.csv";
+        fs::remove(csv_path);
+
+        MpcCalibConfig mcfg{};
+        mcfg.max_depth            = 6;
+        mcfg.samples_per_bucket   = 16;
+        mcfg.num_threads          = 2;
+        mcfg.calibrate_endgame    = true;
+        mcfg.eg_max_empties       = 18;
+        mcfg.eg_samples_per_empty = 32;
+        mcfg.eg_k_scale           = 0.78f;
+        mcfg.eg_use_pava          = true;
+
+        MpcTable cal_mpc;
+        const auto cr = calibrate_mpc(MobilityEval{}, pool, csv_path, mcfg, &cal_mpc);
+        CHECK(cr.saved);
+        CHECK(cr.eg_pairs_fitted > 0);
+
+        MpcTable reloaded;
+        CHECK(reloaded.load_csv(csv_path));
+        CHECK(reloaded.has_eg_entries());
+
+        // Reloaded eg_sigma_units must match calibrated PAVA values (not overwritten by # param_eg:)
+        for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
+            const float s_cal = cal_mpc.eg_sigma_units(e, p2c::search::eg_mpc_shallow_depth(e));
+            const float s_rel = reloaded.eg_sigma_units(e, p2c::search::eg_mpc_shallow_depth(e));
+            CHECK(s_rel >= 128.0f);
+            CHECK(std::abs(s_cal - s_rel) < 0.05f);
+            MpcEntry ee{};
+            CHECK(reloaded.get_eg_entry(e, ee));
+            CHECK(ee.valid && std::abs(ee.sigma - s_rel) < 0.05f);
+        }
+
+        // Monotonic non-decreasing within even series (14,16,...,30) and odd series (13,15,...,29)
+        for (int e = 16; e <= 30; e += 2) {
+            CHECK(reloaded.eg_sigma_units(e, p2c::search::eg_mpc_shallow_depth(e)) + 1.0e-3f >= reloaded.eg_sigma_units(e - 2, p2c::search::eg_mpc_shallow_depth(e - 2)));
+        }
+        for (int e = 15; e <= 29; e += 2) {
+            CHECK(reloaded.eg_sigma_units(e, p2c::search::eg_mpc_shallow_depth(e)) + 1.0e-3f >= reloaded.eg_sigma_units(e - 2, p2c::search::eg_mpc_shallow_depth(e - 2)));
+        }
+
+        fs::remove(csv_path);
+    }
+
+    // 3. Explicit CSV conflict test: # eg_mpc: rows MUST take precedence over # param_eg:
+    {
+        const std::string csv_path = "/tmp/p2c_test_e19a_eg_precedence.csv";
+        fs::remove(csv_path);
+        {
+            std::FILE* fp = std::fopen(csv_path.c_str(), "w");
+            CHECK(fp != nullptr);
+            std::fprintf(fp, "ply_bucket,depth,ds,a,b,sigma\n");
+            std::fprintf(fp, "0,4,%d,1.000000,0.000000,256.0000\n", p2c::search::eg_d2_shallow_depth(4));
+            std::fprintf(fp, "# param_eg: 12.000000 0.500000 0.150000 0.780000\n");
+            std::fprintf(fp, "# eg_mpc: 19,%d,1.000000,0.000000,912.5000\n", p2c::search::eg_mpc_shallow_depth(19));
+            std::fprintf(fp, "# eg_mpc: 20,%d,1.000000,0.000000,777.2500\n", p2c::search::eg_mpc_shallow_depth(20));
+            std::fclose(fp);
+        }
+        MpcTable tbl;
+        CHECK(tbl.load_csv(csv_path));
+        CHECK(std::abs(tbl.eg_sigma_units(19, p2c::search::eg_mpc_shallow_depth(19)) - 912.5f) < 0.05f);
+        CHECK(std::abs(tbl.eg_sigma_units(20, p2c::search::eg_mpc_shallow_depth(20)) - 777.25f) < 0.05f);
+        MpcEntry e19{}, e20{};
+        CHECK(tbl.get_eg_entry(19, e19) && std::abs(e19.sigma - 912.5f) < 0.05f);
+        CHECK(tbl.get_eg_entry(20, e20) && std::abs(e20.sigma - 777.25f) < 0.05f);
+        // Unspecified empties still fall back to # param_eg:
+        CHECK(tbl.eg_sigma_units(22, p2c::search::eg_mpc_shallow_depth(22)) > 0.0f);
+        fs::remove(csv_path);
+    }
+
+    std::printf("[PASS] Phase E19-A Parity-Split Weighted PAVA Endgame MPC & CSV Precedence\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -2257,6 +2390,7 @@ int main() {
     test_phase_e16c_sel_eg_nws_and_budget(openings);
     test_phase_e18a_d2_static_mpc_and_parity_lock(openings);
     test_phase_e18b_mid_mo_and_mpc_d3(openings);
+    test_phase_e19a_pava_eg_mpc(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);

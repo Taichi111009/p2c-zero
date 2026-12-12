@@ -880,7 +880,8 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
     mcfg.calibrate_endgame    = !ap.has_flag("--no-eg-calib");
     mcfg.eg_max_empties       = ap.get_int("--eg-max", 22);
     mcfg.eg_samples_per_empty = ap.get_int("--eg-samples", 192);
-    mcfg.eg_k_scale           = static_cast<float>(ap.get_double("--eg-k-scale", 0.72));
+    mcfg.eg_k_scale           = static_cast<float>(ap.get_double("--eg-k-scale", 0.78));
+    mcfg.eg_use_pava          = !ap.has_flag("--eg-parametric");
 
     bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
         const auto cr = p2c::train::calibrate_mpc(ev, pool, out_csv, mcfg);
@@ -2642,9 +2643,10 @@ inline int cmd_train_eofm(const ArgParser& ap) {
 
 
 inline int cmd_train_p2core(const ArgParser& ap) {
-    const std::string ring_v2_p       = ap.get_str("--ring-v2", "");
-    const std::string ring_v2_extra_p = ap.get_str("--ring-v2-extra", "");
-    const std::string ring_v2_dag_p   = ap.get_str("--ring-v2-dag", "");
+    const std::string ring_v2_p        = ap.get_str("--ring-v2", "");
+    const std::string ring_v2_extra_p  = ap.get_str("--ring-v2-extra", "");
+    const std::string ring_v2_extra2_p = ap.get_str("--ring-v2-extra2", "");
+    const std::string ring_v2_dag_p    = ap.get_str("--ring-v2-dag", "");
     const std::string arch            = ap.get_str("--arch", "v1");
     const std::string out_p2z         = ap.get_str("--out", "p2core_v1.p2z");
     const uint64_t    ring_cap        = ap.get_u64("--ring-cap", 0ULL);
@@ -2669,6 +2671,15 @@ inline int cmd_train_p2core(const ArgParser& ap) {
             return 1;
         }
         extra_ptr = &ring_v2_extra;
+    }
+    p2c::train::MmapRingBufferV2 ring_v2_extra2;
+    const p2c::train::MmapRingBufferV2* extra2_ptr = nullptr;
+    if (!ring_v2_extra2_p.empty()) {
+        if (!ring_v2_extra2.open(ring_v2_extra2_p, 0ULL, false, true) || ring_v2_extra2.size() == 0) {
+            std::fprintf(stderr, "Error: failed to open extra2 v2 ring buffer '%s'\n", ring_v2_extra2_p.c_str());
+            return 1;
+        }
+        extra2_ptr = &ring_v2_extra2;
     }
     p2c::train::MmapRingBufferV2 ring_v2_dag;
     const p2c::train::MmapRingBufferV2* dag_ptr = nullptr;
@@ -2721,17 +2732,32 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.pcg_lameven          = static_cast<float>(ap.get_double("--pcg-lameven", 16.0));
     cfg.pcg_lamodd           = static_cast<float>(ap.get_double("--pcg-lamodd", 2.0));
     cfg.pcg_hier             = !ap.has_flag("--no-pcg-hier");
-    cfg.pcg_lam0_parent      = static_cast<float>(ap.get_double("--pcg-lam0-parent", 1.0));
-    cfg.pcg_lameven_parent   = static_cast<float>(ap.get_double("--pcg-lameven-parent", 26.0));
-    cfg.pcg_lam0_child       = static_cast<float>(ap.get_double("--pcg-lam0-child", 6.0));
-    cfg.pcg_lameven_child    = static_cast<float>(ap.get_double("--pcg-lameven-child", 16.0));
-    cfg.pcg_lam0_small       = static_cast<float>(ap.get_double("--pcg-lam0-small", 2.0));
+    cfg.pcg_multiscale       = !ap.has_flag("--no-pcg-multiscale");
+    cfg.pcg_child_thomas     = !ap.has_flag("--no-pcg-child-thomas");
+    const bool ms            = cfg.pcg_multiscale;
+    cfg.pcg_lam0_glob_p      = static_cast<float>(ap.get_double("--pcg-lam0-glob-p", 0.5));
+    cfg.pcg_lam0_glob_c      = static_cast<float>(ap.get_double("--pcg-lam0-glob-c", 3.0));
+    cfg.pcg_lam0_c6_p        = static_cast<float>(ap.get_double("--pcg-lam0-c6-p", 2.0));
+    cfg.pcg_lam0_c6_c        = static_cast<float>(ap.get_double("--pcg-lam0-c6-c", 10.0));
+    cfg.pcg_lam_c6_adj       = static_cast<float>(ap.get_double("--pcg-lam-c6-adj", 12.0));
+    cfg.pcg_lam0_parent      = static_cast<float>(ap.get_double("--pcg-lam0-parent", ms ? 6.0 : 1.0));
+    cfg.pcg_lameven_parent   = static_cast<float>(ap.get_double("--pcg-lameven-parent", 30.0));
+    cfg.pcg_lam0_child       = static_cast<float>(ap.get_double("--pcg-lam0-child", ms ? 24.0 : 6.0));
+    cfg.pcg_lameven_child    = static_cast<float>(ap.get_double("--pcg-lameven-child", 24.0));
+    cfg.pcg_lam0_small       = static_cast<float>(ap.get_double("--pcg-lam0-small", ms ? 8.0 : 2.0));
     cfg.pcg_lam0_surplus     = static_cast<float>(ap.get_double("--pcg-lam0-surplus", 0.75));
-    cfg.pcg_pair_weight      = static_cast<float>(ap.get_double("--pcg-pair-weight", 0.35));
+    cfg.pcg_pair_bounded     = !ap.has_flag("--pcg-pair-legacy");
+    cfg.pcg_pair_weight      = static_cast<float>(ap.get_double("--pcg-pair-weight", 0.25));
+    cfg.pcg_pair_delta       = static_cast<float>(ap.get_double("--pcg-pair-delta", 2.0));
+    cfg.pcg_pair_over_eps    = static_cast<float>(ap.get_double("--pcg-pair-over-eps", 0.10));
     cfg.pcg_pair_tau         = static_cast<float>(ap.get_double("--pcg-pair-tau", 3.0));
+    cfg.continuous_w_fin     = !ap.has_flag("--legacy-w-fin");
     cfg.extra_tail_window    = ap.get_u64("--extra-tail-window", 0ULL);
     cfg.extra_weight         = static_cast<float>(ap.get_double("--extra-weight", 1.0));
     cfg.extra_skip_d4_leaves = ap.has_flag("--extra-skip-d4-leaves");
+    cfg.extra2_tail_window   = ap.get_u64("--extra2-tail-window", 0ULL);
+    cfg.extra2_weight        = static_cast<float>(ap.get_double("--extra2-weight", 1.0));
+    cfg.extra2_skip_d4_leaves = ap.has_flag("--extra2-skip-d4-leaves");
     cfg.no_d4_leaf_boost     = ap.has_flag("--no-d4-leaf-boost");
     cfg.dag_weight           = static_cast<float>(ap.get_double("--dag-weight", 1.0));
     cfg.dag_replace_ply      = ap.get_int("--dag-replace-ply", 9);
@@ -2747,10 +2773,10 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     p2c::train::P2CorePipelineReport rep{};
     if (arch == "v2") {
         p2c::train::P2CoreV2Trainer trainer(cfg.seed);
-        rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr, dag_ptr);
+        rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr, dag_ptr, extra2_ptr);
     } else {
         p2c::train::P2CoreTrainer trainer(cfg.seed);
-        rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr, dag_ptr);
+        rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr, dag_ptr, extra2_ptr);
     }
     const int report_stages = (cfg.num_stages == 60) ? 60 : p2c::eval::P2CoreEval::kDefaultStages;
     std::printf("TrainP2Core: Train=%llu Val=%llu | P1(MAE=%.3f mid20_30=%.3f) -> P2(MAE=%.3f mid20_30=%.3f PairAcc=%.4f nl_stages=%d/%d) | SigRMSE=%.3f | QuantRMS=%.4f (%s) saved=%d (%.1fs)\n",

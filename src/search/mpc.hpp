@@ -299,24 +299,26 @@ public:
     }
 
     float eg_sigma_units(int empties, int ds) const noexcept {
-        if (has_param_eg_) {
-            return eval_param_eg_units(param_eg_, empties, ds);
-        }
         if (empties >= kEgMpcMinEmpties && empties <= kEgMpcMaxEmpties && eg_entries_[empties].valid) {
             return eg_entries_[empties].sigma;
+        }
+        if (has_param_eg_) {
+            return eval_param_eg_units(param_eg_, empties, ds);
         }
         return 512.0f;
     }
 
     bool get_eg_entry(int empties, MpcEntry& out) const noexcept {
         if (empties < kEgMpcMinEmpties || empties > kEgMpcMaxEmpties) return false;
+        if (eg_entries_[empties].valid) {
+            out = eg_entries_[empties];
+            return true;
+        }
         if (has_param_eg_) {
             out = MpcEntry{1.0f, 0.0f, eval_param_eg_units(param_eg_, empties, eg_mpc_shallow_depth(empties)), true};
             return true;
         }
-        if (!eg_entries_[empties].valid) return false;
-        out = eg_entries_[empties];
-        return true;
+        return false;
     }
 
     void set_eg_entry(int empties, const MpcEntry& e) noexcept {

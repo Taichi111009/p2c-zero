@@ -34,7 +34,8 @@ struct MpcCalibConfig {
     bool     calibrate_endgame    = true;
     int      eg_max_empties       = 22;
     int      eg_samples_per_empty = 192;
-    float    eg_k_scale           = 0.72f;
+    float    eg_k_scale           = 0.78f;
+    bool     eg_use_pava          = true;
 };
 
 struct MpcCalibResult {
@@ -177,6 +178,45 @@ inline bool solve_3x3(double A[3][3], double b[3], double x[3]) noexcept {
         x[i] = s / A[i][i];
     }
     return true;
+}
+
+// O(n) stack-based weighted Pool Adjacent Violators Algorithm (non-decreasing)
+inline std::vector<double> weighted_pava_nondecreasing(const std::vector<double>& y,
+                                                       const std::vector<double>& w) {
+    const size_t n = y.size();
+    if (n == 0u) return {};
+    struct Block {
+        double sum_wy = 0.0;
+        double sum_w  = 0.0;
+        size_t count  = 0u;
+        double mean() const noexcept { return (sum_w > 0.0) ? (sum_wy / sum_w) : 0.0; }
+    };
+    std::vector<Block> blocks;
+    blocks.reserve(n);
+    for (size_t i = 0u; i < n; ++i) {
+        const double wi = (i < w.size() && w[i] > 0.0) ? w[i] : 1.0;
+        blocks.push_back(Block{wi * y[i], wi, 1u});
+        while (blocks.size() >= 2u) {
+            const size_t m = blocks.size();
+            if (blocks[m - 2u].mean() > blocks[m - 1u].mean()) {
+                blocks[m - 2u].sum_wy += blocks[m - 1u].sum_wy;
+                blocks[m - 2u].sum_w  += blocks[m - 1u].sum_w;
+                blocks[m - 2u].count  += blocks[m - 1u].count;
+                blocks.pop_back();
+            } else {
+                break;
+            }
+        }
+    }
+    std::vector<double> out;
+    out.reserve(n);
+    for (const auto& b : blocks) {
+        const double val = b.mean();
+        for (size_t k = 0u; k < b.count; ++k) {
+            out.push_back(val);
+        }
+    }
+    return out;
 }
 
 } // namespace detail
@@ -586,21 +626,31 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
         res.pairs_fitted = static_cast<int>(mid_cells.size());
     }
 
-    // Fit parametric endgame sigma model across empties = 15..eg_max
+    // Fit endgame sigma model across empties = 13..eg_max (E19-A: parity-split weighted PAVA or legacy parametric)
     struct EgCell {
         int emp;
         int ds;
         double target;
+        double weight;
     };
     std::vector<EgCell> eg_cells;
     for (int e = kEgMin; e <= eg_max; ++e) {
         if (eg_errs[e].size() >= 8u) {
             const double s = detail::compute_eg_sigma_target_discs(eg_errs[e]);
-            eg_cells.push_back(EgCell{e, search::eg_mpc_shallow_depth(e), s});
+            eg_cells.push_back(EgCell{e, search::eg_mpc_shallow_depth(e), s, static_cast<double>(eg_errs[e].size())});
         }
     }
 
+    struct ParityPavaLog {
+        std::vector<int>    emps;
+        std::vector<double> obs;
+        std::vector<double> fitted;
+        double              r2 = 0.0;
+    };
+    ParityPavaLog pava_even{}, pava_odd{};
+
     if (cfg.calibrate_endgame && !eg_cells.empty()) {
+        // Always fit reference 3-parameter curve for backward-compatible # param_eg: output
         constexpr double best_g1 = 0.50;
         constexpr double best_g2 = 0.15;
         double num = 0.0, den = 0.0;
@@ -626,20 +676,127 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
             const double dt = ec.target - mean_t;
             sst += dt * dt;
         }
-        res.eg_r2 = (sst > 1.0e-9) ? (1.0 - best_sse / sst) : 1.0;
+        const double param_r2 = (sst > 1.0e-9) ? (1.0 - best_sse / sst) : 1.0;
 
+        const float k_eg_clamped = std::clamp(cfg.eg_k_scale, 0.25f, 2.0f);
         res.param_eg = search::MpcTable::ParamEg{
             static_cast<float>(best_c0),
             static_cast<float>(best_g1),
             static_cast<float>(best_g2),
-            std::clamp(cfg.eg_k_scale, 0.25f, 2.0f)
+            k_eg_clamped
         };
         table.set_param_eg(res.param_eg);
 
-        for (int e = kEgMin; e <= kEgMaxAll; ++e) {
-            const int ds = search::eg_mpc_shallow_depth(e);
-            const float sig = search::MpcTable::eval_param_eg_units(res.param_eg, e, ds);
-            table.set_eg_entry(e, search::MpcEntry{1.0f, 0.0f, sig, true});
+        if (cfg.eg_use_pava) {
+            auto fit_parity_series = [&](int parity, ParityPavaLog& plog) -> double {
+                std::vector<double> ys, ws;
+                for (const auto& ec : eg_cells) {
+                    if ((ec.emp & 1) == parity) {
+                        plog.emps.push_back(ec.emp);
+                        plog.obs.push_back(ec.target);
+                        ys.push_back(ec.target);
+                        ws.push_back(ec.weight);
+                    }
+                }
+                if (ys.empty()) return 0.0;
+                plog.fitted = detail::weighted_pava_nondecreasing(ys, ws);
+
+                // Compute weighted R2 for this parity series
+                double sum_w = 0.0, sum_wy = 0.0;
+                for (size_t i = 0u; i < ys.size(); ++i) {
+                    sum_w  += ws[i];
+                    sum_wy += ws[i] * ys[i];
+                }
+                const double wmean = (sum_w > 0.0) ? (sum_wy / sum_w) : 0.0;
+                double sse = 0.0, sst_p = 0.0;
+                for (size_t i = 0u; i < ys.size(); ++i) {
+                    const double e_fit = plog.fitted[i] - ys[i];
+                    const double e_tot = ys[i] - wmean;
+                    sse   += ws[i] * e_fit * e_fit;
+                    sst_p += ws[i] * e_tot * e_tot;
+                }
+                plog.r2 = (sst_p > 1.0e-9) ? (1.0 - sse / sst_p) : 1.0;
+
+                // Populate observed cells with k_eg_clamped * 128 units
+                std::array<float, kEgMaxAll + 1> par_sig{};
+                std::array<bool,  kEgMaxAll + 1> par_set{};
+                for (size_t i = 0u; i < plog.emps.size(); ++i) {
+                    const int e = plog.emps[i];
+                    const float sig_u = std::max(128.0f, static_cast<float>(plog.fitted[i] * static_cast<double>(k_eg_clamped) * 128.0));
+                    par_sig[static_cast<size_t>(e)] = sig_u;
+                    par_set[static_cast<size_t>(e)] = true;
+                }
+
+                // Fill unobserved same-parity cells across [kEgMin..kEgMaxAll] preserving monotonicity
+                const int e_first = plog.emps.front();
+                const int e_last  = plog.emps.back();
+                const int ds_last = search::eg_mpc_shallow_depth(e_last);
+                const float sig_last = par_sig[static_cast<size_t>(e_last)];
+                float prev_sig = 0.0f;
+                for (int e = kEgMin; e <= kEgMaxAll; ++e) {
+                    if ((e & 1) != parity) continue;
+                    float sig_e = 0.0f;
+                    if (par_set[static_cast<size_t>(e)]) {
+                        sig_e = par_sig[static_cast<size_t>(e)];
+                    } else if (e < e_first) {
+                        const int ds_e = search::eg_mpc_shallow_depth(e);
+                        const int ds_f = search::eg_mpc_shallow_depth(e_first);
+                        const float ratio = std::sqrt(
+                            static_cast<float>(std::max(1, e - ds_e)) /
+                            static_cast<float>(std::max(1, e_first - ds_f)));
+                        sig_e = std::max(128.0f, std::min(par_sig[static_cast<size_t>(e_first)],
+                                                          par_sig[static_cast<size_t>(e_first)] * ratio));
+                    } else if (e > e_last) {
+                        const int ds_e = search::eg_mpc_shallow_depth(e);
+                        const float ratio = std::sqrt(
+                            static_cast<float>(std::max(1, e - ds_e)) /
+                            static_cast<float>(std::max(1, e_last - ds_last)));
+                        sig_e = std::max(128.0f, sig_last * ratio);
+                    } else {
+                        // Linear interpolation between bracketing observed same-parity cells
+                        size_t hi = 0u;
+                        while (hi < plog.emps.size() && plog.emps[hi] < e) ++hi;
+                        const size_t lo = (hi > 0u) ? (hi - 1u) : 0u;
+                        const int e0 = plog.emps[lo], e1 = plog.emps[hi];
+                        const float t = (e1 > e0)
+                            ? static_cast<float>(e - e0) / static_cast<float>(e1 - e0)
+                            : 0.0f;
+                        sig_e = par_sig[static_cast<size_t>(e0)] * (1.0f - t)
+                              + par_sig[static_cast<size_t>(e1)] * t;
+                    }
+                    if (prev_sig > 0.0f && sig_e < prev_sig) {
+                        sig_e = prev_sig;
+                    }
+                    prev_sig = sig_e;
+                    table.set_eg_entry(e, search::MpcEntry{1.0f, 0.0f, sig_e, true});
+                }
+                return sse;
+            };
+
+            const double sse_even = fit_parity_series(0, pava_even);
+            const double sse_odd  = fit_parity_series(1, pava_odd);
+            // If one parity had zero observed cells, fill via table.extrapolate_eg_entries()
+            table.extrapolate_eg_entries();
+
+            double sum_w_all = 0.0, sum_wy_all = 0.0;
+            for (const auto& ec : eg_cells) {
+                sum_w_all  += ec.weight;
+                sum_wy_all += ec.weight * ec.target;
+            }
+            const double wmean_all = (sum_w_all > 0.0) ? (sum_wy_all / sum_w_all) : 0.0;
+            double sst_all = 0.0;
+            for (const auto& ec : eg_cells) {
+                const double dt = ec.target - wmean_all;
+                sst_all += ec.weight * dt * dt;
+            }
+            res.eg_r2 = (sst_all > 1.0e-9) ? (1.0 - (sse_even + sse_odd) / sst_all) : 1.0;
+        } else {
+            res.eg_r2 = param_r2;
+            for (int e = kEgMin; e <= kEgMaxAll; ++e) {
+                const int ds = search::eg_mpc_shallow_depth(e);
+                const float sig = search::MpcTable::eval_param_eg_units(res.param_eg, e, ds);
+                table.set_eg_entry(e, search::MpcEntry{1.0f, 0.0f, sig, true});
+            }
         }
         res.eg_pairs_fitted = static_cast<int>(eg_cells.size());
     }
@@ -662,14 +819,35 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                     table.mid_sigma_units(pb * 10 + 5, 16, search::eg_d2_shallow_depth(16)) / 128.0f);
     }
     if (res.eg_pairs_fitted > 0) {
-        std::printf("MPC ParamEg:  c0=%.3f gamma1=%.3f gamma2=%.3f k_eg=%.2f R2=%.4f (cells=%d)\n",
+        std::printf("MPC ParamEg(%s): c0=%.3f gamma1=%.3f gamma2=%.3f k_eg=%.2f R2=%.4f (cells=%d)\n",
+                    cfg.eg_use_pava ? "PAVA" : "Param",
                     res.param_eg.c0, res.param_eg.gamma1, res.param_eg.gamma2,
                     res.param_eg.k_eg, res.eg_r2, res.eg_pairs_fitted);
-        std::printf("  eg14=%.2f eg16=%.2f eg18=%.2f eg20=%.2f eg22=%.2f eg26=%.2f eg30=%.2f discs\n",
+        if (cfg.eg_use_pava) {
+            if (!pava_even.emps.empty()) {
+                std::printf("  EG-PAVA Even (R2=%.4f):", pava_even.r2);
+                for (size_t i = 0u; i < pava_even.emps.size(); ++i) {
+                    std::printf(" %de=%.2f->%.2f", pava_even.emps[i], pava_even.obs[i], pava_even.fitted[i]);
+                }
+                std::printf("\n");
+            }
+            if (!pava_odd.emps.empty()) {
+                std::printf("  EG-PAVA Odd  (R2=%.4f):", pava_odd.r2);
+                for (size_t i = 0u; i < pava_odd.emps.size(); ++i) {
+                    std::printf(" %de=%.2f->%.2f", pava_odd.emps[i], pava_odd.obs[i], pava_odd.fitted[i]);
+                }
+                std::printf("\n");
+            }
+        }
+        std::printf("  eg14=%.2f eg15=%.2f eg16=%.2f eg17=%.2f eg18=%.2f eg19=%.2f eg20=%.2f eg21=%.2f eg22=%.2f eg26=%.2f eg30=%.2f discs\n",
                     table.eg_sigma_units(14, search::eg_mpc_shallow_depth(14)) / 128.0f,
+                    table.eg_sigma_units(15, search::eg_mpc_shallow_depth(15)) / 128.0f,
                     table.eg_sigma_units(16, search::eg_mpc_shallow_depth(16)) / 128.0f,
+                    table.eg_sigma_units(17, search::eg_mpc_shallow_depth(17)) / 128.0f,
                     table.eg_sigma_units(18, search::eg_mpc_shallow_depth(18)) / 128.0f,
+                    table.eg_sigma_units(19, search::eg_mpc_shallow_depth(19)) / 128.0f,
                     table.eg_sigma_units(20, search::eg_mpc_shallow_depth(20)) / 128.0f,
+                    table.eg_sigma_units(21, search::eg_mpc_shallow_depth(21)) / 128.0f,
                     table.eg_sigma_units(22, search::eg_mpc_shallow_depth(22)) / 128.0f,
                     table.eg_sigma_units(26, search::eg_mpc_shallow_depth(26)) / 128.0f,
                     table.eg_sigma_units(30, search::eg_mpc_shallow_depth(30)) / 128.0f);

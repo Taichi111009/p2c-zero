@@ -3626,20 +3626,40 @@ static void test_p2core_v2_hier_pcg() {
         s.leaf_val_q8  = 0;
         s.td_anchor_q8 = 2560; // +10.0 discs
 
+        // Legacy w_fin mode (continuous_w_fin = false): ply < 24 -> 0, ply 24..41 strictly increasing
         for (int ply = 0; ply < 24; ++ply) {
             s.ply = static_cast<uint8_t>(ply);
             double tgt = -999.0;
-            (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt);
+            (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt, false);
             assert(std::abs(tgt - 0.0) < 1e-12);
         }
         double prev = 0.0;
         for (int ply = 24; ply <= 41; ++ply) {
             s.ply = static_cast<uint8_t>(ply);
             double tgt = -999.0;
-            (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt);
+            (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt, false);
             assert(tgt > prev && tgt < 10.0);
             prev = tgt;
         }
+        // E19-A continuous w_fin mode (default = true): ply < 8 -> 0, ply 8..39 strictly increasing, ply >= 40 -> 1.0
+        for (int ply = 0; ply < 8; ++ply) {
+            s.ply = static_cast<uint8_t>(ply);
+            double tgt = -999.0;
+            (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt, true);
+            assert(std::abs(tgt - 0.0) < 1e-12);
+        }
+        double prev_c = 0.0;
+        for (int ply = 8; ply <= 39; ++ply) {
+            s.ply = static_cast<uint8_t>(ply);
+            double tgt = -999.0;
+            (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt, true);
+            assert(tgt > prev_c && tgt < 10.0);
+            prev_c = tgt;
+        }
+        s.ply = 40u;
+        double tgt40 = -999.0;
+        (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt40, true);
+        assert(std::abs(tgt40 - 10.0) < 1e-12);
         s.ply = 42u;
         double tgt42 = -999.0;
         const double w42 = P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt42);
@@ -4353,6 +4373,259 @@ static void test_phase_e17_open_dag_and_clean_v5() {
     std::remove(out_p2z_p.c_str());
 }
 
+
+static void test_phase_e19a_multiscale_pcg_and_bounded_pair() {
+    // 1. Strict SPD check for HierPrecond with Child Stage-Thomas & Multi-Scale blocks (total_blocks = ns + 7)
+    {
+        const auto hm = P2CoreV2Trainer::build_hier_parent_map();
+        const int ns = 12;
+        const int total_blocks = ns + 7; // Fine-12 + Coarse-6 + Global-1
+        const size_t C_p = hm.C_p;
+        const size_t C_c = hm.C_c;
+        const size_t active_len = C_p + C_c;
+        const size_t stride = active_len + 1u + eval::P2CoreV2Eval::kSurplusStates;
+        const size_t P_tot = static_cast<size_t>(total_blocks) * stride;
+
+        std::mt19937_64 rng(0xE19A59D1ULL);
+        std::uniform_real_distribution<float> u_pos(0.5f, 8.0f);
+        std::uniform_real_distribution<float> u_vec(-2.0f, 2.0f);
+
+        const float le_p = 30.0f;
+        std::vector<float> le_c_vec(C_c, 24.0f);
+        for (size_t c = 0u; c < C_c; ++c) {
+            if ((c & 7u) == 0u) le_c_vec[c] = 8.0f;
+        }
+
+        std::vector<float> diag_full(P_tot, 1.0f);
+        std::vector<float> diag_single_c(static_cast<size_t>(ns) * C_c, 0.0f);
+        for (int st = 0; st < ns; ++st) {
+            const float deg_even = ((st >= 2) ? 1.0f : 0.0f) + ((st + 2 < ns) ? 1.0f : 0.0f);
+            float* df  = diag_full.data() + static_cast<size_t>(st) * stride;
+            float* dsc = diag_single_c.data() + static_cast<size_t>(st) * C_c;
+            for (size_t c = 0u; c < C_c; ++c) {
+                const float ds = u_pos(rng);
+                dsc[c] = ds;
+                df[C_p + c] = ds + 24.0f + deg_even * le_c_vec[c];
+            }
+            for (size_t p = 0u; p < C_p; ++p) {
+                float sum_c = 0.0f;
+                for (uint32_t k = hm.p_child_off[p]; k < hm.p_child_off[p + 1u]; ++k) {
+                    sum_c += dsc[hm.p_child_ids[k]];
+                }
+                df[p] = sum_c / static_cast<float>(hm.parent_share_deg[p]) + 6.0f + deg_even * le_p;
+            }
+            for (size_t j = active_len; j < stride; ++j) df[j] = u_pos(rng) + 1.0f;
+        }
+        for (int blk = ns; blk < total_blocks; ++blk) {
+            float* df = diag_full.data() + static_cast<size_t>(blk) * stride;
+            for (size_t j = 0u; j < active_len; ++j) df[j] = u_pos(rng) + 2.0f;
+            for (size_t j = active_len; j < stride; ++j) df[j] = 0.0f;
+        }
+
+        P2CoreV2Trainer::HierPrecond pre{};
+        pre.init(ns, C_p, C_c, stride, le_p, total_blocks, true, &le_c_vec);
+        auto st_par = [&](auto&& fn) { fn(0, 0, ns); };
+        auto p_par  = [&](auto&& fn) { fn(0, static_cast<size_t>(0), C_p); };
+        auto c_par  = [&](auto&& fn) { fn(0, static_cast<size_t>(0), C_c); };
+        pre.factorize(hm, diag_full, diag_single_c, st_par, p_par, c_par);
+
+        std::vector<float> x(P_tot), y(P_tot), Mx(P_tot, 0.0f), My(P_tot, 0.0f);
+        for (size_t i = 0u; i < P_tot; ++i) { x[i] = u_vec(rng); y[i] = u_vec(rng); }
+        pre.apply(hm, x, Mx, st_par, p_par, c_par);
+        pre.apply(hm, y, My, st_par, p_par, c_par);
+
+        // Unused bias/surplus slots on Coarse-6 & Global-1 must remain strictly 0
+        for (int blk = ns; blk < total_blocks; ++blk) {
+            const float* mxb = Mx.data() + static_cast<size_t>(blk) * stride;
+            for (size_t j = active_len; j < stride; ++j) {
+                assert(mxb[j] == 0.0f);
+            }
+        }
+
+        double xMy = 0.0, yMx = 0.0, xMx = 0.0, yMy = 0.0;
+        for (size_t i = 0u; i < P_tot; ++i) {
+            xMy += static_cast<double>(x[i]) * static_cast<double>(My[i]);
+            yMx += static_cast<double>(y[i]) * static_cast<double>(Mx[i]);
+            xMx += static_cast<double>(x[i]) * static_cast<double>(Mx[i]);
+            yMy += static_cast<double>(y[i]) * static_cast<double>(My[i]);
+        }
+        assert(xMx > 0.0 && yMy > 0.0);
+        const double sym_rel = std::abs(xMy - yMx) / std::max(1.0, std::abs(xMy));
+        assert(sym_rel < 1.0e-5);
+    }
+
+    // 2. Target-Calibrated Bounded PairRank gradient & boundary check
+    {
+        const float dy_t = 3.5f;
+        const float pw = 0.4f;
+        const float delta = 2.0f;
+        const float over_eps = 0.10f;
+
+        float l0 = 0.0f, g0 = 0.0f, h0 = 0.0f;
+        P2CoreV2Trainer::eval_bounded_pair_loss(dy_t, dy_t, pw, delta, over_eps, l0, g0, h0);
+        assert(std::abs(l0) < 1.0e-7f && std::abs(g0) < 1.0e-7f && h0 > 0.0f);
+
+        const float test_diffs[4] = {-5.0f, -1.0f, 0.75f, 4.5f};
+        const float eps = 1.0e-3f;
+        for (float diff : test_diffs) {
+            const float m = dy_t + diff;
+            float lc = 0.0f, gc = 0.0f, hc = 0.0f;
+            P2CoreV2Trainer::eval_bounded_pair_loss(m, dy_t, pw, delta, over_eps, lc, gc, hc);
+            assert(hc > 0.0f);
+            if (diff < 0.0f) assert(gc < 0.0f);
+            if (diff > 0.0f) assert(gc > 0.0f && gc < pw * delta);
+            float lp = 0.0f, gp = 0.0f, hp = 0.0f;
+            float lm = 0.0f, gm = 0.0f, hm_v = 0.0f;
+            P2CoreV2Trainer::eval_bounded_pair_loss(m + eps, dy_t, pw, delta, over_eps, lp, gp, hp);
+            P2CoreV2Trainer::eval_bounded_pair_loss(m - eps, dy_t, pw, delta, over_eps, lm, gm, hm_v);
+            const float num_g = (lp - lm) / (2.0f * eps);
+            assert(std::abs(num_g - gc) < 2.0e-3f);
+        }
+    }
+
+    // 3. 4-Ring Multi-Scale Hier-IRLS-PCG v2 (60-stage, Global-1 + Coarse-6 + Fine-60, Child Stage-Thomas, Bounded PairRank) E2E
+    {
+        const std::string r1_p  = "/tmp/p2c_test_e19a_r1.ring";
+        const std::string r2_p  = "/tmp/p2c_test_e19a_r2.ring";
+        const std::string r2b_p = "/tmp/p2c_test_e19a_r2b.ring";
+        const std::string rd_p  = "/tmp/p2c_test_e19a_rd.ring";
+        const std::string out_p = "/tmp/p2c_test_e19a_ms.p2z";
+        std::remove(r1_p.c_str());
+        std::remove(r2_p.c_str());
+        std::remove(r2b_p.c_str());
+        std::remove(rd_p.c_str());
+        std::remove(out_p.c_str());
+
+        constexpr uint64_t kCorners = 0x8100000000000081ULL;
+        auto synth_val = [&](uint64_t P, uint64_t O) -> double {
+            const int dc = bb::popcount(P & kCorners) - bb::popcount(O & kCorners);
+            const int dd = bb::popcount(P) - bb::popcount(O);
+            return std::clamp(5.0 * dc + 0.45 * dd, -32.0, 32.0);
+        };
+
+        auto fill_ring = [&](const std::string& path, uint64_t seed, int n_games, int min_ply, int max_ply, bool with_pairs) {
+            MmapRingBufferV2 r;
+            assert(r.open(path, 8192, true, false));
+            Rng64 rng(seed);
+            std::vector<Sample32> singles;
+            std::vector<std::pair<Sample32, Sample32>> pairs;
+            for (int g = 0; g < n_games; ++g) {
+                Board b = Board::initial();
+                for (int ply = 0; ply < max_ply; ++ply) {
+                    uint64_t m = bb::get_moves(b.P, b.O);
+                    if (m == 0ULL) {
+                        if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                        b = apply_pass(b);
+                        continue;
+                    }
+                    if (ply >= min_ply) {
+                        const double v = synth_val(b.P, b.O);
+                        Sample32 s{};
+                        s.P = b.P;
+                        s.O = b.O;
+                        s.leaf_val_q8 = discs_to_q8(v);
+                        s.td_anchor_q8 = discs_to_q8(v);
+                        s.weight_q8 = 256u;
+                        s.ply = static_cast<uint8_t>(ply);
+                        s.depth_eff = (ply >= 42) ? 64u : 10u;
+                        s.flags = (ply >= 42) ? S32_ENDGAME_EXACT : S32_NONE;
+                        singles.push_back(s);
+
+                        if (with_pairs && bb::popcount(m) >= 2 && (ply % 4 == 0)) {
+                            int sq0 = bb::ctz(m);
+                            int sq1 = bb::ctz(m & (m - 1ULL));
+                            Board b0 = apply_move(b, sq0, bb::calc_flip(b.P, b.O, sq0));
+                            Board b1 = apply_move(b, sq1, bb::calc_flip(b.P, b.O, sq1));
+                            const double v0 = -synth_val(b0.P, b0.O);
+                            const double v1 = -synth_val(b1.P, b1.O);
+                            if (std::abs(v0 - v1) >= 0.5) {
+                                Sample32 sp{}, sn{};
+                                const bool p_is_0 = (v0 > v1);
+                                const Board& bp = p_is_0 ? b0 : b1;
+                                const Board& bn = p_is_0 ? b1 : b0;
+                                const double vp = p_is_0 ? v0 : v1;
+                                const double vn = p_is_0 ? v1 : v0;
+                                sp.P = bp.P; sp.O = bp.O; sp.ply = static_cast<uint8_t>(ply + 1);
+                                sp.leaf_val_q8 = discs_to_q8(-vp); sp.td_anchor_q8 = sp.leaf_val_q8; sp.weight_q8 = 256u; sp.depth_eff = 10u;
+                                sn.P = bn.P; sn.O = bn.O; sn.ply = static_cast<uint8_t>(ply + 1);
+                                sn.leaf_val_q8 = discs_to_q8(-vn); sn.td_anchor_q8 = sn.leaf_val_q8; sn.weight_q8 = 256u; sn.depth_eff = 10u;
+                                pairs.emplace_back(sp, sn);
+                            }
+                        }
+                    }
+                    const int cnt = bb::popcount(m);
+                    int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                    int sq = 0;
+                    while (m) { sq = bb::ctz(m); m &= (m - 1ULL); if (pick-- == 0) break; }
+                    b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                }
+            }
+            r.append_samples(singles, pairs);
+            r.close();
+        };
+
+        fill_ring(r1_p,  0xE19A0001ULL, 24, 0, 56, true);
+        fill_ring(r2_p,  0xE19A0002ULL, 14, 6, 54, true);
+        fill_ring(r2b_p, 0xE19A0003ULL, 14, 10, 56, true);
+        fill_ring(rd_p,  0xE19A0004ULL, 12, 0, 9,  true);
+
+        MmapRingBufferV2 r1, r2, r2b, rd;
+        assert(r1.open(r1_p, 0ULL, false, true));
+        assert(r2.open(r2_p, 0ULL, false, true));
+        assert(r2b.open(r2b_p, 0ULL, false, true));
+        assert(rd.open(rd_p, 0ULL, false, true));
+
+        P2CoreTrainConfig tcfg{};
+        tcfg.num_threads       = 2;
+        tcfg.num_stages        = 60;
+        tcfg.use_pcg           = true;
+        tcfg.pcg_hier          = true;
+        tcfg.pcg_multiscale    = true;
+        tcfg.pcg_child_thomas  = true;
+        tcfg.pcg_pair_bounded  = true;
+        tcfg.continuous_w_fin  = true;
+        tcfg.pcg_outer         = 3;
+        tcfg.pcg_inner         = 8;
+        tcfg.extra_weight      = 0.85f;
+        tcfg.extra2_weight     = 0.90f;
+        tcfg.dag_weight        = 1.25f;
+        tcfg.dag_replace_ply   = 9;
+        tcfg.train_nl_head     = false;
+        tcfg.train_sigma       = true;
+        tcfg.sigma_epochs      = 2;
+        tcfg.seed              = 0xE19A6001ULL;
+
+        P2CoreV2Trainer tr(tcfg.seed);
+        const auto rep = tr.train_from_ring_v2(r1, out_p, tcfg, &r2, &rd, &r2b);
+        assert(rep.saved);
+        assert(rep.quant_passed && rep.quant_rms_discs < 0.05);
+
+        auto w = std::make_shared<eval::P2CoreV2Eval::Weights>();
+        assert(w->load(out_p) && w->num_stages() == 60);
+        auto w_sym = std::make_shared<eval::P2CoreV2Eval::Weights>(*w);
+        w_sym->symmetrize();
+        for (int st = 0; st < 60; ++st) {
+            const auto& t1 = w->stages[static_cast<size_t>(st)];
+            const auto& t2 = w_sym->stages[static_cast<size_t>(st)];
+            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            const uint8_t* vp = w->var_ptr(st);
+            for (int i = 0; i < eval::P2CoreV2Eval::kVarStates; ++i) {
+                assert(vp[i] >= 1u);
+            }
+        }
+
+        r1.close(); r2.close(); r2b.close(); rd.close();
+        std::remove(r1_p.c_str());
+        std::remove(r2_p.c_str());
+        std::remove(r2b_p.c_str());
+        std::remove(rd_p.c_str());
+        std::remove(out_p.c_str());
+
+        std::printf("[PASS] Phase E19-A Multi-Scale Hier-IRLS-PCG v2 (Child-Thomas SPD, Bounded PairRank grad, 4-ring QuantRMS=%.4f)\n",
+                    rep.quant_rms_discs);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4389,6 +4662,7 @@ int main() {
     test_p2core_v2_hier_pcg();
     test_p2core_v2_mlp_complete();
     test_phase_e17_open_dag_and_clean_v5();
+    test_phase_e19a_multiscale_pcg_and_bounded_pair();
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }
