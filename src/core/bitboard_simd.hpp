@@ -572,6 +572,28 @@ inline uint64_t get_moves_and_potential(uint64_t P, uint64_t O, uint64_t& out_po
     return get_moves(P, O);
 }
 
+inline uint64_t rbit64(uint64_t x) noexcept {
+#if defined(__aarch64__)
+    return neon::rbit64(x);
+#else
+    return rbit64_portable(x);
+#endif
+}
+
+// Branchless pure-GPR lone-empty quadrant extractor (returns bits belonging to 1-empty quadrants).
+inline uint64_t lone_empties_gpr(uint64_t emp) noexcept {
+    const uint64_t eL = emp & 0x0F0F0F0F0F0F0F0FULL;
+    const uint64_t eR = emp & 0xF0F0F0F0F0F0F0F0ULL;
+    auto keep_lone = [](uint32_t w) noexcept -> uint32_t {
+        return ((w & (w - 1u)) == 0u) ? w : 0u;
+    };
+    const uint32_t r0 = keep_lone(static_cast<uint32_t>(eL));
+    const uint32_t r1 = keep_lone(static_cast<uint32_t>(eL >> 32));
+    const uint32_t r2 = keep_lone(static_cast<uint32_t>(eR));
+    const uint32_t r3 = keep_lone(static_cast<uint32_t>(eR >> 32));
+    return static_cast<uint64_t>(r0 | r2) | (static_cast<uint64_t>(r1 | r3) << 32);
+}
+
 inline int count_last_flip_fast(uint64_t P, int pos) noexcept {
 #if defined(__ARM_NEON) || defined(__aarch64__)
     return neon::count_last_flip_neon(P, pos);
@@ -638,6 +660,58 @@ struct FlipContext {
 
     inline uint64_t calc_flip(int sq) const noexcept {
         return calc_flip_unchecked(P_, O_, sq);
+    }
+#endif
+};
+
+// Phase E21-A: Neoverse N1 port-balanced node-hoisted hybrid flip context.
+// Hoists P_, ~O_, vP_, vO_, one_ once per node; executes hi[0..3] on NEON V0/V1
+// (single UMOV via vorr_u64) in parallel with lo[0..3] on GPR I-pipes.
+struct FlipContextHybrid {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    uint64_t   P_;
+    uint64_t   notO_;
+    uint64x2_t vP_;
+    uint64x2_t vO_;
+    uint64x2_t one_;
+
+    FlipContextHybrid(uint64_t P, uint64_t O) noexcept
+        : P_(P),
+          notO_(~O),
+          vP_(vdupq_n_u64(P)),
+          vO_(vdupq_n_u64(O)),
+          one_(vdupq_n_u64(1ULL)) {}
+
+    inline uint64_t calc_flip_unchecked(int sq) const noexcept {
+        const detail::DirectRayMasks& rm = detail::DIRECT_RAY_MASKS[static_cast<size_t>(sq)];
+        const uint64x2_t m01 = vld1q_u64(&rm.hi[0]);
+        const uint64x2_t m23 = vld1q_u64(&rm.hi[2]);
+        uint64x2_t o01 = vbicq_u64(m01, vO_);
+        uint64x2_t o23 = vbicq_u64(m23, vO_);
+        o01 = vandq_u64(vbicq_u64(o01, vsubq_u64(o01, one_)), vP_);
+        o23 = vandq_u64(vbicq_u64(o23, vsubq_u64(o23, one_)), vP_);
+        const uint64x2_t f01  = vandq_u64(m01, vqsubq_u64(o01, one_));
+        const uint64x2_t f23  = vandq_u64(m23, vqsubq_u64(o23, one_));
+        const uint64x2_t f_hi = vorrq_u64(f01, f23);
+        const uint64_t hi_bits = vget_lane_u64(vorr_u64(vget_low_u64(f_hi), vget_high_u64(f_hi)), 0);
+
+        const uint64_t P = P_;
+        const uint64_t notO = notO_;
+        auto lo_step = [P, notO](uint64_t m) noexcept -> uint64_t {
+            const uint64_t out = (0x8000000000000000ULL >> __builtin_clzll((notO & m) | 1ULL)) & m & P;
+            return m & (0ULL - (out << 1));
+        };
+        const uint64_t lo_bits = lo_step(rm.lo[0]) | lo_step(rm.lo[1]) | lo_step(rm.lo[2]) | lo_step(rm.lo[3]);
+        return lo_bits | hi_bits;
+    }
+#else
+    uint64_t P_;
+    uint64_t O_;
+
+    FlipContextHybrid(uint64_t P, uint64_t O) noexcept : P_(P), O_(O) {}
+
+    inline uint64_t calc_flip_unchecked(int sq) const noexcept {
+        return bb::calc_flip_unchecked(P_, O_, sq);
     }
 #endif
 };

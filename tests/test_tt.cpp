@@ -319,8 +319,74 @@ static void test_tt_semantics() {
     std::printf("[PASS] TranspositionTable lock-free 64B SoA bucket, ST NEON probe, cost5, gen4, Exact protection, E18-A rescue\n");
 }
 
+static int gf2_rank_64(const std::vector<uint64_t>& vecs) {
+    uint64_t basis[64]{};
+    int rank = 0;
+    for (uint64_t v : vecs) {
+        for (int b = 63; b >= 0 && v != 0ULL; --b) {
+            if (((v >> b) & 1ULL) == 0ULL) continue;
+            if (basis[b] == 0ULL) {
+                basis[b] = v;
+                ++rank;
+                break;
+            }
+            v ^= basis[b];
+        }
+    }
+    return rank;
+}
+
+static void test_hash_dual_basis_rank() {
+    const uint64_t P0 = 0x0000000810000000ULL;
+    const uint64_t O0 = 0x0000001008000000ULL;
+    const uint64_t h0 = hash_board(P0, O0);
+    assert((h0 & 1ULL) == 1ULL);
+
+    auto check_axis = [&](bool vary_p) {
+        std::vector<uint64_t> hs, diffs, lo_diffs, hi_diffs;
+        hs.reserve(65);
+        diffs.reserve(64);
+        lo_diffs.reserve(64);
+        hi_diffs.reserve(64);
+        hs.push_back(h0);
+        for (int b = 0; b < 64; ++b) {
+            const uint64_t P = vary_p ? (P0 ^ (1ULL << b)) : P0;
+            const uint64_t O = vary_p ? O0 : (O0 ^ (1ULL << b));
+            const uint64_t h = hash_board(P, O);
+            assert((h & 1ULL) == 1ULL);
+            hs.push_back(h);
+            const uint64_t d = (h ^ h0) >> 1; // bits 1..63 (bit 0 is always 1)
+            diffs.push_back(d);
+            lo_diffs.push_back(d & 0x7FFFFFFFULL);       // lower 31 non-constant bits
+            hi_diffs.push_back((d >> 31) & 0xFFFFFFFFULL); // upper 32 bits
+        }
+        std::sort(hs.begin(), hs.end());
+        for (size_t i = 1; i < hs.size(); ++i) {
+            assert(hs[i] != hs[i - 1]);
+        }
+        const int r_full = gf2_rank_64(diffs);
+        const int r_lo   = gf2_rank_64(lo_diffs);
+        const int r_hi   = gf2_rank_64(hi_diffs);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+        // Dual coprime CRC32C + CRC32 yields exact full rank: 63/63 (bit 0 forced to 1), 31/31 lo, 32/32 hi
+        assert(r_full == 63);
+        assert(r_lo == 31);
+        assert(r_hi == 32);
+#else
+        assert(r_full >= 58);
+        assert(r_lo >= 28);
+        assert(r_hi >= 29);
+#endif
+    };
+
+    check_axis(true);
+    check_axis(false);
+    std::printf("[PASS] hash_board 64-basis P/O independent rank & odd-bit invariant verified\n");
+}
+
 int main() {
     test_hash_1m();
+    test_hash_dual_basis_rank();
     test_tt_semantics();
     std::printf("All test_tt checks PASSED!\n");
     return 0;

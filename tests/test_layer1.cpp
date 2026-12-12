@@ -190,32 +190,38 @@ static void test_solve_1_neon_and_flip_neighbor_mask() {
 
     SplitMix64 rng(0xE5C01EADULL);
     for (int iter = 0; iter < 50000; ++iter) {
-        int pos = iter & 63;
-        uint64_t emp_bit = 1ULL << pos;
+        const int pos = iter & 63;
+        const uint64_t emp_bit = 1ULL << pos;
         uint64_t P = rng.next() & ~emp_bit;
         if ((iter & 7) == 0) {
             // Bias toward fewer flips / double pass cases
             P &= ~(FLIP_NEIGHBOR_MASK[pos]);
+        } else if ((iter & 7) == 1) {
+            // Bias toward opponent pass cases
+            P |= FLIP_NEIGHBOR_MASK[pos];
         }
-        uint64_t O = (~(P | emp_bit));
-        int exact = search::solve_minimax_naive(P, O);
+        const uint64_t O = (~(P | emp_bit));
+        const int exact = search::solve_minimax_naive(P, O);
 
+        // 1. solve_1_exact must match exact score 100%
         uint64_t n_full = 0ULL;
-        int full_sc = search::detail::solve_1_neon(P, -65, pos, n_full);
+        const int full_sc = search::detail::solve_1_exact(P, pos, n_full);
         assert(n_full == 1ULL);
         assert(full_sc == exact);
 
-        int alpha = -64 + static_cast<int>(rng.next() % 129ULL);
-        uint64_t n_nw = 0ULL;
-        int nw_sc = search::detail::solve_1_neon(P, alpha, pos, n_nw);
-        assert(n_nw == 1ULL);
-        if (nw_sc <= alpha) {
-            assert(exact <= alpha && exact <= nw_sc);
-        } else {
-            assert(nw_sc == exact);
+        // 2. solve_1_nws must satisfy strict fail-soft soundness for EVERY alpha in [-64, +64]
+        for (int alpha = -64; alpha <= 64; ++alpha) {
+            uint64_t n_nw = 0ULL;
+            const int nw_sc = search::detail::solve_1_nws(P, alpha, pos, n_nw);
+            assert(n_nw == 1ULL);
+            if (nw_sc <= alpha) {
+                assert(exact <= nw_sc && nw_sc <= alpha);
+            } else {
+                assert(alpha < nw_sc && nw_sc <= exact);
+            }
         }
     }
-    std::printf("[PASS] FLIP_NEIGHBOR_MASK[64] + solve_1_neon 50,000 random 1-empty positions exact match\n");
+    std::printf("[PASS] FLIP_NEIGHBOR_MASK[64] + solve_1_exact & solve_1_nws (50k x 129 alphas fail-soft exact)\n");
 }
 
 

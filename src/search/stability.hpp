@@ -13,7 +13,7 @@ inline constexpr bool kUseEdgeStabilityLut = false;
 // Minimum |alpha| / |-beta| threshold by empty count before invoking stability_cutoff.
 // Avoids wasting stability computation on emp 4..9 when target bound is unreachable.
 inline constexpr std::array<int8_t, 65> STABILITY_THRESHOLD = {{
-    99, 99, 99, 99,  6,  8, 10, 12,
+    99, 99, 99, 99, 99, 10, 12, 12,
     14, 16, 18, 20, 22, 26, 28, 30,
     32, 34, 36, 38, 40, 42, 44, 46,
     48, 48, 50, 50, 52, 52, 54, 54,
@@ -230,14 +230,18 @@ inline uint64_t seed_edge_runs_zero_lut(uint64_t C, uint64_t full_h, uint64_t fu
     return hl | hr | vu | vd | (ch & full_h) | (cv & full_v);
 }
 
-// Sound subset of truly stable discs of color C (zero overestimation guaranteed).
-inline uint64_t get_stable_discs(uint64_t C, const FullLines& fl, uint64_t Opp = 0ULL) noexcept {
+// Sound subset of truly stable discs of color C given pre-seeded edge runs (zero overestimation guaranteed).
+inline uint64_t get_stable_discs_seeded(uint64_t C, const FullLines& fl,
+                                        uint64_t edge_seed, uint64_t Opp = 0ULL) noexcept {
     constexpr uint64_t kEdgeH    = 0x8181818181818181ULL;
     constexpr uint64_t kEdgeV    = 0xFF000000000000FFULL;
     constexpr uint64_t kEdgeAll  = 0xFF818181818181FFULL;
+    constexpr uint64_t kIntMask  = 0x007E7E7E7E7E7E00ULL;
 
-    uint64_t S = seed_edge_runs_zero_lut(C, fl.h, fl.v) |
-                 (C & fl.h & fl.v & fl.d7 & fl.d9);
+    uint64_t S = edge_seed
+               | (C & kEdgeV & fl.h)
+               | (C & kEdgeH & fl.v)
+               | (C & fl.h & fl.v & fl.d7 & fl.d9);
     if constexpr (kUseEdgeStabilityLut) {
         if ((C & kEdgeAll) != 0ULL) {
             S |= edge_stable_discs(C, Opp);
@@ -247,6 +251,11 @@ inline uint64_t get_stable_discs(uint64_t C, const FullLines& fl, uint64_t Opp =
     }
     if (S == 0ULL) {
         return 0ULL;
+    }
+
+    const uint64_t C_int = C & kIntMask;
+    if ((C_int & ~S) == 0ULL) {
+        return S;
     }
 
     const uint64_t base_h  = fl.h  | kEdgeH;
@@ -262,13 +271,18 @@ inline uint64_t get_stable_discs(uint64_t C, const FullLines& fl, uint64_t Opp =
         uint64_t safe_d7 = base_d7 | (S << 7) | (S >> 7);
         uint64_t safe_d9 = base_d9 | (S << 9) | (S >> 9);
 
-        uint64_t S_next = S | (C & safe_h & safe_v & safe_d7 & safe_d9);
+        uint64_t S_next = S | (C_int & safe_h & safe_v & safe_d7 & safe_d9);
         if (S_next == S) {
             break;
         }
         S = S_next;
     }
     return S;
+}
+
+// Sound subset of truly stable discs of color C (zero overestimation guaranteed).
+inline uint64_t get_stable_discs(uint64_t C, const FullLines& fl, uint64_t Opp = 0ULL) noexcept {
+    return get_stable_discs_seeded(C, fl, seed_edge_runs_zero_lut(C, 0ULL, 0ULL), Opp);
 }
 
 inline uint64_t get_stable_discs(uint64_t C, uint64_t occ) noexcept {
@@ -336,7 +350,7 @@ inline bool stability_cutoff_nws(uint64_t P, uint64_t O, int alpha,
             out_score = upper_edge;
             return true;
         }
-        const uint64_t sO = get_stable_discs(O, compute_full_lines(P | O), P);
+        const uint64_t sO = get_stable_discs_seeded(O, compute_full_lines(P | O), sO_edge, P);
         const int upper = 64 - 2 * bb::popcount(sO);
         if (upper <= alpha) {
             out_score = upper;
@@ -356,7 +370,7 @@ inline bool stability_cutoff_nws(uint64_t P, uint64_t O, int alpha,
             out_score = lower_edge;
             return true;
         }
-        const uint64_t sP = get_stable_discs(P, compute_full_lines(P | O), O);
+        const uint64_t sP = get_stable_discs_seeded(P, compute_full_lines(P | O), sP_edge, O);
         const int lower = 2 * bb::popcount(sP) - 64;
         if (lower > alpha) {
             out_score = lower;

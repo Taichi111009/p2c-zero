@@ -568,21 +568,17 @@ static void test_e16a_endgame_helpers() {
 
         const int exact = oracle_solve_1(P, pos);
         uint64_t nodes = 0;
-        // Full-window check (alpha = -65)
-        const int sc_full = solve_1_nws(P, -65, pos, nodes);
+        // Full-window exact check (solve_1_exact)
+        const int sc_full = solve_1_exact(P, pos, nodes);
         assert(sc_full == exact);
-        // NWS alpha-bound checks around exact score
+        // NWS fail-soft soundness checks around exact score (solve_1_nws)
         for (int delta : {-2, -1, 0, 1}) {
             const int alpha = exact + delta;
             const int sc_nws = solve_1_nws(P, alpha, pos, nodes);
-            if (exact > alpha) {
-                assert(sc_nws > alpha);
+            if (sc_nws <= alpha) {
+                assert(exact <= sc_nws && sc_nws <= alpha);
             } else {
-                assert(sc_nws <= alpha);
-            }
-            // When pass path doesn't early-cut or normal path runs, exactness holds
-            if (pf > 0 || sc_nws > alpha) {
-                assert(sc_nws == exact);
+                assert(alpha < sc_nws && sc_nws <= exact);
             }
         }
     }
