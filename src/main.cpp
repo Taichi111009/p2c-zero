@@ -4409,18 +4409,19 @@ inline int cmd_spsa_tune(const ArgParser& ap) {
 
     p2c::arena::SpsaConfig cfg{};
     cfg.iters                  = ap.get_int("--iters", 100);
-    cfg.pairs_per_iter         = ap.get_int("--pairs", 8);
+    cfg.pairs_per_iter         = ap.get_int("--pairs-per-iter", ap.get_int("--pairs", 8));
     cfg.num_threads            = ap.get_int("--threads", 4);
-    cfg.tt_mb                  = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 32)));
+    cfg.tt_mb                  = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 16)));
     cfg.game_time_ms           = ap.get_int("--game-time-ms", 500);
     cfg.time_limit_ms          = ap.get_int("--time-ms", 0);
     cfg.depth                  = ap.get_int("--depth", 60);
-    cfg.endgame_empties        = ap.get_int("--endgame", 14);
+    cfg.endgame_empties        = ap.get_int("--endgame", 18);
     cfg.endgame_wld_empties    = ap.get_int("--endgame-wld", 0);
     cfg.endgame_mpc_empties    = ap.get_int("--endgame-mpc", 26);
     cfg.endgame_mpc_t          = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
     cfg.endgame_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", 14);
     cfg.mpc_enabled            = (mpc_ptr != nullptr);
+    cfg.mpc_t_base             = static_cast<float>(ap.get_double("--mpc-t-base", 0.95));
     cfg.multi_stage_mpc        = !ap.has_flag("--no-multi-mpc");
     cfg.static_mpc             = !ap.has_flag("--no-static-mpc");
     cfg.fast_gate              = ap.has_flag("--fast-gate");
@@ -4435,12 +4436,12 @@ inline int cmd_spsa_tune(const ArgParser& ap) {
     cfg.mid_mpc_d3             = !ap.has_flag("--no-mid-mpc-d3");
     cfg.mo_eval                = mo_eval;
     cfg.mid_mo_eval            = mid_mo_eval;
-    cfg.w_wdl                  = ap.get_double("--w-wdl", 0.70);
-    cfg.disc_tau               = ap.get_double("--disc-tau", 8.0);
+    cfg.w_wdl                  = ap.get_double("--w-wdl", 0.85);
+    cfg.disc_tau               = ap.get_double("--disc-tau", 6.0);
     cfg.polyak_tail_frac       = ap.get_double("--polyak-tail", 0.25);
-    cfg.monitor_every          = ap.get_int("--monitor-every", 25);
-    cfg.monitor_pairs          = ap.get_int("--monitor-pairs", 50);
-    cfg.abort_elo_drop         = ap.get_double("--abort-elo-drop", -15.0);
+    cfg.monitor_every          = ap.get_int("--monitor-every", 500);
+    cfg.monitor_pairs          = ap.get_int("--monitor-pairs", 200);
+    cfg.abort_elo_drop         = ap.get_double("--abort-elo-drop", -10.0);
     cfg.abort_consec           = ap.get_int("--abort-consec", 2);
     cfg.seed                   = static_cast<uint64_t>(ap.get_int("--seed", 1515855910));
     cfg.init_params_file       = ap.get_str("--init-params-file", "");
@@ -4449,6 +4450,7 @@ inline int cmd_spsa_tune(const ArgParser& ap) {
     cfg.trace_csv              = ap.get_str("--trace-csv", "");
 
     p2c::search::SearchConfig init_scfg{};
+    init_scfg.mpc_t_base = cfg.mpc_t_base;
     if (!cfg.init_params_file.empty()) {
         if (!p2c::search::load_search_params_file(cfg.init_params_file, init_scfg)) {
             std::fprintf(stderr, "Error: failed to load --init-params-file '%s'\n", cfg.init_params_file.c_str());
@@ -4457,14 +4459,14 @@ inline int cmd_spsa_tune(const ArgParser& ap) {
     }
 
     std::vector<p2c::arena::SpsaParamSpec> specs;
-    if (group == "group1") {
+    if (group == "group1" || group == "1") {
         specs = p2c::arena::make_spsa_group1_specs(init_scfg);
-    } else if (group == "group2") {
+    } else if (group == "group2" || group == "2") {
         specs = p2c::arena::make_spsa_group2_specs(init_scfg);
     } else if (group == "all") {
         specs = p2c::arena::make_spsa_all_specs(init_scfg);
     } else {
-        std::fprintf(stderr, "Error: unknown --group '%s' (expected group1|group2|all)\n", group.c_str());
+        std::fprintf(stderr, "Error: unknown --group '%s' (expected 1|group1|2|group2|all)\n", group.c_str());
         return 1;
     }
 

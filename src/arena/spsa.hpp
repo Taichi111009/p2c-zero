@@ -45,17 +45,18 @@ struct SpsaConfig {
     int        iters                  = 100;
     int        pairs_per_iter         = 8;     // B pairs = 2*B games per iteration
     int        num_threads            = 4;
-    size_t     tt_mb                  = 32;
+    size_t     tt_mb                  = 16;
     int        game_time_ms           = 500;
     int        time_limit_ms          = 0;
     int        depth                  = 60;
-    int        endgame_empties        = 14;
+    int        endgame_empties        = 18;
     int        endgame_wld_empties    = 0;
     int        endgame_mpc_empties    = 26;
     float      endgame_mpc_t          = 1.85f;
     int        endgame_mpc_leaf_exact = 14;
     bool       mpc_enabled            = true;
     bool       mpc_dyn_t              = true;
+    float      mpc_t_base             = 0.95f;
     bool       multi_stage_mpc        = true;
     bool       static_mpc             = true;
     bool       fast_gate              = false;
@@ -75,14 +76,14 @@ struct SpsaConfig {
     double     alpha                  = 0.602;
     double     gamma                  = 0.101;
     double     stability_A_frac       = 0.10;
-    double     w_wdl                  = 0.70;
-    double     disc_tau               = 8.0;
+    double     w_wdl                  = 0.85;
+    double     disc_tau               = 6.0;
     double     polyak_tail_frac       = 0.25;
 
     // Holdout monitoring & early abort
-    int        monitor_every          = 25;    // 0 = disabled
-    int        monitor_pairs          = 50;
-    double     abort_elo_drop         = -15.0;
+    int        monitor_every          = 500;   // 0 = disabled
+    int        monitor_pairs          = 200;
+    double     abort_elo_drop         = -10.0;
     int        abort_consec           = 2;
     uint64_t   seed                   = 0x5A5A2026ULL;
 
@@ -105,7 +106,7 @@ struct SpsaResult {
 };
 
 // Odd-symmetric hybrid WDL + smooth disc-diff utility in [-1, +1].
-inline double spsa_game_utility(int disc_diff, double w_wdl = 0.70, double tau = 8.0) noexcept {
+inline double spsa_game_utility(int disc_diff, double w_wdl = 0.85, double tau = 6.0) noexcept {
     const double wdl  = (disc_diff > 0) ? 1.0 : ((disc_diff < 0) ? -1.0 : 0.0);
     const double soft = std::tanh(static_cast<double>(disc_diff) / std::max(1e-6, tau));
     return w_wdl * wdl + (1.0 - w_wdl) * soft;
@@ -179,7 +180,7 @@ inline std::vector<XotOpening> generate_spsa_training_openings(
         const uint64_t h = hash_board(b.P, b.O);
         if (blocked.find(h) != blocked.end()) continue;
 
-        const auto eo = eval.evaluate(b.P, b.O, target_ply);
+        const auto eo = eval.evaluate_stateless(b.P, b.O, target_ply);
         const double discs = std::abs(static_cast<double>(eo.score)) / static_cast<double>(SCORE_UNIT);
         if (discs > max_abs_eval_discs) continue;
 
@@ -198,7 +199,7 @@ inline std::vector<XotOpening> generate_spsa_training_openings(
 inline std::vector<SpsaParamSpec> make_spsa_group1_specs(
     const search::SearchConfig& base = search::SearchConfig{}) {
     return {
-        {"mpc_t_base",             static_cast<double>(base.mpc_t_base),             1.00, 2.20, 0.08, 0.08, false},
+        {"mpc_t_base",             static_cast<double>(base.mpc_t_base),             0.65, 1.35, 0.05, 0.06, false},
         {"eg_k_scale",             static_cast<double>(base.eg_k_scale),            -0.35, 0.50, 0.06, 0.08, false},
         {"mpc_dyn_t_slope",        static_cast<double>(base.mpc_dyn_t_slope),        0.00, 0.12, 0.015, 0.08, false},
         {"static_mpc_d2_t_offset", static_cast<double>(base.static_mpc_d2_t_offset), 0.00, 1.00, 0.08, 0.08, false},
@@ -263,6 +264,7 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
     base_scfg.num_threads            = 1;
     base_scfg.mpc_enabled            = cfg.mpc_enabled && (mpc != nullptr);
     base_scfg.mpc_dyn_t              = cfg.mpc_dyn_t;
+    base_scfg.mpc_t_base             = cfg.mpc_t_base;
     base_scfg.multi_stage_mpc        = cfg.multi_stage_mpc;
     base_scfg.static_mpc             = cfg.static_mpc;
     base_scfg.fast_gate              = cfg.fast_gate;
@@ -328,8 +330,9 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
         }
     }
 
-    // Persistent worker pool (spawned once for the entire SPSA run)
-    const int nthreads = std::max(1, std::min(cfg.num_threads, cfg.pairs_per_iter));
+    // Persistent worker pool (spawned once for the entire SPSA run; game-level dispatch)
+    const int games_per_iter = cfg.pairs_per_iter * 2;
+    const int nthreads = std::max(1, std::min(cfg.num_threads, games_per_iter));
     std::mutex mtx;
     std::condition_variable cv_work;
     std::condition_variable cv_done;
@@ -340,7 +343,7 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
     search::SearchConfig shared_cfg_plus{};
     search::SearchConfig shared_cfg_minus{};
     std::vector<size_t> iter_op_indices(static_cast<size_t>(cfg.pairs_per_iter), 0);
-    std::atomic<int> next_pair{0};
+    std::atomic<int> next_game{0};
     double iter_util_sum = 0.0;
     int iter_game_cnt = 0;
 
@@ -369,8 +372,10 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
                 double local_util = 0.0;
                 int local_games = 0;
                 while (true) {
-                    const int pid = next_pair.fetch_add(1, std::memory_order_relaxed);
-                    if (pid >= cfg.pairs_per_iter) break;
+                    const int gid = next_game.fetch_add(1, std::memory_order_relaxed);
+                    if (gid >= games_per_iter) break;
+                    const int pid = gid >> 1;
+                    const bool plus_is_black = ((gid & 1) == 0);
                     const XotOpening& op = train_openings[iter_op_indices[static_cast<size_t>(pid)]];
                     uint64_t dummy_nodes = 0;
 
@@ -378,24 +383,20 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
                     tt_m.clear();
                     eng_p.clear_aux_tt();
                     eng_m.clear_aux_tt();
-                    const int diff_b = play_single_arena_game(
-                        eng_p, eng_m, op, shared_cfg_plus, shared_cfg_minus,
-                        dummy_nodes, cfg.game_time_ms
-                    );
-
-                    tt_p.clear();
-                    tt_m.clear();
-                    eng_p.clear_aux_tt();
-                    eng_m.clear_aux_tt();
-                    const int diff_w = play_single_arena_game(
-                        eng_m, eng_p, op, shared_cfg_minus, shared_cfg_plus,
-                        dummy_nodes, cfg.game_time_ms
-                    );
-
-                    // Both utilities from theta_plus's perspective
-                    local_util += spsa_game_utility(diff_b, cfg.w_wdl, cfg.disc_tau);
-                    local_util += spsa_game_utility(-diff_w, cfg.w_wdl, cfg.disc_tau);
-                    local_games += 2;
+                    if (plus_is_black) {
+                        const int diff = play_single_arena_game(
+                            eng_p, eng_m, op, shared_cfg_plus, shared_cfg_minus,
+                            dummy_nodes, cfg.game_time_ms
+                        );
+                        local_util += spsa_game_utility(diff, cfg.w_wdl, cfg.disc_tau);
+                    } else {
+                        const int diff = play_single_arena_game(
+                            eng_m, eng_p, op, shared_cfg_minus, shared_cfg_plus,
+                            dummy_nodes, cfg.game_time_ms
+                        );
+                        local_util += spsa_game_utility(-diff, cfg.w_wdl, cfg.disc_tau);
+                    }
+                    local_games += 1;
                 }
 
                 {
@@ -459,7 +460,7 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
                 static_cast<size_t>(rng_u64() % static_cast<uint64_t>(train_openings.size()));
         }
 
-        next_pair.store(0, std::memory_order_relaxed);
+        next_game.store(0, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(mtx);
             iter_util_sum = 0.0;
@@ -559,6 +560,7 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
             acfg.smp                    = false;
             acfg.mpc_enabled            = cfg.mpc_enabled && (mpc != nullptr);
             acfg.mpc_dyn_t              = cfg.mpc_dyn_t;
+            acfg.mpc_t_base             = cfg.mpc_t_base;
             acfg.cand_params_file       = tmp_p;
             acfg.base_params_file       = cfg.init_params_file;
             acfg.sprt.max_games         = cfg.monitor_pairs * 2;

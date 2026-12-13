@@ -2717,7 +2717,7 @@ void test_phase_e22c_spsa_and_params(const std::vector<XotOpening>& openings) {
 
         const std::string p_rt = "/tmp/p2c_e22c_rt_params.txt";
         const std::vector<std::pair<std::string, double>> rt_kvs = {
-            {"mpc_t_base", 1.42}, {"eg_k_scale", 0.12}, {"mpc_dyn_t_slope", 0.04},
+            {"mpc_t_base", 0.95}, {"eg_k_scale", 0.12}, {"mpc_dyn_t_slope", 0.04},
             {"static_mpc_d2_t_offset", 0.42}, {"mid_mpc_d3_t_offset", 0.22},
             {"static_mpc_d8_t_offset", 1.25}, {"mid_mpc_gate_k", 0.62},
             {"eg_mpc_gate_k", 1.15}, {"rec_var_w_eg", 0.20}, {"eg_child_t_offset", 0.52},
@@ -2732,7 +2732,7 @@ void test_phase_e22c_spsa_and_params(const std::vector<XotOpening>& openings) {
         CHECK(load_search_params_file(p_rt, rt));
         (void)std::remove(p_rt.c_str());
 
-        CHECK(std::abs(rt.mpc_t_base - 1.42f) < 1e-4f);
+        CHECK(std::abs(rt.mpc_t_base - 0.95f) < 1e-4f);
         CHECK(std::abs(rt.eg_k_scale - 0.12f) < 1e-4f);
         CHECK(std::abs(rt.mpc_dyn_t_slope - 0.04f) < 1e-4f);
         CHECK(std::abs(rt.static_mpc_d2_t_offset - 0.42f) < 1e-4f);
@@ -2783,7 +2783,40 @@ void test_phase_e22c_spsa_and_params(const std::vector<XotOpening>& openings) {
         }
     }
 
-    // 4. 4T in-process SPSA smoke (Group 1 & Group 2)
+    // 3b. Stateful P2CoreV3Eval (random non-zero weights, un-reset) -> evaluate_stateless safety
+    {
+        using p2c::eval::P2CoreV3Eval;
+        auto w = std::make_shared<P2CoreV3Eval::Weights>(P2CoreV3Eval::kMaxStages);
+        uint64_t r = 0xE22C57A7ULL;
+        auto nxt = [&]() -> uint64_t {
+            uint64_t z = (r += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
+            auto& tab = w->stages[static_cast<size_t>(st)];
+            tab.linear_bias = static_cast<int32_t>((st - 30) * 3);
+            for (int dp = 0; dp < P2CoreV3Eval::kSurplusStates; ++dp) {
+                tab.surplus[dp] = static_cast<int16_t>((dp - 32) * 4);
+            }
+            for (int k = 0; k < 256; ++k) {
+                tab.w_i8[nxt() % P2CoreV3Eval::kV3NumI8States] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 17ULL) - 8);
+            }
+            for (int k = 0; k < 128; ++k) {
+                tab.w_i16[nxt() % P2CoreV3Eval::kV3NumI16States] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 33ULL) - 16);
+            }
+        }
+        P2CoreV3Eval v3_ev(w); // Intentionally NOT reset() before calling generate_spsa_training_openings
+        const auto v3_ops = generate_spsa_training_openings(v3_ev, openings, 16, 4.0, 0xE22C0002ULL);
+        CHECK(v3_ops.size() == 16u);
+        for (const auto& op : v3_ops) {
+            const auto eo = v3_ev.evaluate_stateless(op.board.P, op.board.O, op.ply);
+            CHECK(std::abs(static_cast<double>(eo.score)) / static_cast<double>(SCORE_UNIT) <= 4.0 + 1e-9);
+        }
+    }
+
+    // 4. 4T in-process SPSA smoke (Group 1 & Group 2; game-level 4T dispatch on pairs_per_iter=2)
     CHECK(std::abs(spsa_game_utility(0)) < 1e-12);
     CHECK(std::abs(spsa_game_utility(10) + spsa_game_utility(-10)) < 1e-12);
 
@@ -2855,10 +2888,12 @@ void test_phase_e22c_spsa_and_params(const std::vector<XotOpening>& openings) {
         (void)std::remove(scfg.trace_csv.c_str());
     };
 
-    run_smoke("g1", make_spsa_group1_specs(def_cfg));
+    SearchConfig g1_init_cfg = def_cfg;
+    g1_init_cfg.mpc_t_base = 0.95f;
+    run_smoke("g1", make_spsa_group1_specs(g1_init_cfg));
     const std::string g1_seed_file = "/tmp/p2c_e22c_g1_seed.txt";
-    CHECK(save_search_params_file(g1_seed_file, {{"mpc_t_base", 1.41}}, "g1 carry-over test"));
-    run_smoke("g2", make_spsa_group2_specs(def_cfg), g1_seed_file, 1.41f);
+    CHECK(save_search_params_file(g1_seed_file, {{"mpc_t_base", 0.95}}, "g1 carry-over test"));
+    run_smoke("g2", make_spsa_group2_specs(def_cfg), g1_seed_file, 0.95f);
     (void)std::remove(g1_seed_file.c_str());
 
     std::printf("[PASS] Phase E22-C SPSA (4T in-process G1/G2, D4 openings, 20-var params & TM zero-diff)\n");

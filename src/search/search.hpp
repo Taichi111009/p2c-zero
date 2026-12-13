@@ -243,7 +243,7 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
 // E22-C: Apply a single key=value parameter to SearchConfig with safety clamping.
 inline bool apply_search_param_kv(SearchConfig& cfg, const std::string& key, double val) noexcept {
     if (!std::isfinite(val)) return false;
-    if (key == "mpc_t_base")             { cfg.mpc_t_base             = static_cast<float>(std::clamp(val, 1.00, 2.20)); return true; }
+    if (key == "mpc_t_base")             { cfg.mpc_t_base             = static_cast<float>(std::clamp(val, 0.50, 2.20)); return true; }
     if (key == "eg_k_scale")             { cfg.eg_k_scale             = static_cast<float>(std::clamp(val, -0.35, 0.50)); return true; }
     if (key == "mpc_dyn_t_slope")        { cfg.mpc_dyn_t_slope        = static_cast<float>(std::clamp(val, 0.00, 0.12)); return true; }
     if (key == "static_mpc_d2_t_offset") { cfg.static_mpc_d2_t_offset = static_cast<float>(std::clamp(val, 0.00, 1.00)); return true; }
