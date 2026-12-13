@@ -1028,7 +1028,7 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
     mcfg.eg_max_empties       = ap.get_int("--eg-max", 22);
     mcfg.eg_samples_per_empty = ap.get_int("--eg-samples", 192);
     mcfg.eg_k_scale           = static_cast<float>(ap.get_double("--eg-k-scale", 0.78));
-    mcfg.eg_use_pava          = !ap.has_flag("--eg-parametric");
+    mcfg.eg_use_pava          = ap.has_flag("--eg-pava");
 
     bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
         const auto cr = p2c::train::calibrate_mpc(ev, pool, out_csv, mcfg);

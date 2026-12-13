@@ -31,7 +31,7 @@ struct SearchConfig {
     int     endgame_wld_empties    = 0;     // 0 = disabled (exact WLD proof up to this empties count)
     int     endgame_mpc_empties    = 0;     // 0 = disabled (legacy behavior)
     float   endgame_mpc_t          = 1.85f; // Selective endgame MPC sigma multiplier
-    int     endgame_mpc_leaf_exact = 12;    // Exact leaf handoff inside selective endgame
+    int     endgame_mpc_leaf_exact = 14;    // Exact leaf handoff inside selective endgame
     int     time_limit_ms          = 0;     // 0 = unlimited (Hard Deadline)
     int     soft_time_limit_ms     = 0;     // 0 = disabled (Soft Deadline for natural ID stop)
     int     num_threads            = 1;     // 1 = self-play; 4 = Lazy SMP
@@ -126,10 +126,10 @@ inline int estimate_solvable_depth(int remaining_ms) noexcept {
 // E13-C: Recalibrated exact-solvability check using 50% time-borrowing budget.
 inline bool can_borrow_exact(int empties, int rem_ms) noexcept {
     if (empties <= 18) return rem_ms >= 80;
-    if (empties == 19) return rem_ms >= 130;
-    if (empties == 20) return rem_ms >= 180;
-    if (empties == 21) return rem_ms >= 300;
-    if (empties == 22) return rem_ms >= 550;
+    if (empties == 19) return rem_ms >= 120;
+    if (empties == 20) return rem_ms >= 150;
+    if (empties == 21) return rem_ms >= 260;
+    if (empties == 22) return rem_ms >= 480;
     return false;
 }
 
@@ -3864,6 +3864,7 @@ private:
                 const bool use_eg_mo = (use_eval_mo && depth >= empties && mo_eval_ != nullptr && mo_eval_->loaded);
                 const bool use_eg_mo_v3 = (use_eg_mo && mo_eval_->is_v3());
                 const bool use_eg_mo_v2 = (use_eg_mo && !use_eg_mo_v3 && mo_eval_->is_v2());
+                const bool use_eg_1ply_mo = use_eg_mo_v3 && (empties >= 20) && (n >= 4);
                 const bool use_mid_mo = (use_eval_mo && !use_eg_mo && depth < empties &&
                                          mid_mo_eval_ != nullptr && mid_mo_eval_->is_valid());
                 const bool use_1ply_mo = (use_mid_mo || (detail::has_d2_to_d1_v<Eval> && detail::has_mo_delta_v<Eval>)) &&
@@ -3922,12 +3923,16 @@ private:
                     int ord;
                     if (use_eval_mo) {
                         if (use_eg_mo) {
-                            const int child_eval = use_eg_mo_v3
-                                ? mo_eval_->evaluate_state_v3(
-                                      eval::EndgameMoEval::step_from_inv_v3(eg_mo_inv3, sq, list[i].fl), empties - 1)
-                                : (use_eg_mo_v2
+                            int child_eval;
+                            if (use_eg_mo_v3) {
+                                const auto c_st = eval::EndgameMoEval::step_from_inv_v3(eg_mo_inv3, sq, list[i].fl);
+                                if (use_eg_1ply_mo) child_mo3[i] = c_st;
+                                child_eval = mo_eval_->evaluate_state_v3(c_st, empties - 1);
+                            } else {
+                                child_eval = use_eg_mo_v2
                                     ? mo_eval_->evaluate_d1_child(eg_mo_st, sq, list[i].fl, empties - 1)
-                                    : mo_eval_->evaluate(list[i].cP, list[i].cO, empties - 1));
+                                    : mo_eval_->evaluate(list[i].cP, list[i].cO, empties - 1);
+                            }
                             ord = -child_eval + (base >> 2);
                         } else if (use_mid_mo) {
                             child_mo3[i] = eval::EndgameMoEval::step_from_inv_v3(mid_inv3, sq, list[i].fl);
@@ -4004,6 +4009,41 @@ private:
                         for (int k = top_k; k < n; ++k) {
                             list[idx_arr[k]].order_score -= (1 << 20);
                         }
+                    }
+                }
+
+                // Phase E21-C: Top-4 1-ply EGMO3 refinement in selective endgame (empties >= 20)
+                if (use_eg_1ply_mo) {
+                    const int top_k = std::min(n, 4);
+                    int idx_arr[32];
+                    for (int i = 0; i < n; ++i) idx_arr[i] = i;
+                    for (int k = 0; k < top_k; ++k) {
+                        int best_j = k;
+                        for (int j = k + 1; j < n; ++j) {
+                            if (list[idx_arr[j]].order_score > list[idx_arr[best_j]].order_score) {
+                                best_j = j;
+                            }
+                        }
+                        if (best_j != k) std::swap(idx_arr[k], idx_arr[best_j]);
+                    }
+                    const int32_t sort_alpha_eg = static_cast<int32_t>(std::max(-SCORE_MAX, -beta - 384));
+                    const int32_t sort_beta_eg  = static_cast<int32_t>(std::min(SCORE_MAX, -alpha + 384));
+                    int32_t best_opp_eval = SCORE_INF;
+                    for (int k = 0; k < top_k; ++k) {
+                        const int idx = idx_arr[k];
+                        const int32_t dyn_beta_eg = (best_opp_eval < SCORE_INF - 512)
+                            ? std::min(sort_beta_eg, best_opp_eval + 384)
+                            : sort_beta_eg;
+                        const int32_t child_eval1 = detail::shallow_mo_1ply_ab_v3(
+                            list[idx].cP, list[idx].cO, list[idx].c_moves, empties - 1,
+                            mo_eval_.get(), child_mo3[idx], sort_alpha_eg, dyn_beta_eg, ts.nodes
+                        );
+                        if (child_eval1 < best_opp_eval) best_opp_eval = child_eval1;
+                        int ord = -static_cast<int>(child_eval1) + (base_arr[idx] >> 2);
+                        if (ts.tid > 0) {
+                            ord += ((list[idx].sq * 5 + ts.tid * 11) & 15);
+                        }
+                        list[idx].order_score = ord;
                     }
                 }
 

@@ -35,7 +35,7 @@ struct MpcCalibConfig {
     int      eg_max_empties       = 22;
     int      eg_samples_per_empty = 192;
     float    eg_k_scale           = 0.78f;
-    bool     eg_use_pava          = true;
+    bool     eg_use_pava          = false;
 };
 
 struct MpcCalibResult {
@@ -650,37 +650,134 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
     ParityPavaLog pava_even{}, pava_odd{};
 
     if (cfg.calibrate_endgame && !eg_cells.empty()) {
-        // Always fit reference 3-parameter curve for backward-compatible # param_eg: output
-        constexpr double best_g1 = 0.50;
-        constexpr double best_g2 = 0.15;
-        double num = 0.0, den = 0.0;
+        // Phase E21-C: ParamEgV2 deterministic 2D grid (gamma1, gamma2 in [0.15, 0.75], 25x25)
+        // + 2-iter log-space weighted Huber IRLS (delta=0.15) for (c0, c_odd).
+        struct EgFitPt {
+            double y;
+            double x1;
+            double x2;
+            double odd;
+            double w;
+        };
+        std::vector<EgFitPt> pts;
+        pts.reserve(eg_cells.size());
         for (const auto& ec : eg_cells) {
-            const double f = std::pow(static_cast<double>(std::max(1, ec.emp - ec.ds)) / 12.0, best_g1)
-                           * std::pow(static_cast<double>(ec.ds + 2) / 4.0, -best_g2);
-            num += f * ec.target;
-            den += f * f;
+            if (ec.target <= 0.1) continue;
+            pts.push_back(EgFitPt{
+                std::log(ec.target),
+                std::log(static_cast<double>(std::max(1, ec.emp - ec.ds)) / 12.0),
+                std::log(static_cast<double>(ec.ds + 2) / 4.0),
+                ((ec.emp & 1) != 0) ? 1.0 : 0.0,
+                std::max(1.0, ec.weight)
+            });
         }
-        const double best_c0 = (den > 1.0e-12) ? std::max(0.5, num / den) : 3.5;
-        double best_sse = 0.0;
-        for (const auto& ec : eg_cells) {
-            const double f = std::pow(static_cast<double>(std::max(1, ec.emp - ec.ds)) / 12.0, best_g1)
-                           * std::pow(static_cast<double>(ec.ds + 2) / 4.0, -best_g2);
-            const double diff = best_c0 * f - ec.target;
-            best_sse += diff * diff;
+
+        double best_g1 = 0.50;
+        double best_g2 = 0.42;
+        double best_c0 = 3.50;
+        double best_c_odd = 1.00;
+        if (!pts.empty()) {
+            constexpr double kHuberDelta = 0.15;
+            const double kOddLo = std::log(0.85);
+            const double kOddHi = std::log(1.25);
+            double best_loss = 1.0e300;
+            double best_a0 = std::log(3.50);
+            double best_a_odd = 0.0;
+
+            const bool full_grid = (pts.size() >= 5u);
+            const int n1 = full_grid ? 25 : 1;
+            const int n2 = full_grid ? 25 : 1;
+            for (int i1 = 0; i1 < n1; ++i1) {
+                const double g1 = full_grid ? (0.15 + 0.025 * static_cast<double>(i1)) : 0.50;
+                for (int i2 = 0; i2 < n2; ++i2) {
+                    const double g2 = full_grid ? (0.15 + 0.025 * static_cast<double>(i2)) : 0.30;
+                    double w_ev = 0.0, wr_ev = 0.0;
+                    double w_od = 0.0, wr_od = 0.0;
+                    for (const auto& pt : pts) {
+                        const double r = pt.y - g1 * pt.x1 + g2 * pt.x2;
+                        if (pt.odd > 0.5) {
+                            w_od += pt.w;
+                            wr_od += pt.w * r;
+                        } else {
+                            w_ev += pt.w;
+                            wr_ev += pt.w * r;
+                        }
+                    }
+                    double a_odd = (w_ev > 0.0 && w_od > 0.0)
+                        ? std::clamp((wr_od / w_od) - (wr_ev / w_ev), kOddLo, kOddHi)
+                        : 0.0;
+                    double a0 = (wr_ev + wr_od - a_odd * w_od) / std::max(1.0e-12, w_ev + w_od);
+
+                    for (int iter = 0; iter < 2; ++iter) {
+                        double h_ev = 0.0, hr_ev = 0.0;
+                        double h_od = 0.0, hr_od = 0.0;
+                        for (const auto& pt : pts) {
+                            const double r = pt.y - g1 * pt.x1 + g2 * pt.x2;
+                            const double e = r - (a0 + a_odd * pt.odd);
+                            const double ae = std::abs(e);
+                            const double hw = pt.w * ((ae <= kHuberDelta) ? 1.0 : (kHuberDelta / ae));
+                            if (pt.odd > 0.5) {
+                                h_od += hw;
+                                hr_od += hw * r;
+                            } else {
+                                h_ev += hw;
+                                hr_ev += hw * r;
+                            }
+                        }
+                        if (h_ev > 0.0 && h_od > 0.0) {
+                            a_odd = std::clamp((hr_od / h_od) - (hr_ev / h_ev), kOddLo, kOddHi);
+                            a0 = (hr_ev + hr_od - a_odd * h_od) / (h_ev + h_od);
+                        } else {
+                            a_odd = 0.0;
+                            a0 = (hr_ev + hr_od) / std::max(1.0e-12, h_ev + h_od);
+                        }
+                    }
+
+                    double loss = 0.0;
+                    for (const auto& pt : pts) {
+                        const double r = pt.y - g1 * pt.x1 + g2 * pt.x2;
+                        const double ae = std::abs(r - (a0 + a_odd * pt.odd));
+                        const double hl = (ae <= kHuberDelta)
+                            ? (0.5 * ae * ae)
+                            : (kHuberDelta * (ae - 0.5 * kHuberDelta));
+                        loss += pt.w * hl;
+                    }
+                    if (loss < best_loss) {
+                        best_loss = loss;
+                        best_g1 = g1;
+                        best_g2 = g2;
+                        best_a0 = a0;
+                        best_a_odd = a_odd;
+                    }
+                }
+            }
+            best_c0 = std::clamp(std::exp(best_a0), 0.5, 12.0);
+            best_c_odd = std::clamp(std::exp(best_a_odd), 0.85, 1.25);
         }
-        double mean_t = 0.0;
-        for (const auto& ec : eg_cells) mean_t += ec.target;
-        mean_t /= static_cast<double>(eg_cells.size());
-        double sst = 0.0;
+
+        double sum_w = 0.0, sum_wy = 0.0;
         for (const auto& ec : eg_cells) {
-            const double dt = ec.target - mean_t;
-            sst += dt * dt;
+            sum_w += ec.weight;
+            sum_wy += ec.weight * ec.target;
+        }
+        const double wmean_t = (sum_w > 0.0) ? (sum_wy / sum_w) : 0.0;
+        double best_sse = 0.0, sst = 0.0;
+        for (const auto& ec : eg_cells) {
+            const double p_mul = ((ec.emp & 1) != 0) ? best_c_odd : 1.0;
+            const double pred = best_c0 * p_mul
+                              * std::pow(static_cast<double>(std::max(1, ec.emp - ec.ds)) / 12.0, best_g1)
+                              * std::pow(static_cast<double>(ec.ds + 2) / 4.0, -best_g2);
+            const double diff = pred - ec.target;
+            const double dt = ec.target - wmean_t;
+            best_sse += ec.weight * diff * diff;
+            sst += ec.weight * dt * dt;
         }
         const double param_r2 = (sst > 1.0e-9) ? (1.0 - best_sse / sst) : 1.0;
 
         const float k_eg_clamped = std::clamp(cfg.eg_k_scale, 0.25f, 2.0f);
         res.param_eg = search::MpcTable::ParamEg{
             static_cast<float>(best_c0),
+            static_cast<float>(best_c_odd),
             static_cast<float>(best_g1),
             static_cast<float>(best_g2),
             k_eg_clamped
@@ -819,9 +916,9 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                     table.mid_sigma_units(pb * 10 + 5, 16, search::eg_d2_shallow_depth(16)) / 128.0f);
     }
     if (res.eg_pairs_fitted > 0) {
-        std::printf("MPC ParamEg(%s): c0=%.3f gamma1=%.3f gamma2=%.3f k_eg=%.2f R2=%.4f (cells=%d)\n",
+        std::printf("MPC ParamEg(%s): c0=%.3f c_odd=%.3f gamma1=%.3f gamma2=%.3f k_eg=%.2f R2=%.4f (cells=%d)\n",
                     cfg.eg_use_pava ? "PAVA" : "Param",
-                    res.param_eg.c0, res.param_eg.gamma1, res.param_eg.gamma2,
+                    res.param_eg.c0, res.param_eg.c_odd, res.param_eg.gamma1, res.param_eg.gamma2,
                     res.param_eg.k_eg, res.eg_r2, res.eg_pairs_fitted);
         if (cfg.eg_use_pava) {
             if (!pava_even.emps.empty()) {
@@ -863,7 +960,8 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
     }
     if (res.eg_pairs_fitted > 0) {
         ofs << "# param_eg: " << std::fixed << std::setprecision(5)
-            << res.param_eg.c0 << ',' << res.param_eg.gamma1 << ',' << res.param_eg.gamma2 << ','
+            << res.param_eg.c0 << ',' << res.param_eg.c_odd << ','
+            << res.param_eg.gamma1 << ',' << res.param_eg.gamma2 << ','
             << res.param_eg.k_eg << '\n';
     }
     ofs << "# mean_leaf_sigma:";

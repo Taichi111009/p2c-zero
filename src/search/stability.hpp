@@ -9,12 +9,12 @@ namespace p2c::search {
 
 // Verified via FFO #40-47 Neoverse N1 A/B tuning
 inline constexpr bool kUseEdgeStabilityLut = false;
-inline constexpr bool kUseEdgeStabilityLut10Plus = true;
+inline constexpr bool kUseEdgeStabilityLut10Plus = false;
 
 // Minimum |alpha| / |-beta| threshold by empty count before invoking stability_cutoff.
 // Avoids wasting stability computation on emp 4..9 when target bound is unreachable.
 inline constexpr std::array<int8_t, 65> STABILITY_THRESHOLD = {{
-    99, 99, 99, 99, 99, 10, 12, 12,
+    99, 99, 99, 99, 6, 8, 10, 12,
     14, 16, 18, 20, 22, 26, 28, 30,
     32, 34, 36, 38, 40, 42, 44, 46,
     48, 48, 50, 50, 52, 52, 54, 54,

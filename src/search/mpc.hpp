@@ -19,14 +19,15 @@ inline constexpr int eg_d2_shallow_depth(int d) noexcept {
 
 // Parity-matched shallow depth schedule for selective endgame search (13..30 empties).
 // Preserves (empties - ds) % 2 == 0 so side-to-move at leaf matches parity.
-// Produces: 13->1, 14->2, 15->3, 16->2, 17->3, 18->2, 19->3, 20->4, 21->5, 22->4,
-//           23->5, 24->4, 25->5, 26->6, 27->5, 28->6, 29->5, 30->6.
+// Produces: 13->1, 14->2, 15->3, 16->2, 17->3, 18->4, 19->3, 20->4, 21->5, 22->4,
+//           23->5, 24->6, 25->5, 26->6, 27->5, 28->6, 29->7, 30->6.
 inline constexpr int eg_mpc_shallow_depth(int empties) noexcept {
     if (empties <= 14) return (empties & 1) ? 1 : 2;
-    if (empties <= 18) return (empties & 1) ? 3 : 2;
+    if (empties <= 17) return (empties & 1) ? 3 : 2;
     if (empties <= 20) return (empties & 1) ? 3 : 4;
-    if (empties <= 25) return (empties & 1) ? 5 : 4;
-    return (empties & 1) ? 5 : 6;
+    if (empties <= 23) return (empties & 1) ? 5 : 4;
+    if (empties <= 28) return (empties & 1) ? 5 : 6;
+    return (empties & 1) ? 7 : 6;
 }
 
 struct MpcEntry {
@@ -64,8 +65,9 @@ public:
 
     struct ParamEg {
         float c0     = 3.50f;
+        float c_odd  = 1.00f;
         float gamma1 = 0.50f;
-        float gamma2 = 0.15f;
+        float gamma2 = 0.42f;
         float k_eg   = 1.00f;
     };
 
@@ -146,12 +148,21 @@ public:
                     std::string rest = line.substr(first_ns + peg_prefix.size());
                     for (char& ch : rest) if (ch == ',') ch = ' ';
                     std::istringstream piss(rest);
+                    std::vector<float> vals;
+                    float v = 0.0f;
+                    while (piss >> v) vals.push_back(v);
                     ParamEg pe{};
-                    if (piss >> pe.c0 >> pe.gamma1 >> pe.gamma2 >> pe.k_eg) {
-                        if (pe.c0 > 0.05f && pe.k_eg > 0.1f) {
-                            peg_tmp = pe;
-                            has_peg = true;
-                        }
+                    bool parsed = false;
+                    if (vals.size() >= 5u) {
+                        pe = ParamEg{vals[0], std::clamp(vals[1], 0.5f, 2.0f), vals[2], vals[3], vals[4]};
+                        parsed = true;
+                    } else if (vals.size() == 4u) {
+                        pe = ParamEg{vals[0], 1.0f, vals[1], vals[2], vals[3]};
+                        parsed = true;
+                    }
+                    if (parsed && pe.c0 > 0.05f && pe.k_eg > 0.1f) {
+                        peg_tmp = pe;
+                        has_peg = true;
                     }
                 } else if (line.compare(first_ns, eg_prefix.size(), eg_prefix) == 0) {
                     std::string rest = line.substr(first_ns + eg_prefix.size());
@@ -276,7 +287,8 @@ public:
     static float eval_param_eg_units(const ParamEg& pe, int empties, int ds) noexcept {
         const float diff = static_cast<float>(std::max(1, empties - ds)) / 12.0f;
         const float sh   = static_cast<float>(std::max(0, ds) + 2) / 4.0f;
-        const float sig_discs = pe.k_eg * pe.c0 * std::pow(diff, pe.gamma1) * std::pow(sh, -pe.gamma2);
+        const float p_mul = ((empties & 1) != 0) ? pe.c_odd : 1.0f;
+        const float sig_discs = pe.k_eg * pe.c0 * p_mul * std::pow(diff, pe.gamma1) * std::pow(sh, -pe.gamma2);
         return std::max(128.0f, sig_discs * 128.0f);
     }
 
@@ -406,9 +418,16 @@ public:
                 };
             }
         }
-        // Extrapolate any missing entries across 13..28 (including 21..28) from nearest same-parity valid entry.
+        // Extrapolate any missing entries across 13..30 from ParamEg (when present) or nearest same-parity valid entry.
         for (int emp = kEgMpcMinEmpties; emp <= kEgMpcMaxEmpties; ++emp) {
             if (eg_entries_[emp].valid) continue;
+            if (has_param_eg_) {
+                const int ds = eg_mpc_shallow_depth(emp);
+                eg_entries_[emp] = MpcEntry{
+                    1.0f, 0.0f, eval_param_eg_units(param_eg_, emp, ds), true
+                };
+                continue;
+            }
             int e_ref = -1;
             int best_dist = 999;
             for (int r = kEgMpcMinEmpties; r <= kEgMpcMaxEmpties; ++r) {
@@ -435,9 +454,12 @@ public:
             const MpcEntry& ref = eg_entries_[e_ref];
             const int ds = eg_mpc_shallow_depth(emp);
             const int ds_ref = eg_mpc_shallow_depth(e_ref);
+            const float g1 = param_eg_.gamma1;
+            const float g2 = param_eg_.gamma2;
             const float num = static_cast<float>(std::max(1, emp - ds));
             const float den = static_cast<float>(std::max(1, e_ref - ds_ref));
-            const float scale = std::sqrt(num / den);
+            const float scale = std::pow(num / den, g1)
+                              * std::pow(static_cast<float>(ds + 2) / static_cast<float>(ds_ref + 2), -g2);
             eg_entries_[emp] = MpcEntry{
                 ref.a, ref.b, std::max(ref.sigma * scale, 64.0f), true
             };

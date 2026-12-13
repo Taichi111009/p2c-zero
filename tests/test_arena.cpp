@@ -547,13 +547,14 @@ static void test_mpc_d16_and_eg_csv_roundtrip(const std::vector<XotOpening>& ope
     CHECK(eg_mpc_shallow_depth(14) == 2);
     CHECK(eg_mpc_shallow_depth(15) == 3);
     CHECK(eg_mpc_shallow_depth(16) == 2);
+    CHECK(eg_mpc_shallow_depth(18) == 4);
     CHECK(eg_mpc_shallow_depth(19) == 3);
     CHECK(eg_mpc_shallow_depth(20) == 4);
     CHECK(eg_mpc_shallow_depth(21) == 5);
     CHECK(eg_mpc_shallow_depth(22) == 4);
-    CHECK(eg_mpc_shallow_depth(24) == 4);
+    CHECK(eg_mpc_shallow_depth(24) == 6);
     CHECK(eg_mpc_shallow_depth(27) == 5);
-    CHECK(eg_mpc_shallow_depth(29) == 5);
+    CHECK(eg_mpc_shallow_depth(29) == 7);
     CHECK(eg_mpc_shallow_depth(30) == 6);
 
     std::vector<TrainingSample> pool;
@@ -1846,17 +1847,17 @@ static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOp
     compute_move_time_budget(3000, 51, s51, h51);
     CHECK(s51 >= s52 && (s51 - s52) <= 25); // E18-B: White unused endgame clock reflowed to midgame
 
-    // 2b. E13-C: Recalibrated can_borrow_exact & MpcTable::kMaxDepth==24 regression assertions
+    // 2b. E21-C: Recalibrated can_borrow_exact & MpcTable::kMaxDepth==24 regression assertions
     CHECK(!can_borrow_exact(18, 79));
     CHECK(can_borrow_exact(18, 80));
-    CHECK(!can_borrow_exact(19, 129));
-    CHECK(can_borrow_exact(19, 130));
-    CHECK(!can_borrow_exact(20, 179));
-    CHECK(can_borrow_exact(20, 180));
-    CHECK(!can_borrow_exact(21, 299));
-    CHECK(can_borrow_exact(21, 300));
-    CHECK(!can_borrow_exact(22, 549));
-    CHECK(can_borrow_exact(22, 550));
+    CHECK(!can_borrow_exact(19, 119));
+    CHECK(can_borrow_exact(19, 120));
+    CHECK(!can_borrow_exact(20, 149));
+    CHECK(can_borrow_exact(20, 150));
+    CHECK(!can_borrow_exact(21, 259));
+    CHECK(can_borrow_exact(21, 260));
+    CHECK(!can_borrow_exact(22, 479));
+    CHECK(can_borrow_exact(22, 480));
     CHECK(!can_borrow_exact(23, 5000));
 
     // 3. Skip-level ladder + 50% time borrowing + zero overrun + exact TT partial proof commit
@@ -2448,6 +2449,200 @@ static void test_phase_e20_p2core_v3_search_smoke(const std::vector<XotOpening>&
     std::printf("[PASS] Phase E20 P2CoreV3Eval SearchEngine smoke (midgame d=8 1T/4T + exact endgame e=14)\n");
 }
 
+
+static void test_phase_e21c_param_eg_v2_and_sel_eg(const std::vector<XotOpening>& openings) {
+    namespace fs = std::filesystem;
+
+    // 1. 5-element & legacy 4-element # param_eg: CSV roundtrip
+    {
+        const std::string p5 = "/tmp/p2c_test_e21c_param_eg5.csv";
+        const std::string p4 = "/tmp/p2c_test_e21c_param_eg4.csv";
+        fs::remove(p5);
+        fs::remove(p4);
+        {
+            std::FILE* fp = std::fopen(p5.c_str(), "w");
+            CHECK(fp != nullptr);
+            std::fprintf(fp, "# param_eg: 4.10000,1.12000,0.47500,0.40000,0.78000\n");
+            std::fprintf(fp, "ply_bucket,depth,d_shallow,a,b,sigma\n");
+            std::fprintf(fp, "0,4,%d,1.00000,0.000,256.000\n", eg_d2_shallow_depth(4));
+            std::fclose(fp);
+        }
+        {
+            std::FILE* fp = std::fopen(p4.c_str(), "w");
+            CHECK(fp != nullptr);
+            std::fprintf(fp, "# param_eg: 4.10000,0.50000,0.15000,0.78000\n");
+            std::fprintf(fp, "ply_bucket,depth,d_shallow,a,b,sigma\n");
+            std::fprintf(fp, "0,4,%d,1.00000,0.000,256.000\n", eg_d2_shallow_depth(4));
+            std::fclose(fp);
+        }
+
+        MpcTable t5, t4;
+        CHECK(t5.load_csv(p5));
+        CHECK(t5.has_param_eg());
+        CHECK(std::abs(t5.param_eg().c0 - 4.10f) < 1.0e-4f);
+        CHECK(std::abs(t5.param_eg().c_odd - 1.12f) < 1.0e-4f);
+        CHECK(std::abs(t5.param_eg().gamma1 - 0.475f) < 1.0e-4f);
+        CHECK(std::abs(t5.param_eg().gamma2 - 0.400f) < 1.0e-4f);
+        CHECK(std::abs(t5.param_eg().k_eg - 0.780f) < 1.0e-4f);
+        for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
+            const int ds = eg_mpc_shallow_depth(e);
+            const float expected = MpcTable::eval_param_eg_units(t5.param_eg(), e, ds);
+            CHECK(std::abs(t5.eg_sigma_units(e, ds) - expected) < 0.05f);
+        }
+        // Same (empties - ds) and ds check: odd empties multiplies by c_odd
+        {
+            const float s_ev = MpcTable::eval_param_eg_units(t5.param_eg(), 20, 4);
+            const float s_od = MpcTable::eval_param_eg_units(t5.param_eg(), 21, 5);
+            CHECK(s_ev > 128.0f && s_od > 128.0f);
+            // At identical (empties-ds, ds) with forced parity comparison:
+            const MpcTable::ParamEg pe_unit{4.10f, 1.00f, 0.475f, 0.400f, 0.780f};
+            const float s_od_1 = MpcTable::eval_param_eg_units(pe_unit, 21, 5);
+            CHECK(std::abs(s_od / s_od_1 - 1.12f) < 1.0e-3f);
+        }
+
+        CHECK(t4.load_csv(p4));
+        CHECK(t4.has_param_eg());
+        CHECK(std::abs(t4.param_eg().c0 - 4.10f) < 1.0e-4f);
+        CHECK(std::abs(t4.param_eg().c_odd - 1.00f) < 1.0e-4f);
+        CHECK(std::abs(t4.param_eg().gamma1 - 0.500f) < 1.0e-4f);
+        CHECK(std::abs(t4.param_eg().gamma2 - 0.150f) < 1.0e-4f);
+        CHECK(std::abs(t4.param_eg().k_eg - 0.780f) < 1.0e-4f);
+
+        fs::remove(p5);
+        fs::remove(p4);
+    }
+
+    // 2. Default eg_use_pava=false calibrate_mpc 5-element CSV roundtrip
+    {
+        MpcCalibConfig def_cfg{};
+        CHECK(!def_cfg.eg_use_pava);
+
+        std::vector<TrainingSample> pool;
+        uint64_t rng = 0xE21C0001ULL;
+        auto next_u64 = [&]() -> uint64_t {
+            uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        for (size_t i = 0; i < 64 && !openings.empty(); ++i) {
+            Board b = openings[i % openings.size()].board;
+            int ply = openings[i % openings.size()].ply;
+            while (b.empties() >= 13) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (!m) {
+                    if (!bb::get_moves(b.O, b.P)) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                if (b.empties() <= 50) {
+                    TrainingSample s{};
+                    s.P = b.P;
+                    s.O = b.O;
+                    s.ply = static_cast<uint8_t>(ply);
+                    pool.push_back(s);
+                }
+                const int n = bb::popcount(m);
+                int pick = static_cast<int>(next_u64() % static_cast<uint64_t>(n));
+                int sq = MOVE_NONE;
+                while (m) {
+                    const int s = bb::ctz(m);
+                    m &= (m - 1);
+                    if (pick-- == 0) { sq = s; break; }
+                }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                ++ply;
+            }
+        }
+
+        const std::string csv_path = "/tmp/p2c_test_e21c_param_eg_cal.csv";
+        fs::remove(csv_path);
+
+        MpcCalibConfig mcfg{};
+        mcfg.max_depth            = 6;
+        mcfg.samples_per_bucket   = 16;
+        mcfg.num_threads          = 2;
+        mcfg.calibrate_endgame    = true;
+        mcfg.eg_max_empties       = 18;
+        mcfg.eg_samples_per_empty = 32;
+        mcfg.eg_k_scale           = 0.78f;
+
+        MpcTable cal_mpc;
+        const auto cr = calibrate_mpc(MobilityEval{}, pool, csv_path, mcfg, &cal_mpc);
+        CHECK(cr.saved);
+        CHECK(cr.eg_pairs_fitted > 0);
+        CHECK(cr.param_eg.c0 >= 0.5f && cr.param_eg.c0 <= 12.0f);
+        CHECK(cr.param_eg.c_odd >= 0.85f && cr.param_eg.c_odd <= 1.25f);
+        CHECK(cr.param_eg.gamma1 >= 0.15f && cr.param_eg.gamma1 <= 0.75f);
+        CHECK(cr.param_eg.gamma2 >= 0.15f && cr.param_eg.gamma2 <= 0.75f);
+
+        MpcTable reloaded;
+        CHECK(reloaded.load_csv(csv_path));
+        CHECK(reloaded.has_param_eg());
+        CHECK(std::abs(reloaded.param_eg().c0 - cr.param_eg.c0) < 1.0e-3f);
+        CHECK(std::abs(reloaded.param_eg().c_odd - cr.param_eg.c_odd) < 1.0e-3f);
+        CHECK(std::abs(reloaded.param_eg().gamma1 - cr.param_eg.gamma1) < 1.0e-3f);
+        CHECK(std::abs(reloaded.param_eg().gamma2 - cr.param_eg.gamma2) < 1.0e-3f);
+        for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
+            const int ds = eg_mpc_shallow_depth(e);
+            const float expected = MpcTable::eval_param_eg_units(reloaded.param_eg(), e, ds);
+            CHECK(std::abs(reloaded.eg_sigma_units(e, ds) - expected) < 0.05f);
+        }
+        fs::remove(csv_path);
+    }
+
+    // 3. SearchConfig::endgame_mpc_leaf_exact == 14 & selective endgame e=20..22 with EGMO3 Top-4 1-ply
+    {
+        SearchConfig def_sc{};
+        CHECK(def_sc.endgame_mpc_leaf_exact == 14);
+
+        auto mo3 = std::make_shared<EndgameMoEval>();
+        mo3->init_v3(2);
+        mo3->version = 3;
+        mo3->loaded  = true;
+        uint64_t rng = 0xE21CE603ULL;
+        for (size_t i = 0; i < 2048; ++i) {
+            rng = (rng ^ (rng >> 30)) * 0xBF58476D1CE4E5B9ULL + 17ULL;
+            mo3->weights_v3[rng % mo3->weights_v3.size()] = static_cast<int8_t>(static_cast<int64_t>(rng % 81ULL) - 40);
+        }
+        CHECK(mo3->is_v3());
+
+        MpcTable mpc;
+        CHECK(mpc.load_csv("data/mpc_default.csv"));
+        TranspositionTable tt(8);
+        SearchEngine<MobilityEval> eng(tt, &mpc, MobilityEval{});
+        eng.set_endgame_mo(mo3);
+
+        SearchConfig sc{};
+        sc.max_depth             = 10;
+        sc.endgame_exact_empties = 14;
+        sc.endgame_mpc_empties   = 24;
+        sc.endgame_mpc_t         = 1.85f;
+        sc.mpc_enabled           = true;
+        sc.num_threads           = 1;
+        sc.time_limit_ms         = 1500;
+
+        for (int target_e = 20; target_e <= 22; ++target_e) {
+            int ply = 0;
+            const Board b = find_rollout_board(openings, static_cast<size_t>(target_e - 17), target_e, ply);
+            tt.clear();
+            const auto r = eng.search(b.P, b.O, ply, sc);
+            CHECK(!r.exact_endgame);
+            CHECK(std::abs(r.score) < SCORE_ABORT);
+            CHECK(r.best_move >= 0 && r.best_move < 64);
+            CHECK(((bb::get_moves(b.P, b.O) >> r.best_move) & 1ULL) != 0ULL);
+
+            // TT entry for root (empties > 14) must NOT be polluted with is_exact == true
+            TTData tte{};
+            if (tt.probe(hash_board(b.P, b.O), tte)) {
+                CHECK(!tte.is_exact);
+            }
+        }
+    }
+
+    std::printf("[PASS] Phase E21-C ParamEgV2 (c_odd/Huber IRLS), leaf_exact=14 & EGMO3 Top-4 1-ply sel_eg\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -2478,6 +2673,7 @@ int main() {
     test_phase_e18b_mid_mo_and_mpc_d3(openings);
     test_phase_e19a_pava_eg_mpc(openings);
     test_phase_e20_p2core_v3_search_smoke(openings);
+    test_phase_e21c_param_eg_v2_and_sel_eg(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);
