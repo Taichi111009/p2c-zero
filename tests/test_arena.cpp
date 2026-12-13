@@ -2787,8 +2787,10 @@ void test_phase_e22c_spsa_and_params(const std::vector<XotOpening>& openings) {
     CHECK(std::abs(spsa_game_utility(0)) < 1e-12);
     CHECK(std::abs(spsa_game_utility(10) + spsa_game_utility(-10)) < 1e-12);
 
-    auto run_smoke = [&](const std::string& tag, const std::vector<SpsaParamSpec>& specs) {
+    auto run_smoke = [&](const std::string& tag, const std::vector<SpsaParamSpec>& specs,
+                         const std::string& init_file = "", float expect_mpc_t = -1.0f) {
         SpsaConfig scfg{};
+        scfg.init_params_file    = init_file;
         scfg.iters               = 4;
         scfg.pairs_per_iter      = 2;
         scfg.num_threads         = 4;
@@ -2839,10 +2841,14 @@ void test_phase_e22c_spsa_and_params(const std::vector<XotOpening>& openings) {
             CHECK(lines == 5);
         }
 
-        // Verify final & polyak params files reload cleanly
+        // Verify final & polyak params files reload cleanly (and preserve init_params_file keys)
         SearchConfig r_fin{}, r_pol{};
         CHECK(load_search_params_file(scfg.out_final_params, r_fin));
         CHECK(load_search_params_file(scfg.out_polyak_params, r_pol));
+        if (expect_mpc_t > 0.0f) {
+            CHECK(std::abs(r_fin.mpc_t_base - expect_mpc_t) < 1e-4f);
+            CHECK(std::abs(r_pol.mpc_t_base - expect_mpc_t) < 1e-4f);
+        }
 
         (void)std::remove(scfg.out_final_params.c_str());
         (void)std::remove(scfg.out_polyak_params.c_str());
@@ -2850,7 +2856,10 @@ void test_phase_e22c_spsa_and_params(const std::vector<XotOpening>& openings) {
     };
 
     run_smoke("g1", make_spsa_group1_specs(def_cfg));
-    run_smoke("g2", make_spsa_group2_specs(def_cfg));
+    const std::string g1_seed_file = "/tmp/p2c_e22c_g1_seed.txt";
+    CHECK(save_search_params_file(g1_seed_file, {{"mpc_t_base", 1.41}}, "g1 carry-over test"));
+    run_smoke("g2", make_spsa_group2_specs(def_cfg), g1_seed_file, 1.41f);
+    (void)std::remove(g1_seed_file.c_str());
 
     std::printf("[PASS] Phase E22-C SPSA (4T in-process G1/G2, D4 openings, 20-var params & TM zero-diff)\n");
 }

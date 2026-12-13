@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -561,8 +562,10 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
             acfg.cand_params_file       = tmp_p;
             acfg.base_params_file       = cfg.init_params_file;
             acfg.sprt.max_games         = cfg.monitor_pairs * 2;
-            acfg.sprt.elo0              = -1000.0;
-            acfg.sprt.elo1              = 1000.0;
+            acfg.sprt.elo0              = 0.0;
+            acfg.sprt.elo1              = 0.01;
+            acfg.sprt.alpha             = 1e-12;
+            acfg.sprt.beta              = 1e-12;
 
             const auto mon_res = run_xot_arena(eval, mpc, eval, mpc, holdout_xot, acfg);
             (void)std::remove(tmp_p.c_str());
@@ -622,14 +625,51 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
         res.polyak_params.emplace_back(specs[i].name, pval);
     }
 
+    auto build_merged_kvs = [&](const std::vector<std::pair<std::string, double>>& tuned) {
+        std::vector<std::pair<std::string, double>> merged;
+        if (!cfg.init_params_file.empty()) {
+            std::unordered_set<std::string> tuned_keys;
+            tuned_keys.reserve(tuned.size() * 2u + 1u);
+            for (const auto& kv : tuned) tuned_keys.insert(kv.first);
+
+            std::ifstream ifs(cfg.init_params_file);
+            auto trim = [](std::string str) -> std::string {
+                size_t b = 0;
+                while (b < str.size() && (str[b] == ' ' || str[b] == '\t' || str[b] == '\r' || str[b] == '\n')) ++b;
+                size_t e = str.size();
+                while (e > b && (str[e - 1] == ' ' || str[e - 1] == '\t' || str[e - 1] == '\r' || str[e - 1] == '\n')) --e;
+                return str.substr(b, e - b);
+            };
+            std::string ln;
+            while (std::getline(ifs, ln)) {
+                const size_t hp = ln.find('#');
+                if (hp != std::string::npos) ln.erase(hp);
+                ln = trim(ln);
+                if (ln.empty()) continue;
+                const size_t eq = ln.find('=');
+                if (eq == std::string::npos) continue;
+                const std::string k = trim(ln.substr(0, eq));
+                const std::string vs = trim(ln.substr(eq + 1));
+                if (k.empty() || vs.empty() || tuned_keys.find(k) != tuned_keys.end()) continue;
+                char* endp = nullptr;
+                const double v = std::strtod(vs.c_str(), &endp);
+                if (endp != vs.c_str() && *endp == '\0' && std::isfinite(v)) {
+                    merged.emplace_back(k, v);
+                }
+            }
+        }
+        merged.insert(merged.end(), tuned.begin(), tuned.end());
+        return merged;
+    };
+
     if (!cfg.out_final_params.empty()) {
         (void)search::save_search_params_file(
-            cfg.out_final_params, res.final_params,
+            cfg.out_final_params, build_merged_kvs(res.final_params),
             "Phase E22-C SPSA final parameters (iters=" + std::to_string(res.completed_iters) + ")");
     }
     if (!cfg.out_polyak_params.empty()) {
         (void)search::save_search_params_file(
-            cfg.out_polyak_params, res.polyak_params,
+            cfg.out_polyak_params, build_merged_kvs(res.polyak_params),
             "Phase E22-C SPSA Polyak-Ruppert suffix-averaged parameters (iters=" +
                 std::to_string(res.completed_iters) + ")");
     }
