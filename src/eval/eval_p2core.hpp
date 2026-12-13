@@ -1246,6 +1246,23 @@ public:
 #endif
     }
 
+    // Sigma-only evaluation directly from current stack frame (avoids re-running 64-pattern score)
+    uint16_t evaluate_sigma_only(int ply) const noexcept {
+        if (!use_sigma_) return 0u;
+        alignas(16) uint16_t eff[kNumPatterns];
+        compute_current_eff(eff);
+        const uint8_t* vp  = weights_->var_ptr(stage_idx(ply));
+        const auto&    tbl = tables();
+        uint32_t var_sum = 0u;
+        for (int i = 0; i < kVarInsts; ++i) {
+            const uint8_t p = tbl.var_pat_idx[static_cast<size_t>(i)];
+            var_sum += static_cast<uint32_t>(vp[tbl.var_off[static_cast<size_t>(i)] + eff[p]]);
+        }
+        if (var_sum == 0u) return 0u;
+        const uint32_t lut_i = std::clamp<uint32_t>((var_sum + 4u) >> 3, 1u, 255u);
+        return p2core_sqrt_lut()[lut_i];
+    }
+
     // Score-only evaluation directly from a prepared d=2 state (zero re-inversion, zero STLF)
     int16_t eval_score_from_d2_state(int ply, const PreInvertedState& d2_st) const noexcept {
 #if defined(__ARM_NEON) || defined(__aarch64__)
