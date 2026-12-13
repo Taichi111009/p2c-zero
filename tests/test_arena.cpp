@@ -1023,10 +1023,11 @@ static void test_phase_e2_wld_first_proof(const std::vector<XotOpening>& opening
     sc.num_threads           = 4;
     sc.mpc_enabled           = false;
 
-    // 1. WIN position -> exact_endgame=true, score > 0, winning move
+    // 1. WIN position -> WLD proof (exact_endgame=false, completed_depth==empties), score > 0, winning move
     tt.clear();
     const auto rw = eng.search(win_b.P, win_b.O, win_ply, sc);
-    CHECK(rw.exact_endgame);
+    CHECK(!rw.exact_endgame);
+    CHECK(rw.completed_depth == win_b.empties());
     CHECK(rw.score > 0);
     CHECK(rw.best_move >= 0 && rw.best_move < 64 && ((bb::get_moves(win_b.P, win_b.O) >> rw.best_move) & 1ULL));
     {
@@ -1039,10 +1040,11 @@ static void test_phase_e2_wld_first_proof(const std::vector<XotOpening>& opening
         CHECK(-child_sc > 0);
     }
 
-    // 2. DRAW position -> exact_endgame=true, score == 0, non-losing move
+    // 2. DRAW position -> WLD proof (exact_endgame=false, completed_depth==empties), score == 0, non-losing move
     tt.clear();
     const auto rd = eng.search(draw_b.P, draw_b.O, draw_ply, sc);
-    CHECK(rd.exact_endgame);
+    CHECK(!rd.exact_endgame);
+    CHECK(rd.completed_depth == draw_b.empties());
     CHECK(rd.score == 0);
     CHECK(rd.best_move >= 0 && rd.best_move < 64 && ((bb::get_moves(draw_b.P, draw_b.O) >> rd.best_move) & 1ULL));
     {
@@ -1055,10 +1057,11 @@ static void test_phase_e2_wld_first_proof(const std::vector<XotOpening>& opening
         CHECK(-child_sc >= 0);
     }
 
-    // 3. LOSS position -> no false win/draw claim, valid fallback move
+    // 3. LOSS position -> no false win/draw claim, negative upper bound, valid fallback move
     tt.clear();
     const auto rl = eng.search(loss_b.P, loss_b.O, loss_ply, sc);
     CHECK(!rl.exact_endgame);
+    CHECK(rl.score < 0);
     CHECK(rl.best_move >= 0 && rl.best_move < 64 && ((bb::get_moves(loss_b.P, loss_b.O) >> rl.best_move) & 1ULL));
 
     // 4. 4T 1ms deadline abort safety in WLD range
