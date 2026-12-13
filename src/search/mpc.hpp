@@ -516,9 +516,10 @@ public:
         return true;
     }
 
-    float effective_t(float t_base, int empties, bool dyn_t) const noexcept {
+    float effective_t(float t_base, int empties, bool dyn_t,
+                      float dyn_t_slope = 0.05f) const noexcept {
         if (!dyn_t || empties > 24) return t_base;
-        return std::min(2.20f, t_base + 0.05f * static_cast<float>(24 - empties));
+        return std::min(2.20f, t_base + dyn_t_slope * static_cast<float>(24 - empties));
     }
 
     float neural_scale(uint16_t leaf_sigma, int ply) const noexcept {
@@ -529,21 +530,22 @@ public:
     }
 
     int calc_margin(const MpcEntry& e, float t_base, int ply, int empties,
-                    uint16_t leaf_sigma, bool dyn_t) const noexcept {
-        const float t_eff = effective_t(t_base, empties, dyn_t);
+                    uint16_t leaf_sigma, bool dyn_t,
+                    float dyn_t_slope = 0.05f) const noexcept {
+        const float t_eff = effective_t(t_base, empties, dyn_t, dyn_t_slope);
         const float scale = neural_scale(leaf_sigma, ply);
         return static_cast<int>(std::ceil(t_eff * e.sigma * scale));
     }
 
     int calc_eg_margin(const MpcEntry& e, float eg_t, int ply,
-                       uint16_t leaf_sigma = 0) const noexcept {
+                       uint16_t leaf_sigma = 0, float sigma_mult = 1.0f) const noexcept {
         float scale = 1.0f;
         if (leaf_sigma > 0) {
             const int pb = std::clamp(ply / 10, 0, kNumBuckets - 1);
             const float mean_s = (mean_leaf_sigma_[pb] > 1.0f) ? mean_leaf_sigma_[pb] : 640.0f;
             scale = std::clamp(static_cast<float>(leaf_sigma) / mean_s, 0.90f, 1.25f);
         }
-        return static_cast<int>(std::ceil(eg_t * scale * e.sigma));
+        return static_cast<int>(std::ceil(eg_t * scale * sigma_mult * e.sigma));
     }
 
     bool has_eofm_fg() const noexcept { return !eofm_fg_rows_.empty(); }

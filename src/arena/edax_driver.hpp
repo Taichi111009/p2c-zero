@@ -335,6 +335,7 @@ struct EdaxBenchConfig {
     bool        edax_restart_per_game  = false;
     std::shared_ptr<const eval::EndgameMoEval> mo_eval;
     std::shared_ptr<const eval::MidMoEval>     mid_mo_eval;
+    std::string params_file;
     std::string log_csv;
     std::string trace_csv;
     uint32_t    gen_id              = 0;
@@ -510,7 +511,7 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
             if (engine_game_time_ms > 0) {
                 mcfg.remaining_game_ms = p2c_rem_ms;
                 search::compute_move_time_budget(p2c_rem_ms, cur_emp,
-                                                 mcfg.soft_time_limit_ms, mcfg.time_limit_ms);
+                                                 mcfg.soft_time_limit_ms, mcfg.time_limit_ms, &mcfg);
             }
             const auto mt0 = std::chrono::steady_clock::now();
             const auto r = engine.search(b.P, b.O, ply, mcfg);
@@ -698,6 +699,9 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
             scfg.mid_mpc_d3             = cfg.mid_mpc_d3;
             scfg.mo_1ply_top_k          = cfg.mo_1ply_top_k;
             scfg.etc_min_depth          = cfg.etc_min_depth;
+            if (!cfg.params_file.empty()) {
+                (void)search::load_search_params_file(cfg.params_file, scfg);
+            }
 
             auto& tstats = thread_stats[static_cast<size_t>(tid)];
             while (true) {

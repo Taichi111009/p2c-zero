@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -64,6 +65,8 @@ struct ArenaConfig {
     bool       mpc_enabled              = false;
     bool       mpc_dyn_t                = true;
     float      mpc_t_base               = 1.55f;
+    std::string cand_params_file;
+    std::string base_params_file;
     SprtConfig sprt{};
 };
 
@@ -119,7 +122,7 @@ inline int play_single_arena_game(search::SearchEngine<EvalBlack>& eng_b,
             if (game_time_ms > 0) {
                 search::SearchConfig mcfg = cfg_b;
                 mcfg.remaining_game_ms = rem_b_ms;
-                search::compute_move_time_budget(rem_b_ms, b.empties(), mcfg.soft_time_limit_ms, mcfg.time_limit_ms);
+                search::compute_move_time_budget(rem_b_ms, b.empties(), mcfg.soft_time_limit_ms, mcfg.time_limit_ms, &mcfg);
                 res = eng_b.search(b.P, b.O, ply, mcfg);
             } else {
                 res = eng_b.search(b.P, b.O, ply, cfg_b);
@@ -140,7 +143,7 @@ inline int play_single_arena_game(search::SearchEngine<EvalBlack>& eng_b,
             if (game_time_ms > 0) {
                 search::SearchConfig mcfg = cfg_w;
                 mcfg.remaining_game_ms = rem_w_ms;
-                search::compute_move_time_budget(rem_w_ms, b.empties(), mcfg.soft_time_limit_ms, mcfg.time_limit_ms);
+                search::compute_move_time_budget(rem_w_ms, b.empties(), mcfg.soft_time_limit_ms, mcfg.time_limit_ms, &mcfg);
                 res = eng_w.search(b.P, b.O, ply, mcfg);
             } else {
                 res = eng_w.search(b.P, b.O, ply, cfg_w);
@@ -224,6 +227,10 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
         scfg.mid_mpc_d3             = cfg.mid_mpc_d3;
         scfg.mo_1ply_top_k          = cfg.mo_1ply_top_k;
         scfg.etc_min_depth          = cfg.etc_min_depth;
+        const std::string& pfile = is_cand ? cfg.cand_params_file : cfg.base_params_file;
+        if (!pfile.empty()) {
+            (void)search::load_search_params_file(pfile, scfg);
+        }
         return scfg;
     };
 

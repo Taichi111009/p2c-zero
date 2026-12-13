@@ -75,7 +75,8 @@ ARENA_HDRS := \
 	src/arena/xot.hpp \
 	src/arena/sprt.hpp \
 	src/arena/arena.hpp \
-	src/arena/edax_driver.hpp
+	src/arena/edax_driver.hpp \
+	src/arena/spsa.hpp
 
 .PHONY: all pgo test test-ffo20 bench-bb bench-eval check-arm64 clean
 

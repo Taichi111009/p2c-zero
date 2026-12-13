@@ -10,6 +10,7 @@
 
 #include "arena/arena.hpp"
 #include "arena/edax_driver.hpp"
+#include "arena/spsa.hpp"
 #include "arena/sprt.hpp"
 #include "arena/xot.hpp"
 #include "core/bitboard_simd.hpp"
@@ -2648,6 +2649,212 @@ static void test_phase_e21c_param_eg_v2_and_sel_eg(const std::vector<XotOpening>
     std::printf("[PASS] Phase E21-C ParamEgV2 (c_odd/Huber IRLS), leaf_exact=14 & EGMO3 Top-4 1-ply sel_eg\n");
 }
 
+void test_phase_e22c_spsa_and_params(const std::vector<XotOpening>& openings) {
+    // 1. Default zero-diff for compute_move_time_budget (e=1..60) and MobilityEval d=8 search
+    const SearchConfig def_cfg{};
+    for (int rem : {300, 1500, 5000}) {
+        for (int e = 1; e <= 60; ++e) {
+            int s1 = 0, h1 = 0, s2 = 0, h2 = 0;
+            compute_move_time_budget(rem, e, s1, h1);
+            compute_move_time_budget(rem, e, s2, h2, &def_cfg);
+            CHECK(s1 == s2 && h1 == h2);
+        }
+    }
+
+    const auto all_specs = make_spsa_all_specs(def_cfg);
+    CHECK(all_specs.size() == 20u);
+    CHECK(make_spsa_group1_specs(def_cfg).size() == 13u);
+    CHECK(make_spsa_group2_specs(def_cfg).size() == 7u);
+
+    const std::string p_def = "/tmp/p2c_e22c_def_params.txt";
+    std::vector<std::pair<std::string, double>> def_kvs;
+    for (const auto& sp : all_specs) def_kvs.emplace_back(sp.name, sp.init);
+    CHECK(save_search_params_file(p_def, def_kvs, "default 20-var params"));
+
+    SearchConfig loaded_def{};
+    CHECK(load_search_params_file(p_def, loaded_def));
+    CHECK(!apply_search_param_kv(loaded_def, "nonexistent_param_xyz", 1.0));
+    (void)std::remove(p_def.c_str());
+
+    {
+        MobilityEval ev{};
+        TranspositionTable tt1(4), tt2(4);
+        SearchEngine<MobilityEval> eng1(tt1, nullptr, ev);
+        SearchEngine<MobilityEval> eng2(tt2, nullptr, ev);
+        SearchConfig sc1 = def_cfg;
+        SearchConfig sc2 = loaded_def;
+        sc1.max_depth = sc2.max_depth = 8;
+        sc1.endgame_exact_empties = sc2.endgame_exact_empties = 10;
+        sc1.num_threads = sc2.num_threads = 1;
+        const auto& op = openings[0];
+        const auto r1 = eng1.search(op.board.P, op.board.O, op.ply, sc1);
+        const auto r2 = eng2.search(op.board.P, op.board.O, op.ply, sc2);
+        CHECK(r1.best_move == r2.best_move);
+        CHECK(r1.score == r2.score);
+        CHECK(r1.nodes == r2.nodes);
+    }
+
+    // 2. Clock symmetry & 20-var (+3 extra) save/load round-trip
+    {
+        SearchConfig tm_pert{};
+        tm_pert.tm_w_open     = 1.15f;
+        tm_pert.tm_w_mid_late = 1.85f;
+        tm_pert.tm_w_eg_21_24 = 2.40f;
+        tm_pert.tm_hard_mult  = 1.15f;
+        for (int e = 17; e <= 52; ++e) {
+            int s = 0, h = 0;
+            compute_move_time_budget(3000, e, s, h, &tm_pert);
+            CHECK(s >= 5 && s <= h && h <= 3000);
+        }
+        const int sym_evens[] = {52, 44, 30, 24};
+        for (int e : sym_evens) {
+            int sb = 0, hb = 0, sw = 0, hw = 0;
+            compute_move_time_budget(3000, e, sb, hb, &tm_pert);
+            compute_move_time_budget(3000, e - 1, sw, hw, &tm_pert);
+            CHECK(sw >= sb && sw * 100 <= sb * 120);
+            CHECK(hw >= hb && hw * 100 <= hb * 120);
+        }
+
+        const std::string p_rt = "/tmp/p2c_e22c_rt_params.txt";
+        const std::vector<std::pair<std::string, double>> rt_kvs = {
+            {"mpc_t_base", 1.42}, {"eg_k_scale", 0.12}, {"mpc_dyn_t_slope", 0.04},
+            {"static_mpc_d2_t_offset", 0.42}, {"mid_mpc_d3_t_offset", 0.22},
+            {"static_mpc_d8_t_offset", 1.25}, {"mid_mpc_gate_k", 0.62},
+            {"eg_mpc_gate_k", 1.15}, {"rec_var_w_eg", 0.20}, {"eg_child_t_offset", 0.52},
+            {"mo_1ply_top_k", 6.0}, {"etc_min_depth", 7.0}, {"d1_skip_moves_empties", 22.0},
+            {"tm_w_open", 0.82}, {"tm_w_mid_late", 1.68}, {"tm_w_eg_21_24", 2.25},
+            {"tm_hard_mult", 1.08}, {"tm_pred_2ply_coef", 0.92}, {"eg_borrow_scale", 1.15},
+            {"eg_ladder_kappa_scale", 0.95}, {"endgame_mpc_leaf_exact", 13.0},
+            {"eg_1ply_min_empties", 21.0}, {"eg_1ply_top_k", 5.0}
+        };
+        CHECK(save_search_params_file(p_rt, rt_kvs, "round-trip test"));
+        SearchConfig rt{};
+        CHECK(load_search_params_file(p_rt, rt));
+        (void)std::remove(p_rt.c_str());
+
+        CHECK(std::abs(rt.mpc_t_base - 1.42f) < 1e-4f);
+        CHECK(std::abs(rt.eg_k_scale - 0.12f) < 1e-4f);
+        CHECK(std::abs(rt.mpc_dyn_t_slope - 0.04f) < 1e-4f);
+        CHECK(std::abs(rt.static_mpc_d2_t_offset - 0.42f) < 1e-4f);
+        CHECK(std::abs(rt.mid_mpc_d3_t_offset - 0.22f) < 1e-4f);
+        CHECK(std::abs(rt.static_mpc_d8_t_offset - 1.25f) < 1e-4f);
+        CHECK(std::abs(rt.mid_mpc_gate_k - 0.62f) < 1e-4f);
+        CHECK(std::abs(rt.eg_mpc_gate_k - 1.15f) < 1e-4f);
+        CHECK(std::abs(rt.rec_var_w_eg - 0.20f) < 1e-4f);
+        CHECK(std::abs(rt.eg_child_t_offset - 0.52f) < 1e-4f);
+        CHECK(rt.mo_1ply_top_k == 6);
+        CHECK(rt.etc_min_depth == 7);
+        CHECK(rt.d1_skip_moves_empties == 22);
+        CHECK(std::abs(rt.tm_w_open - 0.82f) < 1e-4f);
+        CHECK(std::abs(rt.tm_w_mid_late - 1.68f) < 1e-4f);
+        CHECK(std::abs(rt.tm_w_eg_21_24 - 2.25f) < 1e-4f);
+        CHECK(std::abs(rt.tm_hard_mult - 1.08f) < 1e-4f);
+        CHECK(std::abs(rt.tm_pred_2ply_coef - 0.92f) < 1e-4f);
+        CHECK(std::abs(rt.eg_borrow_scale - 1.15f) < 1e-4f);
+        CHECK(std::abs(rt.eg_ladder_kappa_scale - 0.95f) < 1e-4f);
+        CHECK(rt.endgame_mpc_leaf_exact == 13);
+        CHECK(rt.eg_1ply_min_empties == 21);
+        CHECK(rt.eg_1ply_top_k == 5);
+    }
+
+    // 3. D4 non-overlapping 64-opening training pool
+    MobilityEval mob_ev{};
+    const auto train_ops = generate_spsa_training_openings(mob_ev, openings, 64, 4.0, 0xE22C0001ULL);
+    CHECK(train_ops.size() == 64u);
+    {
+        std::unordered_set<uint64_t> hold_hashes;
+        for (const auto& op : openings) {
+            for (int sym = 0; sym < 8; ++sym) {
+                hold_hashes.insert(hash_board(transform_bb(op.board.P, sym), transform_bb(op.board.O, sym)));
+            }
+        }
+        std::unordered_set<uint64_t> seen_train;
+        for (const auto& op : train_ops) {
+            CHECK(op.ply >= 8 && op.ply <= 10);
+            CHECK(bb::get_moves(op.board.P, op.board.O) != 0ULL);
+            const auto eo = mob_ev.evaluate(op.board.P, op.board.O, op.ply);
+            CHECK(std::abs(static_cast<double>(eo.score)) / static_cast<double>(SCORE_UNIT) <= 4.0 + 1e-9);
+            const uint64_t h = hash_board(op.board.P, op.board.O);
+            CHECK(hold_hashes.find(h) == hold_hashes.end());
+            CHECK(seen_train.find(h) == seen_train.end());
+            for (int sym = 0; sym < 8; ++sym) {
+                seen_train.insert(hash_board(transform_bb(op.board.P, sym), transform_bb(op.board.O, sym)));
+            }
+        }
+    }
+
+    // 4. 4T in-process SPSA smoke (Group 1 & Group 2)
+    CHECK(std::abs(spsa_game_utility(0)) < 1e-12);
+    CHECK(std::abs(spsa_game_utility(10) + spsa_game_utility(-10)) < 1e-12);
+
+    auto run_smoke = [&](const std::string& tag, const std::vector<SpsaParamSpec>& specs) {
+        SpsaConfig scfg{};
+        scfg.iters               = 4;
+        scfg.pairs_per_iter      = 2;
+        scfg.num_threads         = 4;
+        scfg.tt_mb               = 4;
+        scfg.game_time_ms        = 20;
+        scfg.depth               = 8;
+        scfg.endgame_empties     = 10;
+        scfg.endgame_mpc_empties = 0;
+        scfg.mpc_enabled         = false;
+        scfg.multi_stage_mpc     = false;
+        scfg.static_mpc          = false;
+        scfg.endgame_ladder      = false;
+        scfg.monitor_every       = 2;
+        scfg.monitor_pairs       = 4;
+        scfg.abort_elo_drop      = -1000.0;
+        scfg.verbose             = false;
+        scfg.out_final_params    = "/tmp/p2c_e22c_" + tag + "_final.txt";
+        scfg.out_polyak_params   = "/tmp/p2c_e22c_" + tag + "_polyak.txt";
+        scfg.trace_csv           = "/tmp/p2c_e22c_" + tag + "_trace.csv";
+
+        const auto res = run_spsa_tune(mob_ev, nullptr, train_ops, openings, specs, scfg);
+        CHECK(res.completed_iters == 4);
+        CHECK(res.total_games == 16);
+        CHECK(!res.aborted_early);
+        CHECK(res.final_params.size() == specs.size());
+        CHECK(res.polyak_params.size() == specs.size());
+
+        for (size_t i = 0; i < specs.size(); ++i) {
+            CHECK(res.final_params[i].second >= specs[i].lo - 1e-9 &&
+                  res.final_params[i].second <= specs[i].hi + 1e-9);
+            CHECK(res.polyak_params[i].second >= specs[i].lo - 1e-9 &&
+                  res.polyak_params[i].second <= specs[i].hi + 1e-9);
+            if (specs[i].is_int) {
+                CHECK(std::abs(res.final_params[i].second - std::round(res.final_params[i].second)) < 1e-9);
+                CHECK(std::abs(res.polyak_params[i].second - std::round(res.polyak_params[i].second)) < 1e-9);
+            }
+        }
+
+        // Verify CSV lines (1 header + 4 data rows)
+        {
+            std::ifstream cfs(scfg.trace_csv);
+            CHECK(static_cast<bool>(cfs));
+            int lines = 0;
+            std::string ln;
+            while (std::getline(cfs, ln)) {
+                if (!ln.empty()) ++lines;
+            }
+            CHECK(lines == 5);
+        }
+
+        // Verify final & polyak params files reload cleanly
+        SearchConfig r_fin{}, r_pol{};
+        CHECK(load_search_params_file(scfg.out_final_params, r_fin));
+        CHECK(load_search_params_file(scfg.out_polyak_params, r_pol));
+
+        (void)std::remove(scfg.out_final_params.c_str());
+        (void)std::remove(scfg.out_polyak_params.c_str());
+        (void)std::remove(scfg.trace_csv.c_str());
+    };
+
+    run_smoke("g1", make_spsa_group1_specs(def_cfg));
+    run_smoke("g2", make_spsa_group2_specs(def_cfg));
+
+    std::printf("[PASS] Phase E22-C SPSA (4T in-process G1/G2, D4 openings, 20-var params & TM zero-diff)\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -2679,6 +2886,7 @@ int main() {
     test_phase_e19a_pava_eg_mpc(openings);
     test_phase_e20_p2core_v3_search_smoke(openings);
     test_phase_e21c_param_eg_v2_and_sel_eg(openings);
+    test_phase_e22c_spsa_and_params(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);

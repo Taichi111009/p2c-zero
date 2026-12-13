@@ -15,6 +15,7 @@
 
 #include "arena/arena.hpp"
 #include "arena/edax_driver.hpp"
+#include "arena/spsa.hpp"
 #include "arena/sprt.hpp"
 #include "arena/xot.hpp"
 #include "core/types.hpp"
@@ -3188,6 +3189,23 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.smp                 = ap.has_flag("--smp");
     cfg.mpc_enabled         = (cand_mpc_ptr != nullptr || base_mpc_ptr != nullptr);
     cfg.mpc_t_base          = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
+    const std::string shared_params_p = ap.get_str("--params-file", "");
+    cfg.cand_params_file    = ap.get_str("--cand-params-file", shared_params_p);
+    cfg.base_params_file    = ap.get_str("--base-params-file", shared_params_p);
+    if (!cfg.cand_params_file.empty()) {
+        p2c::search::SearchConfig probe{};
+        if (!p2c::search::load_search_params_file(cfg.cand_params_file, probe)) {
+            std::fprintf(stderr, "Error: failed to load --cand-params-file '%s'\n", cfg.cand_params_file.c_str());
+            return 1;
+        }
+    }
+    if (!cfg.base_params_file.empty()) {
+        p2c::search::SearchConfig probe{};
+        if (!p2c::search::load_search_params_file(cfg.base_params_file, probe)) {
+            std::fprintf(stderr, "Error: failed to load --base-params-file '%s'\n", cfg.base_params_file.c_str());
+            return 1;
+        }
+    }
     cfg.sprt.elo0           = ap.get_double("--elo0", 0.0);
     cfg.sprt.elo1           = ap.get_double("--elo1", 15.0);
     cfg.sprt.max_games      = ap.get_int("--max-games", 600);
@@ -3304,6 +3322,14 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.edax_restart_per_game  = ap.has_flag("--edax-restart-per-game");
     cfg.mo_eval                = mo_eval;
     cfg.mid_mo_eval            = mid_mo_eval;
+    cfg.params_file         = ap.get_str("--params-file", "");
+    if (!cfg.params_file.empty()) {
+        p2c::search::SearchConfig probe{};
+        if (!p2c::search::load_search_params_file(cfg.params_file, probe)) {
+            std::fprintf(stderr, "Error: failed to load --params-file '%s'\n", cfg.params_file.c_str());
+            return 1;
+        }
+    }
     cfg.log_csv             = ap.get_str("--log", "");
     cfg.trace_csv           = ap.get_str("--trace-csv", "");
     cfg.gen_id              = static_cast<uint32_t>(ap.get_int("--gen", 0));
@@ -4344,6 +4370,122 @@ inline int cmd_evolve(const ArgParser& ap) {
     return 1;
 }
 
+inline int cmd_spsa_tune(const ArgParser& ap) {
+    ModelKind mk = ModelKind::P2CoreV3Lin;
+    if (!parse_model_kind(ap.get_str("--model", "p2core_v3_lin"), mk)) return 1;
+
+    const std::string weights  = ap.get_str("--weights", "");
+    const std::string xot_p    = ap.get_str("--xot", "data/xot_openings.txt");
+    const std::string mpc_p    = ap.get_str("--mpc-csv", "");
+    const std::string pwl_p    = ap.get_str("--pwl-csv", "");
+    const std::string fg_p     = ap.get_str("--fg-csv", "");
+    const std::string mo_p     = ap.get_str("--eg-mo", "");
+    const std::string mid_mo_p = ap.get_str("--mid-mo", "");
+    const std::string group    = ap.get_str("--group", "group1");
+
+    bool mo_ok = true, mid_mo_ok = true;
+    auto mo_eval     = load_eg_mo_file(mo_p, mo_ok);
+    auto mid_mo_eval = load_mid_mo_file(mid_mo_p, mid_mo_ok);
+    if (!mo_ok || !mid_mo_ok) return 1;
+
+    auto holdout_xot = p2c::arena::load_xot_openings(xot_p);
+    if (holdout_xot.empty()) {
+        holdout_xot = p2c::arena::generate_xot_openings(300);
+    }
+
+    p2c::search::MpcTable mpc;
+    const p2c::search::MpcTable* mpc_ptr = nullptr;
+    const double eg_mpc_c0 = ap.get_double("--eg-mpc-c0", 0.0);
+    if (!mpc_p.empty()) {
+        if (!p2c::train::load_calibrated_mpc(mpc_p, mpc)) {
+            std::fprintf(stderr, "Error: failed to load MPC CSV '%s'\n", mpc_p.c_str());
+            return 1;
+        }
+        if (eg_mpc_c0 > 0.0) {
+            mpc.override_param_eg_c0(static_cast<float>(eg_mpc_c0), 1.0f);
+        }
+        mpc_ptr = &mpc;
+    }
+
+    p2c::arena::SpsaConfig cfg{};
+    cfg.iters                  = ap.get_int("--iters", 100);
+    cfg.pairs_per_iter         = ap.get_int("--pairs", 8);
+    cfg.num_threads            = ap.get_int("--threads", 4);
+    cfg.tt_mb                  = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 32)));
+    cfg.game_time_ms           = ap.get_int("--game-time-ms", 500);
+    cfg.time_limit_ms          = ap.get_int("--time-ms", 0);
+    cfg.depth                  = ap.get_int("--depth", 60);
+    cfg.endgame_empties        = ap.get_int("--endgame", 14);
+    cfg.endgame_wld_empties    = ap.get_int("--endgame-wld", 0);
+    cfg.endgame_mpc_empties    = ap.get_int("--endgame-mpc", 26);
+    cfg.endgame_mpc_t          = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
+    cfg.endgame_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", 14);
+    cfg.mpc_enabled            = (mpc_ptr != nullptr);
+    cfg.multi_stage_mpc        = !ap.has_flag("--no-multi-mpc");
+    cfg.static_mpc             = !ap.has_flag("--no-static-mpc");
+    cfg.fast_gate              = ap.has_flag("--fast-gate");
+    cfg.fast_gate_mult         = static_cast<float>(ap.get_double("--fast-gate-mult", 2.5));
+    cfg.fast_move_order        = ap.has_flag("--fast-mo");
+    cfg.midgame_lmr_v2         = ap.has_flag("--mid-lmr");
+    cfg.endgame_ladder         = !ap.has_flag("--no-eg-ladder");
+    cfg.disable_lmr            = !cfg.midgame_lmr_v2;
+    cfg.mpc_no_recursive       = ap.has_flag("--mpc-no-rec");
+    cfg.mid_mpc_recursive      = ap.has_flag("--mid-mpc-rec");
+    cfg.d2_tt_probe            = !ap.has_flag("--no-d2-tt-probe");
+    cfg.mid_mpc_d3             = !ap.has_flag("--no-mid-mpc-d3");
+    cfg.mo_eval                = mo_eval;
+    cfg.mid_mo_eval            = mid_mo_eval;
+    cfg.w_wdl                  = ap.get_double("--w-wdl", 0.70);
+    cfg.disc_tau               = ap.get_double("--disc-tau", 8.0);
+    cfg.polyak_tail_frac       = ap.get_double("--polyak-tail", 0.25);
+    cfg.monitor_every          = ap.get_int("--monitor-every", 25);
+    cfg.monitor_pairs          = ap.get_int("--monitor-pairs", 50);
+    cfg.abort_elo_drop         = ap.get_double("--abort-elo-drop", -15.0);
+    cfg.abort_consec           = ap.get_int("--abort-consec", 2);
+    cfg.seed                   = static_cast<uint64_t>(ap.get_int("--seed", 1515855910));
+    cfg.init_params_file       = ap.get_str("--init-params-file", "");
+    cfg.out_final_params       = ap.get_str("--out-final", "");
+    cfg.out_polyak_params      = ap.get_str("--out-polyak", "");
+    cfg.trace_csv              = ap.get_str("--trace-csv", "");
+
+    p2c::search::SearchConfig init_scfg{};
+    if (!cfg.init_params_file.empty()) {
+        if (!p2c::search::load_search_params_file(cfg.init_params_file, init_scfg)) {
+            std::fprintf(stderr, "Error: failed to load --init-params-file '%s'\n", cfg.init_params_file.c_str());
+            return 1;
+        }
+    }
+
+    std::vector<p2c::arena::SpsaParamSpec> specs;
+    if (group == "group1") {
+        specs = p2c::arena::make_spsa_group1_specs(init_scfg);
+    } else if (group == "group2") {
+        specs = p2c::arena::make_spsa_group2_specs(init_scfg);
+    } else if (group == "all") {
+        specs = p2c::arena::make_spsa_all_specs(init_scfg);
+    } else {
+        std::fprintf(stderr, "Error: unknown --group '%s' (expected group1|group2|all)\n", group.c_str());
+        return 1;
+    }
+
+    const size_t train_n      = static_cast<size_t>(std::max(16, ap.get_int("--train-openings", 512)));
+    const double max_op_discs = ap.get_double("--max-opening-eval", 4.0);
+
+    bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
+        const auto train_ops = p2c::arena::generate_spsa_training_openings(
+            ev, holdout_xot, train_n, max_op_discs, cfg.seed ^ 0x4F50454EULL
+        );
+        std::printf("SPSA[%s]: %zu params, %zu train openings (D4-disjoint from %zu holdout), %d iters x %d pairs (%dT, %dms/g)\n",
+                    group.c_str(), specs.size(), train_ops.size(), holdout_xot.size(),
+                    cfg.iters, cfg.pairs_per_iter, cfg.num_threads, cfg.game_time_ms);
+        const auto res = p2c::arena::run_spsa_tune(ev, mpc_ptr, train_ops, holdout_xot, specs, cfg);
+        std::printf("SPSA Done: iters=%d/%d games=%d aborted=%d last_mon_elo=%+.1f (%.2fs)\n",
+                    res.completed_iters, cfg.iters, res.total_games,
+                    res.aborted_early ? 1 : 0, res.last_monitor_elo, res.elapsed_sec);
+    }, pwl_p, fg_p);
+    return ok ? 0 : 1;
+}
+
 inline void print_usage() {
     std::printf(
         "P2C-Zero (C++17 x ARM64 NEON/SDOT Othello Engine)\n"
@@ -4363,6 +4505,7 @@ inline void print_usage() {
         "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv, --game-time-ms, --pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc, --fast-gate, --fast-mo, --mid-lmr)\n"
         "  bench-edax     Play XOT benchmark against Edax 4.6/4.7 (--equal-game-time-ms, --equal-move-time-ms, --game-time-ms, --edax-game-time-ms, --edax-move-time-ms, --pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc, --fast-gate, --fast-mo, --mid-lmr)\n"
         "  bench-ffo      Evaluate trained model (and optional --exact solve) on FFO #40-59 (--pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc, --fast-gate, --fast-mo, --mid-lmr)\n"
+        "  spsa-tune      Run 4-core in-process SPSA search/TM tuner (--group group1|group2|all, --iters, --pairs, --game-time-ms, --out-final, --out-polyak, --trace-csv)\n"
         "  evolve         Run curriculum or Phase B/C DCR (--dcr, --pair-rank, --d-fast/deep, --eg-anchor, --p-deep, --pool-prob)\n"
     );
 }
@@ -4392,6 +4535,7 @@ int main(int argc, char** argv) {
     if (sub == "arena")         return cmd_arena(ap);
     if (sub == "bench-edax")    return cmd_bench_edax(ap);
     if (sub == "bench-ffo")     return cmd_bench_ffo(ap);
+    if (sub == "spsa-tune")     return cmd_spsa_tune(ap);
     if (sub == "evolve")        return cmd_evolve(ap);
 
     std::fprintf(stderr, "Unknown subcommand '%s'\n", sub.c_str());

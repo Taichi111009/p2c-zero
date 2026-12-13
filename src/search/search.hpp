@@ -7,9 +7,14 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "core/bitboard_simd.hpp"
@@ -59,6 +64,22 @@ struct SearchConfig {
     int     etc_min_depth          = 6;     // E18-B: minimum depth for midgame ETC
     int     eg_1ply_min_empties    = 22;    // E22-B: min empties for non-PV selective-EG 1-ply EGMO3
     int     eg_1ply_top_k          = 4;     // E22-B: top-K moves for selective-EG 1-ply EGMO3
+    // E22-C: SPSA-externalized search & time-management parameters (zero-diff defaults)
+    float   eg_k_scale             = 0.0f;  // EG-MPC sigma multiplier offset: sigma_mult = 1 + eg_k_scale
+    float   mpc_dyn_t_slope        = 0.05f; // Dynamic-t slope below 24 empties
+    float   mid_mpc_d3_t_offset    = 0.15f; // d==3 midgame MPC t offset
+    float   static_mpc_d8_t_offset = 1.15f; // d>=8 static MPC t offset
+    float   mid_mpc_gate_k         = 0.55f; // Midgame MPC non-whiff pre-gate k
+    float   eg_mpc_gate_k          = 1.00f; // Endgame MPC non-whiff pre-gate k
+    float   rec_var_w_eg           = 0.15f; // Recursive MPC inner variance weight (endgame)
+    float   eg_child_t_offset      = 0.45f; // Recursive endgame MPC child_t offset
+    float   tm_w_open              = 0.90f; // Game-clock weight for empties >= 45
+    float   tm_w_mid_late          = 1.55f; // Game-clock weight for empties 27..30
+    float   tm_w_eg_21_24          = 2.00f; // Game-clock scale anchor for empties 21..24
+    float   tm_hard_mult           = 1.00f; // Hard-deadline multiplier scale
+    float   tm_pred_2ply_coef      = 0.85f; // Predictive 2-ply soft-stop coefficient
+    float   eg_borrow_scale        = 1.00f; // Exact-borrow remaining-ms threshold scale
+    float   eg_ladder_kappa_scale  = 1.00f; // Endgame ladder next-stage kappa scale
 };
 
 struct SearchResult {
@@ -125,13 +146,21 @@ inline int estimate_solvable_depth(int remaining_ms) noexcept {
     return std::clamp(sd, 16, 24);
 }
 
-// E13-C: Recalibrated exact-solvability check using 50% time-borrowing budget.
-inline bool can_borrow_exact(int empties, int rem_ms) noexcept {
-    if (empties <= 18) return rem_ms >= 80;
-    if (empties == 19) return rem_ms >= 120;
-    if (empties == 20) return rem_ms >= 150;
-    if (empties == 21) return rem_ms >= 260;
-    if (empties == 22) return rem_ms >= 480;
+// E13-C / E22-C: Recalibrated exact-solvability check using 50% time-borrowing budget.
+inline bool can_borrow_exact(int empties, int rem_ms, float borrow_scale = 1.0f) noexcept {
+    const double sc = (borrow_scale != 1.0f)
+        ? std::clamp(static_cast<double>(borrow_scale), 0.25, 4.0)
+        : 1.0;
+    const auto thr = [sc](int base_ms) noexcept -> int {
+        return (sc == 1.0)
+            ? base_ms
+            : std::max(1, static_cast<int>(std::lround(static_cast<double>(base_ms) * sc)));
+    };
+    if (empties <= 18) return rem_ms >= thr(80);
+    if (empties == 19) return rem_ms >= thr(120);
+    if (empties == 20) return rem_ms >= thr(150);
+    if (empties == 21) return rem_ms >= thr(260);
+    if (empties == 22) return rem_ms >= thr(480);
     return false;
 }
 
@@ -150,9 +179,10 @@ inline std::vector<uint8_t> build_eg_ladder_stages(int empties, bool has_eg_mpc,
     return {5, 4, 3};
 }
 
-// E16-C2: Odd-boundary symmetric game-clock allocator (Black & White w_sum = 22.45 exact match).
+// E16-C2 / E22-C: Odd-boundary symmetric game-clock allocator (Black & White w_sum = 22.45 exact match).
 inline void compute_move_time_budget(int remaining_ms, int empties,
-                                     int& out_soft_ms, int& out_hard_ms) noexcept {
+                                     int& out_soft_ms, int& out_hard_ms,
+                                     const SearchConfig* tm_cfg = nullptr) noexcept {
     const int emp_c   = std::clamp(empties, 1, 60);
     const int rem     = std::max(5, remaining_ms);
     const int reserve = std::min(15, std::max(0, rem / 32));
@@ -167,16 +197,25 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
         return;
     }
 
-    auto weight_for = [](int e) constexpr noexcept -> double {
+    const double w_open     = (tm_cfg != nullptr && tm_cfg->tm_w_open != 0.90f)
+        ? static_cast<double>(tm_cfg->tm_w_open) : 0.90;
+    const double w_mid_late = (tm_cfg != nullptr && tm_cfg->tm_w_mid_late != 1.55f)
+        ? static_cast<double>(tm_cfg->tm_w_mid_late) : 1.55;
+    const double eg_scale   = (tm_cfg != nullptr && tm_cfg->tm_w_eg_21_24 != 2.00f)
+        ? (static_cast<double>(tm_cfg->tm_w_eg_21_24) / 2.0) : 1.0;
+    const double hard_scale = (tm_cfg != nullptr && tm_cfg->tm_hard_mult != 1.00f)
+        ? static_cast<double>(tm_cfg->tm_hard_mult) : 1.0;
+
+    auto weight_for = [&](int e) noexcept -> double {
         const bool odd = ((e & 1) != 0);
-        if (e >= 45) return 0.90;                 // (52,51)..(46,45)
-        if (e >= 31) return 1.25;                 // (44,43)..(32,31)
-        if (e >= 27) return 1.55;                 // (30,29),(28,27)
-        if (e >= 25) return odd ? 1.25 : 1.80;    // 25e fast ladder vs 26e midgame
-        if (e >= 23) return 2.00;                 // (24,23)
-        if (e >= 21) return odd ? 1.95 : 2.10;    // (22,21)
-        if (e >= 19) return odd ? 0.50 : 1.00;    // 19e (~16ms) vs 20e (~42ms)
-        return odd ? 0.05 : 0.15;                 // 17e (~0ms)  vs 18e (~0ms)
+        if (e >= 45) return w_open;                       // (52,51)..(46,45)
+        if (e >= 31) return 1.25;                         // (44,43)..(32,31)
+        if (e >= 27) return w_mid_late;                   // (30,29),(28,27)
+        if (e >= 25) return odd ? 1.25 : 1.80;            // 25e fast ladder vs 26e midgame
+        if (e >= 23) return 2.00 * eg_scale;              // (24,23)
+        if (e >= 21) return (odd ? 1.95 : 2.10) * eg_scale; // (22,21)
+        if (e >= 19) return odd ? 0.50 : 1.00;            // 19e (~16ms) vs 20e (~42ms)
+        return odd ? 0.05 : 0.15;                         // 17e (~0ms)  vs 18e (~0ms)
     };
 
     double w_sum = 0.05;
@@ -188,7 +227,7 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
     const int soft_cap    = std::max(5, static_cast<int>(static_cast<double>(usable) * 0.45));
     const int soft        = std::clamp(static_cast<int>(std::lround(raw_soft)), 5, soft_cap);
 
-    const double hard_mult = (emp_c <= 22) ? 2.4 : 2.0;
+    const double hard_mult = ((emp_c <= 22) ? 2.4 : 2.0) * hard_scale;
     const double hard_frac = (emp_c == 24 || emp_c == 23)
         ? 0.50
         : ((emp_c == 22 || emp_c == 21)
@@ -199,6 +238,112 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
 
     out_soft_ms = soft;
     out_hard_ms = hard;
+}
+
+// E22-C: Apply a single key=value parameter to SearchConfig with safety clamping.
+inline bool apply_search_param_kv(SearchConfig& cfg, const std::string& key, double val) noexcept {
+    if (!std::isfinite(val)) return false;
+    if (key == "mpc_t_base")             { cfg.mpc_t_base             = static_cast<float>(std::clamp(val, 1.00, 2.20)); return true; }
+    if (key == "eg_k_scale")             { cfg.eg_k_scale             = static_cast<float>(std::clamp(val, -0.35, 0.50)); return true; }
+    if (key == "mpc_dyn_t_slope")        { cfg.mpc_dyn_t_slope        = static_cast<float>(std::clamp(val, 0.00, 0.12)); return true; }
+    if (key == "static_mpc_d2_t_offset") { cfg.static_mpc_d2_t_offset = static_cast<float>(std::clamp(val, 0.00, 1.00)); return true; }
+    if (key == "mid_mpc_d3_t_offset")    { cfg.mid_mpc_d3_t_offset    = static_cast<float>(std::clamp(val, -0.20, 0.60)); return true; }
+    if (key == "static_mpc_d8_t_offset") { cfg.static_mpc_d8_t_offset = static_cast<float>(std::clamp(val, 0.50, 2.00)); return true; }
+    if (key == "mid_mpc_gate_k")         { cfg.mid_mpc_gate_k         = static_cast<float>(std::clamp(val, 0.10, 1.50)); return true; }
+    if (key == "eg_mpc_gate_k")          { cfg.eg_mpc_gate_k          = static_cast<float>(std::clamp(val, 0.30, 2.00)); return true; }
+    if (key == "rec_var_w_eg")           { cfg.rec_var_w_eg           = static_cast<float>(std::clamp(val, 0.00, 0.60)); return true; }
+    if (key == "eg_child_t_offset")      { cfg.eg_child_t_offset      = static_cast<float>(std::clamp(val, 0.00, 1.20)); return true; }
+    if (key == "mo_1ply_top_k")          { cfg.mo_1ply_top_k          = std::clamp(static_cast<int>(std::lround(val)), 0, 16); return true; }
+    if (key == "etc_min_depth")          { cfg.etc_min_depth          = std::clamp(static_cast<int>(std::lround(val)), 3, 12); return true; }
+    if (key == "d1_skip_moves_empties")  { cfg.d1_skip_moves_empties  = std::clamp(static_cast<int>(std::lround(val)), 12, 36); return true; }
+    if (key == "tm_w_open")              { cfg.tm_w_open              = static_cast<float>(std::clamp(val, 0.40, 1.60)); return true; }
+    if (key == "tm_w_mid_late")          { cfg.tm_w_mid_late          = static_cast<float>(std::clamp(val, 0.80, 2.50)); return true; }
+    if (key == "tm_w_eg_21_24")          { cfg.tm_w_eg_21_24          = static_cast<float>(std::clamp(val, 1.00, 3.20)); return true; }
+    if (key == "tm_hard_mult")           { cfg.tm_hard_mult           = static_cast<float>(std::clamp(val, 0.65, 1.50)); return true; }
+    if (key == "tm_pred_2ply_coef")      { cfg.tm_pred_2ply_coef      = static_cast<float>(std::clamp(val, 0.45, 1.35)); return true; }
+    if (key == "eg_borrow_scale")        { cfg.eg_borrow_scale        = static_cast<float>(std::clamp(val, 0.50, 2.00)); return true; }
+    if (key == "eg_ladder_kappa_scale")  { cfg.eg_ladder_kappa_scale  = static_cast<float>(std::clamp(val, 0.50, 1.80)); return true; }
+    if (key == "endgame_mpc_leaf_exact") { cfg.endgame_mpc_leaf_exact = std::clamp(static_cast<int>(std::lround(val)), 10, 18); return true; }
+    if (key == "eg_1ply_min_empties")    { cfg.eg_1ply_min_empties    = std::clamp(static_cast<int>(std::lround(val)), 16, 30); return true; }
+    if (key == "eg_1ply_top_k")          { cfg.eg_1ply_top_k          = std::clamp(static_cast<int>(std::lround(val)), 0, 16); return true; }
+    return false;
+}
+
+inline bool load_search_params_file(const std::string& path, SearchConfig& cfg) {
+    if (path.empty()) return false;
+    std::ifstream ifs(path);
+    if (!ifs) return false;
+    auto trim = [](std::string s) -> std::string {
+        size_t b = 0;
+        while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+        size_t e = s.size();
+        while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+        return s.substr(b, e - b);
+    };
+    std::string line;
+    int line_no = 0;
+    while (std::getline(ifs, line)) {
+        ++line_no;
+        const size_t hash_pos = line.find('#');
+        if (hash_pos != std::string::npos) line.erase(hash_pos);
+        line = trim(line);
+        if (line.empty()) continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) {
+            std::fprintf(stderr, "Error: invalid line %d in params file '%s': missing '='\n",
+                         line_no, path.c_str());
+            return false;
+        }
+        const std::string key = trim(line.substr(0, eq));
+        const std::string vstr = trim(line.substr(eq + 1));
+        if (key.empty() || vstr.empty()) {
+            std::fprintf(stderr, "Error: invalid line %d in params file '%s'\n", line_no, path.c_str());
+            return false;
+        }
+        char* endp = nullptr;
+        const double val = std::strtod(vstr.c_str(), &endp);
+        if (endp == vstr.c_str() || *endp != '\0' || !std::isfinite(val)) {
+            std::fprintf(stderr, "Error: invalid float '%s' for key '%s' in '%s'\n",
+                         vstr.c_str(), key.c_str(), path.c_str());
+            return false;
+        }
+        if (!apply_search_param_kv(cfg, key, val)) {
+            std::fprintf(stderr, "Error: unknown search param key '%s' in '%s'\n",
+                         key.c_str(), path.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool save_search_params_file(const std::string& path,
+                                    const std::vector<std::pair<std::string, double>>& kvs,
+                                    const std::string& header_comment = "") {
+    if (path.empty()) return false;
+    std::ofstream ofs(path, std::ios::trunc);
+    if (!ofs) return false;
+    if (!header_comment.empty()) {
+        size_t pos = 0;
+        while (pos < header_comment.size()) {
+            const size_t nl = header_comment.find('\n', pos);
+            const std::string seg = (nl == std::string::npos)
+                ? header_comment.substr(pos)
+                : header_comment.substr(pos, nl - pos);
+            if (!seg.empty() && seg[0] == '#') {
+                ofs << seg << '\n';
+            } else {
+                ofs << "# " << seg << '\n';
+            }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+    }
+    char buf[64];
+    for (const auto& kv : kvs) {
+        std::snprintf(buf, sizeof(buf), "%.6f", kv.second);
+        ofs << kv.first << "=" << buf << '\n';
+    }
+    return static_cast<bool>(ofs);
 }
 
 struct TreeStrapCollector {
@@ -1297,8 +1442,10 @@ public:
                                 eff_iter_ms = std::max(iter_ms, est_ms * 0.70);
                             }
                             const double pred_2ply = ebf_2ply * eff_iter_ms;
+                            const double pred_coef = (cfg.tm_pred_2ply_coef != 0.85f)
+                                ? static_cast<double>(cfg.tm_pred_2ply_coef) : 0.85;
                             if (elapsed_ms >= 0.35 * eff_soft_ms &&
-                                (elapsed_ms + 0.85 * pred_2ply > eff_soft_ms ||
+                                (elapsed_ms + pred_coef * pred_2ply > eff_soft_ms ||
                                  (has_deadline && elapsed_ms + 1.20 * pred_2ply > cur_hard_ms))) {
                                 break;
                             }
@@ -1372,7 +1519,7 @@ public:
                     // Edax root.c L816: borrow up to 50% of remaining game time when entering 100% Exact
                     if (has_deadline && !exact_borrowed &&
                         cfg.remaining_game_ms > cfg.time_limit_ms &&
-                        can_borrow_exact(empties, rem_for_sd)) {
+                        can_borrow_exact(empties, rem_for_sd, cfg.eg_borrow_scale)) {
                         const double borrow_ms = std::max(
                             hard_cap,
                             std::min(static_cast<double>(rem_for_sd) * 0.50,
@@ -1496,7 +1643,7 @@ public:
                     si + 1 < stages.size() && stages[si + 1] != kLadderStageExact) {
                     if (std::abs(best_res.score) >= SCORE_MAX && stages.back() == kLadderStageExact) {
                         si = stages.size() - 2; // next loop iteration runs stages.back() == 0
-                    } else if (st_lvl > 3 && can_borrow_exact(empties, rem_for_sd)) {
+                    } else if (st_lvl > 3 && can_borrow_exact(empties, rem_for_sd, cfg.eg_borrow_scale)) {
                         for (size_t k = si + 1; k + 1 < stages.size(); ++k) {
                             if (stages[k] == 3) {
                                 si = k - 1;
@@ -1510,7 +1657,7 @@ public:
                     const uint8_t nxt_lvl = stages[si + 1];
                     const double elapsed_ms = std::chrono::duration<double, std::milli>(st_t1 - start_tp).count();
                     const double rem_after = std::max(0.0, static_cast<double>(rem_for_sd) - elapsed_ms);
-                    const bool borrow_ok = can_borrow_exact(empties, rem_for_sd);
+                    const bool borrow_ok = can_borrow_exact(empties, rem_for_sd, cfg.eg_borrow_scale);
                     if (nxt_lvl == 0) {
                         // Direct jump to 100% Exact: disable 0.72 shrinkage and permit entry when borrow-solvable
                         if (borrow_ok && rem_after >= 150.0) {
@@ -1519,7 +1666,9 @@ public:
                         const double t_soft_eg = borrow_ok
                             ? std::max(cur_soft_ms, hard_cap * 0.85)
                             : cur_soft_ms;
-                        const double kappa = next_kappa(st_lvl, 0);
+                        const double kappa_scale = (cfg.eg_ladder_kappa_scale != 1.0f)
+                            ? static_cast<double>(cfg.eg_ladder_kappa_scale) : 1.0;
+                        const double kappa = next_kappa(st_lvl, 0) * kappa_scale;
                         if (elapsed_ms + kappa * dt_s > t_soft_eg) {
                             break;
                         }
@@ -1530,7 +1679,9 @@ public:
                         if (st_lvl <= 3 && eg_stable_cnt >= 2) {
                             t_soft_eg *= 0.72;
                         }
-                        const double kappa = next_kappa(st_lvl, nxt_lvl);
+                        const double kappa_scale = (cfg.eg_ladder_kappa_scale != 1.0f)
+                            ? static_cast<double>(cfg.eg_ladder_kappa_scale) : 1.0;
+                        const double kappa = next_kappa(st_lvl, nxt_lvl) * kappa_scale;
                         if (elapsed_ms + kappa * dt_s > t_soft_eg) {
                             break;
                         }
@@ -2210,7 +2361,7 @@ private:
                         if (si + 1 < stages.size() && stages[si + 1] != kLadderStageExact) {
                             if (std::abs(warmup_score) >= SCORE_MAX && stages.back() == kLadderStageExact) {
                                 si = stages.size() - 2;
-                            } else if (st_lvl > 3 && can_borrow_exact(empties, rem_for_sd)) {
+                            } else if (st_lvl > 3 && can_borrow_exact(empties, rem_for_sd, cfg.eg_borrow_scale)) {
                                 for (size_t k = si + 1; k + 1 < stages.size(); ++k) {
                                     if (stages[k] == 3) {
                                         si = k - 1;
@@ -3063,7 +3214,7 @@ private:
                     leaf_sig = Eval::kHasSigma ? seo.sigma : 0u;
                 }
                 const float t_d2 = std::max(cfg.mpc_t_base + cfg.static_mpc_d2_t_offset, 1.30f);
-                const int s_margin = mpc_->calc_margin(me, t_d2, ply, empties, leaf_sig, cfg.mpc_dyn_t);
+                const int s_margin = mpc_->calc_margin(me, t_d2, ply, empties, leaf_sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
                 const int pred = MpcTable::predict_score(me, static_sc);
                 if (beta + s_margin <= SCORE_MAX && pred >= beta + s_margin) {
                     return beta;
@@ -3476,11 +3627,12 @@ private:
                     cur_mid_t = std::max(cur_mid_t, mpc_t_override);
                 }
                 if (!is_eg && depth == 3) {
-                    cur_mid_t += 0.15f;
+                    cur_mid_t += cfg.mid_mpc_d3_t_offset;
                 }
+                const float eg_sigma_mult = std::clamp(1.0f + cfg.eg_k_scale, 0.50f, 2.00f);
                 margin = is_eg
-                    ? mpc_->calc_eg_margin(me, cur_eg_t, ply, leaf_sig_used)
-                    : mpc_->calc_margin(me, cur_mid_t, ply, empties, leaf_sig_used, cfg.mpc_dyn_t);
+                    ? mpc_->calc_eg_margin(me, cur_eg_t, ply, leaf_sig_used, eg_sigma_mult)
+                    : mpc_->calc_margin(me, cur_mid_t, ply, empties, leaf_sig_used, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
             };
 
             if (depth >= empties && cfg.endgame_mpc_empties > 0 &&
@@ -3503,7 +3655,7 @@ private:
                         has_static_eval = true;
                     }
                     const uint16_t leaf_sig = Eval::kHasSigma ? static_eo.sigma : 0;
-                    const int s_margin = mpc_->calc_margin(me, cfg.mpc_t_base, ply, empties, leaf_sig, cfg.mpc_dyn_t);
+                    const int s_margin = mpc_->calc_margin(me, cfg.mpc_t_base, ply, empties, leaf_sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
                     const int pred = MpcTable::predict_score(me, static_eo.score);
                     if (beta + s_margin <= SCORE_MAX && pred >= beta + s_margin) {
                         return beta;
@@ -3527,7 +3679,7 @@ private:
                         (leaf_sig_used > 0) ? static_cast<float>(leaf_sig_used) : mpc_->mean_leaf_sigma(ply / 10)
                     );
                     const float sigma_0 = std::hypot(me.sigma, s_leaf);
-                    const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + 1.15f;
+                    const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + cfg.static_mpc_d8_t_offset;
                     const int margin0 = static_cast<int>(std::ceil(t0 * sigma_0));
                     const int pred0 = MpcTable::predict_score(me, static_eo.score);
                     if (beta + margin0 <= SCORE_MAX && pred0 >= beta + margin0) {
@@ -3547,16 +3699,17 @@ private:
                 uint8_t probe_mpc_lvl = 0;
                 if (allow_rec) {
                     child_t = is_eg_mpc
-                        ? std::min(2.30f, cur_eg_t + 0.45f)
+                        ? std::min(2.30f, cur_eg_t + cfg.eg_child_t_offset)
                         : std::max(cur_mid_t + 0.55f, 1.65f);
                     probe_mpc_lvl = std::min<uint8_t>(mpc_lvl, MpcTable::midgame_mpc_level_for_t(child_t));
                     if (probe_mpc_lvl > 0) {
                         const float sigma_in = mpc_->mid_sigma_units(ply, ds, eg_d2_shallow_depth(ds));
-                        const float rec_var_w = is_eg_mpc ? 0.15f : 0.25f;
+                        const float rec_var_w = is_eg_mpc ? cfg.rec_var_w_eg : 0.25f;
                         me.sigma = std::sqrt(me.sigma * me.sigma + rec_var_w * sigma_in * sigma_in);
+                        const float eg_sigma_mult = std::clamp(1.0f + cfg.eg_k_scale, 0.50f, 2.00f);
                         margin = is_eg_mpc
-                            ? mpc_->calc_eg_margin(me, cur_eg_t, ply, leaf_sig_used)
-                            : mpc_->calc_margin(me, cur_mid_t, ply, empties, leaf_sig_used, cfg.mpc_dyn_t);
+                            ? mpc_->calc_eg_margin(me, cur_eg_t, ply, leaf_sig_used, eg_sigma_mult)
+                            : mpc_->calc_margin(me, cur_mid_t, ply, empties, leaf_sig_used, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
                     }
                 }
                 const uint8_t next_probe_depth = static_cast<uint8_t>(mpc_probe_depth + 1);
@@ -3610,7 +3763,7 @@ private:
                 };
 
                 // E18-A non-whiff pre-gate (EG-MPC: 1.00, midgame: 0.55) with exclusive direction branch
-                const float gate_k = is_eg_mpc ? 1.00f : 0.55f;
+                const float gate_k = is_eg_mpc ? cfg.eg_mpc_gate_k : cfg.mid_mpc_gate_k;
                 const int gate_pad = static_cast<int>(std::ceil(gate_k * s_0_to_ds));
                 const int eval_sc = static_cast<int>(static_eo.score);
                 const bool can_beta  = (beta + margin <= SCORE_MAX) && (eval_sc >= beta + margin - gate_pad);
