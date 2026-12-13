@@ -5137,6 +5137,192 @@ static void test_phase_e20_p2core_v3_trainers() {
     std::remove(out_pcg.c_str());
 }
 
+static void test_phase_e22a_p2core_v3_qat_and_stage_shifts() {
+    using p2c::eval::P2CoreV3Eval;
+    const std::string r_p     = "/tmp/p2c_test_e22a_ring.bin";
+    const std::string out_ptq = "/tmp/p2c_test_e22a_ptq.p2z";
+    const std::string out_q1  = "/tmp/p2c_test_e22a_qat_1t.p2z";
+    const std::string out_q4  = "/tmp/p2c_test_e22a_qat_4t.p2z";
+    const std::string out_a1  = "/tmp/p2c_test_e22a_adamw_qat_1t.p2z";
+    const std::string out_a4  = "/tmp/p2c_test_e22a_adamw_qat_4t.p2z";
+    std::remove(r_p.c_str());
+    std::remove(out_ptq.c_str());
+    std::remove(out_q1.c_str());
+    std::remove(out_q4.c_str());
+
+    {
+        MmapRingBufferV2 r;
+        assert(r.open(r_p, 8192ULL, true));
+        Rng64 rng(0xE22A2026ULL);
+        std::vector<Sample32> singles;
+        std::vector<std::pair<Sample32, Sample32>> pairs;
+        singles.reserve(2400);
+        pairs.reserve(300);
+
+        for (int g = 0; g < 60; ++g) {
+            Board b = Board::initial();
+            int consec = 0;
+            for (int ply = 0; ply < 56 && consec < 2; ++ply) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (!m) {
+                    if (!bb::get_moves(b.O, b.P)) break;
+                    b = apply_pass(b);
+                    ++consec;
+                    continue;
+                }
+                consec = 0;
+                const int md = bb::popcount(m) - bb::popcount(bb::get_moves(b.O, b.P));
+                const int dd = bb::popcount(b.P) - bb::popcount(b.O);
+                const int cd = bb::popcount_corners(b.P) - bb::popcount_corners(b.O);
+                const double y = std::clamp(0.55 * md + 0.30 * dd + 3.5 * cd, -48.0, 48.0);
+
+                Sample32 s{};
+                s.P = b.P; s.O = b.O;
+                s.leaf_val_q8  = discs_to_q8(y);
+                s.td_anchor_q8 = discs_to_q8(y * 0.9);
+                s.root_q_q8    = s.leaf_val_q8;
+                s.weight_q8    = 256u;
+                s.ply          = static_cast<uint8_t>(ply);
+                s.depth_eff    = (ply >= 44) ? 64u : 10u;
+                s.flags        = (ply >= 44) ? S32_ENDGAME_EXACT : S32_IS_LEAF_RESEARCH;
+                s.lambda_q8    = 128u;
+                singles.push_back(s);
+
+                if (pairs.size() < 300u && bb::popcount(m) >= 2 && (rng.next() & 7ULL) == 0ULL) {
+                    int sq1 = bb::ctz(m);
+                    uint64_t m2 = m & (m - 1ULL);
+                    int sq2 = bb::ctz(m2);
+                    Board b1 = apply_move(b, sq1, bb::calc_flip(b.P, b.O, sq1));
+                    Board b2 = apply_move(b, sq2, bb::calc_flip(b.P, b.O, sq2));
+                    const double y1 = std::clamp(0.4 * (bb::popcount(b1.P) - bb::popcount(b1.O))
+                                               + 3.0 * (bb::popcount_corners(b1.P) - bb::popcount_corners(b1.O)), -40.0, 40.0);
+                    const double y2 = std::clamp(0.4 * (bb::popcount(b2.P) - bb::popcount(b2.O))
+                                               + 3.0 * (bb::popcount_corners(b2.P) - bb::popcount_corners(b2.O)), -40.0, 40.0);
+                    if (std::abs(y1 - y2) >= 0.5) {
+                        Sample32 s1{}, s2{};
+                        s1.P = b1.P; s1.O = b1.O; s1.ply = static_cast<uint8_t>(std::min(ply + 1, 59));
+                        s2.P = b2.P; s2.O = b2.O; s2.ply = static_cast<uint8_t>(std::min(ply + 1, 59));
+                        s1.weight_q8 = s2.weight_q8 = 256u;
+                        s1.leaf_val_q8 = s1.td_anchor_q8 = s1.root_q_q8 = discs_to_q8(y1);
+                        s2.leaf_val_q8 = s2.td_anchor_q8 = s2.root_q_q8 = discs_to_q8(y2);
+                        s1.flags = S32_PAIR_FIRST | S32_ROOT_SIGN_NEG;
+                        s2.flags = S32_PAIR_SECOND | S32_ROOT_SIGN_NEG;
+                        s1.depth_eff = s2.depth_eff = 10u;
+                        s1.lambda_q8 = s2.lambda_q8 = 128u;
+                        pairs.emplace_back(s1, s2);
+                    }
+                }
+
+                int cnt = bb::popcount(m);
+                int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                int sq = 0;
+                while (m) { sq = bb::ctz(m); m &= (m - 1ULL); if (pick-- == 0) break; }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+        }
+        r.append_samples(singles, pairs);
+        r.close();
+    }
+
+    MmapRingBufferV2 ring;
+    assert(ring.open(r_p, 0ULL, false, true));
+
+    auto read_file_bytes = [](const std::string& p) {
+        std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+        assert(ifs.good());
+        const auto sz = ifs.tellg();
+        assert(sz > 0);
+        ifs.seekg(0, std::ios::beg);
+        std::vector<uint8_t> buf(static_cast<size_t>(sz));
+        assert(ifs.read(reinterpret_cast<char*>(buf.data()), sz).good());
+        return buf;
+    };
+
+    auto make_cfg = [](int nthreads, bool use_pcg, bool enable_qat, bool qat_shifts) {
+        P2CoreTrainConfig c{};
+        c.num_threads      = nthreads;
+        c.num_stages       = 60;
+        c.use_pcg          = use_pcg;
+        c.pcg_hier         = true;
+        c.pcg_multiscale   = true;
+        c.pcg_child_thomas = true;
+        c.pcg_outer        = 2;
+        c.pcg_inner        = 5;
+        c.pcg_pair_bounded = true;
+        c.pcg_pair_weight  = 0.25f;
+        c.phase1_epochs    = 2;
+        c.batch_size       = 256;
+        c.train_nl_head    = true;
+        c.train_sigma      = true;
+        c.sigma_epochs     = 1;
+        c.enable_qat       = enable_qat;
+        c.qat_epochs       = 2;
+        c.qat_stage_shifts = qat_shifts;
+        c.seed             = 0xE22A0001ULL;
+        return c;
+    };
+
+    // 1. PTQ baseline (--no-qat --no-qat-stage-shifts) on PCG
+    P2CoreV3Trainer tr_ptq(0xE22A0001ULL);
+    const auto rep_ptq = tr_ptq.train_from_ring_v2(ring, out_ptq, make_cfg(4, true, false, false));
+    assert(rep_ptq.saved && rep_ptq.quant_passed);
+    assert(rep_ptq.avg_shift_a == 7.0 && rep_ptq.avg_shift_b == 6.0 && rep_ptq.avg_shift_c == 6.0);
+    assert(rep_ptq.quant_val.count > 0 && rep_ptq.quant_val.overall_mae_discs > 0.0);
+
+    // 2. QAT + stage shifts on PCG: lower QuantRMS, finer shifts, valid QuantVal
+    P2CoreV3Trainer tr_q4(0xE22A0001ULL);
+    const auto rep_q4 = tr_q4.train_from_ring_v2(ring, out_q4, make_cfg(4, true, true, true));
+    assert(rep_q4.saved && rep_q4.quant_passed);
+    assert(rep_q4.quant_rms_discs < rep_ptq.quant_rms_discs);
+    assert(rep_q4.quant_rms_discs < 0.15);
+    assert(rep_q4.avg_shift_a < 7.0 || rep_q4.avg_shift_c < 6.0);
+    assert(rep_q4.quant_val.count == rep_ptq.quant_val.count && rep_q4.quant_val.overall_mae_discs > 0.0);
+
+    // 3. QAT + stage shifts: 1T vs 4T byte-for-byte determinism (AdamW + Phase 1.5 QAT + shifts)
+    P2CoreV3Trainer tr_a1(0xE22A0001ULL);
+    const auto rep_a1 = tr_a1.train_from_ring_v2(ring, out_a1, make_cfg(1, false, true, true));
+    assert(rep_a1.saved && rep_a1.quant_passed);
+    P2CoreV3Trainer tr_a4(0xE22A0001ULL);
+    const auto rep_a4 = tr_a4.train_from_ring_v2(ring, out_a4, make_cfg(4, false, true, true));
+    assert(rep_a4.saved && rep_a4.quant_passed);
+    assert(std::abs(rep_a1.quant_val.overall_mae_discs - rep_a4.quant_val.overall_mae_discs) < 1.0e-12);
+    assert(rep_a1.avg_shift_a == rep_a4.avg_shift_a && rep_a1.avg_shift_b == rep_a4.avg_shift_b && rep_a1.avg_shift_c == rep_a4.avg_shift_c);
+
+    const auto b1 = read_file_bytes(out_a1);
+    const auto b4 = read_file_bytes(out_a4);
+    assert(b1.size() == b4.size() && std::memcmp(b1.data(), b4.data(), b1.size()) == 0);
+    (void)out_q1;
+
+    // Reloaded weights: valid shift range [4, 7] and exact D4 symmetry
+    {
+        auto w = std::make_shared<P2CoreV3Eval::Weights>();
+        assert(w->load(out_q4) && w->num_stages() == 60);
+        auto w_sym = std::make_shared<P2CoreV3Eval::Weights>(*w);
+        w_sym->symmetrize();
+        for (int st = 0; st < 60; ++st) {
+            const auto& s4 = w->stages[static_cast<size_t>(st)];
+            const auto& ss = w_sym->stages[static_cast<size_t>(st)];
+            assert(s4.stage_shift_a >= 4u && s4.stage_shift_a <= 7u);
+            assert(s4.stage_shift_b >= 4u && s4.stage_shift_b <= 7u);
+            assert(s4.stage_shift_c >= 4u && s4.stage_shift_c <= 7u);
+            assert(std::memcmp(s4.w_i8, ss.w_i8, sizeof(s4.w_i8)) == 0);
+            assert(std::memcmp(s4.w_i16, ss.w_i16, sizeof(s4.w_i16)) == 0);
+            assert(std::memcmp(s4.parity_lut, ss.parity_lut, sizeof(s4.parity_lut)) == 0);
+        }
+    }
+
+    std::printf("[PASS] Phase E22-A P2CoreV3 QAT+Shifts (PTQ QuantRMS=%.4f -> QAT QuantRMS=%.4f, Shifts A=%.2f B=%.2f C=%.2f, QuantVal MAE=%.3f, 1T==4T %zu B)\n",
+                rep_ptq.quant_rms_discs, rep_q4.quant_rms_discs,
+                rep_q4.avg_shift_a, rep_q4.avg_shift_b, rep_q4.avg_shift_c,
+                rep_q4.quant_val.overall_mae_discs, b4.size());
+
+    ring.close();
+    std::remove(r_p.c_str());
+    std::remove(out_ptq.c_str());
+    std::remove(out_q1.c_str());
+    std::remove(out_q4.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -5177,6 +5363,7 @@ int main() {
     test_phase_e19b_clean_v6_tabularasa();
     test_phase_e19c_adamw_4t_determinism();
     test_phase_e20_p2core_v3_trainers();
+    test_phase_e22a_p2core_v3_qat_and_stage_shifts();
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }

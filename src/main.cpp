@@ -2915,6 +2915,14 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.mlp_kappa            = static_cast<float>(ap.get_double("--mlp-kappa", -1.0));
     cfg.mlp_map_pcg          = !ap.has_flag("--no-mlp-map-pcg");
     cfg.mlp_map_inner        = ap.get_int("--mlp-map-inner", 10);
+    cfg.enable_qat           = !ap.has_flag("--no-qat");
+    cfg.qat_epochs           = ap.get_int("--qat-epochs", 2);
+    cfg.qat_lr_start         = static_cast<float>(ap.get_double("--qat-lr", 0.004));
+    cfg.qat_lr_end           = static_cast<float>(ap.get_double("--qat-lr-end", 0.0004));
+    cfg.qat_pair_weight      = static_cast<float>(ap.get_double("--qat-pair-weight", 0.40));
+    cfg.qat_anchor_reg       = static_cast<float>(ap.get_double("--qat-anchor-reg", 5.0e-4));
+    cfg.qat_sat_penalty      = static_cast<float>(ap.get_double("--qat-sat-penalty", 0.05));
+    cfg.qat_stage_shifts     = !ap.has_flag("--no-qat-stage-shifts");
     cfg.seed                 = ap.get_u64("--seed", 0xC0DE6401ULL);
 
     p2c::train::P2CorePipelineReport rep{};
@@ -2929,7 +2937,7 @@ inline int cmd_train_p2core(const ArgParser& ap) {
         rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr, dag_ptr, extra2_ptr);
     }
     const int report_stages = (cfg.num_stages == 60) ? 60 : p2c::eval::P2CoreEval::kDefaultStages;
-    std::printf("TrainP2Core: Train=%llu Val=%llu | P1(MAE=%.3f mid20_30=%.3f) -> P2(MAE=%.3f mid20_30=%.3f PairAcc=%.4f nl_stages=%d/%d) | SigRMSE=%.3f | QuantRMS=%.4f (%s) saved=%d (%.1fs)\n",
+    std::printf("TrainP2Core: Train=%llu Val=%llu | P1(MAE=%.3f mid20_30=%.3f) -> P2(MAE=%.3f mid20_30=%.3f PairAcc=%.4f nl_stages=%d/%d) | SigRMSE=%.3f | QuantRMS=%.4f (%s) QuantVal(MAE=%.3f mid20_30=%.3f PairAcc=%.4f)",
                 static_cast<unsigned long long>(rep.train_count),
                 static_cast<unsigned long long>(rep.val_count),
                 rep.phase1_val.overall_mae_discs,
@@ -2941,8 +2949,13 @@ inline int cmd_train_p2core(const ArgParser& ap) {
                 rep.sigma_rmse_discs,
                 rep.quant_rms_discs,
                 rep.quant_passed ? "PASS" : "WARN",
-                rep.saved ? 1 : 0,
-                rep.elapsed_sec);
+                rep.quant_val.overall_mae_discs,
+                rep.quant_val.mid20_30_mae,
+                rep.quant_val.pair_acc);
+    if (arch == "v3") {
+        std::printf(" Shifts(A=%.2f B=%.2f C=%.2f)", rep.avg_shift_a, rep.avg_shift_b, rep.avg_shift_c);
+    }
+    std::printf(" saved=%d (%.1fs)\n", rep.saved ? 1 : 0, rep.elapsed_sec);
     return rep.saved ? 0 : 1;
 }
 

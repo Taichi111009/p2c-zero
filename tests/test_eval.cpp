@@ -2224,6 +2224,143 @@ int main() {
             }
         }
 
+        // Phase E22-A: StageTableV3 3-group power-of-2 stage shifts (833,664 B + legacy compat + validation)
+        {
+            static_assert(sizeof(P2CoreV3Eval::StageTable) == 833664u, "StageTableV3 exact size 833,664 B");
+            auto ws = std::make_shared<P2CoreV3Eval::Weights>(*w3_rel);
+            const uint8_t shift_triples[3][3] = {
+                {4u, 5u, 6u},
+                {5u, 5u, 4u},
+                {7u, 6u, 5u}
+            };
+            for (int st = 0; st < 60; ++st) {
+                auto& tab = ws->stages[static_cast<size_t>(st)];
+                tab.stage_shift_a = shift_triples[st % 3][0];
+                tab.stage_shift_b = shift_triples[st % 3][1];
+                tab.stage_shift_c = shift_triples[st % 3][2];
+            }
+
+            // Save / Load round-trip with kV3FlagStageShifts
+            const std::string p_sh = "/tmp/p2c_test_e22a_shifts.p2z";
+            assert(ws->save(p_sh));
+            auto ws_rel = std::make_shared<P2CoreV3Eval::Weights>();
+            assert(ws_rel->load(p_sh) && ws_rel->num_stages() == 60);
+            for (int st = 0; st < 60; ++st) {
+                assert(ws_rel->stages[static_cast<size_t>(st)].stage_shift_a == shift_triples[st % 3][0]);
+                assert(ws_rel->stages[static_cast<size_t>(st)].stage_shift_b == shift_triples[st % 3][1]);
+                assert(ws_rel->stages[static_cast<size_t>(st)].stage_shift_c == shift_triples[st % 3][2]);
+            }
+
+            // Bit-exact across evaluate_stateless, evaluate, evaluate_d1_child, eval_score_from_d2_state (nl=true & false)
+            P2CoreV3Eval ev_sh_f(ws_rel, true, true);
+            P2CoreV3Eval ev_sh_l(ws_rel, false, false);
+            const size_t n_sh = std::min<size_t>(200u, positions.size());
+            for (size_t i = 0; i < n_sh; ++i) {
+                const auto& pos = positions[i];
+                ev_sh_f.reset(pos.P, pos.O);
+                ev_sh_l.reset(pos.P, pos.O);
+                const EvalOutput f_st  = ev_sh_f.evaluate_stateless(pos.P, pos.O, pos.ply);
+                const EvalOutput f_inc = ev_sh_f.evaluate(pos.P, pos.O, pos.ply);
+                const EvalOutput l_st  = ev_sh_l.evaluate_stateless(pos.P, pos.O, pos.ply);
+                const EvalOutput l_inc = ev_sh_l.evaluate(pos.P, pos.O, pos.ply);
+                assert(f_st.score == f_inc.score && f_st.sigma == f_inc.sigma);
+                assert(l_st.score == l_inc.score);
+
+                const uint64_t mP = bb::get_moves(pos.P, pos.O);
+                if (mP != 0ULL) {
+                    P2CoreV3Eval::PreInvertedState d1_f{}, d1_l{}, e2_f{}, e2_l{};
+                    ev_sh_f.prepare_d1_state(d1_f);
+                    ev_sh_l.prepare_d1_state(d1_l);
+                    ev_sh_f.prepare_d2_state(e2_f);
+                    ev_sh_l.prepare_d2_state(e2_l);
+                    assert(ev_sh_f.eval_score_from_d2_state(pos.ply, e2_f) == f_st.score);
+                    assert(ev_sh_l.eval_score_from_d2_state(pos.ply, e2_l) == l_st.score);
+                    uint64_t mm = mP;
+                    while (mm) {
+                        const int sq = bb::ctz(mm);
+                        mm &= (mm - 1ULL);
+                        const uint64_t fl = bb::calc_flip(pos.P, pos.O, sq);
+                        const uint64_t cP = pos.O ^ fl;
+                        const uint64_t cO = pos.P ^ fl ^ (1ULL << sq);
+                        const int cply = std::min(pos.ply + 1, 59);
+                        assert(ev_sh_f.evaluate_d1_child(d1_f, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false).score
+                               == ev_sh_f.evaluate_stateless(cP, cO, cply).score);
+                        assert(ev_sh_l.evaluate_d1_child(d1_l, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false).score
+                               == ev_sh_l.evaluate_stateless(cP, cO, cply).score);
+                    }
+                }
+            }
+
+            // Legacy .p2z compatibility: reserved[0]==0 & shift bytes zeroed -> auto-fill {7, 6, 6}
+            {
+                std::vector<uint8_t> raw;
+                {
+                    FILE* fp = std::fopen(p_sh.c_str(), "rb");
+                    assert(fp != nullptr);
+                    std::fseek(fp, 0, SEEK_END);
+                    const long sz = std::ftell(fp);
+                    assert(sz > 64);
+                    std::fseek(fp, 0, SEEK_SET);
+                    raw.resize(static_cast<size_t>(sz));
+                    assert(std::fread(raw.data(), 1, raw.size(), fp) == raw.size());
+                    std::fclose(fp);
+                }
+                auto write_rehashed = [](const std::string& path, std::vector<uint8_t> buf) {
+                    P2CoreV3Eval::P2CoreHeader hdr{};
+                    std::memcpy(&hdr, buf.data(), sizeof(hdr));
+                    uint64_t csum = 0xCBF29CE484222325ULL;
+                    for (size_t i = sizeof(hdr); i < buf.size(); ++i) {
+                        csum ^= static_cast<uint64_t>(buf[i]);
+                        csum *= 0x100000001B3ULL;
+                    }
+                    hdr.checksum_fnv1a64 = csum;
+                    std::memcpy(buf.data(), &hdr, sizeof(hdr));
+                    FILE* fp = std::fopen(path.c_str(), "wb");
+                    assert(fp != nullptr);
+                    assert(std::fwrite(buf.data(), 1, buf.size(), fp) == buf.size());
+                    std::fclose(fp);
+                };
+
+                // 1) Legacy header: reserved[0] = 0 and stage_shift_{a,b,c} = 0
+                std::vector<uint8_t> leg = raw;
+                P2CoreV3Eval::P2CoreHeader hdr_leg{};
+                std::memcpy(&hdr_leg, leg.data(), sizeof(hdr_leg));
+                hdr_leg.reserved[0] = 0u;
+                std::memcpy(leg.data(), &hdr_leg, sizeof(hdr_leg));
+                const size_t off_a = offsetof(P2CoreV3Eval::StageTable, stage_shift_a);
+                for (int st = 0; st < 60; ++st) {
+                    const size_t base = sizeof(hdr_leg) + static_cast<size_t>(st) * sizeof(P2CoreV3Eval::StageTable);
+                    leg[base + off_a + 0] = 0u;
+                    leg[base + off_a + 1] = 0u;
+                    leg[base + off_a + 2] = 0u;
+                }
+                const std::string p_leg = "/tmp/p2c_test_e22a_legacy.p2z";
+                write_rehashed(p_leg, leg);
+                auto w_leg = std::make_shared<P2CoreV3Eval::Weights>();
+                assert(w_leg->load(p_leg));
+                for (int st = 0; st < 60; ++st) {
+                    assert(w_leg->stages[static_cast<size_t>(st)].stage_shift_a == 7u);
+                    assert(w_leg->stages[static_cast<size_t>(st)].stage_shift_b == 6u);
+                    assert(w_leg->stages[static_cast<size_t>(st)].stage_shift_c == 6u);
+                }
+                std::remove(p_leg.c_str());
+
+                // 2) Corrupt shifts (3 or 8) with kV3FlagStageShifts set -> load() must reject
+                const std::string p_bad = "/tmp/p2c_test_e22a_bad_shift.p2z";
+                for (uint8_t bad_val : {uint8_t{3u}, uint8_t{8u}}) {
+                    std::vector<uint8_t> bad = raw;
+                    const size_t base = sizeof(P2CoreV3Eval::P2CoreHeader) + 5u * sizeof(P2CoreV3Eval::StageTable);
+                    bad[base + off_a + 1] = bad_val;
+                    write_rehashed(p_bad, bad);
+                    auto w_bad = std::make_shared<P2CoreV3Eval::Weights>();
+                    assert(!w_bad->load(p_bad));
+                }
+                std::remove(p_bad.c_str());
+            }
+            std::remove(p_sh.c_str());
+            std::printf("[PASS] Phase E22-A StageTableV3 3-group shifts (833,664 B, (4,5,6)/(5,5,4)/(7,6,5) exact, legacy {7,6,6}, corrupt shift reject)\n");
+        }
+
         std::printf("[PASS] Phase E20/E22-B P2CoreV3Eval (%.3f KiB/stage, 16 types/64 inst, 50k global-feat + 500x8 D4 + 6-ply stack + d1/d2->d1/MO + FNV-1a, %zu checks)\n",
                     static_cast<double>(sizeof(P2CoreV3Eval::StageTable)) / 1024.0, v3_checks);
     }

@@ -141,8 +141,18 @@ public:
         0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
         0u, 0u, 0u, 0u, 6561u, 26244u, 0u, 0u
     };
+    static constexpr uint8_t kV3FlagStageShifts = 1u; // P2CoreHeader::reserved[0] bit 0
     static constexpr bool v3_is_i16_type(int tid) noexcept {
         return tid == 11 || tid == 12 || tid == 13;
+    }
+    static constexpr int v3_group_of_type(int tid) noexcept {
+        if (tid == 0 || tid == 1 || tid == 3 || tid == 4 || tid == 14) return 0; // Group A: 5 types, 24 inst
+        if (tid == 2 || tid == 5) return 1;                                      // Group B: 2 types, 8 inst
+        if (tid == 6 || tid == 7 || tid == 8 || tid == 9 || tid == 10 || tid == 15) return 2; // Group C: 6 types, 22 inst
+        return -1; // int16: types 11, 12, 13 (3 types, 10 inst)
+    }
+    static constexpr int v3_scale_from_shift(uint8_t shift) noexcept {
+        return 1024 >> shift; // shift in {4,5,6,7} -> {64,32,16,8}/disc
     }
     static constexpr int v3_scale_per_disc(int tid) noexcept {
         if (tid == 11 || tid == 12 || tid == 13) return 1024;
@@ -218,9 +228,19 @@ public:
         int32_t  linear_bias = 0;                      //       4 B -> 833,612
         float    qb_w[kQuadBilinearDim]{};             //      32 B -> 833,644
         uint8_t  qb_enabled = 0;                       //       1 B -> 833,645
-        uint8_t  tail_pad[19]{};                       //      19 B -> 833,664 (814.125 KiB)
+        uint8_t  stage_shift_a = 7u;                   //       1 B -> 833,646 (Group A: types 0,1,3,4,14)
+        uint8_t  stage_shift_b = 6u;                   //       1 B -> 833,647 (Group B: types 2,5)
+        uint8_t  stage_shift_c = 6u;                   //       1 B -> 833,648 (Group C: types 6,7,8,9,10,15)
+        uint8_t  tail_pad[16]{};                       //      16 B -> 833,664 (814.125 KiB)
     };
     static_assert(sizeof(StageTableV3) == 833664, "StageTableV3 must be exactly 833,664 bytes (814.125 KiB)");
+    static constexpr uint8_t v3_stage_shift_for_type(const StageTableV3& tab, int tid) noexcept {
+        const int g = v3_group_of_type(tid);
+        if (g == 0) return tab.stage_shift_a;
+        if (g == 1) return tab.stage_shift_b;
+        if (g == 2) return tab.stage_shift_c;
+        return 0u;
+    }
     using StageTable = std::conditional_t<PatternVer == 1, StageTableV1,
                        std::conditional_t<PatternVer == 2, StageTableV2, StageTableV3>>;
     static_assert(sizeof(StageTable) % 64 == 0, "P2CoreEvalBase::StageTable must be 64-byte aligned");
@@ -483,6 +503,9 @@ public:
             hdr.var_states       = static_cast<uint32_t>(kVarStates);
             hdr.payload_bytes    = payload;
             hdr.checksum_fnv1a64 = csum;
+            if constexpr (PatternVer == 3) {
+                hdr.reserved[0] |= kV3FlagStageShifts;
+            }
 
             FILE* fp = std::fopen(path.c_str(), "wb");
             if (!fp) return false;
@@ -538,6 +561,24 @@ public:
                 const uint64_t var_bytes = static_cast<uint64_t>(hdr.num_stages) * sizeof(VarStageTable);
                 csum = p2core_fnv1a64_update(csum, tmp_v.data(), static_cast<size_t>(var_bytes));
                 if (csum != hdr.checksum_fnv1a64) return false;
+                if constexpr (PatternVer == 3) {
+                    if ((hdr.reserved[0] & kV3FlagStageShifts) == 0u) {
+                        for (size_t st = 0; st < static_cast<size_t>(hdr.num_stages); ++st) {
+                            tmp[st].stage_shift_a = 7u;
+                            tmp[st].stage_shift_b = 6u;
+                            tmp[st].stage_shift_c = 6u;
+                        }
+                    } else {
+                        for (size_t st = 0; st < static_cast<size_t>(hdr.num_stages); ++st) {
+                            const uint8_t sa = tmp[st].stage_shift_a;
+                            const uint8_t sb = tmp[st].stage_shift_b;
+                            const uint8_t sc = tmp[st].stage_shift_c;
+                            if (sa < 4u || sa > 7u || sb < 4u || sb > 7u || sc < 4u || sc > 7u) {
+                                return false;
+                            }
+                        }
+                    }
+                }
                 stages     = std::move(tmp);
                 var_stages = std::move(tmp_v);
             } else {
@@ -873,6 +914,9 @@ public:
                                                       double out_f[kQuadBilinearDim]) noexcept {
         const int8_t*  w8  = tab.w_i8;
         const int16_t* w16 = tab.w_i16;
+        const double sA = static_cast<double>(1u << tab.stage_shift_a) / 1024.0;
+        const double sB = static_cast<double>(1u << tab.stage_shift_b) / 1024.0;
+        const double sC = static_cast<double>(1u << tab.stage_shift_c) / 1024.0;
 
         double e_side[4];
         for (int s = 0; s < 4; ++s) {
@@ -880,7 +924,7 @@ public:
                 static_cast<int32_t>(w8[kV3I8Off[0]  + eff[0  + s]]) +
                 static_cast<int32_t>(w8[kV3I8Off[1]  + eff[4  + s]]) +
                 static_cast<int32_t>(w8[kV3I8Off[14] + eff[56 + s]]);
-            e_side[s] = static_cast<double>(sum8) * 0.125;
+            e_side[s] = static_cast<double>(sum8) * sA;
         }
 
         double vc[4], ve[4], vi[4], vp[4];
@@ -900,9 +944,9 @@ public:
             const int32_t c16 =
                 static_cast<int32_t>(w8[kV3I8Off[2] + eff[8  + q]]) +
                 static_cast<int32_t>(w8[kV3I8Off[5] + eff[24 + q]]);
-            vc[q] = std::clamp(static_cast<double>(c8) * 0.125 + static_cast<double>(c16) * 0.0625, -16.0, 16.0);
+            vc[q] = std::clamp(static_cast<double>(c8) * sA + static_cast<double>(c16) * sB, -16.0, 16.0);
             ve[q] = std::clamp(0.5 * (e_side[q] + e_side[q_prev]), -16.0, 16.0);
-            const double in_val = static_cast<double>(w8[kV3I8Off[6] + eff[28 + q]]) * 0.0625
+            const double in_val = static_cast<double>(w8[kV3I8Off[6] + eff[28 + q]]) * sC
                                 + ((q & 1) ? d7_anti : d7_main);
             vi[q] = std::clamp(in_val, -16.0, 16.0);
             vp[q] = ((pmask >> q) & 1u) ? 1.0 : -1.0;
@@ -1562,16 +1606,17 @@ private:
         const uint64x2_t q6 = vreinterpretq_u64_u16(v[6]);
         const uint64x2_t q7 = vreinterpretq_u64_u16(v[7]);
 
-        // Scale 8/disc types: 0, 1, 3, 4 (8 insts), 14 -> shift << 7 to Q3 (1024/disc)
+        // Group A types: 0, 1, 3, 4 (8 insts), 14 -> shift << tab.stage_shift_a to Q3
         const int32_t s8_0  = sum4_same_type_i8(w8 + kV3I8Off[0],  vgetq_lane_u64(q0, 0))
                             + sum4_same_type_i8(w8 + kV3I8Off[1],  vgetq_lane_u64(q0, 1));
         const int32_t s8_1  = sum4_same_type_i8(w8 + kV3I8Off[3],  vgetq_lane_u64(q1, 1))
                             + sum4_same_type_i8(w8 + kV3I8Off[14], vgetq_lane_u64(q7, 0));
         const int32_t s8_2  = sum4_same_type_i8(w8 + kV3I8Off[4],  vgetq_lane_u64(q2, 0))
                             + sum4_same_type_i8(w8 + kV3I8Off[4],  vgetq_lane_u64(q2, 1));
-        const int32_t sum_i8_8 = s8_0 + s8_1 + s8_2;
+        const int32_t sum_i8_a = s8_0 + s8_1 + s8_2;
 
-        // Scale 16/disc types: 2, 5, 6, 7, 8, 9, 10 (2 insts), 15 -> shift << 6 to Q3
+        // Group B types: 2, 5 -> shift << tab.stage_shift_b to Q3
+        // Group C types: 6, 7, 8, 9, 10 (2 insts), 15 -> shift << tab.stage_shift_c to Q3
         const uint64_t q5_hi = vgetq_lane_u64(q5, 1);
         const int32_t s16_0 = sum4_same_type_i8(w8 + kV3I8Off[2],  vgetq_lane_u64(q1, 0))
                             + sum4_same_type_i8(w8 + kV3I8Off[5],  vgetq_lane_u64(q3, 0));
@@ -1582,7 +1627,8 @@ private:
         const int32_t s16_3 = sum4_same_type_i8(w8 + kV3I8Off[15], vgetq_lane_u64(q7, 1))
                             + static_cast<int32_t>(w8[kV3I8Off[10] + static_cast<uint16_t>(q5_hi)])
                             + static_cast<int32_t>(w8[kV3I8Off[10] + static_cast<uint16_t>(q5_hi >> 16)]);
-        const int32_t sum_i8_16 = (s16_0 + s16_1) + (s16_2 + s16_3);
+        const int32_t sum_i8_b = s16_0;
+        const int32_t sum_i8_c = s16_1 + s16_2 + s16_3;
 
         // Scale 1024/disc (int16) types: 11 (2 insts), 12 (4 insts), 13 (4 insts)
         const int32_t sum_i16 =
@@ -1591,7 +1637,10 @@ private:
             + sum4_same_type(w16 + kV3I16Off[12], vgetq_lane_u64(q6, 0))
             + sum4_same_type(w16 + kV3I16Off[13], vgetq_lane_u64(q6, 1));
 
-        return tab.linear_bias + sum_i16 + (sum_i8_8 << 7) + (sum_i8_16 << 6)
+        return tab.linear_bias + sum_i16
+             + (sum_i8_a << tab.stage_shift_a)
+             + (sum_i8_b << tab.stage_shift_b)
+             + (sum_i8_c << tab.stage_shift_c)
              + static_cast<int32_t>(tab.surplus[disc_p]);
     }
 
@@ -1774,25 +1823,29 @@ private:
                                                 uint8_t disc_p) noexcept {
         const int8_t*  w8  = tab.w_i8;
         const int16_t* w16 = tab.w_i16;
-        int32_t sum_i8_8  = 0;
-        int32_t sum_i8_16 = 0;
-        int32_t sum_i16   = 0;
-        for (int p = 0;  p < 8;  ++p) sum_i8_8  += w8[kV3I8Off[p < 4 ? 0 : 1] + eff[p]];
-        for (int p = 8;  p < 12; ++p) sum_i8_16 += w8[kV3I8Off[2]  + eff[p]];
-        for (int p = 12; p < 16; ++p) sum_i8_8  += w8[kV3I8Off[3]  + eff[p]];
-        for (int p = 16; p < 24; ++p) sum_i8_8  += w8[kV3I8Off[4]  + eff[p]];
-        for (int p = 24; p < 28; ++p) sum_i8_16 += w8[kV3I8Off[5]  + eff[p]];
-        for (int p = 28; p < 32; ++p) sum_i8_16 += w8[kV3I8Off[6]  + eff[p]];
-        for (int p = 32; p < 36; ++p) sum_i8_16 += w8[kV3I8Off[7]  + eff[p]];
-        for (int p = 36; p < 40; ++p) sum_i8_16 += w8[kV3I8Off[8]  + eff[p]];
-        for (int p = 40; p < 44; ++p) sum_i8_16 += w8[kV3I8Off[9]  + eff[p]];
-        for (int p = 44; p < 46; ++p) sum_i8_16 += w8[kV3I8Off[10] + eff[p]];
-        for (int p = 46; p < 48; ++p) sum_i16   += w16[kV3I16Off[11] + eff[p]];
-        for (int p = 48; p < 52; ++p) sum_i16   += w16[kV3I16Off[12] + eff[p]];
-        for (int p = 52; p < 56; ++p) sum_i16   += w16[kV3I16Off[13] + eff[p]];
-        for (int p = 56; p < 60; ++p) sum_i8_8  += w8[kV3I8Off[14] + eff[p]];
-        for (int p = 60; p < 64; ++p) sum_i8_16 += w8[kV3I8Off[15] + eff[p]];
-        return tab.linear_bias + sum_i16 + (sum_i8_8 << 7) + (sum_i8_16 << 6)
+        int32_t sum_i8_a = 0;
+        int32_t sum_i8_b = 0;
+        int32_t sum_i8_c = 0;
+        int32_t sum_i16  = 0;
+        for (int p = 0;  p < 8;  ++p) sum_i8_a += w8[kV3I8Off[p < 4 ? 0 : 1] + eff[p]];
+        for (int p = 8;  p < 12; ++p) sum_i8_b += w8[kV3I8Off[2]  + eff[p]];
+        for (int p = 12; p < 16; ++p) sum_i8_a += w8[kV3I8Off[3]  + eff[p]];
+        for (int p = 16; p < 24; ++p) sum_i8_a += w8[kV3I8Off[4]  + eff[p]];
+        for (int p = 24; p < 28; ++p) sum_i8_b += w8[kV3I8Off[5]  + eff[p]];
+        for (int p = 28; p < 32; ++p) sum_i8_c += w8[kV3I8Off[6]  + eff[p]];
+        for (int p = 32; p < 36; ++p) sum_i8_c += w8[kV3I8Off[7]  + eff[p]];
+        for (int p = 36; p < 40; ++p) sum_i8_c += w8[kV3I8Off[8]  + eff[p]];
+        for (int p = 40; p < 44; ++p) sum_i8_c += w8[kV3I8Off[9]  + eff[p]];
+        for (int p = 44; p < 46; ++p) sum_i8_c += w8[kV3I8Off[10] + eff[p]];
+        for (int p = 46; p < 48; ++p) sum_i16  += w16[kV3I16Off[11] + eff[p]];
+        for (int p = 48; p < 52; ++p) sum_i16  += w16[kV3I16Off[12] + eff[p]];
+        for (int p = 52; p < 56; ++p) sum_i16  += w16[kV3I16Off[13] + eff[p]];
+        for (int p = 56; p < 60; ++p) sum_i8_a += w8[kV3I8Off[14] + eff[p]];
+        for (int p = 60; p < 64; ++p) sum_i8_c += w8[kV3I8Off[15] + eff[p]];
+        return tab.linear_bias + sum_i16
+             + (sum_i8_a << tab.stage_shift_a)
+             + (sum_i8_b << tab.stage_shift_b)
+             + (sum_i8_c << tab.stage_shift_c)
              + static_cast<int32_t>(tab.surplus[disc_p]);
     }
 
