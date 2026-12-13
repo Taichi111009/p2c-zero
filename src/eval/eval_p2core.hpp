@@ -174,6 +174,7 @@ public:
         alignas(16) uint16_t base[kNumPatterns]{};
         uint8_t  my_discs  = 0u;
         uint8_t  opp_discs = 0u;
+        uint8_t  parity    = 0u;
         uint64_t P         = 0ULL;
         uint64_t O         = 0ULL;
     };
@@ -633,84 +634,233 @@ public:
     const std::shared_ptr<const Weights>& weights() const noexcept { return weights_; }
 
     // -------------------------------------------------------------------------
-    // Phase E20 Global Features (strictly D4-invariant, O(1) GPR / NEON)
+    // Phase E20 / E22-B Global Features (strictly D4-invariant, O(1) GPR / NEON)
     // -------------------------------------------------------------------------
-    static inline uint8_t quad_parity_mask(uint64_t P, uint64_t O) noexcept {
-        constexpr uint64_t kQ0 = 0x000000000F0F0F0FULL; // TL (r 0..3, c 0..3)
-        constexpr uint64_t kQ1 = 0x00000000F0F0F0F0ULL; // TR (r 0..3, c 4..7)
-        constexpr uint64_t kQ2 = 0xF0F0F0F000000000ULL; // BR (r 4..7, c 4..7)
-        constexpr uint64_t kQ3 = 0x0F0F0F0F00000000ULL; // BL (r 4..7, c 0..3)
-        const uint64_t emp = ~(P | O);
-        const uint8_t b0 = static_cast<uint8_t>(bb::popcount(emp & kQ0) & 1);
-        const uint8_t b1 = static_cast<uint8_t>(bb::popcount(emp & kQ1) & 1);
-        const uint8_t b2 = static_cast<uint8_t>(bb::popcount(emp & kQ2) & 1);
-        const uint8_t b3 = static_cast<uint8_t>(bb::popcount(emp & kQ3) & 1);
-        return static_cast<uint8_t>(b0 | (b1 << 1) | (b2 << 2) | (b3 << 3));
+    // Dedicated clockwise quadrant bit table (TL=1, TR=2, BR=4, BL=8).
+    // NEVER confuse with endgame.hpp's raster-order QUADRANT_BIT!
+    static constexpr std::array<uint8_t, 64> make_eval_clock_quad_bit() noexcept {
+        std::array<uint8_t, 64> a{};
+        for (int sq = 0; sq < 64; ++sq) {
+            const int r = sq >> 3, c = sq & 7;
+            a[static_cast<size_t>(sq)] = (r < 4) ? ((c < 4) ? 1u : 2u) : ((c >= 4) ? 4u : 8u);
+        }
+        return a;
+    }
+    static inline constexpr std::array<uint8_t, 64> kEvalClockQuadBit = make_eval_clock_quad_bit();
+
+    // A/B switch on ARM64: false = Variant II (1 KiB corner-pre-subtracted L1D LUT),
+    // true = Variant IV (zero-LUT NEON 8-edge Kogge-Stone prefix/suffix).
+    static inline constexpr bool kZeroLutEdgeStab = false;
+
+    // 0-popcount 9-instruction pure-GPR clockwise 4-quadrant parity mask
+    __attribute__((always_inline)) static inline uint8_t quad_parity_mask(uint64_t P, uint64_t O) noexcept {
+        uint64_t x = ~(P | O);
+        x ^= (x >> 16);
+        x ^= (x >> 8);
+        x ^= (x >> 2);
+        x ^= (x >> 1);
+        return static_cast<uint8_t>((x & 1ULL) | ((x >> 3) & 2ULL) | ((x >> 34) & 4ULL) | ((x >> 29) & 8ULL));
     }
 
-    static inline uint8_t potmob_diff_idx(uint64_t P, uint64_t O) noexcept {
-        const uint64_t pot_P = bb::get_potential_mobility_bb(P, O);
-        const uint64_t pot_O = bb::get_potential_mobility_bb(O, P);
-#if defined(__ARM_NEON) || defined(__aarch64__)
-        const uint64x2_t v = {pot_P, pot_O};
-        const uint8x16_t c = vcntq_u8(vreinterpretq_u8_u64(v));
-        const int cnt_P = static_cast<int>(vaddlv_u8(vget_low_u8(c)));
-        const int cnt_O = static_cast<int>(vaddlv_u8(vget_high_u8(c)));
-#else
-        const int cnt_P = bb::popcount(pot_P);
-        const int cnt_O = bb::popcount(pot_O);
-#endif
-        return static_cast<uint8_t>(std::clamp(cnt_P - cnt_O + 32, 0, 64));
-    }
-
-    struct EdgeStabLuts {
-        uint8_t prefix[256]{};
-        uint8_t suffix[256]{};
+    // 1 KiB L1D-resident pre-composed & corner-pre-subtracted edge stability LUTs (Variant II)
+    struct alignas(64) EdgeStabDiffLuts {
+        uint8_t stab_pop8[256]{};
+        uint8_t stab_pop8_nc[256]{};
         uint8_t pop8[256]{};
+        uint8_t pop8_nc[256]{};
     };
 
-    static inline const EdgeStabLuts& edge_stab_luts() noexcept {
-        static const EdgeStabLuts luts = []() {
-            EdgeStabLuts t{};
+    static inline const EdgeStabDiffLuts& edge_stab_diff_luts() noexcept {
+        static const EdgeStabDiffLuts luts = []() {
+            EdgeStabDiffLuts t{};
             for (int m = 0; m < 256; ++m) {
                 uint8_t pre = 0u;
                 for (int i = 0; i < 8 && ((m >> i) & 1); ++i) pre |= static_cast<uint8_t>(1u << i);
                 uint8_t suf = 0u;
                 for (int i = 7; i >= 0 && ((m >> i) & 1); --i) suf |= static_cast<uint8_t>(1u << i);
-                t.prefix[m] = pre;
-                t.suffix[m] = suf;
-                t.pop8[m]   = static_cast<uint8_t>(__builtin_popcount(static_cast<unsigned>(m)));
+                const uint8_t p8 = static_cast<uint8_t>(__builtin_popcount(static_cast<unsigned>(m)));
+                const uint8_t sp = static_cast<uint8_t>(__builtin_popcount(static_cast<unsigned>(pre | suf)));
+                const uint8_t cbits = static_cast<uint8_t>((m & 1) + (m >> 7));
+                t.stab_pop8[m]    = sp;
+                t.stab_pop8_nc[m] = static_cast<uint8_t>(sp - cbits);
+                t.pop8[m]         = p8;
+                t.pop8_nc[m]      = static_cast<uint8_t>(p8 - cbits);
             }
             return t;
         }();
         return luts;
     }
 
-    static inline int count_edge_stable_discs(uint64_t P, uint64_t O) noexcept {
-        const auto& luts = edge_stab_luts();
-        auto edge_cnt = [&](uint8_t pe, uint8_t oe) noexcept -> int {
-            const uint8_t mask = (static_cast<uint8_t>(pe | oe) == 0xFFu)
-                ? pe
-                : static_cast<uint8_t>(luts.prefix[pe] | luts.suffix[pe]);
-            return static_cast<int>(luts.pop8[mask]);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    __attribute__((always_inline)) static inline void compute_pot_and_estab_idx_neon(
+        uint64_t P, uint64_t O, uint8_t& out_pot_idx, uint8_t& out_stab_idx) noexcept {
+        const uint64x2_t vPO  = vcombine_u64(vcreate_u64(P), vcreate_u64(O));
+        const uint64x2_t vOP  = vextq_u64(vPO, vPO, 1);
+        const uint64x2_t vEmp = vreinterpretq_u64_u8(vmvnq_u8(vreinterpretq_u8_u64(vorrq_u64(vPO, vOP))));
+
+        // Separable 2-stage dilation for {pot_P, pot_O} simultaneously
+        const uint64x2_t kNoH = vdupq_n_u64(0x7F7F7F7F7F7F7F7FULL);
+        const uint64x2_t kNoA = vdupq_n_u64(0xFEFEFEFEFEFEFEFEULL);
+        const uint64x2_t vh   = vorrq_u64(vOP, vorrq_u64(vshlq_n_u64(vandq_u64(vOP, kNoH), 1),
+                                                         vshrq_n_u64(vandq_u64(vOP, kNoA), 1)));
+        const uint64x2_t vPot = vandq_u64(vorrq_u64(vh, vorrq_u64(vshlq_n_u64(vh, 8), vshrq_n_u64(vh, 8))), vEmp);
+        const uint8x16_t pcnt = vcntq_u8(vreinterpretq_u8_u64(vPot));
+        const int8x8_t   pdiff = vsub_s8(vreinterpret_s8_u8(vget_low_u8(pcnt)),
+                                         vreinterpret_s8_u8(vget_high_u8(pcnt)));
+        const int d_pot = static_cast<int>(vaddv_s8(pdiff));
+        out_pot_idx = static_cast<uint8_t>(std::clamp(d_pot + 32, 0, 64));
+
+        // Zero-multiply 3-shift column pack for col0 (byte 0 / 8) and col7 (byte 7 / 15)
+        uint64x2_t vc0 = vandq_u64(vPO, vdupq_n_u64(0x0101010101010101ULL));
+        vc0 = vorrq_u64(vc0, vshrq_n_u64(vc0, 7));
+        vc0 = vorrq_u64(vc0, vshrq_n_u64(vc0, 14));
+        vc0 = vorrq_u64(vc0, vshrq_n_u64(vc0, 28));
+
+        uint64x2_t vc7 = vandq_u64(vPO, vdupq_n_u64(0x8080808080808080ULL));
+        vc7 = vorrq_u64(vc7, vshlq_n_u64(vc7, 7));
+        vc7 = vorrq_u64(vc7, vshlq_n_u64(vc7, 14));
+        vc7 = vorrq_u64(vc7, vshlq_n_u64(vc7, 28));
+
+        static constexpr uint8_t kSelC0Arr[16] = {
+            0xFFu, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+            0xFFu, 0u, 0u, 0u, 0u, 0u, 0u, 0u
         };
-        const uint8_t p_top = static_cast<uint8_t>(P & 0xFFULL);
-        const uint8_t o_top = static_cast<uint8_t>(O & 0xFFULL);
+        static constexpr uint8_t kIdxArr[8] = {0u, 7u, 16u, 23u, 8u, 15u, 24u, 31u};
+        const uint8x16_t vCols = vbslq_u8(vld1q_u8(kSelC0Arr),
+                                          vreinterpretq_u8_u64(vc0),
+                                          vreinterpretq_u8_u64(vc7));
+        const uint8x16x2_t tbl2 = {{vreinterpretq_u8_u64(vPO), vCols}};
+        const uint8x8_t e8 = vqtbl2_u8(tbl2, vld1_u8(kIdxArr));
+
+        if constexpr (kZeroLutEdgeStab) {
+            // Variant IV: Zero-LUT 8-edge simultaneous Kogge-Stone prefix/suffix
+            const uint8x8_t p1  = vand_u8(e8, vorr_u8(vshl_n_u8(e8, 1), vdup_n_u8(0x01u)));
+            const uint8x8_t p2  = vand_u8(p1, vorr_u8(vshl_n_u8(p1, 2), vdup_n_u8(0x03u)));
+            const uint8x8_t pre = vand_u8(p2, vorr_u8(vshl_n_u8(p2, 4), vdup_n_u8(0x0Fu)));
+
+            const uint8x8_t s1  = vand_u8(e8, vorr_u8(vshr_n_u8(e8, 1), vdup_n_u8(0x80u)));
+            const uint8x8_t s2  = vand_u8(s1, vorr_u8(vshr_n_u8(s1, 2), vdup_n_u8(0xC0u)));
+            const uint8x8_t suf = vand_u8(s2, vorr_u8(vshr_n_u8(s2, 4), vdup_n_u8(0xF0u)));
+
+            const uint8x8_t e8_swap = vext_u8(e8, e8, 4);
+            const uint8x8_t full    = vceq_u8(vorr_u8(e8, e8_swap), vdup_n_u8(0xFFu));
+            static constexpr uint8_t kNoCornerMask[8] = {
+                0x7Eu, 0x7Eu, 0xFFu, 0xFFu, 0x7Eu, 0x7Eu, 0xFFu, 0xFFu
+            };
+            const uint8x8_t stab = vand_u8(vbsl_u8(full, e8, vorr_u8(pre, suf)), vld1_u8(kNoCornerMask));
+            const uint8x8_t scnt = vcnt_u8(stab);
+            const int8x8_t  diff = vsub_s8(vreinterpret_s8_u8(scnt),
+                                           vreinterpret_s8_u8(vext_u8(scnt, scnt, 4)));
+            const int8x8_t  sum2 = vpadd_s8(diff, diff);
+            const int8x8_t  sum4 = vpadd_s8(sum2, sum2);
+            const int d_stab = static_cast<int>(vget_lane_s8(sum4, 0));
+            out_stab_idx = static_cast<uint8_t>(std::clamp(d_stab + 16, 0, 32));
+        } else {
+            // Variant II: 1 KiB corner-pre-subtracted L1D LUT
+            const auto& luts = edge_stab_diff_luts();
+            const uint64_t packed = vget_lane_u64(vreinterpret_u64_u8(e8), 0);
+            const uint8_t p_top = static_cast<uint8_t>(packed);
+            const uint8_t p_bot = static_cast<uint8_t>(packed >> 8);
+            const uint8_t p_lft = static_cast<uint8_t>(packed >> 16);
+            const uint8_t p_rgt = static_cast<uint8_t>(packed >> 24);
+            const uint8_t o_top = static_cast<uint8_t>(packed >> 32);
+            const uint8_t o_bot = static_cast<uint8_t>(packed >> 40);
+            const uint8_t o_lft = static_cast<uint8_t>(packed >> 48);
+            const uint8_t o_rgt = static_cast<uint8_t>(packed >> 56);
+
+            int d = 0;
+            d += (static_cast<uint8_t>(p_top | o_top) == 0xFFu)
+                ? ((static_cast<int>(luts.pop8_nc[p_top]) << 1) - 6)
+                : (static_cast<int>(luts.stab_pop8_nc[p_top]) - static_cast<int>(luts.stab_pop8_nc[o_top]));
+            d += (static_cast<uint8_t>(p_bot | o_bot) == 0xFFu)
+                ? ((static_cast<int>(luts.pop8_nc[p_bot]) << 1) - 6)
+                : (static_cast<int>(luts.stab_pop8_nc[p_bot]) - static_cast<int>(luts.stab_pop8_nc[o_bot]));
+            d += (static_cast<uint8_t>(p_lft | o_lft) == 0xFFu)
+                ? ((static_cast<int>(luts.pop8[p_lft]) << 1) - 8)
+                : (static_cast<int>(luts.stab_pop8[p_lft]) - static_cast<int>(luts.stab_pop8[o_lft]));
+            d += (static_cast<uint8_t>(p_rgt | o_rgt) == 0xFFu)
+                ? ((static_cast<int>(luts.pop8[p_rgt]) << 1) - 8)
+                : (static_cast<int>(luts.stab_pop8[p_rgt]) - static_cast<int>(luts.stab_pop8[o_rgt]));
+            out_stab_idx = static_cast<uint8_t>(std::clamp(d + 16, 0, 32));
+        }
+    }
+#endif
+
+    __attribute__((always_inline)) static inline void compute_pot_and_estab_idx_scalar(
+        uint64_t P, uint64_t O, uint8_t& out_pot_idx, uint8_t& out_stab_idx) noexcept {
+        constexpr uint64_t kNoH = 0x7F7F7F7F7F7F7F7FULL;
+        constexpr uint64_t kNoA = 0xFEFEFEFEFEFEFEFEULL;
+        const uint64_t emp = ~(P | O);
+
+        // Separable 2-stage dilation for {pot_P, pot_O}
+        const uint64_t vh_o  = O | ((O & kNoH) << 1) | ((O & kNoA) >> 1);
+        const uint64_t pot_P = (vh_o | (vh_o << 8) | (vh_o >> 8)) & emp;
+        const uint64_t vh_p  = P | ((P & kNoH) << 1) | ((P & kNoA) >> 1);
+        const uint64_t pot_O = (vh_p | (vh_p << 8) | (vh_p >> 8)) & emp;
+        const int d_pot = bb::popcount(pot_P) - bb::popcount(pot_O);
+        out_pot_idx = static_cast<uint8_t>(std::clamp(d_pot + 32, 0, 64));
+
+        // Zero-multiply 3-shift column pack + 1 KiB corner-pre-subtracted LUT (Variant II)
+        auto pack_c0 = [](uint64_t x) noexcept -> uint8_t {
+            uint64_t c = x & 0x0101010101010101ULL;
+            c |= (c >> 7);
+            c |= (c >> 14);
+            c |= (c >> 28);
+            return static_cast<uint8_t>(c);
+        };
+        auto pack_c7 = [](uint64_t x) noexcept -> uint8_t {
+            uint64_t c = x & 0x8080808080808080ULL;
+            c |= (c << 7);
+            c |= (c << 14);
+            c |= (c << 28);
+            return static_cast<uint8_t>(c >> 56);
+        };
+        const auto& luts = edge_stab_diff_luts();
+        const uint8_t p_top = static_cast<uint8_t>(P);
+        const uint8_t o_top = static_cast<uint8_t>(O);
         const uint8_t p_bot = static_cast<uint8_t>(P >> 56);
         const uint8_t o_bot = static_cast<uint8_t>(O >> 56);
-        const uint8_t p_lft = static_cast<uint8_t>((((P)       & 0x0101010101010101ULL) * 0x0102040810204080ULL) >> 56);
-        const uint8_t o_lft = static_cast<uint8_t>((((O)       & 0x0101010101010101ULL) * 0x0102040810204080ULL) >> 56);
-        const uint8_t p_rgt = static_cast<uint8_t>((((P >> 7)  & 0x0101010101010101ULL) * 0x0102040810204080ULL) >> 56);
-        const uint8_t o_rgt = static_cast<uint8_t>((((O >> 7)  & 0x0101010101010101ULL) * 0x0102040810204080ULL) >> 56);
-        const int raw = edge_cnt(p_top, o_top) + edge_cnt(p_bot, o_bot)
-                      + edge_cnt(p_lft, o_lft) + edge_cnt(p_rgt, o_rgt);
-        return raw - bb::popcount_corners(P);
+        const uint8_t p_lft = pack_c0(P);
+        const uint8_t o_lft = pack_c0(O);
+        const uint8_t p_rgt = pack_c7(P);
+        const uint8_t o_rgt = pack_c7(O);
+
+        int d = 0;
+        d += (static_cast<uint8_t>(p_top | o_top) == 0xFFu)
+            ? ((static_cast<int>(luts.pop8_nc[p_top]) << 1) - 6)
+            : (static_cast<int>(luts.stab_pop8_nc[p_top]) - static_cast<int>(luts.stab_pop8_nc[o_top]));
+        d += (static_cast<uint8_t>(p_bot | o_bot) == 0xFFu)
+            ? ((static_cast<int>(luts.pop8_nc[p_bot]) << 1) - 6)
+            : (static_cast<int>(luts.stab_pop8_nc[p_bot]) - static_cast<int>(luts.stab_pop8_nc[o_bot]));
+        d += (static_cast<uint8_t>(p_lft | o_lft) == 0xFFu)
+            ? ((static_cast<int>(luts.pop8[p_lft]) << 1) - 8)
+            : (static_cast<int>(luts.stab_pop8[p_lft]) - static_cast<int>(luts.stab_pop8[o_lft]));
+        d += (static_cast<uint8_t>(p_rgt | o_rgt) == 0xFFu)
+            ? ((static_cast<int>(luts.pop8[p_rgt]) << 1) - 8)
+            : (static_cast<int>(luts.stab_pop8[p_rgt]) - static_cast<int>(luts.stab_pop8[o_rgt]));
+        out_stab_idx = static_cast<uint8_t>(std::clamp(d + 16, 0, 32));
+    }
+
+    static inline uint8_t potmob_diff_idx(uint64_t P, uint64_t O) noexcept {
+        uint8_t pot_idx = 32u, stab_idx = 16u;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        compute_pot_and_estab_idx_neon(P, O, pot_idx, stab_idx);
+#else
+        compute_pot_and_estab_idx_scalar(P, O, pot_idx, stab_idx);
+#endif
+        (void)stab_idx;
+        return pot_idx;
     }
 
     static inline uint8_t edge_stab_diff_idx(uint64_t P, uint64_t O) noexcept {
-        const int stab_P = count_edge_stable_discs(P, O);
-        const int stab_O = count_edge_stable_discs(O, P);
-        return static_cast<uint8_t>(std::clamp(stab_P - stab_O + 16, 0, 32));
+        uint8_t pot_idx = 32u, stab_idx = 16u;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        compute_pot_and_estab_idx_neon(P, O, pot_idx, stab_idx);
+#else
+        compute_pot_and_estab_idx_scalar(P, O, pot_idx, stab_idx);
+#endif
+        (void)pot_idx;
+        return stab_idx;
     }
 
     // D4-equivariant 4-quadrant bilinear feature vector f[0..7] (computed in exact dyadic double
@@ -796,8 +946,9 @@ public:
             cur.o_cnt = 0u;
         }
         if constexpr (kHasGlobalFeats) {
-            cur.cur_P = P;
-            cur.cur_O = O;
+            cur.cur_P  = P;
+            cur.cur_O  = O;
+            cur.parity = quad_parity_mask(P, O);
         }
         const auto& tbl = tables();
         for (int p = 0; p < kNumPatterns; ++p) {
@@ -836,8 +987,9 @@ public:
             dst.o_cnt = static_cast<uint8_t>(src.p_cnt + 1u + nf);
         }
         if constexpr (kHasGlobalFeats) {
-            dst.cur_P = src.cur_O ^ flipped;
-            dst.cur_O = src.cur_P | (1ULL << sq) | flipped;
+            dst.cur_P  = src.cur_O ^ flipped;
+            dst.cur_O  = src.cur_P | (1ULL << sq) | flipped;
+            dst.parity = static_cast<uint8_t>(src.parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)]);
         }
         ++sp_;
     }
@@ -862,8 +1014,9 @@ public:
             dst.o_cnt = src.p_cnt;
         }
         if constexpr (kHasGlobalFeats) {
-            dst.cur_P = src.cur_O;
-            dst.cur_O = src.cur_P;
+            dst.cur_P  = src.cur_O;
+            dst.cur_O  = src.cur_P;
+            dst.parity = src.parity;
         }
         ++sp_;
     }
@@ -902,8 +1055,9 @@ public:
             st.opp_discs = cur.o_cnt;
         }
         if constexpr (kHasGlobalFeats) {
-            st.P = cur.cur_P;
-            st.O = cur.cur_O;
+            st.P      = cur.cur_P;
+            st.O      = cur.cur_O;
+            st.parity = cur.parity;
         }
     }
 
@@ -916,8 +1070,9 @@ public:
             e2.opp_discs = cur.o_cnt;
         }
         if constexpr (kHasGlobalFeats) {
-            e2.P = cur.cur_P;
-            e2.O = cur.cur_O;
+            e2.P      = cur.cur_P;
+            e2.O      = cur.cur_O;
+            e2.parity = cur.parity;
         }
     }
 
@@ -955,8 +1110,9 @@ public:
             d1_out.opp_discs = static_cast<uint8_t>(e2.my_discs + 1u + nf);
         }
         if constexpr (kHasGlobalFeats) {
-            d1_out.P = e2.O ^ flipped;
-            d1_out.O = e2.P | (1ULL << sq) | flipped;
+            d1_out.P      = e2.O ^ flipped;
+            d1_out.O      = e2.P | (1ULL << sq) | flipped;
+            d1_out.parity = static_cast<uint8_t>(e2.parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)]);
         }
     }
 
@@ -979,7 +1135,10 @@ public:
         const uint8_t child_disc_o = kHasGlobalFeats
             ? static_cast<uint8_t>(st.my_discs + 1u + nf)
             : 0u;
-        const int16_t sc = eval_score_from_regs(child_ply, v, child_disc_p, child_disc_o, cP, cO);
+        const uint8_t child_pmask = kHasGlobalFeats
+            ? static_cast<uint8_t>(st.parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)])
+            : 0u;
+        const int16_t sc = eval_score_from_regs(child_ply, v, child_disc_p, child_disc_o, cP, cO, child_pmask);
         return EvalOutput{sc, 0u};
 #else
         alignas(16) uint16_t eff[kNumPatterns];
@@ -990,7 +1149,10 @@ public:
         const uint8_t child_disc_o = kHasGlobalFeats
             ? static_cast<uint8_t>(st.my_discs + 1u + nf)
             : 0u;
-        const int16_t sc = eval_score_from_eff(child_ply, eff, child_disc_p, child_disc_o, cP, cO);
+        const uint8_t child_pmask = kHasGlobalFeats
+            ? static_cast<uint8_t>(st.parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)])
+            : 0u;
+        const int16_t sc = eval_score_from_eff(child_ply, eff, child_disc_p, child_disc_o, cP, cO, child_pmask);
         return EvalOutput{sc, 0u};
 #endif
     }
@@ -1032,11 +1194,11 @@ public:
                 v[k] = vsubq_u16(vld1q_u16(mp + off), vld1q_u16(cur.idx + off));
             }
         }
-        return eval_score_from_regs(ply, v, cur.p_cnt, cur.o_cnt, cur.cur_P, cur.cur_O);
+        return eval_score_from_regs(ply, v, cur.p_cnt, cur.o_cnt, cur.cur_P, cur.cur_O, cur.parity);
 #else
         alignas(16) uint16_t eff[kNumPatterns];
         compute_current_eff(eff);
-        return eval_score_from_eff(ply, eff, cur.p_cnt, cur.o_cnt, cur.cur_P, cur.cur_O);
+        return eval_score_from_eff(ply, eff, cur.p_cnt, cur.o_cnt, cur.cur_P, cur.cur_O, cur.parity);
 #endif
     }
 
@@ -1047,9 +1209,9 @@ public:
         for (int k = 0; k < kNumNeonRegs; ++k) {
             v[k] = vld1q_u16(d2_st.base + k * 8);
         }
-        return eval_score_from_regs(ply, v, d2_st.my_discs, d2_st.opp_discs, d2_st.P, d2_st.O);
+        return eval_score_from_regs(ply, v, d2_st.my_discs, d2_st.opp_discs, d2_st.P, d2_st.O, d2_st.parity);
 #else
-        return eval_score_from_eff(ply, d2_st.base, d2_st.my_discs, d2_st.opp_discs, d2_st.P, d2_st.O);
+        return eval_score_from_eff(ply, d2_st.base, d2_st.my_discs, d2_st.opp_discs, d2_st.P, d2_st.O, d2_st.parity);
 #endif
     }
 
@@ -1061,7 +1223,7 @@ public:
         alignas(16) uint16_t eff[kNumPatterns];
         compute_current_eff(eff);
         const EvalFrame& cur = stack_[sp_];
-        return eval_full_with_sigma(ply, eff, cur.p_cnt, cur.o_cnt, cur.cur_P, cur.cur_O);
+        return eval_full_with_sigma(ply, eff, cur.p_cnt, cur.o_cnt, cur.cur_P, cur.cur_O, cur.parity);
     }
 
     EvalOutput evaluate(uint64_t P, uint64_t O, int ply) const noexcept {
@@ -1073,18 +1235,19 @@ public:
         extract_indices(P, O, eff);
         const uint8_t p_cnt = kHasSurplus ? static_cast<uint8_t>(bb::popcount(P)) : 0u;
         const uint8_t o_cnt = kHasGlobalFeats ? static_cast<uint8_t>(bb::popcount(O)) : 0u;
+        const uint8_t pmask = kHasGlobalFeats ? quad_parity_mask(P, O) : 0u;
         if (!use_sigma_) {
 #if defined(__ARM_NEON) || defined(__aarch64__)
             uint16x8_t v[kNumNeonRegs];
             for (int k = 0; k < kNumNeonRegs; ++k) {
                 v[k] = vld1q_u16(eff + k * 8);
             }
-            return EvalOutput{eval_score_from_regs(ply, v, p_cnt, o_cnt, P, O), 0u};
+            return EvalOutput{eval_score_from_regs(ply, v, p_cnt, o_cnt, P, O, pmask), 0u};
 #else
-            return EvalOutput{eval_score_from_eff(ply, eff, p_cnt, o_cnt, P, O), 0u};
+            return EvalOutput{eval_score_from_eff(ply, eff, p_cnt, o_cnt, P, O, pmask), 0u};
 #endif
         }
-        return eval_full_with_sigma(ply, eff, p_cnt, o_cnt, P, O);
+        return eval_full_with_sigma(ply, eff, p_cnt, o_cnt, P, O, pmask);
     }
 
     EvalOutput evaluate_stateless_fast(uint64_t P, uint64_t O, int ply) const noexcept {
@@ -1471,13 +1634,13 @@ private:
 
     inline int16_t eval_score_from_regs(int ply, const uint16x8_t v[kNumNeonRegs],
                                         uint8_t disc_p, uint8_t disc_o,
-                                        uint64_t P, uint64_t O) const noexcept {
+                                        uint64_t P, uint64_t O,
+                                        uint8_t pmask) const noexcept {
         const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
         if constexpr (PatternVer == 3) {
             int32_t total_q3 = v3_linear_q3_from_regs(tab, v, disc_p);
-            const uint8_t pmask    = quad_parity_mask(P, O);
-            const uint8_t pot_idx  = potmob_diff_idx(P, O);
-            const uint8_t stab_idx = edge_stab_diff_idx(P, O);
+            uint8_t pot_idx = 32u, stab_idx = 16u;
+            compute_pot_and_estab_idx_neon(P, O, pot_idx, stab_idx);
             total_q3 += static_cast<int32_t>(tab.parity_lut[pmask])
                       + static_cast<int32_t>(tab.potmob_diff[pot_idx])
                       + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
@@ -1488,7 +1651,7 @@ private:
             }
             return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
         } else {
-            (void)disc_o; (void)P; (void)O;
+            (void)disc_o; (void)P; (void)O; (void)pmask;
             const int16_t* wp = tab.w;
             const uint64x2_t q0 = vreinterpretq_u64_u16(v[0]);
             const uint64x2_t q1 = vreinterpretq_u64_u16(v[1]);
@@ -1660,13 +1823,17 @@ private:
 
     inline int16_t eval_score_from_eff(int ply, const uint16_t eff[kNumPatterns],
                                        uint8_t disc_p, uint8_t disc_o,
-                                       uint64_t P, uint64_t O) const noexcept {
+                                       uint64_t P, uint64_t O,
+                                       uint8_t pmask) const noexcept {
         const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
         if constexpr (PatternVer == 3) {
             int32_t total_q3 = v3_linear_q3_from_eff(tab, eff, disc_p);
-            const uint8_t pmask    = quad_parity_mask(P, O);
-            const uint8_t pot_idx  = potmob_diff_idx(P, O);
-            const uint8_t stab_idx = edge_stab_diff_idx(P, O);
+            uint8_t pot_idx = 32u, stab_idx = 16u;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            compute_pot_and_estab_idx_neon(P, O, pot_idx, stab_idx);
+#else
+            compute_pot_and_estab_idx_scalar(P, O, pot_idx, stab_idx);
+#endif
             total_q3 += static_cast<int32_t>(tab.parity_lut[pmask])
                       + static_cast<int32_t>(tab.potmob_diff[pot_idx])
                       + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
@@ -1675,7 +1842,7 @@ private:
             }
             return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
         } else {
-            (void)disc_o; (void)P; (void)O;
+            (void)disc_o; (void)P; (void)O; (void)pmask;
             const int16_t*  wp = tab.w;
             const uint32_t* wo = tables().w_off.data();
 
@@ -1757,8 +1924,9 @@ private:
 
     inline EvalOutput eval_full_with_sigma(int ply, const uint16_t eff[kNumPatterns],
                                            uint8_t disc_p, uint8_t disc_o,
-                                           uint64_t P, uint64_t O) const noexcept {
-        const int16_t sc = eval_score_from_eff(ply, eff, disc_p, disc_o, P, O);
+                                           uint64_t P, uint64_t O,
+                                           uint8_t pmask) const noexcept {
+        const int16_t sc = eval_score_from_eff(ply, eff, disc_p, disc_o, P, O, pmask);
         uint16_t sig = 0u;
         if (use_sigma_) {
             const uint8_t*  vp  = weights_->var_ptr(stage_idx(ply));
@@ -1946,11 +2114,12 @@ private:
     static constexpr int kMaxStackDepth = 96; // 60 plies + generous pass margin
     struct alignas(64) EvalFrame {
         alignas(16) uint16_t idx[kNumPatterns]{};
-        uint8_t  stm   = 0u;
-        uint8_t  p_cnt = 0u;
-        uint8_t  o_cnt = 0u;
-        uint64_t cur_P = 0ULL;
-        uint64_t cur_O = 0ULL;
+        uint8_t  stm    = 0u;
+        uint8_t  p_cnt  = 0u;
+        uint8_t  o_cnt  = 0u;
+        uint8_t  parity = 0u;
+        uint64_t cur_P  = 0ULL;
+        uint64_t cur_O  = 0ULL;
     };
     static_assert(sizeof(EvalFrame) == 192, "EvalFrame must remain 192 bytes");
 

@@ -726,6 +726,95 @@ static void test_e16a_endgame_helpers() {
         ltt.store(0ULL, 9, -2, 65, 21);
         assert(ltt.probe(0ULL, 9, lo, hi, bm) && lo == -2 && hi == 65 && bm == 21);
 
+        // Phase E22-B: LocalEndgameTT dual-mode compact (80 KiB) vs full (288 KiB) boundary safety
+        {
+            assert(!ltt.is_compact());
+            ltt.clear();
+            ltt.set_compact_mode(true);
+            assert(ltt.is_compact());
+            // Compact masks: mask56_=1023, mask7_=1023, mask810_=511
+            // Keys differing only at bit 11 (idx diff = 1024) collide in compact 5e/6e/7e, distinct in full
+            const uint64_t kc0 = (0ULL << 11) | 0x2Au;
+            const uint64_t kc1 = (1ULL << 11) | 0x2Au;
+            for (int e56 : {5, 6}) {
+                ltt.store56(kc0, e56, -4, 65, 12);
+                assert(ltt.probe56(kc0, e56, lo, hi, bm) && lo == -4 && hi == 65 && bm == 12);
+                ltt.store56(kc1, e56, 2, 2, 13);
+                assert(ltt.probe56(kc1, e56, lo, hi, bm) && lo == 2 && hi == 2 && bm == 13);
+                assert(!ltt.probe56(kc0, e56, lo, hi, bm));
+            }
+            ltt.store(kc0, 7, -6, 65, 14);
+            ltt.store(kc1, 7, 4, 4, 15);
+            assert(ltt.probe(kc1, 7, lo, hi, bm) && lo == 4 && hi == 4 && bm == 15);
+            assert(!ltt.probe(kc0, 7, lo, hi, bm));
+
+            // 8..10e compact mask810_=511: keys differing at bit 10 (idx diff = 512) share bucket (2-way)
+            const uint64_t k8a = (0ULL << 10) | 0x1Eu;
+            const uint64_t k8b = (1ULL << 10) | 0x1Eu;
+            const uint64_t k8c = (2ULL << 10) | 0x1Eu;
+            ltt.store(k8a, 8, 2, 65, 20);
+            ltt.store(k8b, 8, -65, -2, 21);
+            assert(ltt.probe(k8a, 8, lo, hi, bm) && lo == 2 && bm == 20);
+            assert(ltt.probe(k8b, 8, lo, hi, bm) && hi == -2 && bm == 21);
+            ltt.store(k8c, 8, 6, 65, 22);
+            assert(ltt.probe(k8c, 8, lo, hi, bm) && lo == 6 && bm == 22);
+
+            // Switch back to full mode (288 KiB)
+            ltt.set_compact_mode(false);
+            assert(!ltt.is_compact());
+            ltt.clear();
+            ltt.store56(kc0, 6, -4, 65, 12);
+            ltt.store56(kc1, 6, 2, 2, 13);
+            assert(ltt.probe56(kc0, 6, lo, hi, bm) && lo == -4 && bm == 12);
+            assert(ltt.probe56(kc1, 6, lo, hi, bm) && lo == 2 && bm == 13);
+        }
+
+        // Phase E22-B: 500-board exact minimax fuzz (1..8 empties) with compact LocalEndgameTT enabled
+        {
+            SplitMix64 crng(0xE22BC099ULL);
+            TranspositionTable ctt(4);
+            ltt.clear();
+            ltt.set_compact_mode(true);
+            AbortGuard no_abort{};
+            int c_checked = 0;
+            while (c_checked < 500) {
+                Board b = Board::initial();
+                int consec_pass = 0;
+                while (true) {
+                    const int emp = b.empties();
+                    if (emp >= 1 && emp <= 8) {
+                        const int exact = solve_minimax_naive(b.P, b.O);
+                        uint64_t cnodes = 0;
+                        const uint8_t par = compute_parity(b.P, b.O);
+                        const int sc_full = detail::solve_endgame_tt_abort<true>(
+                            b.P, b.O, -65, 65, par, emp, ctt, 1, cnodes, no_abort, 0, &ltt);
+                        assert(sc_full == exact);
+                        const int test = -62 + static_cast<int>((crng.next() % 64ULL) * 2ULL);
+                        const int sc_nws = detail::solve_endgame_tt_abort<true>(
+                            b.P, b.O, test - 1, test, par, emp, ctt, 1, cnodes, no_abort, 0, &ltt);
+                        if (sc_nws >= test) assert(exact >= sc_nws);
+                        else                assert(exact <= sc_nws);
+                        ++c_checked;
+                        if (c_checked >= 500) break;
+                    }
+                    if (emp == 0 || consec_pass >= 2) break;
+                    uint64_t m = bb::get_moves(b.P, b.O);
+                    if (m == 0ULL) {
+                        b = apply_pass(b);
+                        ++consec_pass;
+                    } else {
+                        consec_pass = 0;
+                        const int cnt = bb::popcount(m);
+                        const int pick = static_cast<int>(crng.next() % static_cast<uint64_t>(cnt));
+                        for (int k = 0; k < pick; ++k) m &= (m - 1);
+                        const int sq = bb::ctz(m);
+                        b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                    }
+                }
+            }
+            ltt.set_compact_mode(false);
+        }
+
         // Phase E21-B: Endgame killers (11..31e)
         assert(ltt.killer0(15) == p2c::MOVE_NONE && ltt.killer1(15) == p2c::MOVE_NONE);
         assert(ltt.killer0(10) == p2c::MOVE_NONE && ltt.killer0(32) == p2c::MOVE_NONE);

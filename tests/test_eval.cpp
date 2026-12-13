@@ -2139,7 +2139,92 @@ int main() {
             assert(unw.score == ref_s.score && unw.sigma == ref_s.sigma);
         }
         assert(qb_diff_cnt > 100u);
-        std::printf("[PASS] Phase E20 P2CoreV3Eval (%.3f KiB/stage, 16 types/64 inst, 500x8 D4 + 6-ply stack + d1/d2->d1/MO + FNV-1a, %zu checks)\n",
+
+        // Phase E22-B: 50,000 random non-overlapping boards exactness verification
+        // for 9-op GPR quad_parity_mask, separable potmob_diff_idx, and 1 KiB LUT / NEON edge_stab_diff_idx
+        {
+            auto ref_quad_parity = [](uint64_t P, uint64_t O) noexcept -> uint8_t {
+                constexpr uint64_t kQ0 = 0x000000000F0F0F0FULL;
+                constexpr uint64_t kQ1 = 0x00000000F0F0F0F0ULL;
+                constexpr uint64_t kQ2 = 0xF0F0F0F000000000ULL;
+                constexpr uint64_t kQ3 = 0x0F0F0F0F00000000ULL;
+                const uint64_t emp = ~(P | O);
+                return static_cast<uint8_t>(
+                    (bb::popcount(emp & kQ0) & 1)
+                  | ((bb::popcount(emp & kQ1) & 1) << 1)
+                  | ((bb::popcount(emp & kQ2) & 1) << 2)
+                  | ((bb::popcount(emp & kQ3) & 1) << 3));
+            };
+            auto ref_potmob_diff = [](uint64_t P, uint64_t O) noexcept -> uint8_t {
+                const int cnt_P = bb::popcount(bb::get_potential_mobility_bb(P, O));
+                const int cnt_O = bb::popcount(bb::get_potential_mobility_bb(O, P));
+                return static_cast<uint8_t>(std::clamp(cnt_P - cnt_O + 32, 0, 64));
+            };
+            auto ref_edge_cnt_side = [](uint64_t P, uint64_t O) noexcept -> int {
+                auto edge_line = [](uint8_t pe, uint8_t oe) noexcept -> int {
+                    if (static_cast<uint8_t>(pe | oe) == 0xFFu) {
+                        return __builtin_popcount(static_cast<unsigned>(pe));
+                    }
+                    uint8_t pre = 0u, suf = 0u;
+                    for (int i = 0; i < 8 && ((pe >> i) & 1); ++i) pre |= static_cast<uint8_t>(1u << i);
+                    for (int i = 7; i >= 0 && ((pe >> i) & 1); --i) suf |= static_cast<uint8_t>(1u << i);
+                    return __builtin_popcount(static_cast<unsigned>(pre | suf));
+                };
+                const uint8_t p_top = static_cast<uint8_t>(P & 0xFFULL);
+                const uint8_t o_top = static_cast<uint8_t>(O & 0xFFULL);
+                const uint8_t p_bot = static_cast<uint8_t>(P >> 56);
+                const uint8_t o_bot = static_cast<uint8_t>(O >> 56);
+                uint8_t p_lft = 0u, o_lft = 0u, p_rgt = 0u, o_rgt = 0u;
+                for (int r = 0; r < 8; ++r) {
+                    if ((P >> (r * 8)) & 1ULL)     p_lft |= static_cast<uint8_t>(1u << r);
+                    if ((O >> (r * 8)) & 1ULL)     o_lft |= static_cast<uint8_t>(1u << r);
+                    if ((P >> (r * 8 + 7)) & 1ULL) p_rgt |= static_cast<uint8_t>(1u << r);
+                    if ((O >> (r * 8 + 7)) & 1ULL) o_rgt |= static_cast<uint8_t>(1u << r);
+                }
+                const int raw = edge_line(p_top, o_top) + edge_line(p_bot, o_bot)
+                              + edge_line(p_lft, o_lft) + edge_line(p_rgt, o_rgt);
+                return raw - bb::popcount_corners(P);
+            };
+            auto ref_edge_stab_diff = [&](uint64_t P, uint64_t O) noexcept -> uint8_t {
+                const int sP = ref_edge_cnt_side(P, O);
+                const int sO = ref_edge_cnt_side(O, P);
+                return static_cast<uint8_t>(std::clamp(sP - sO + 16, 0, 32));
+            };
+
+            uint64_t grng = 0xE22B50000ULL;
+            auto gnext = [&]() -> uint64_t {
+                uint64_t z = (grng += 0x9E3779B97F4A7C15ULL);
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                return z ^ (z >> 31);
+            };
+            for (int i = 0; i < 50000; ++i) {
+                const uint64_t a = gnext();
+                const uint64_t b = gnext();
+                const uint64_t P = a & b;
+                const uint64_t O = (~a) & gnext();
+                assert((P & O) == 0ULL);
+                assert(P2CoreV3Eval::quad_parity_mask(P, O) == ref_quad_parity(P, O));
+                assert(P2CoreV3Eval::potmob_diff_idx(P, O) == ref_potmob_diff(P, O));
+                assert(P2CoreV3Eval::edge_stab_diff_idx(P, O) == ref_edge_stab_diff(P, O));
+            }
+            // Edge cases: empty, full-P, full-O, full edges mixed
+            const uint64_t edges_cases[][2] = {
+                {0ULL, 0ULL},
+                {~0ULL, 0ULL},
+                {0ULL, ~0ULL},
+                {0xFF000000000000FFULL, 0x0081818181818100ULL},
+                {0x8181818181818181ULL, 0x7E0000000000007EULL},
+                {0x01010101010101FFULL, 0xFE80808080808000ULL}
+            };
+            for (const auto& ec : edges_cases) {
+                assert(P2CoreV3Eval::quad_parity_mask(ec[0], ec[1]) == ref_quad_parity(ec[0], ec[1]));
+                assert(P2CoreV3Eval::potmob_diff_idx(ec[0], ec[1]) == ref_potmob_diff(ec[0], ec[1]));
+                assert(P2CoreV3Eval::edge_stab_diff_idx(ec[0], ec[1]) == ref_edge_stab_diff(ec[0], ec[1]));
+            }
+        }
+
+        std::printf("[PASS] Phase E20/E22-B P2CoreV3Eval (%.3f KiB/stage, 16 types/64 inst, 50k global-feat + 500x8 D4 + 6-ply stack + d1/d2->d1/MO + FNV-1a, %zu checks)\n",
                     static_cast<double>(sizeof(P2CoreV3Eval::StageTable)) / 1024.0, v3_checks);
     }
 

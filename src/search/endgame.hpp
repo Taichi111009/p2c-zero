@@ -1593,6 +1593,17 @@ public:
 
     LocalEndgameTT() noexcept { clear(); }
 
+    // Phase E22-B: Dual-mode sizing (compact=true: ~80 KiB for selective-EG leaves;
+    // compact=false: 288 KiB for pure exact endgame).
+    void set_compact_mode(bool compact) noexcept {
+        compact_mode_ = compact;
+        mask56_  = compact ? 1023u : kMask56;
+        mask7_   = compact ? 1023u : kMask7;
+        mask810_ = compact ?  511u : kMask810;
+    }
+
+    bool is_compact() const noexcept { return compact_mode_; }
+
     static inline uint64_t normalize_key(uint64_t k) noexcept {
         return (k == 0ULL) ? 1ULL : k;
     }
@@ -1640,7 +1651,7 @@ public:
             return (empties >= 7) ? probe(key, empties, lo, hi, best_m) : false;
         }
         const uint64_t k = normalize_key(key);
-        const size_t idx56 = static_cast<size_t>((k >> 1) & kMask56);
+        const size_t idx56 = static_cast<size_t>((k >> 1) & mask56_);
         const LocalTTEntry& e = (empties == 5) ? table5_[idx56] : table6_[idx56];
         if (e.key == k) {
             best_m = e.best_move;
@@ -1657,7 +1668,7 @@ public:
             return;
         }
         const uint64_t k = normalize_key(key);
-        const size_t idx56 = static_cast<size_t>((k >> 1) & kMask56);
+        const size_t idx56 = static_cast<size_t>((k >> 1) & mask56_);
         const int8_t lo8 = static_cast<int8_t>(std::clamp(lo, -65, 65));
         const int8_t hi8 = static_cast<int8_t>(std::clamp(hi, -65, 65));
         LocalTTEntry& e = (empties == 5) ? table5_[idx56] : table6_[idx56];
@@ -1690,13 +1701,13 @@ public:
     void prefetch(uint64_t key, int empties = 7) const noexcept {
         const uint64_t k = normalize_key(key);
         if (empties == 5) {
-            __builtin_prefetch(&table5_[static_cast<size_t>((k >> 1) & kMask56)], 0, 3);
+            __builtin_prefetch(&table5_[static_cast<size_t>((k >> 1) & mask56_)], 0, 3);
         } else if (empties == 6) {
-            __builtin_prefetch(&table6_[static_cast<size_t>((k >> 1) & kMask56)], 0, 3);
+            __builtin_prefetch(&table6_[static_cast<size_t>((k >> 1) & mask56_)], 0, 3);
         } else if (empties == 7) {
-            __builtin_prefetch(&table7_[static_cast<size_t>((k >> 1) & kMask7)], 0, 3);
+            __builtin_prefetch(&table7_[static_cast<size_t>((k >> 1) & mask7_)], 0, 3);
         } else if (empties >= 8 && empties <= 10) {
-            __builtin_prefetch(&table810_[empties - 8][static_cast<size_t>((k >> 1) & kMask810)], 0, 3);
+            __builtin_prefetch(&table810_[empties - 8][static_cast<size_t>((k >> 1) & mask810_)], 0, 3);
         }
     }
 
@@ -1712,7 +1723,7 @@ public:
         }
         const uint64_t k = normalize_key(key);
         if (empties == 7) {
-            const size_t idx7 = static_cast<size_t>((k >> 1) & kMask7);
+            const size_t idx7 = static_cast<size_t>((k >> 1) & mask7_);
             const LocalTTEntry& e = table7_[idx7];
             if (e.key == k) {
                 best_m = e.best_move;
@@ -1724,7 +1735,7 @@ public:
             return false;
         }
         if (empties >= 8 && empties <= 10) {
-            const size_t idx810 = static_cast<size_t>((k >> 1) & kMask810);
+            const size_t idx810 = static_cast<size_t>((k >> 1) & mask810_);
             const LocalTTBucket& b = table810_[empties - 8][idx810];
             const bool hit0 = (b.way[0].key == k);
             const bool hit1 = (b.way[1].key == k);
@@ -1765,7 +1776,7 @@ public:
         };
 
         if (empties == 7) {
-            const size_t idx7 = static_cast<size_t>((k >> 1) & kMask7);
+            const size_t idx7 = static_cast<size_t>((k >> 1) & mask7_);
             LocalTTEntry& e = table7_[idx7];
             if (e.key == k) {
                 merge_entry(e);
@@ -1779,7 +1790,7 @@ public:
             return;
         }
         if (empties >= 8 && empties <= 10) {
-            const size_t idx810 = static_cast<size_t>((k >> 1) & kMask810);
+            const size_t idx810 = static_cast<size_t>((k >> 1) & mask810_);
             LocalTTBucket& b = table810_[empties - 8][idx810];
             if (b.way[0].key == k) { merge_entry(b.way[0]); return; }
             if (b.way[1].key == k) { merge_entry(b.way[1]); return; }
@@ -1811,6 +1822,10 @@ public:
     }
 
 private:
+    bool   compact_mode_ = false;
+    size_t mask56_       = kMask56;
+    size_t mask7_        = kMask7;
+    size_t mask810_      = kMask810;
     std::array<LocalTTEntry, kBuckets56> table5_{};
     std::array<LocalTTEntry, kBuckets56> table6_{};
     std::array<LocalTTEntry, kBuckets7>  table7_{};
@@ -1864,7 +1879,8 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
     }
 
     ++nodes;
-    const bool use_ltt = (local_tt != nullptr) && !passed && (empties >= kLocalTTMinEmpties) && (empties == 6 || !IsNWS || kUseLocalTT5NWS);
+    const bool allow_ltt5 = kUseLocalTT5NWS && (local_tt == nullptr || !local_tt->is_compact());
+    const bool use_ltt = (local_tt != nullptr) && !passed && (empties >= kLocalTTMinEmpties) && (empties == 6 || !IsNWS || allow_ltt5);
     uint64_t key = 0ULL;
     uint8_t tt_m1 = MOVE_NONE;
     if (use_ltt) {
@@ -1934,7 +1950,7 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
             } else {
                 const uint32_t child_qc = qcnt16 - QUADRANT_DEC[sq];
                 uint64_t child_key = 0ULL;
-                if (local_tt != nullptr && (!IsNWS || kUseLocalTT5NWS)) {
+                if (local_tt != nullptr && (!IsNWS || allow_ltt5)) {
                     child_key = hash_board(cP, cO);
                     local_tt->prefetch(child_key, 5);
                 }

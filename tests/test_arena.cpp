@@ -2595,6 +2595,8 @@ static void test_phase_e21c_param_eg_v2_and_sel_eg(const std::vector<XotOpening>
     {
         SearchConfig def_sc{};
         CHECK(def_sc.endgame_mpc_leaf_exact == 14);
+        CHECK(def_sc.eg_1ply_min_empties == 22);
+        CHECK(def_sc.eg_1ply_top_k == 4);
 
         auto mo3 = std::make_shared<EndgameMoEval>();
         mo3->init_v3(2);
@@ -2637,6 +2639,9 @@ static void test_phase_e21c_param_eg_v2_and_sel_eg(const std::vector<XotOpening>
             if (tt.probe(hash_board(b.P, b.O), tte)) {
                 CHECK(!tte.is_exact);
             }
+            // Phase E22-B: RAII compact guard must restore local_tt compact_mode to false
+            CHECK(eng.main_local_tt() != nullptr);
+            CHECK(!eng.main_local_tt()->is_compact());
         }
     }
 

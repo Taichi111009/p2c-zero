@@ -57,6 +57,8 @@ struct SearchConfig {
     bool    mid_mpc_d3             = true;  // E18-B: enable d==3 -> ds=1 midgame MPC
     int     mo_1ply_top_k          = 5;     // E18-B: top-K moves for non-PV 1-ply MO (PV = K+1, 0 = all)
     int     etc_min_depth          = 6;     // E18-B: minimum depth for midgame ETC
+    int     eg_1ply_min_empties    = 22;    // E22-B: min empties for non-PV selective-EG 1-ply EGMO3
+    int     eg_1ply_top_k          = 4;     // E22-B: top-K moves for selective-EG 1-ply EGMO3
 };
 
 struct SearchResult {
@@ -479,6 +481,7 @@ public:
     const eval::EndgameMoEval* endgame_mo() const noexcept { return mo_eval_.get(); }
     void set_midgame_mo(std::shared_ptr<const eval::MidMoEval> mo) noexcept { mid_mo_eval_ = std::move(mo); }
     const eval::MidMoEval* midgame_mo() const noexcept { return mid_mo_eval_.get(); }
+    const LocalEndgameTT* main_local_tt() const noexcept { return main_local_tt_.get(); }
     void clear_aux_tt() noexcept {
         pv_tt_.clear();
         if (main_local_tt_) main_local_tt_->clear();
@@ -3274,6 +3277,17 @@ private:
             int b_eg = std::clamp(ceil_div128(beta), -64, 64);
             if (a_eg >= b_eg) b_eg = a_eg + 1;
             const uint8_t parity = compute_parity(P, O);
+            struct LocalTTCompactGuard {
+                LocalEndgameTT* ltt;
+                bool prev;
+                LocalTTCompactGuard(LocalEndgameTT* p, bool compact) noexcept
+                    : ltt(p), prev(p ? p->is_compact() : false) {
+                    if (ltt) ltt->set_compact_mode(compact);
+                }
+                ~LocalTTCompactGuard() noexcept {
+                    if (ltt) ltt->set_compact_mode(prev);
+                }
+            } compact_guard(ts.local_tt, eg_mpc_active);
             int eg = (cfg.num_threads <= 1)
                 ? detail::solve_endgame_tt_abort<true>(
                       P, O, a_eg, b_eg, parity, empties, tt_, gen_, ts.nodes, ts.abort, ts.tid,
@@ -3864,7 +3878,9 @@ private:
                 const bool use_eg_mo = (use_eval_mo && depth >= empties && mo_eval_ != nullptr && mo_eval_->loaded);
                 const bool use_eg_mo_v3 = (use_eg_mo && mo_eval_->is_v3());
                 const bool use_eg_mo_v2 = (use_eg_mo && !use_eg_mo_v3 && mo_eval_->is_v2());
-                const bool use_eg_1ply_mo = use_eg_mo_v3 && (empties >= 20) && (n >= 4);
+                const bool use_eg_1ply_mo = use_eg_mo_v3 && (mpc_probe_depth == 0) &&
+                    (is_pv ? (empties >= 20 && n >= 4)
+                           : (empties >= cfg.eg_1ply_min_empties && n >= 5 && alpha > -SCORE_MAX + 512));
                 const bool use_mid_mo = (use_eval_mo && !use_eg_mo && depth < empties &&
                                          mid_mo_eval_ != nullptr && mid_mo_eval_->is_valid());
                 const bool use_1ply_mo = (use_mid_mo || (detail::has_d2_to_d1_v<Eval> && detail::has_mo_delta_v<Eval>)) &&
@@ -4012,9 +4028,9 @@ private:
                     }
                 }
 
-                // Phase E21-C: Top-4 1-ply EGMO3 refinement in selective endgame (empties >= 20)
+                // Phase E21-C / E22-B: Gated Top-K 1-ply EGMO3 refinement in selective endgame
                 if (use_eg_1ply_mo) {
-                    const int top_k = std::min(n, 4);
+                    const int top_k = std::min(n, std::max(1, cfg.eg_1ply_top_k));
                     int idx_arr[32];
                     for (int i = 0; i < n; ++i) idx_arr[i] = i;
                     for (int k = 0; k < top_k; ++k) {
