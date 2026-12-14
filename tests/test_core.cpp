@@ -371,10 +371,111 @@ static void test_calc_flip_exact() {
     std::printf("[PASS] calc_flip & calc_flip_unchecked exact across 50k random boards x 64 squares\n");
 }
 
+
+static void test_potential_mobility_exact() {
+    SplitMix64Core rng(0x13A00001DEADBEEFULL);
+    auto scalar_pot = [](uint64_t P, uint64_t O) -> uint64_t {
+        const uint64_t empty = ~(P | O);
+        uint64_t pot = 0ULL;
+        for (int r = 0; r < 8; ++r) {
+            for (int c = 0; c < 8; ++c) {
+                const int sq = r * 8 + c;
+                if (((empty >> sq) & 1ULL) == 0ULL) continue;
+                bool adj = false;
+                for (int dr = -1; dr <= 1 && !adj; ++dr) {
+                    for (int dc = -1; dc <= 1 && !adj; ++dc) {
+                        if (dr == 0 && dc == 0) continue;
+                        int nr = r + dr, nc = c + dc;
+                        if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8) {
+                            if (((O >> (nr * 8 + nc)) & 1ULL) != 0ULL) adj = true;
+                        }
+                    }
+                }
+                if (adj) pot |= (1ULL << sq);
+            }
+        }
+        return pot;
+    };
+
+    // Explicit A/H-file edge cases (no wrap-around and no dropped A/H stones)
+    {
+        const uint64_t a_file_o = 0x0101010101010101ULL;
+        const uint64_t h_file_o = 0x8080808080808080ULL;
+        assert(bb::get_potential_mobility_bb(0ULL, a_file_o) == scalar_pot(0ULL, a_file_o));
+        assert(bb::get_potential_mobility_bb(0ULL, h_file_o) == scalar_pot(0ULL, h_file_o));
+        assert(bb::get_potential_mobility_bb(0ULL, 1ULL << 0) == scalar_pot(0ULL, 1ULL << 0));
+        assert(bb::get_potential_mobility_bb(0ULL, 1ULL << 7) == scalar_pot(0ULL, 1ULL << 7));
+        assert(bb::get_potential_mobility_bb(0ULL, 1ULL << 56) == scalar_pot(0ULL, 1ULL << 56));
+        assert(bb::get_potential_mobility_bb(0ULL, 1ULL << 63) == scalar_pot(0ULL, 1ULL << 63));
+    }
+
+    for (int iter = 0; iter < 10000; ++iter) {
+        const uint64_t occ = rng.next() & (rng.next() | 0x8181818181818181ULL);
+        const uint64_t P = occ & rng.next();
+        const uint64_t O = occ & ~P;
+        const uint64_t ref = scalar_pot(P, O);
+        const uint64_t got = bb::get_potential_mobility_bb(P, O);
+        assert(got == ref);
+        uint64_t got_pot = 0ULL;
+        const uint64_t got_moves = bb::get_moves_and_potential(P, O, got_pot);
+        assert(got_moves == bb::get_moves(P, O));
+        assert(got_pot == ref);
+    }
+    std::printf("[PASS] get_potential_mobility_bb & get_moves_and_potential exact across 10k boards (incl. A/H files)\n");
+}
+
+static void test_last_flip_and_flip_context_exact() {
+    SplitMix64Core rng(0x13A00002CAFEBABEULL);
+    for (int iter = 0; iter < 10000; ++iter) {
+        // 1. FlipContext & FlipContextHybrid vs scalar::calc_flip across all empty squares
+        const uint64_t occ = rng.next() | (rng.next() & 0x00FF00FF00FF00FFULL);
+        const uint64_t P = occ & rng.next();
+        const uint64_t O = occ & ~P;
+        const uint64_t empty = ~occ;
+        const bb::FlipContext fctx(P, O);
+        const bb::FlipContextHybrid hfctx(P, O);
+        uint64_t e = empty;
+        while (e) {
+            const int sq = bb::ctz(e);
+            e &= e - 1ULL;
+            const uint64_t ref = bb::scalar::calc_flip(P, O, sq);
+            assert(fctx.calc_flip(sq) == ref);
+            assert(hfctx.calc_flip_unchecked(sq) == ref);
+        }
+
+        // 2. lone_empties_gpr vs 4-quadrant reference (bias sparse empties on half of iters)
+        const uint64_t emp_test = (iter & 1) ? (empty & rng.next() & rng.next()) : empty;
+        uint64_t lone_ref = 0ULL;
+        for (int q = 0; q < 4; ++q) {
+            const uint64_t qe = emp_test & QUADRANT_MASK[q];
+            if (qe != 0ULL && (qe & (qe - 1ULL)) == 0ULL) lone_ref |= qe;
+        }
+        assert(bb::lone_empties_gpr(emp_test) == lone_ref);
+
+        // 3. bb::rbit64 vs bb::rbit64_portable
+        const uint64_t rv = rng.next();
+        assert(bb::rbit64(rv) == bb::rbit64_portable(rv));
+        assert(bb::rbit64(bb::rbit64(rv)) == rv);
+
+        // 4. count_last_flip_fast vs popcount(scalar::calc_flip) on 1-empty board
+        const int pos = iter & 63;
+        const uint64_t emp_bit = 1ULL << pos;
+        const uint64_t P1 = rng.next() & ~emp_bit;
+        const uint64_t O1 = ~(P1 | emp_bit);
+        const int ref_p = bb::popcount(bb::scalar::calc_flip(P1, O1, pos));
+        const int ref_o = bb::popcount(bb::scalar::calc_flip(O1, P1, pos));
+        assert(bb::count_last_flip_fast(P1, pos) == ref_p);
+        assert(bb::count_last_flip_fast(O1, pos) == ref_o);
+    }
+    std::printf("[PASS] count_last_flip_fast, FlipContext/Hybrid, lone_empties_gpr & rbit64 exact across 10k boards\n");
+}
+
 int main() {
     test_div128();
     test_final_disc_diff();
     test_calc_flip_exact();
+    test_potential_mobility_exact();
+    test_last_flip_and_flip_context_exact();
     test_pass_and_terminal_signs();
     test_stability_soundness();
     test_mpc_safety();

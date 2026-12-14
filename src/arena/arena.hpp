@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -26,7 +27,7 @@ struct ArenaConfig {
     int        endgame_empties          = 12;
     int        endgame_mpc_empties      = 0;
     float      endgame_mpc_t            = 1.85f;
-    int        endgame_mpc_leaf_exact   = 16;
+    int        endgame_mpc_leaf_exact   = 12;
     int        cand_endgame_wld_empties = 0;
     int        base_endgame_wld_empties = 0;
     bool       cand_multi_stage_mpc     = false;
@@ -42,18 +43,30 @@ struct ArenaConfig {
     bool       base_midgame_lmr_v2      = false;
     bool       cand_endgame_ladder      = false;
     bool       base_endgame_ladder      = false;
-    bool       cand_disable_lmr         = false;
-    bool       base_disable_lmr         = false;
+    bool       cand_disable_lmr         = true;
+    bool       base_disable_lmr         = true;
     bool       cand_mpc_no_recursive    = false;
     bool       base_mpc_no_recursive    = false;
+    bool       cand_mid_mpc_recursive   = false;
+    bool       base_mid_mpc_recursive   = false;
+    int        d1_skip_moves_empties    = 20;
+    bool       d2_tt_probe              = true;
+    float      static_mpc_d2_t_offset   = 0.35f;
+    bool       mid_mpc_d3               = true;
+    int        mo_1ply_top_k            = 5;
+    int        etc_min_depth            = 6;
     std::shared_ptr<const eval::EndgameMoEval> cand_mo_eval;
     std::shared_ptr<const eval::EndgameMoEval> base_mo_eval;
+    std::shared_ptr<const eval::MidMoEval>     cand_mid_mo_eval;
+    std::shared_ptr<const eval::MidMoEval>     base_mid_mo_eval;
     int        num_threads              = 4;
     size_t     tt_mb                    = 32;
     bool       smp                      = false; // false: num_threads parallel pair workers; true: num_threads Lazy SMP per move
     bool       mpc_enabled              = false;
     bool       mpc_dyn_t                = true;
     float      mpc_t_base               = 1.55f;
+    std::string cand_params_file;
+    std::string base_params_file;
     SprtConfig sprt{};
 };
 
@@ -109,7 +122,7 @@ inline int play_single_arena_game(search::SearchEngine<EvalBlack>& eng_b,
             if (game_time_ms > 0) {
                 search::SearchConfig mcfg = cfg_b;
                 mcfg.remaining_game_ms = rem_b_ms;
-                search::compute_move_time_budget(rem_b_ms, b.empties(), mcfg.soft_time_limit_ms, mcfg.time_limit_ms);
+                search::compute_move_time_budget(rem_b_ms, b.empties(), mcfg.soft_time_limit_ms, mcfg.time_limit_ms, &mcfg);
                 res = eng_b.search(b.P, b.O, ply, mcfg);
             } else {
                 res = eng_b.search(b.P, b.O, ply, cfg_b);
@@ -130,7 +143,7 @@ inline int play_single_arena_game(search::SearchEngine<EvalBlack>& eng_b,
             if (game_time_ms > 0) {
                 search::SearchConfig mcfg = cfg_w;
                 mcfg.remaining_game_ms = rem_w_ms;
-                search::compute_move_time_budget(rem_w_ms, b.empties(), mcfg.soft_time_limit_ms, mcfg.time_limit_ms);
+                search::compute_move_time_budget(rem_w_ms, b.empties(), mcfg.soft_time_limit_ms, mcfg.time_limit_ms, &mcfg);
                 res = eng_w.search(b.P, b.O, ply, mcfg);
             } else {
                 res = eng_w.search(b.P, b.O, ply, cfg_w);
@@ -207,6 +220,17 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
         scfg.endgame_ladder        = is_cand ? cfg.cand_endgame_ladder : cfg.base_endgame_ladder;
         scfg.disable_lmr           = is_cand ? cfg.cand_disable_lmr : cfg.base_disable_lmr;
         scfg.mpc_no_recursive      = is_cand ? cfg.cand_mpc_no_recursive : cfg.base_mpc_no_recursive;
+        scfg.mid_mpc_recursive      = is_cand ? cfg.cand_mid_mpc_recursive : cfg.base_mid_mpc_recursive;
+        scfg.d1_skip_moves_empties  = cfg.d1_skip_moves_empties;
+        scfg.d2_tt_probe            = cfg.d2_tt_probe;
+        scfg.static_mpc_d2_t_offset = cfg.static_mpc_d2_t_offset;
+        scfg.mid_mpc_d3             = cfg.mid_mpc_d3;
+        scfg.mo_1ply_top_k          = cfg.mo_1ply_top_k;
+        scfg.etc_min_depth          = cfg.etc_min_depth;
+        const std::string& pfile = is_cand ? cfg.cand_params_file : cfg.base_params_file;
+        if (!pfile.empty()) {
+            (void)search::load_search_params_file(pfile, scfg);
+        }
         return scfg;
     };
 
@@ -217,6 +241,8 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
         search::SearchEngine<BaseEval> eng_b(tt_b, base_mpc, base_eval);
         eng_c.set_endgame_mo(cfg.cand_mo_eval);
         eng_b.set_endgame_mo(cfg.base_mo_eval);
+        eng_c.set_midgame_mo(cfg.cand_mid_mo_eval);
+        eng_b.set_midgame_mo(cfg.base_mid_mo_eval);
 
         const int th = std::max(1, cfg.num_threads);
         const search::SearchConfig scfg_c = make_side_cfg(th, true, cand_mpc);
@@ -226,12 +252,16 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
             const auto& op = openings[static_cast<size_t>(pid) % openings.size()];
             tt_c.clear();
             tt_b.clear();
+            eng_c.clear_aux_tt();
+            eng_b.clear_aux_tt();
             const int blk_diff1 = play_single_arena_game(
                 eng_c, eng_b, op, scfg_c, scfg_b, result.total_nodes, cfg.game_time_ms,
                 &result.cand_stats, &result.base_stats
             );
             tt_c.clear();
             tt_b.clear();
+            eng_c.clear_aux_tt();
+            eng_b.clear_aux_tt();
             const int blk_diff2 = play_single_arena_game(
                 eng_b, eng_c, op, scfg_b, scfg_c, result.total_nodes, cfg.game_time_ms,
                 &result.base_stats, &result.cand_stats
@@ -259,6 +289,8 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
                 search::SearchEngine<BaseEval> eng_b(tt_b, base_mpc, base_eval);
                 eng_c.set_endgame_mo(cfg.cand_mo_eval);
                 eng_b.set_endgame_mo(cfg.base_mo_eval);
+                eng_c.set_midgame_mo(cfg.cand_mid_mo_eval);
+                eng_b.set_midgame_mo(cfg.base_mid_mo_eval);
 
                 const search::SearchConfig scfg_c = make_side_cfg(1, true, cand_mpc);
                 const search::SearchConfig scfg_b = make_side_cfg(1, false, base_mpc);
@@ -272,11 +304,15 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
                     const auto& op = openings[static_cast<size_t>(pid) % openings.size()];
                     tt_c.clear();
                     tt_b.clear();
+                    eng_c.clear_aux_tt();
+                    eng_b.clear_aux_tt();
                     const int blk_diff1 = play_single_arena_game(
                         eng_c, eng_b, op, scfg_c, scfg_b, local_nodes, cfg.game_time_ms, &cs, &bs
                     );
                     tt_c.clear();
                     tt_b.clear();
+                    eng_c.clear_aux_tt();
+                    eng_b.clear_aux_tt();
                     const int blk_diff2 = play_single_arena_game(
                         eng_b, eng_c, op, scfg_b, scfg_c, local_nodes, cfg.game_time_ms, &bs, &cs
                     );

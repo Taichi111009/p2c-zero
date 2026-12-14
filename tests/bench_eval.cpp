@@ -14,6 +14,7 @@
 #include "eval/eval_eofm.hpp"
 #include "eval/eval_l2_hybrid.hpp"
 #include "eval/eval_ntuple.hpp"
+#include "eval/eval_p2core.hpp"
 #include "search/search.hpp"
 #include "search/tt.hpp"
 
@@ -142,7 +143,8 @@ template <typename Eval>
 static double run_leaf_worker(const Eval& base_eval, const std::vector<TraceOp>& ops,
                               int evals_per_pass, int passes, bool with_tt_sim, int tid,
                               std::atomic<int>& ready, std::atomic<bool>& go,
-                              int64_t& sink_out, bool cascade_fg_leaf = false) {
+                              int64_t& sink_out, bool cascade_fg_leaf = false,
+                              bool d1_child_leaf = false) {
     Eval ev = base_eval;
     std::vector<uint64_t> sim_tt;
     constexpr size_t kTtMask = (64u * 1024u * 1024u / 8u) - 1u; // 64 MiB per thread
@@ -181,6 +183,16 @@ static double run_leaf_worker(const Eval& base_eval, const std::vector<TraceOp>&
                         }
                     }
                     if constexpr (Eval::kIncremental) {
+                        if constexpr (search::detail::has_reg_diff_v<Eval>) {
+                            if (d1_child_leaf) {
+                                typename Eval::PreInvertedState d1_st{};
+                                ev.prepare_d1_state(d1_st);
+                                const EvalOutput eo = ev.evaluate_d1_child(
+                                    d1_st, op.sq, op.fl, op.P, op.O, op.ply, -32000, 32000, 0, false, ~0ULL);
+                                acc += eo.score + static_cast<int64_t>(eo.sigma);
+                                break;
+                            }
+                        }
                         ev.make_move(0ULL, 0ULL, op.sq, op.fl);
                         EvalOutput eo{};
                         if constexpr (search::detail::has_cascade_fg_v<Eval>) {
@@ -244,7 +256,8 @@ static BenchRow benchmark_evaluator(const char* name, double footprint_kib, cons
                                     const std::vector<TraceOp>& ops, int evals_per_pass,
                                     const std::vector<std::pair<Board, int>>& pos_d6,
                                     const std::vector<std::pair<Board, int>>& pos_d8,
-                                    bool fast_gate_on = false) {
+                                    bool fast_gate_on = false,
+                                    bool d1_child_leaf = false) {
     BenchRow row{};
     row.name = name;
     row.footprint_kib = footprint_kib;
@@ -256,7 +269,7 @@ static BenchRow benchmark_evaluator(const char* name, double footprint_kib, cons
         std::atomic<int> ready{0};
         std::atomic<bool> go{true};
         int64_t sink = 0;
-        row.lat_1t_ns = run_leaf_worker(ev, ops, evals_per_pass, kPasses, false, 0, ready, go, sink, fast_gate_on);
+        row.lat_1t_ns = run_leaf_worker(ev, ops, evals_per_pass, kPasses, false, 0, ready, go, sink, fast_gate_on, d1_child_leaf);
         if (sink == 123456789LL) std::printf("%lld\n", static_cast<long long>(sink));
     }
 
@@ -269,7 +282,7 @@ static BenchRow benchmark_evaluator(const char* name, double footprint_kib, cons
         std::thread ths[4];
         for (int t = 0; t < 4; ++t) {
             ths[t] = std::thread([&, t]() {
-                lats[t] = run_leaf_worker(ev, ops, evals_per_pass, kPasses, with_tt_sim, t, ready, go, sinks[t], fast_gate_on);
+                lats[t] = run_leaf_worker(ev, ops, evals_per_pass, kPasses, with_tt_sim, t, ready, go, sinks[t], fast_gate_on, d1_child_leaf);
             });
         }
         while (ready.load(std::memory_order_acquire) < 4) {
@@ -377,9 +390,13 @@ static BenchRow benchmark_evaluator(const char* name, double footprint_kib, cons
 int main(int argc, char** argv) {
     std::string eofm_weights_path;
     std::string eofm_fg_path;
+    std::string p2core_weights_path;
+    std::string p2core_v2_weights_path;
     for (int i = 1; i + 1 < argc; ++i) {
-        if (std::strcmp(argv[i], "--eofm-weights") == 0) eofm_weights_path = argv[i + 1];
-        if (std::strcmp(argv[i], "--eofm-fg") == 0)      eofm_fg_path      = argv[i + 1];
+        if (std::strcmp(argv[i], "--eofm-weights") == 0)      eofm_weights_path      = argv[i + 1];
+        if (std::strcmp(argv[i], "--eofm-fg") == 0)           eofm_fg_path           = argv[i + 1];
+        if (std::strcmp(argv[i], "--p2core-weights") == 0)    p2core_weights_path    = argv[i + 1];
+        if (std::strcmp(argv[i], "--p2core-v2-weights") == 0) p2core_v2_weights_path = argv[i + 1];
     }
 
     std::printf("Preparing Neoverse N1 Eval Microbenchmark...\n");
@@ -425,6 +442,53 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    auto w_p2core = std::make_shared<P2CoreEval::Weights>();
+    if (!p2core_weights_path.empty()) {
+        if (!w_p2core->load(p2core_weights_path)) {
+            std::fprintf(stderr, "Failed to load --p2core-weights '%s'\n", p2core_weights_path.c_str());
+            return 1;
+        }
+    } else {
+        Rng64 p2rng(0xC02E0001ULL);
+        for (int st = 0; st < P2CoreEval::kNumStages; ++st) {
+            auto& tab = w_p2core->stages[static_cast<size_t>(st)];
+            for (int i = 0; i < P2CoreEval::kTotalStates; ++i) {
+                tab.w[i] = static_cast<int16_t>(static_cast<int64_t>(p2rng.next() % 1025ULL) - 512);
+            }
+            tab.nl_enabled = 1u;
+            for (int j = 0; j < P2CoreEval::kNlHidden; ++j) {
+                tab.nl_w2[j] = static_cast<int16_t>((j & 1) ? 64 : -64);
+                for (int k = 0; k < P2CoreEval::kNumGroups; ++k) {
+                    tab.nl_w1[j][k] = static_cast<int16_t>(static_cast<int64_t>(p2rng.next() % 129ULL) - 64);
+                }
+            }
+        }
+        w_p2core->symmetrize();
+    }
+    P2CoreEval p2core_lin_eval(w_p2core, false, false);
+    P2CoreEval p2core_full_eval(w_p2core, true, true);
+    auto w_p2core60 = std::make_shared<P2CoreEval::Weights>(P2CoreEval::kMaxStages);
+    {
+        Rng64 p2rng60(0xC02E0060ULL);
+        for (int st = 0; st < P2CoreEval::kMaxStages; ++st) {
+            auto& tab = w_p2core60->stages[static_cast<size_t>(st)];
+            for (int i = 0; i < P2CoreEval::kTotalStates; ++i) {
+                tab.w[i] = static_cast<int16_t>(static_cast<int64_t>(p2rng60.next() % 1025ULL) - 512);
+            }
+        }
+        w_p2core60->symmetrize();
+    }
+    P2CoreEval p2core60_lin_eval(w_p2core60, false, false);
+
+    auto w_p2core_v2_60 = std::make_shared<P2CoreV2Eval::Weights>(P2CoreV2Eval::kMaxStages);
+    if (!p2core_v2_weights_path.empty()) {
+        if (!w_p2core_v2_60->load(p2core_v2_weights_path)) {
+            std::fprintf(stderr, "Failed to load --p2core-v2-weights '%s'\n", p2core_v2_weights_path.c_str());
+            return 1;
+        }
+    }
+    P2CoreV2Eval p2core_v2_60_lin_eval(w_p2core_v2_60, false, false);
+
     // Measure empirical Gate-1 / Gate-2 / Stage-3 breakdown across the leaf trace for EO-FM 50 (FG ON)
     {
         EoFmEval probe = eofm_eval;
@@ -464,16 +528,24 @@ int main(int argc, char** argv) {
     const double ca_kib   = static_cast<double>(w_a->memory_bytes()) / 1024.0;
     const double cb8_kib  = static_cast<double>(L2HybridEval<8>::Weights::memory_bytes()) / 1024.0;
     const double cb16_kib = static_cast<double>(L2HybridEval<16>::Weights::memory_bytes()) / 1024.0;
-    const double eofm_kib = static_cast<double>(w_eofm->memory_bytes()) / 1024.0;
+    const double eofm_kib   = static_cast<double>(w_eofm->memory_bytes()) / 1024.0;
+    const double p2core_kib   = static_cast<double>(w_p2core->memory_bytes()) / 1024.0;
+    const double p2core60_kib    = static_cast<double>(w_p2core60->memory_bytes()) / 1024.0;
+    const double p2core_v2_60_kib = static_cast<double>(w_p2core_v2_60->memory_bytes()) / 1024.0;
 
     std::vector<BenchRow> rows;
-    rows.push_back(benchmark_evaluator("MobilityEval",     0.0,      mob_eval,      leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("RAW_NTUPLE_64",    ca_kib,   raw64_eval,    leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("Cand A Full SDOT", ca_kib,   cand_a_eval,   leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("Cand B (32->8)",   cb8_kib,  cand_b8_eval,  leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("Cand B (32->16)",  cb16_kib, cand_b16_eval, leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("EO-FM 50 (Full)",  eofm_kib, eofm_eval,     leaf_ops, actual_evals, pos_d6, pos_d8, false));
-    rows.push_back(benchmark_evaluator("EO-FM 50 (FG ON)", eofm_kib, eofm_eval,     leaf_ops, actual_evals, pos_d6, pos_d8, true));
+    rows.push_back(benchmark_evaluator("MobilityEval",     0.0,          mob_eval,          leaf_ops, actual_evals, pos_d6, pos_d8));
+    rows.push_back(benchmark_evaluator("RAW_NTUPLE_64",    ca_kib,       raw64_eval,        leaf_ops, actual_evals, pos_d6, pos_d8));
+    rows.push_back(benchmark_evaluator("Cand A Full SDOT", ca_kib,       cand_a_eval,       leaf_ops, actual_evals, pos_d6, pos_d8));
+    rows.push_back(benchmark_evaluator("Cand B (32->8)",   cb8_kib,      cand_b8_eval,      leaf_ops, actual_evals, pos_d6, pos_d8));
+    rows.push_back(benchmark_evaluator("Cand B (32->16)",  cb16_kib,     cand_b16_eval,     leaf_ops, actual_evals, pos_d6, pos_d8));
+    rows.push_back(benchmark_evaluator("EO-FM 50 (Full)",  eofm_kib,     eofm_eval,         leaf_ops, actual_evals, pos_d6, pos_d8, false));
+    rows.push_back(benchmark_evaluator("EO-FM 50 (FG ON)", eofm_kib,     eofm_eval,         leaf_ops, actual_evals, pos_d6, pos_d8, true));
+    rows.push_back(benchmark_evaluator("P2Core-Lin",       p2core_kib,   p2core_lin_eval,   leaf_ops, actual_evals, pos_d6, pos_d8, false));
+    rows.push_back(benchmark_evaluator("P2Core-Lin (60st)",p2core60_kib, p2core60_lin_eval, leaf_ops, actual_evals, pos_d6, pos_d8, false));
+    rows.push_back(benchmark_evaluator("P2Core-Lin (d1)",  p2core_kib,   p2core_lin_eval,   leaf_ops, actual_evals, pos_d6, pos_d8, false, true));
+    rows.push_back(benchmark_evaluator("P2Core-Full",      p2core_kib,       p2core_full_eval,      leaf_ops, actual_evals, pos_d6, pos_d8, false));
+    rows.push_back(benchmark_evaluator("P2CoreV2-Lin (60st)", p2core_v2_60_kib, p2core_v2_60_lin_eval, leaf_ops, actual_evals, pos_d6, pos_d8, false));
 
     std::printf("\n=========================================================================================================\n");
     std::printf("Model                   Size(KiB) | Leaf1T(ns)  Leaf4T(ns)  4T+TT(ns) (Deg) |  d6 1T/4T (kNPS)  |  d8 1T/4T (kNPS)\n");

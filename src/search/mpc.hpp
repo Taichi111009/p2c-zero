@@ -11,20 +11,23 @@
 
 namespace p2c::search {
 
-// eg_d2 parity-matched shallow depth schedule:
-// Produces the exact 8 pairs: (1,3), (2,4), (1,5), (2,6), (3,7), (4,8), (3,9), (4,10)
-// and extends cleanly up to d=16: (5,11), (6,12), (5,13), (6,14), (7,15), (8,16).
+// eg_d2 parity-matched non-regressing half-depth schedule:
+// 3->1, 4->2, 5->3, 6->2, 7->3, 8->4, 9->5, 10->4, 11->5, 12->6, 13->7, 14->6, 15->7, 16->8
 inline constexpr int eg_d2_shallow_depth(int d) noexcept {
-    return (d / 2) - (((d / 2) ^ d) & 1);
+    return 2 * (d / 4) + (d & 1);
 }
 
-// Parity-matched shallow depth schedule for selective endgame search (15..28 empties).
+// Parity-matched shallow depth schedule for selective endgame search (13..30 empties).
 // Preserves (empties - ds) % 2 == 0 so side-to-move at leaf matches parity.
-// Produces: 15->3, 16->4, 17->3, 18->4, 19->5, 20->4, 21->5, 22->6, 23->5, 24->6, 25->5, 26->6, 27->7, 28->6.
+// Produces: 13->1, 14->2, 15->3, 16->2, 17->3, 18->4, 19->3, 20->4, 21->5, 22->4,
+//           23->5, 24->6, 25->5, 26->6, 27->5, 28->6, 29->7, 30->6.
 inline constexpr int eg_mpc_shallow_depth(int empties) noexcept {
-    const int q = (empties + 2) / 4;
-    const int ds = q - ((q ^ empties) & 1);
-    return (ds >= 2) ? ds : ((empties & 1) ? 3 : 2);
+    if (empties <= 14) return (empties & 1) ? 1 : 2;
+    if (empties <= 17) return (empties & 1) ? 3 : 2;
+    if (empties <= 20) return (empties & 1) ? 3 : 4;
+    if (empties <= 23) return (empties & 1) ? 5 : 4;
+    if (empties <= 28) return (empties & 1) ? 5 : 6;
+    return (empties & 1) ? 7 : 6;
 }
 
 struct MpcEntry {
@@ -48,8 +51,25 @@ public:
     static constexpr int kNumBuckets      = 6;  // ply / 10 clamped to [0, 5]
     static constexpr int kMinDepth        = 2;
     static constexpr int kMaxDepth        = 24;
-    static constexpr int kEgMpcMinEmpties = 15;
+    static constexpr int kEgMpcMinEmpties = 13;
     static constexpr int kEgMpcMaxEmpties = 30;
+
+    struct ParamMid {
+        float w0     = 1.60f;
+        float w1     = 0.0f;
+        float w2     = 0.0f;
+        float alpha  = 0.35f;
+        float beta   = 0.15f;
+        float k_tail = 1.08f;
+    };
+
+    struct ParamEg {
+        float c0     = 3.50f;
+        float c_odd  = 1.00f;
+        float gamma1 = 0.50f;
+        float gamma2 = 0.42f;
+        float k_eg   = 1.00f;
+    };
 
     static constexpr float selectivity_t(uint8_t lvl) noexcept {
         switch (lvl) {
@@ -88,7 +108,14 @@ public:
         std::array<MpcEntry, kEgMpcMaxEmpties + 1> eg_tmp{};
         std::array<float, kNumBuckets> fg_tmp{};
         fg_tmp.fill(640.0f);
+        std::array<float, kNumBuckets> mls_tmp{};
+        mls_tmp.fill(640.0f);
+        bool has_mls = false;
         std::vector<EofmFgCsvRow> eofm_fg_tmp;
+        ParamMid pmid_tmp{};
+        ParamEg  peg_tmp{};
+        bool has_pmid = false;
+        bool has_peg  = false;
 
         std::string line;
         int loaded = 0;
@@ -96,14 +123,48 @@ public:
         while (std::getline(ifs, line)) {
             if (line.empty()) continue;
 
-            // Check for # eg_mpc: / # fast_gate_sigma: / # eofm_fg: comment directives
+            // Check for # eg_mpc: / # fast_gate_sigma: / # eofm_fg: / # param_mid: / # param_eg: directives
             const size_t first_ns = line.find_first_not_of(" \t");
             if (first_ns == std::string::npos) continue;
             if (line[first_ns] == '#') {
                 const std::string eg_prefix      = "# eg_mpc:";
                 const std::string fg_prefix      = "# fast_gate_sigma:";
+                const std::string mls_prefix     = "# mean_leaf_sigma:";
                 const std::string eofm_fg_prefix = "# eofm_fg:";
-                if (line.compare(first_ns, eg_prefix.size(), eg_prefix) == 0) {
+                const std::string pmid_prefix    = "# param_mid:";
+                const std::string peg_prefix     = "# param_eg:";
+                if (line.compare(first_ns, pmid_prefix.size(), pmid_prefix) == 0) {
+                    std::string rest = line.substr(first_ns + pmid_prefix.size());
+                    for (char& ch : rest) if (ch == ',') ch = ' ';
+                    std::istringstream piss(rest);
+                    ParamMid pm{};
+                    if (piss >> pm.w0 >> pm.w1 >> pm.w2 >> pm.alpha >> pm.beta >> pm.k_tail) {
+                        if (pm.w0 > 0.05f && pm.k_tail > 0.1f) {
+                            pmid_tmp = pm;
+                            has_pmid = true;
+                        }
+                    }
+                } else if (line.compare(first_ns, peg_prefix.size(), peg_prefix) == 0) {
+                    std::string rest = line.substr(first_ns + peg_prefix.size());
+                    for (char& ch : rest) if (ch == ',') ch = ' ';
+                    std::istringstream piss(rest);
+                    std::vector<float> vals;
+                    float v = 0.0f;
+                    while (piss >> v) vals.push_back(v);
+                    ParamEg pe{};
+                    bool parsed = false;
+                    if (vals.size() >= 5u) {
+                        pe = ParamEg{vals[0], std::clamp(vals[1], 0.5f, 2.0f), vals[2], vals[3], vals[4]};
+                        parsed = true;
+                    } else if (vals.size() == 4u) {
+                        pe = ParamEg{vals[0], 1.0f, vals[1], vals[2], vals[3]};
+                        parsed = true;
+                    }
+                    if (parsed && pe.c0 > 0.05f && pe.k_eg > 0.1f) {
+                        peg_tmp = pe;
+                        has_peg = true;
+                    }
+                } else if (line.compare(first_ns, eg_prefix.size(), eg_prefix) == 0) {
                     std::string rest = line.substr(first_ns + eg_prefix.size());
                     for (char& ch : rest) {
                         if (ch == ',') ch = ' ';
@@ -125,6 +186,15 @@ public:
                         float val = 0.0f;
                         if (!(fiss >> val)) break;
                         if (val > 1.0f) fg_tmp[pb] = val;
+                    }
+                } else if (line.compare(first_ns, mls_prefix.size(), mls_prefix) == 0) {
+                    std::string rest = line.substr(first_ns + mls_prefix.size());
+                    for (char& ch : rest) if (ch == ',') ch = ' ';
+                    std::istringstream miss(rest);
+                    for (int pb = 0; pb < kNumBuckets; ++pb) {
+                        float val = 0.0f;
+                        if (!(miss >> val)) break;
+                        if (val > 1.0f) { mls_tmp[pb] = val; has_mls = true; }
                     }
                 } else if (line.compare(first_ns, eofm_fg_prefix.size(), eofm_fg_prefix) == 0) {
                     std::string rest = line.substr(first_ns + eofm_fg_prefix.size());
@@ -164,12 +234,17 @@ public:
             tmp[pb][d] = MpcEntry{a, b, sig, true};
             ++loaded;
         }
-        if (loaded == 0 && eg_loaded == 0 && eofm_fg_tmp.empty()) return false;
+        if (loaded == 0 && eg_loaded == 0 && eofm_fg_tmp.empty() && !has_pmid && !has_peg) return false;
 
         entries_ = tmp;
         eg_entries_ = eg_tmp;
         fast_gate_sigma_ = fg_tmp;
+        if (has_mls) mean_leaf_sigma_ = mls_tmp;
         eofm_fg_rows_ = std::move(eofm_fg_tmp);
+        param_mid_ = pmid_tmp;
+        param_eg_  = peg_tmp;
+        has_param_mid_ = has_pmid;
+        has_param_eg_  = has_peg;
         extrapolate_high_depths();
         extrapolate_eg_entries();
         return true;
@@ -182,11 +257,80 @@ public:
         entries_[ply_bucket][depth].valid = true;
     }
 
+    void set_param_mid(const ParamMid& pm) noexcept { param_mid_ = pm; has_param_mid_ = true; }
+    void set_param_eg(const ParamEg& pe) noexcept   { param_eg_ = pe; has_param_eg_ = true; }
+    void override_param_eg_c0(float c0, float k_eg = 1.0f) noexcept {
+        if (c0 <= 0.05f || k_eg <= 0.1f) return;
+        param_eg_.c0 = c0;
+        param_eg_.k_eg = k_eg;
+        has_param_eg_ = true;
+        for (int e = kEgMpcMinEmpties; e <= kEgMpcMaxEmpties; ++e) {
+            const int ds = eg_mpc_shallow_depth(e);
+            const float sig = eval_param_eg_units(param_eg_, e, ds);
+            eg_entries_[e] = MpcEntry{1.0f, 0.0f, sig, true};
+        }
+    }
+    bool has_param_mid() const noexcept { return has_param_mid_; }
+    bool has_param_eg() const noexcept  { return has_param_eg_; }
+    const ParamMid& param_mid() const noexcept { return param_mid_; }
+    const ParamEg&  param_eg() const noexcept  { return param_eg_; }
+
+    static float eval_param_mid_units(const ParamMid& pm, int ply, int d, int ds) noexcept {
+        const float u = static_cast<float>(std::clamp(ply, 0, 60)) / 60.0f;
+        const float base = std::max(0.25f, pm.w0 + pm.w1 * u + pm.w2 * u * u);
+        const float diff = static_cast<float>(std::max(1, d - ds)) / 4.0f;
+        const float sh   = static_cast<float>(std::max(0, ds) + 2) / 4.0f;
+        const float sig_discs = pm.k_tail * base * std::pow(diff, pm.alpha) * std::pow(sh, -pm.beta);
+        return std::max(64.0f, sig_discs * 128.0f);
+    }
+
+    static float eval_param_eg_units(const ParamEg& pe, int empties, int ds) noexcept {
+        const float diff = static_cast<float>(std::max(1, empties - ds)) / 12.0f;
+        const float sh   = static_cast<float>(std::max(0, ds) + 2) / 4.0f;
+        const float p_mul = ((empties & 1) != 0) ? pe.c_odd : 1.0f;
+        const float sig_discs = pe.k_eg * pe.c0 * p_mul * std::pow(diff, pe.gamma1) * std::pow(sh, -pe.gamma2);
+        return std::max(128.0f, sig_discs * 128.0f);
+    }
+
+    float mid_sigma_units(int ply, int d, int ds) const noexcept {
+        if (has_param_mid_) {
+            return eval_param_mid_units(param_mid_, ply, d, ds);
+        }
+        if (ds == 0) {
+            const int pb = std::clamp(ply / 10, 0, kNumBuckets - 1);
+            if (entries_[pb][2].valid) {
+                return std::max(64.0f, entries_[pb][2].sigma * std::sqrt(static_cast<float>(std::max(1, d)) * 0.5f));
+            }
+            return mean_leaf_sigma_[pb];
+        }
+        if (d >= kMinDepth && d <= kMaxDepth) {
+            const int pb = std::clamp(ply / 10, 0, kNumBuckets - 1);
+            if (entries_[pb][d].valid) return entries_[pb][d].sigma;
+        }
+        return mean_leaf_sigma(ply / 10);
+    }
+
+    float eg_sigma_units(int empties, int ds) const noexcept {
+        if (empties >= kEgMpcMinEmpties && empties <= kEgMpcMaxEmpties && eg_entries_[empties].valid) {
+            return eg_entries_[empties].sigma;
+        }
+        if (has_param_eg_) {
+            return eval_param_eg_units(param_eg_, empties, ds);
+        }
+        return 512.0f;
+    }
+
     bool get_eg_entry(int empties, MpcEntry& out) const noexcept {
         if (empties < kEgMpcMinEmpties || empties > kEgMpcMaxEmpties) return false;
-        if (!eg_entries_[empties].valid) return false;
-        out = eg_entries_[empties];
-        return true;
+        if (eg_entries_[empties].valid) {
+            out = eg_entries_[empties];
+            return true;
+        }
+        if (has_param_eg_) {
+            out = MpcEntry{1.0f, 0.0f, eval_param_eg_units(param_eg_, empties, eg_mpc_shallow_depth(empties)), true};
+            return true;
+        }
+        return false;
     }
 
     void set_eg_entry(int empties, const MpcEntry& e) noexcept {
@@ -197,6 +341,7 @@ public:
     }
 
     bool has_eg_entries() const noexcept {
+        if (has_param_eg_) return true;
         for (int e = kEgMpcMinEmpties; e <= kEgMpcMaxEmpties; ++e) {
             if (eg_entries_[e].valid) return true;
         }
@@ -273,9 +418,16 @@ public:
                 };
             }
         }
-        // Extrapolate any missing entries across 13..28 (including 21..28) from nearest same-parity valid entry.
+        // Extrapolate any missing entries across 13..30 from ParamEg (when present) or nearest same-parity valid entry.
         for (int emp = kEgMpcMinEmpties; emp <= kEgMpcMaxEmpties; ++emp) {
             if (eg_entries_[emp].valid) continue;
+            if (has_param_eg_) {
+                const int ds = eg_mpc_shallow_depth(emp);
+                eg_entries_[emp] = MpcEntry{
+                    1.0f, 0.0f, eval_param_eg_units(param_eg_, emp, ds), true
+                };
+                continue;
+            }
             int e_ref = -1;
             int best_dist = 999;
             for (int r = kEgMpcMinEmpties; r <= kEgMpcMaxEmpties; ++r) {
@@ -302,9 +454,12 @@ public:
             const MpcEntry& ref = eg_entries_[e_ref];
             const int ds = eg_mpc_shallow_depth(emp);
             const int ds_ref = eg_mpc_shallow_depth(e_ref);
+            const float g1 = param_eg_.gamma1;
+            const float g2 = param_eg_.gamma2;
             const float num = static_cast<float>(std::max(1, emp - ds));
             const float den = static_cast<float>(std::max(1, e_ref - ds_ref));
-            const float scale = std::sqrt(num / den);
+            const float scale = std::pow(num / den, g1)
+                              * std::pow(static_cast<float>(ds + 2) / static_cast<float>(ds_ref + 2), -g2);
             eg_entries_[emp] = MpcEntry{
                 ref.a, ref.b, std::max(ref.sigma * scale, 64.0f), true
             };
@@ -351,15 +506,20 @@ public:
 
     bool get_entry(int ply, int depth, MpcEntry& out) const noexcept {
         if (depth < kMinDepth || depth > kMaxDepth) return false;
+        if (has_param_mid_) {
+            out = MpcEntry{1.0f, 0.0f, eval_param_mid_units(param_mid_, ply, depth, eg_d2_shallow_depth(depth)), true};
+            return true;
+        }
         const int pb = std::clamp(ply / 10, 0, kNumBuckets - 1);
         if (!entries_[pb][depth].valid) return false;
         out = entries_[pb][depth];
         return true;
     }
 
-    float effective_t(float t_base, int empties, bool dyn_t) const noexcept {
+    float effective_t(float t_base, int empties, bool dyn_t,
+                      float dyn_t_slope = 0.05f) const noexcept {
         if (!dyn_t || empties > 24) return t_base;
-        return std::min(2.20f, t_base + 0.05f * static_cast<float>(24 - empties));
+        return std::min(2.20f, t_base + dyn_t_slope * static_cast<float>(24 - empties));
     }
 
     float neural_scale(uint16_t leaf_sigma, int ply) const noexcept {
@@ -370,16 +530,22 @@ public:
     }
 
     int calc_margin(const MpcEntry& e, float t_base, int ply, int empties,
-                    uint16_t leaf_sigma, bool dyn_t) const noexcept {
-        const float t_eff = effective_t(t_base, empties, dyn_t);
+                    uint16_t leaf_sigma, bool dyn_t,
+                    float dyn_t_slope = 0.05f) const noexcept {
+        const float t_eff = effective_t(t_base, empties, dyn_t, dyn_t_slope);
         const float scale = neural_scale(leaf_sigma, ply);
         return static_cast<int>(std::ceil(t_eff * e.sigma * scale));
     }
 
     int calc_eg_margin(const MpcEntry& e, float eg_t, int ply,
-                       uint16_t leaf_sigma = 0) const noexcept {
-        const float scale = neural_scale(leaf_sigma, ply);
-        return static_cast<int>(std::ceil(eg_t * scale * e.sigma));
+                       uint16_t leaf_sigma = 0, float sigma_mult = 1.0f) const noexcept {
+        float scale = 1.0f;
+        if (leaf_sigma > 0) {
+            const int pb = std::clamp(ply / 10, 0, kNumBuckets - 1);
+            const float mean_s = (mean_leaf_sigma_[pb] > 1.0f) ? mean_leaf_sigma_[pb] : 640.0f;
+            scale = std::clamp(static_cast<float>(leaf_sigma) / mean_s, 0.90f, 1.25f);
+        }
+        return static_cast<int>(std::ceil(eg_t * scale * sigma_mult * e.sigma));
     }
 
     bool has_eofm_fg() const noexcept { return !eofm_fg_rows_.empty(); }
@@ -395,6 +561,10 @@ private:
     std::array<float, kNumBuckets> mean_leaf_sigma_{};
     std::array<float, kNumBuckets> fast_gate_sigma_{};
     std::vector<EofmFgCsvRow> eofm_fg_rows_{};
+    ParamMid param_mid_{};
+    ParamEg  param_eg_{};
+    bool     has_param_mid_ = false;
+    bool     has_param_eg_  = false;
 };
 
 } // namespace p2c::search

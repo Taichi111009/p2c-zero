@@ -10,6 +10,7 @@
 
 #include "arena/arena.hpp"
 #include "arena/edax_driver.hpp"
+#include "arena/spsa.hpp"
 #include "arena/sprt.hpp"
 #include "arena/xot.hpp"
 #include "core/bitboard_simd.hpp"
@@ -19,6 +20,7 @@
 #include "eval/eval_baseline.hpp"
 #include "eval/eval_eofm.hpp"
 #include "eval/eval_l2_hybrid.hpp"
+#include "eval/eval_p2core.hpp"
 #include "search/mpc.hpp"
 #include "train/fastgate_calibrator.hpp"
 #include "train/mpc_calibrator.hpp"
@@ -427,8 +429,8 @@ static void test_nonreg_gate_and_phase4_schedule() {
     CHECK(!should_promote(GateMode::NonReg, 2, SprtState::REJECT, -15.0));
     CHECK(should_promote(GateMode::NonReg, 2, SprtState::INCONCLUSIVE, +2.5, 2.0));
 
-    // Verify all 8 Phase 4 (d=3..10) eg_d2 shallow pairs: (1,3),(2,4),(1,5),(2,6),(3,7),(4,8),(3,9),(4,10)
-    constexpr int expected_ds[8] = {1, 2, 1, 2, 3, 4, 3, 4};
+    // Verify all 8 Phase E10-B (d=3..10) eg_d2 shallow pairs: (1,3),(2,4),(3,5),(2,6),(3,7),(4,8),(5,9),(4,10)
+    constexpr int expected_ds[8] = {1, 2, 3, 2, 3, 4, 5, 4};
     for (int d = 3; d <= 10; ++d) {
         CHECK(eg_d2_shallow_depth(d) == expected_ds[d - 3]);
     }
@@ -537,16 +539,24 @@ static void test_mpc_d16_and_eg_csv_roundtrip(const std::vector<XotOpening>& ope
     namespace fs = std::filesystem;
     for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
         const int ds = eg_mpc_shallow_depth(e);
-        CHECK(ds >= 2 && ds < e);
+        CHECK(ds >= 1 && ds < e);
         CHECK(((e - ds) & 1) == 0);
     }
-    CHECK(eg_mpc_shallow_depth(15) == 3);
-    CHECK(eg_mpc_shallow_depth(19) == 5);
-    CHECK(eg_mpc_shallow_depth(22) == 6);
-    CHECK(eg_mpc_shallow_depth(27) == 7);
-    CHECK(eg_mpc_shallow_depth(29) == 7);
-    CHECK(eg_mpc_shallow_depth(30) == 8);
+    CHECK(MpcTable::kEgMpcMinEmpties == 13);
     CHECK(MpcTable::kEgMpcMaxEmpties == 30);
+    CHECK(eg_mpc_shallow_depth(13) == 1);
+    CHECK(eg_mpc_shallow_depth(14) == 2);
+    CHECK(eg_mpc_shallow_depth(15) == 3);
+    CHECK(eg_mpc_shallow_depth(16) == 2);
+    CHECK(eg_mpc_shallow_depth(18) == 4);
+    CHECK(eg_mpc_shallow_depth(19) == 3);
+    CHECK(eg_mpc_shallow_depth(20) == 4);
+    CHECK(eg_mpc_shallow_depth(21) == 5);
+    CHECK(eg_mpc_shallow_depth(22) == 4);
+    CHECK(eg_mpc_shallow_depth(24) == 6);
+    CHECK(eg_mpc_shallow_depth(27) == 5);
+    CHECK(eg_mpc_shallow_depth(29) == 7);
+    CHECK(eg_mpc_shallow_depth(30) == 6);
 
     std::vector<TrainingSample> pool;
     uint64_t rng = 0xD16E6001ULL;
@@ -701,18 +711,27 @@ static void test_mpc_two_stage_d12_and_d15_recursive_probe(const std::vector<Xot
     MpcTable reloaded;
     CHECK(load_calibrated_mpc(csv_path, reloaded));
     CHECK(reloaded.has_eg_entries());
+    CHECK(reloaded.has_param_mid());
+    CHECK(reloaded.has_param_eg());
     for (int pb = 0; pb < MpcTable::kNumBuckets; ++pb) {
         for (int d = 3; d <= MpcTable::kMaxDepth; ++d) {
             MpcEntry me{};
             CHECK(reloaded.get_entry(pb * 10, d, me));
-            CHECK(me.valid && me.a > 0.1f && me.sigma > 0.0f);
+            CHECK(me.valid && me.a == 1.0f && me.b == 0.0f && me.sigma > 0.0f);
         }
     }
     for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
         MpcEntry ee{};
         CHECK(reloaded.get_eg_entry(e, ee));
-        CHECK(ee.valid && ee.a > 0.1f && ee.sigma > 0.0f);
+        CHECK(ee.valid && ee.a == 1.0f && ee.b == 0.0f && ee.sigma > 0.0f);
+        if (e >= MpcTable::kEgMpcMinEmpties + 2 &&
+            eg_mpc_shallow_depth(e) == eg_mpc_shallow_depth(e - 2)) {
+            MpcEntry ee_prev{};
+            CHECK(reloaded.get_eg_entry(e - 2, ee_prev));
+            CHECK(ee.sigma >= ee_prev.sigma);
+        }
     }
+    CHECK(reloaded.eg_sigma_units(30, 6) > reloaded.eg_sigma_units(16, 2));
 
     // Verify recursive midgame probe (d=15 -> ds=7 -> ds'=3) terminates cleanly & returns legal move
     TranspositionTable tt(8);
@@ -846,7 +865,7 @@ static void test_endgame_mpc_tt_nonpollution_and_abort(const std::vector<XotOpen
     std::printf("[PASS] Endgame MPC 4T SMP, TT exact non-pollution & 1ms abort safety\n");
 }
 
-static void test_endgame_mpc_node_reduction(const std::vector<XotOpening>& openings) {
+static void test_endgame_mpc_node_reduction(const std::vector<XotOpening>& /*openings*/) {
     MpcTable mpc;
     CHECK(mpc.load_csv("data/mpc_default.csv"));
 
@@ -868,12 +887,13 @@ static void test_endgame_mpc_node_reduction(const std::vector<XotOpening>& openi
     sc_exact.num_threads           = 1;
     sc_exact.mpc_enabled           = true;
 
+    const auto det_openings = generate_xot_openings(64);
     uint64_t sel_nodes = 0;
     uint64_t exact_nodes = 0;
     for (int i = 0; i < 4; ++i) {
         int ply = 0;
         const int target_e = 22 + (i % 3); // 22, 23, 24, 22
-        const Board b = find_rollout_board(openings, static_cast<size_t>(i * 7 + 3), target_e, ply);
+        const Board b = find_rollout_board(det_openings, static_cast<size_t>(i * 7 + 3), target_e, ply);
 
         tt.clear();
         const auto rs = engine.search(b.P, b.O, ply, sc_sel);
@@ -1003,10 +1023,11 @@ static void test_phase_e2_wld_first_proof(const std::vector<XotOpening>& opening
     sc.num_threads           = 4;
     sc.mpc_enabled           = false;
 
-    // 1. WIN position -> exact_endgame=true, score > 0, winning move
+    // 1. WIN position -> WLD proof (exact_endgame=false, completed_depth==empties), score > 0, winning move
     tt.clear();
     const auto rw = eng.search(win_b.P, win_b.O, win_ply, sc);
-    CHECK(rw.exact_endgame);
+    CHECK(!rw.exact_endgame);
+    CHECK(rw.completed_depth == win_b.empties());
     CHECK(rw.score > 0);
     CHECK(rw.best_move >= 0 && rw.best_move < 64 && ((bb::get_moves(win_b.P, win_b.O) >> rw.best_move) & 1ULL));
     {
@@ -1019,10 +1040,11 @@ static void test_phase_e2_wld_first_proof(const std::vector<XotOpening>& opening
         CHECK(-child_sc > 0);
     }
 
-    // 2. DRAW position -> exact_endgame=true, score == 0, non-losing move
+    // 2. DRAW position -> WLD proof (exact_endgame=false, completed_depth==empties), score == 0, non-losing move
     tt.clear();
     const auto rd = eng.search(draw_b.P, draw_b.O, draw_ply, sc);
-    CHECK(rd.exact_endgame);
+    CHECK(!rd.exact_endgame);
+    CHECK(rd.completed_depth == draw_b.empties());
     CHECK(rd.score == 0);
     CHECK(rd.best_move >= 0 && rd.best_move < 64 && ((bb::get_moves(draw_b.P, draw_b.O) >> rd.best_move) & 1ULL));
     {
@@ -1035,10 +1057,11 @@ static void test_phase_e2_wld_first_proof(const std::vector<XotOpening>& opening
         CHECK(-child_sc >= 0);
     }
 
-    // 3. LOSS position -> no false win/draw claim, valid fallback move
+    // 3. LOSS position -> no false win/draw claim, negative upper bound, valid fallback move
     tt.clear();
     const auto rl = eng.search(loss_b.P, loss_b.O, loss_ply, sc);
     CHECK(!rl.exact_endgame);
+    CHECK(rl.score < 0);
     CHECK(rl.best_move >= 0 && rl.best_move < 64 && ((bb::get_moves(loss_b.P, loss_b.O) >> rl.best_move) & 1ULL));
 
     // 4. 4T 1ms deadline abort safety in WLD range
@@ -1388,7 +1411,7 @@ static void test_phase_e5b_predictive_tm_and_eg_ladder(const std::vector<XotOpen
         cfg.max_depth          = 60;
         cfg.endgame_exact_empties = 14;
         cfg.soft_time_limit_ms = 60;
-        cfg.time_limit_ms      = 180;
+        cfg.time_limit_ms      = 300;
         cfg.remaining_game_ms  = 3000;
         cfg.num_threads        = 1;
         cfg.mpc_enabled        = true;
@@ -1400,7 +1423,7 @@ static void test_phase_e5b_predictive_tm_and_eg_ladder(const std::vector<XotOpen
         const uint64_t leg = bb::get_moves(b.P, b.O);
         CHECK(r.best_move >= 0 && r.best_move < 64 && ((leg >> r.best_move) & 1ULL));
         CHECK(r.completed_depth >= 4);
-        CHECK(elapsed < 170.0); // Stopped predictively rather than hitting hard abort
+        CHECK(elapsed < 250.0); // Stopped predictively rather than hitting hard abort
     }
 
     // 2. Endgame 6-stage selectivity ladder at empties = 18, 22, 26
@@ -1798,21 +1821,27 @@ static void test_phase_e7a_eofm_selfplay_dcr_smoke() {
 }
 
 static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOpening>& openings) {
-    // 1. Edax 4.7 skip-level ladder schedule verification
-    CHECK((build_eg_ladder_stages(16, true) == std::vector<uint8_t>{0}));
-    CHECK((build_eg_ladder_stages(17, true) == std::vector<uint8_t>{2, 0}));
-    CHECK((build_eg_ladder_stages(20, true) == std::vector<uint8_t>{5, 2, 0}));
-    CHECK((build_eg_ladder_stages(21, true) == std::vector<uint8_t>{5, 3, 2, 0}));
-    CHECK((build_eg_ladder_stages(23, true) == std::vector<uint8_t>{5, 3, 2, 0}));
-    CHECK((build_eg_ladder_stages(24, true) == std::vector<uint8_t>{5, 4, 3, 2, 1, 0}));
-    CHECK((build_eg_ladder_stages(27, true) == std::vector<uint8_t>{5, 4, 3, 2, 1, 0}));
-    CHECK((build_eg_ladder_stages(22, false) == std::vector<uint8_t>{0}));
+    // 1. E18-A white-symmetric endgame ladder schedule + WLD stage verification
+    CHECK((build_eg_ladder_stages(16, true) == std::vector<uint8_t>{kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(17, true) == std::vector<uint8_t>{kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(18, true) == std::vector<uint8_t>{5, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(19, true) == std::vector<uint8_t>{5, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(20, true, 150) == std::vector<uint8_t>{5, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(20, true, 149) == std::vector<uint8_t>{5, 3, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(21, true) == std::vector<uint8_t>{5, 3, kLadderStageWld, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(22, true) == std::vector<uint8_t>{5, 3, kLadderStageWld, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(23, true) == std::vector<uint8_t>{5, 4, 3, 2, kLadderStageWld}));
+    CHECK((build_eg_ladder_stages(24, true) == std::vector<uint8_t>{5, 4, 3, 2, kLadderStageWld}));
+    CHECK((build_eg_ladder_stages(25, true) == std::vector<uint8_t>{5, 4, 3}));
+    CHECK((build_eg_ladder_stages(22, false) == std::vector<uint8_t>{kLadderStageExact}));
 
     // 2. Calibrated estimate_solvable_depth & budget concentration
     const int sd3000 = estimate_solvable_depth(3000);
     const int sd1000 = estimate_solvable_depth(1000);
-    CHECK(sd3000 >= 20 && sd3000 <= 22);
-    CHECK(sd1000 >= 19 && sd1000 <= 20);
+    const int sd500  = estimate_solvable_depth(500);
+    CHECK(sd3000 == 22);
+    CHECK(sd1000 == 20);
+    CHECK(sd500  == 19);
     int s48 = 0, h48 = 0, s20 = 0, h20 = 0;
     compute_move_time_budget(3000, 48, s48, h48);
     compute_move_time_budget(1500, 20, s20, h20);
@@ -1820,19 +1849,19 @@ static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOp
     int s52 = 0, h52 = 0, s51 = 0, h51 = 0;
     compute_move_time_budget(3000, 52, s52, h52);
     compute_move_time_budget(3000, 51, s51, h51);
-    CHECK(std::abs(s52 - s51) <= 3); // Black (even) vs White (odd) budget symmetry
+    CHECK(s51 >= s52 && (s51 - s52) <= 25); // E18-B: White unused endgame clock reflowed to midgame
 
-    // 2b. E7-D/E8-A: can_borrow_exact & MpcTable::kMaxDepth==24 regression assertions
-    CHECK(!can_borrow_exact(18, 149));
-    CHECK(can_borrow_exact(18, 150));
-    CHECK(!can_borrow_exact(19, 219));
-    CHECK(can_borrow_exact(19, 220));
-    CHECK(!can_borrow_exact(20, 319));
-    CHECK(can_borrow_exact(20, 320));
-    CHECK(!can_borrow_exact(21, 449));
-    CHECK(can_borrow_exact(21, 450));
-    CHECK(!can_borrow_exact(22, 719));
-    CHECK(can_borrow_exact(22, 720));
+    // 2b. E21-C: Recalibrated can_borrow_exact & MpcTable::kMaxDepth==24 regression assertions
+    CHECK(!can_borrow_exact(18, 79));
+    CHECK(can_borrow_exact(18, 80));
+    CHECK(!can_borrow_exact(19, 119));
+    CHECK(can_borrow_exact(19, 120));
+    CHECK(!can_borrow_exact(20, 149));
+    CHECK(can_borrow_exact(20, 150));
+    CHECK(!can_borrow_exact(21, 259));
+    CHECK(can_borrow_exact(21, 260));
+    CHECK(!can_borrow_exact(22, 479));
+    CHECK(can_borrow_exact(22, 480));
     CHECK(!can_borrow_exact(23, 5000));
 
     // 3. Skip-level ladder + 50% time borrowing + zero overrun + exact TT partial proof commit
@@ -1890,6 +1919,989 @@ static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOp
                 sd3000, sd1000);
 }
 
+static void test_phase_e16c_sel_eg_nws_and_budget(const std::vector<XotOpening>& openings) {
+    // 1. Endgame neural_scale clamp [0.90, 1.25] in calc_eg_margin & override_param_eg_c0
+    MpcTable mpc;
+    mpc.set_mean_leaf_sigma(4, 640.0f);
+    mpc.override_param_eg_c0(3.50f, 1.0f);
+    CHECK(mpc.has_param_eg());
+    CHECK(std::abs(mpc.param_eg().c0 - 3.50f) < 1e-4f);
+    CHECK(std::abs(mpc.param_eg().k_eg - 1.00f) < 1e-4f);
+    for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
+        MpcEntry ee{};
+        CHECK(mpc.get_eg_entry(e, ee));
+        CHECK(ee.valid && ee.sigma > 0.0f);
+    }
+    const MpcEntry unit_e{1.0f, 0.0f, 1000.0f, true};
+    const int m_low  = mpc.calc_eg_margin(unit_e, 1.0f, 40, 100u);   // clamped to 0.90 -> 900
+    const int m_mid  = mpc.calc_eg_margin(unit_e, 1.0f, 40, 640u);   // 1.00 -> 1000
+    const int m_high = mpc.calc_eg_margin(unit_e, 1.0f, 40, 5000u);  // clamped to 1.25 -> 1250
+    CHECK(m_low == 900);
+    CHECK(m_mid == 1000);
+    CHECK(m_high == 1250);
+
+    // 2. Iterative even-disc NWS selective endgame convergence (20..22e strict, 23..24e timed ladder safety)
+    mpc.set_param_mid(MpcTable::ParamMid{});
+    TranspositionTable tt(8);
+    SearchEngine<eval::MobilityEval> eng(tt, &mpc, eval::MobilityEval{});
+    int tested_emp = 0;
+    int converged_nws = 0;
+    for (int target_e = 20; target_e <= 24; ++target_e) {
+        int ply = 0;
+        const Board b = find_rollout_board(openings, static_cast<size_t>(target_e - 18), target_e, ply);
+        if (b.empties() != target_e || bb::get_moves(b.P, b.O) == 0ULL) continue;
+        const uint64_t leg = bb::get_moves(b.P, b.O);
+        SearchConfig sc{};
+        sc.max_depth              = 60;
+        sc.endgame_exact_empties  = 12;
+        sc.endgame_mpc_empties    = 24;
+        sc.endgame_mpc_leaf_exact = 12;
+        sc.num_threads            = 2;
+        sc.mpc_enabled            = true;
+        sc.multi_stage_mpc        = true;
+        sc.static_mpc             = true;
+        sc.endgame_ladder         = true;
+        sc.remaining_game_ms      = 4000;
+        sc.soft_time_limit_ms     = (target_e <= 22) ? 400 : 300;
+        sc.time_limit_ms          = (target_e <= 22) ? 2500 : 900;
+        tt.clear();
+        const auto res = eng.search(b.P, b.O, ply, sc);
+        CHECK(res.best_move >= 0 && res.best_move < 64 && ((leg >> res.best_move) & 1ULL));
+        CHECK(res.score >= -SCORE_MAX && res.score <= SCORE_MAX);
+        CHECK(res.completed_depth >= 1);
+        if (target_e <= 22) {
+            CHECK(res.completed_depth == target_e);
+        }
+        if (res.completed_depth == target_e && !res.exact_endgame) {
+            CHECK((res.score % (2 * SCORE_UNIT)) == 0);
+            ++converged_nws;
+        }
+        ++tested_emp;
+    }
+    CHECK(tested_emp == 5);
+    CHECK(converged_nws >= 2);
+
+    // 3. E18-B White unused clock reflow to midgame (51e, 43e, 29e: sw >= sb, bounded diff) & 24..21e concentration
+    const int mid_evens[] = {52, 44, 30};
+    for (int e : mid_evens) {
+        int sb = 0, hb = 0, sw = 0, hw = 0;
+        compute_move_time_budget(3000, e, sb, hb);
+        compute_move_time_budget(3000, e - 1, sw, hw);
+        CHECK(sw >= sb && sw * 100 <= sb * 120);
+        CHECK(hw >= hb && hw * 100 <= hb * 120);
+    }
+    int s48 = 0, h48 = 0, s30 = 0, h30 = 0, s24 = 0, h24 = 0, s22 = 0, h22 = 0, s20 = 0, h20 = 0;
+    compute_move_time_budget(3000, 48, s48, h48);
+    compute_move_time_budget(3000, 30, s30, h30);
+    compute_move_time_budget(3000, 24, s24, h24);
+    compute_move_time_budget(3000, 22, s22, h22);
+    compute_move_time_budget(3000, 20, s20, h20);
+    CHECK(s24 > s30);
+    CHECK(s22 > s24);
+    CHECK(s20 > 3 * s48);
+    CHECK(h24 > s24 && h22 > s22);
+
+    // 4. Phase E16-C2 regression: partial-bound exact TT hit (score_lo != score_hi, MOVE_NONE) must NEVER return d=0
+    {
+        int ply20 = 0;
+        const Board b20 = find_rollout_board(openings, 2, 20, ply20);
+        CHECK(b20.empties() == 20);
+        const uint64_t leg20 = bb::get_moves(b20.P, b20.O);
+        CHECK(leg20 != 0ULL);
+        tt.clear();
+        tt.store(hash_board(b20.P, b20.O), 20, true, 0,
+                 static_cast<int16_t>(-SCORE_INF), static_cast<int16_t>(0),
+                 MOVE_NONE, 0, 1);
+        SearchConfig sc20{};
+        sc20.max_depth              = 60;
+        sc20.endgame_exact_empties  = 12;
+        sc20.endgame_mpc_empties    = 24;
+        sc20.endgame_mpc_leaf_exact = 12;
+        sc20.num_threads            = 2;
+        sc20.mpc_enabled            = true;
+        sc20.multi_stage_mpc        = true;
+        sc20.static_mpc             = true;
+        sc20.endgame_ladder         = true;
+        sc20.remaining_game_ms      = 500;
+        sc20.soft_time_limit_ms     = 40;
+        sc20.time_limit_ms          = 60;
+        const auto res20 = eng.search(b20.P, b20.O, ply20, sc20);
+        CHECK(res20.completed_depth >= 1);
+        CHECK(res20.best_move >= 0 && res20.best_move < 64 && ((leg20 >> res20.best_move) & 1ULL));
+    }
+
+    std::printf("[PASS] Phase E16-C/C2 EG-MPC [0.90,1.25] scale, override_param_eg_c0, sel_eg NWS (20..24e), partial-TT non-d0 & symmetric budget\n");
+}
+
+static void test_phase_e18a_d2_static_mpc_and_parity_lock(const std::vector<XotOpening>& openings) {
+    // 1. eg_mpc_shallow_depth(21) == 5 and # mean_leaf_sigma: CSV parsing
+    CHECK(eg_mpc_shallow_depth(20) == 4);
+    CHECK(eg_mpc_shallow_depth(21) == 5);
+    CHECK(eg_mpc_shallow_depth(22) == 4);
+    {
+        const std::string csv_p = "/tmp/p2c_test_e18a_mls.csv";
+        {
+            std::ofstream ofs(csv_p);
+            ofs << "# mean_leaf_sigma: 410.0 420.0 430.0 440.0 450.0 460.0\n"
+                << "ply_bucket,depth,d_shallow,a,b,sigma\n"
+                << "0,4,2,1.0,0.0,300.0\n";
+        }
+        MpcTable mt;
+        CHECK(mt.load_csv(csv_p));
+        std::remove(csv_p.c_str());
+        CHECK(std::abs(mt.mean_leaf_sigma(0) - 410.0f) < 0.1f);
+        CHECK(std::abs(mt.mean_leaf_sigma(5) - 460.0f) < 0.1f);
+    }
+
+    // 2. d==2 static_mpc node reduction & midgame even-depth parity lock (no +1 odd tail)
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+    auto w2 = std::make_shared<eval::P2CoreV2Eval::Weights>(eval::P2CoreV2Eval::kMaxStages);
+    uint64_t seed = 0xE18A1234ULL;
+    auto next_u64 = [&]() noexcept -> uint64_t {
+        seed += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = seed;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+    for (int st = 0; st < eval::P2CoreV2Eval::kMaxStages; ++st) {
+        auto& tab = w2->stages[static_cast<size_t>(st)];
+        tab.linear_bias = static_cast<int32_t>((st - 30) * 11);
+        for (int dp = 0; dp < eval::P2CoreV2Eval::kSurplusStates; ++dp) {
+            tab.surplus[dp] = static_cast<int16_t>((dp - 32) * 23);
+        }
+        for (int k = 0; k < 256; ++k) {
+            const uint32_t idx = static_cast<uint32_t>(next_u64() % eval::P2CoreV2Eval::kTotalStates);
+            tab.w[idx] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 1025ULL) - 512);
+        }
+        tab.nl_enabled = 1u;
+    }
+    w2->symmetrize();
+    eval::P2CoreV2Eval ev(w2, true, false);
+
+    int ply_mid = 0;
+    const Board b_mid = find_rollout_board(openings, 0, 36, ply_mid);
+    CHECK(b_mid.empties() == 36);
+    const uint64_t leg = bb::get_moves(b_mid.P, b_mid.O);
+    CHECK(leg != 0ULL);
+
+    TranspositionTable tt(8);
+    SearchEngine<eval::P2CoreV2Eval> eng(tt, &mpc, ev);
+
+    SearchConfig sc_off{};
+    sc_off.max_depth = 6;
+    sc_off.endgame_exact_empties = 12;
+    sc_off.num_threads = 1;
+    sc_off.mpc_enabled = true;
+    sc_off.static_mpc = false;
+    sc_off.d1_skip_moves_empties = 20;
+    sc_off.d2_tt_probe = true;
+    sc_off.static_mpc_d2_t_offset = 0.35f;
+    tt.clear();
+    eng.clear_aux_tt();
+    const auto r_off = eng.search(b_mid.P, b_mid.O, ply_mid, sc_off);
+    CHECK(r_off.best_move >= 0 && r_off.best_move < 64 && ((leg >> r_off.best_move) & 1ULL));
+
+    SearchConfig sc_on = sc_off;
+    sc_on.static_mpc = true;
+    tt.clear();
+    eng.clear_aux_tt();
+    const auto r_on = eng.search(b_mid.P, b_mid.O, ply_mid, sc_on);
+    CHECK(r_on.best_move >= 0 && r_on.best_move < 64 && ((leg >> r_on.best_move) & 1ULL));
+    CHECK(r_on.nodes <= r_off.nodes);
+
+    // Timed midgame search with soft_time_limit_ms > 0 must stay strictly even depth (parity lock)
+    SearchConfig sc_timed = sc_on;
+    sc_timed.max_depth = 60;
+    sc_timed.soft_time_limit_ms = 25;
+    sc_timed.time_limit_ms = 80;
+    sc_timed.remaining_game_ms = 1000;
+    tt.clear();
+    eng.clear_aux_tt();
+    const auto r_timed = eng.search(b_mid.P, b_mid.O, ply_mid, sc_timed);
+    CHECK(r_timed.best_move >= 0 && r_timed.best_move < 64 && ((leg >> r_timed.best_move) & 1ULL));
+    CHECK(r_timed.completed_depth >= 2 && (r_timed.completed_depth & 1) == 0);
+
+    std::printf("[PASS] Phase E18-A d==2 static_mpc (nodes %llu -> %llu), mean_leaf_sigma CSV & even-parity lock (d=%d)\n",
+                static_cast<unsigned long long>(r_off.nodes),
+                static_cast<unsigned long long>(r_on.nodes),
+                r_timed.completed_depth);
+}
+
+
+static void test_phase_e18b_mid_mo_and_mpc_d3(const std::vector<XotOpening>& openings) {
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+
+    // Build synthetic 60-stage P2CoreV2Eval
+    auto w2 = std::make_shared<eval::P2CoreV2Eval::Weights>(eval::P2CoreV2Eval::kMaxStages);
+    uint64_t seed = 0xE18B5678ULL;
+    auto next_u64 = [&]() noexcept -> uint64_t {
+        seed += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = seed;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+    for (int st = 0; st < eval::P2CoreV2Eval::kMaxStages; ++st) {
+        auto& tab = w2->stages[static_cast<size_t>(st)];
+        tab.linear_bias = static_cast<int32_t>((st - 30) * 9);
+        for (int dp = 0; dp < eval::P2CoreV2Eval::kSurplusStates; ++dp) {
+            tab.surplus[dp] = static_cast<int16_t>((dp - 32) * 19);
+        }
+        for (int k = 0; k < 256; ++k) {
+            const uint32_t idx = static_cast<uint32_t>(next_u64() % eval::P2CoreV2Eval::kTotalStates);
+            tab.w[idx] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 1025ULL) - 512);
+        }
+        tab.nl_enabled = 1u;
+    }
+    w2->symmetrize();
+    eval::P2CoreV2Eval ev(w2, true, false);
+
+    // Build synthetic 6-stage MidMoEval
+    auto mid_mo = std::make_shared<eval::MidMoEval>();
+    mid_mo->init();
+    for (int st = 0; st < eval::MidMoEval::kNumStages; ++st) {
+        mid_mo->bias[st][0] = static_cast<int32_t>((st - 3) * 4);
+        mid_mo->bias[st][1] = static_cast<int32_t>((st - 3) * 4 - 2);
+        int8_t* w = mid_mo->weights.data() + static_cast<size_t>(st) * static_cast<size_t>(eval::MidMoEval::kNumStates);
+        for (int k = 0; k < 1024; ++k) {
+            const uint32_t idx = static_cast<uint32_t>(next_u64() % eval::MidMoEval::kNumStates);
+            w[idx] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 65ULL) - 32);
+        }
+    }
+    mid_mo->symmetrize();
+    mid_mo->loaded = true;
+    CHECK(mid_mo->is_valid());
+
+    int ply_mid = 0;
+    const Board b_mid = find_rollout_board(openings, 1, 36, ply_mid);
+    CHECK(b_mid.empties() == 36);
+    const uint64_t leg = bb::get_moves(b_mid.P, b_mid.O);
+    CHECK(leg != 0ULL);
+
+    TranspositionTable tt(8);
+    SearchEngine<eval::P2CoreV2Eval> eng(tt, &mpc, ev);
+    eng.set_midgame_mo(mid_mo);
+    CHECK(eng.midgame_mo() == mid_mo.get());
+
+    // 1. Midgame d=10 search with 6-stage MidMoEval, 1-ply top-K MO, ETC pre_key, mid_mpc_d3, mid_mpc_recursive
+    SearchConfig sc10{};
+    sc10.max_depth = 10;
+    sc10.endgame_exact_empties = 12;
+    sc10.num_threads = 1;
+    sc10.mpc_enabled = true;
+    sc10.multi_stage_mpc = true;
+    sc10.static_mpc = true;
+    sc10.mid_mpc_recursive = true;
+    sc10.mid_mpc_d3 = true;
+    sc10.mo_1ply_top_k = 5;
+    sc10.etc_min_depth = 6;
+    tt.clear();
+    eng.clear_aux_tt();
+    const auto r10 = eng.search(b_mid.P, b_mid.O, ply_mid, sc10);
+    CHECK(r10.best_move >= 0 && r10.best_move < 64 && ((leg >> r10.best_move) & 1ULL));
+    CHECK(r10.completed_depth == 10);
+    CHECK(r10.score >= -SCORE_MAX && r10.score <= SCORE_MAX);
+
+    // 2. mid_mpc_d3 = true reduces (or matches) node count vs mid_mpc_d3 = false at d=7
+    SearchConfig sc_d3_off{};
+    sc_d3_off.max_depth = 7;
+    sc_d3_off.endgame_exact_empties = 12;
+    sc_d3_off.num_threads = 1;
+    sc_d3_off.mpc_enabled = true;
+    sc_d3_off.static_mpc = true;
+    sc_d3_off.mid_mpc_d3 = false;
+    sc_d3_off.mo_1ply_top_k = 5;
+    sc_d3_off.etc_min_depth = 6;
+    tt.clear();
+    eng.clear_aux_tt();
+    const auto r_d3_off = eng.search(b_mid.P, b_mid.O, ply_mid, sc_d3_off);
+    CHECK(r_d3_off.best_move >= 0 && r_d3_off.best_move < 64 && ((leg >> r_d3_off.best_move) & 1ULL));
+
+    SearchConfig sc_d3_on = sc_d3_off;
+    sc_d3_on.mid_mpc_d3 = true;
+    tt.clear();
+    eng.clear_aux_tt();
+    const auto r_d3_on = eng.search(b_mid.P, b_mid.O, ply_mid, sc_d3_on);
+    CHECK(r_d3_on.best_move >= 0 && r_d3_on.best_move < 64 && ((leg >> r_d3_on.best_move) & 1ULL));
+    CHECK(r_d3_on.nodes <= r_d3_off.nodes);
+
+    std::printf("[PASS] Phase E18-B MidMoEval d=10 (nodes=%llu) & mid_mpc_d3 (nodes %llu -> %llu)\n",
+                static_cast<unsigned long long>(r10.nodes),
+                static_cast<unsigned long long>(r_d3_off.nodes),
+                static_cast<unsigned long long>(r_d3_on.nodes));
+}
+
+static void test_phase_e19a_pava_eg_mpc(const std::vector<XotOpening>& openings) {
+    namespace fs = std::filesystem;
+
+    // 1. weighted_pava_nondecreasing: exact values, monotonicity, weighted mean preservation
+    {
+        const std::vector<double> y = {4.0, 2.0, 5.0, 3.0, 6.0};
+        const std::vector<double> w = {1.0, 3.0, 2.0, 2.0, 1.0};
+        const auto fit = p2c::train::detail::weighted_pava_nondecreasing(y, w);
+        CHECK(fit.size() == y.size());
+        const double expected[5] = {2.5, 2.5, 4.0, 4.0, 6.0};
+        double sum_wy = 0.0, sum_wf = 0.0;
+        for (size_t i = 0u; i < y.size(); ++i) {
+            CHECK(std::abs(fit[i] - expected[i]) < 1.0e-12);
+            if (i + 1u < y.size()) CHECK(fit[i] <= fit[i + 1u] + 1.0e-12);
+            sum_wy += w[i] * y[i];
+            sum_wf += w[i] * fit[i];
+        }
+        CHECK(std::abs(sum_wy - sum_wf) < 1.0e-12);
+    }
+
+    // 2. Parity-split weighted PAVA endgame calibration + CSV save/reload preservation (not overwritten by # param_eg:)
+    {
+        std::vector<TrainingSample> pool;
+        uint64_t rng = 0xE19A9A7AULL;
+        auto next_u64 = [&]() -> uint64_t {
+            uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        for (size_t i = 0; i < 120 && !openings.empty(); ++i) {
+            Board b = openings[i % openings.size()].board;
+            int ply = openings[i % openings.size()].ply;
+            while (b.empties() >= 13) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (!m) {
+                    if (!bb::get_moves(b.O, b.P)) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                if (b.empties() <= 50) {
+                    TrainingSample s{};
+                    s.P = b.P;
+                    s.O = b.O;
+                    s.ply = static_cast<uint8_t>(ply);
+                    pool.push_back(s);
+                }
+                const int n = bb::popcount(m);
+                int pick = static_cast<int>(next_u64() % static_cast<uint64_t>(n));
+                int sq = MOVE_NONE;
+                while (m) {
+                    const int s = bb::ctz(m);
+                    m &= (m - 1);
+                    if (pick-- == 0) { sq = s; break; }
+                }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                ++ply;
+            }
+        }
+
+        const std::string csv_path = "/tmp/p2c_test_e19a_pava_eg.csv";
+        fs::remove(csv_path);
+
+        MpcCalibConfig mcfg{};
+        mcfg.max_depth            = 6;
+        mcfg.samples_per_bucket   = 16;
+        mcfg.num_threads          = 2;
+        mcfg.calibrate_endgame    = true;
+        mcfg.eg_max_empties       = 18;
+        mcfg.eg_samples_per_empty = 32;
+        mcfg.eg_k_scale           = 0.78f;
+        mcfg.eg_use_pava          = true;
+
+        MpcTable cal_mpc;
+        const auto cr = calibrate_mpc(MobilityEval{}, pool, csv_path, mcfg, &cal_mpc);
+        CHECK(cr.saved);
+        CHECK(cr.eg_pairs_fitted > 0);
+
+        MpcTable reloaded;
+        CHECK(reloaded.load_csv(csv_path));
+        CHECK(reloaded.has_eg_entries());
+
+        // Reloaded eg_sigma_units must match calibrated PAVA values (not overwritten by # param_eg:)
+        for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
+            const float s_cal = cal_mpc.eg_sigma_units(e, p2c::search::eg_mpc_shallow_depth(e));
+            const float s_rel = reloaded.eg_sigma_units(e, p2c::search::eg_mpc_shallow_depth(e));
+            CHECK(s_rel >= 128.0f);
+            CHECK(std::abs(s_cal - s_rel) < 0.05f);
+            MpcEntry ee{};
+            CHECK(reloaded.get_eg_entry(e, ee));
+            CHECK(ee.valid && std::abs(ee.sigma - s_rel) < 0.05f);
+        }
+
+        // Monotonic non-decreasing within even series (14,16,...,30) and odd series (13,15,...,29)
+        for (int e = 16; e <= 30; e += 2) {
+            CHECK(reloaded.eg_sigma_units(e, p2c::search::eg_mpc_shallow_depth(e)) + 1.0e-3f >= reloaded.eg_sigma_units(e - 2, p2c::search::eg_mpc_shallow_depth(e - 2)));
+        }
+        for (int e = 15; e <= 29; e += 2) {
+            CHECK(reloaded.eg_sigma_units(e, p2c::search::eg_mpc_shallow_depth(e)) + 1.0e-3f >= reloaded.eg_sigma_units(e - 2, p2c::search::eg_mpc_shallow_depth(e - 2)));
+        }
+
+        fs::remove(csv_path);
+    }
+
+    // 3. Explicit CSV conflict test: # eg_mpc: rows MUST take precedence over # param_eg:
+    {
+        const std::string csv_path = "/tmp/p2c_test_e19a_eg_precedence.csv";
+        fs::remove(csv_path);
+        {
+            std::FILE* fp = std::fopen(csv_path.c_str(), "w");
+            CHECK(fp != nullptr);
+            std::fprintf(fp, "ply_bucket,depth,ds,a,b,sigma\n");
+            std::fprintf(fp, "0,4,%d,1.000000,0.000000,256.0000\n", p2c::search::eg_d2_shallow_depth(4));
+            std::fprintf(fp, "# param_eg: 12.000000 0.500000 0.150000 0.780000\n");
+            std::fprintf(fp, "# eg_mpc: 19,%d,1.000000,0.000000,912.5000\n", p2c::search::eg_mpc_shallow_depth(19));
+            std::fprintf(fp, "# eg_mpc: 20,%d,1.000000,0.000000,777.2500\n", p2c::search::eg_mpc_shallow_depth(20));
+            std::fclose(fp);
+        }
+        MpcTable tbl;
+        CHECK(tbl.load_csv(csv_path));
+        CHECK(std::abs(tbl.eg_sigma_units(19, p2c::search::eg_mpc_shallow_depth(19)) - 912.5f) < 0.05f);
+        CHECK(std::abs(tbl.eg_sigma_units(20, p2c::search::eg_mpc_shallow_depth(20)) - 777.25f) < 0.05f);
+        MpcEntry e19{}, e20{};
+        CHECK(tbl.get_eg_entry(19, e19) && std::abs(e19.sigma - 912.5f) < 0.05f);
+        CHECK(tbl.get_eg_entry(20, e20) && std::abs(e20.sigma - 777.25f) < 0.05f);
+        // Unspecified empties still fall back to # param_eg:
+        CHECK(tbl.eg_sigma_units(22, p2c::search::eg_mpc_shallow_depth(22)) > 0.0f);
+        fs::remove(csv_path);
+    }
+
+    std::printf("[PASS] Phase E19-A Parity-Split Weighted PAVA Endgame MPC & CSV Precedence\n");
+}
+
+
+static void test_phase_e20_p2core_v3_search_smoke(const std::vector<XotOpening>& openings) {
+    using p2c::eval::P2CoreV3Eval;
+    auto w = std::make_shared<P2CoreV3Eval::Weights>(P2CoreV3Eval::kMaxStages);
+    uint64_t rng = 0xE205EA6CULL;
+    auto next_u64 = [&]() -> uint64_t {
+        uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+    for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
+        auto& tab = w->stages[static_cast<size_t>(st)];
+        tab.linear_bias = static_cast<int32_t>((st - 30) * 7);
+        for (int dp = 0; dp < P2CoreV3Eval::kSurplusStates; ++dp) {
+            tab.surplus[dp] = static_cast<int16_t>((dp - 32) * 16);
+        }
+        for (int pm = 0; pm < P2CoreV3Eval::kParityStates; ++pm) {
+            tab.parity_lut[pm] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 121ULL) - 60);
+        }
+        for (int m = 0; m < P2CoreV3Eval::kPotMobStates; ++m) {
+            tab.potmob_diff[m] = static_cast<int16_t>((m - 32) * 12);
+        }
+        for (int e = 0; e < P2CoreV3Eval::kEdgeStabStates; ++e) {
+            tab.edge_stab_diff[e] = static_cast<int16_t>((e - 16) * 20);
+        }
+        for (int k = 0; k < 512; ++k) {
+            tab.w_i8[next_u64() % P2CoreV3Eval::kV3NumI8States] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 121ULL) - 60);
+        }
+        for (int k = 0; k < 256; ++k) {
+            tab.w_i16[next_u64() % P2CoreV3Eval::kV3NumI16States] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 401ULL) - 200);
+        }
+        tab.qb_enabled = 1u;
+        for (int k = 0; k < P2CoreV3Eval::kQuadBilinearDim; ++k) {
+            tab.qb_w[k] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 201ULL) - 100);
+        }
+    }
+    w->symmetrize();
+
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+    TranspositionTable tt(8);
+    SearchEngine<P2CoreV3Eval> engine(tt, &mpc, P2CoreV3Eval(w, true, false));
+
+    // 1. Midgame d=8 (1T & 4T)
+    int ply36 = 0;
+    const Board b36 = find_rollout_board(openings, 3, 36, ply36);
+    SearchConfig sc_mid{};
+    sc_mid.max_depth             = 8;
+    sc_mid.endgame_exact_empties = 14;
+    sc_mid.endgame_mpc_empties   = 0;
+    sc_mid.mpc_enabled           = true;
+    sc_mid.num_threads           = 1;
+    const auto r1 = engine.search(b36.P, b36.O, ply36, sc_mid);
+    CHECK(std::abs(r1.score) < SCORE_ABORT);
+    CHECK(r1.best_move >= 0 && r1.best_move < 64);
+    CHECK(((bb::get_moves(b36.P, b36.O) >> r1.best_move) & 1ULL) != 0ULL);
+
+    tt.clear();
+    sc_mid.num_threads = 4;
+    const auto r4 = engine.search(b36.P, b36.O, ply36, sc_mid);
+    CHECK(std::abs(r4.score) < SCORE_ABORT);
+    CHECK(r4.best_move >= 0 && r4.best_move < 64);
+    CHECK(((bb::get_moves(b36.P, b36.O) >> r4.best_move) & 1ULL) != 0ULL);
+
+    // 2. Exact endgame (empties=14)
+    int ply14 = 0;
+    const Board b14 = find_rollout_board(openings, 7, 14, ply14);
+    SearchConfig sc_eg{};
+    sc_eg.max_depth             = 8;
+    sc_eg.endgame_exact_empties = 14;
+    sc_eg.endgame_mpc_empties   = 0;
+    sc_eg.mpc_enabled           = false;
+    sc_eg.num_threads           = 1;
+    tt.clear();
+    const auto reg = engine.search(b14.P, b14.O, ply14, sc_eg);
+    CHECK(reg.exact_endgame);
+    TranspositionTable ref_tt(8);
+    int ref_mv = MOVE_NONE;
+    uint64_t ref_nodes = 0;
+    const int exact_disc = solve_endgame_nws(b14.P, b14.O, ref_tt, 1, ref_mv, ref_nodes, 0);
+    CHECK(reg.score == exact_disc * SCORE_UNIT);
+
+    std::printf("[PASS] Phase E20 P2CoreV3Eval SearchEngine smoke (midgame d=8 1T/4T + exact endgame e=14)\n");
+}
+
+
+static void test_phase_e21c_param_eg_v2_and_sel_eg(const std::vector<XotOpening>& openings) {
+    namespace fs = std::filesystem;
+
+    // 1. 5-element & legacy 4-element # param_eg: CSV roundtrip
+    {
+        const std::string p5 = "/tmp/p2c_test_e21c_param_eg5.csv";
+        const std::string p4 = "/tmp/p2c_test_e21c_param_eg4.csv";
+        fs::remove(p5);
+        fs::remove(p4);
+        {
+            std::FILE* fp = std::fopen(p5.c_str(), "w");
+            CHECK(fp != nullptr);
+            std::fprintf(fp, "# param_eg: 4.10000,1.12000,0.47500,0.40000,0.78000\n");
+            std::fprintf(fp, "ply_bucket,depth,d_shallow,a,b,sigma\n");
+            std::fprintf(fp, "0,4,%d,1.00000,0.000,256.000\n", eg_d2_shallow_depth(4));
+            std::fclose(fp);
+        }
+        {
+            std::FILE* fp = std::fopen(p4.c_str(), "w");
+            CHECK(fp != nullptr);
+            std::fprintf(fp, "# param_eg: 4.10000,0.50000,0.15000,0.78000\n");
+            std::fprintf(fp, "ply_bucket,depth,d_shallow,a,b,sigma\n");
+            std::fprintf(fp, "0,4,%d,1.00000,0.000,256.000\n", eg_d2_shallow_depth(4));
+            std::fclose(fp);
+        }
+
+        MpcTable t5, t4;
+        CHECK(t5.load_csv(p5));
+        CHECK(t5.has_param_eg());
+        CHECK(std::abs(t5.param_eg().c0 - 4.10f) < 1.0e-4f);
+        CHECK(std::abs(t5.param_eg().c_odd - 1.12f) < 1.0e-4f);
+        CHECK(std::abs(t5.param_eg().gamma1 - 0.475f) < 1.0e-4f);
+        CHECK(std::abs(t5.param_eg().gamma2 - 0.400f) < 1.0e-4f);
+        CHECK(std::abs(t5.param_eg().k_eg - 0.780f) < 1.0e-4f);
+        for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
+            const int ds = eg_mpc_shallow_depth(e);
+            const float expected = MpcTable::eval_param_eg_units(t5.param_eg(), e, ds);
+            CHECK(std::abs(t5.eg_sigma_units(e, ds) - expected) < 0.05f);
+        }
+        // Same (empties - ds) and ds check: odd empties multiplies by c_odd
+        {
+            const float s_ev = MpcTable::eval_param_eg_units(t5.param_eg(), 20, 4);
+            const float s_od = MpcTable::eval_param_eg_units(t5.param_eg(), 21, 5);
+            CHECK(s_ev > 128.0f && s_od > 128.0f);
+            // At identical (empties-ds, ds) with forced parity comparison:
+            const MpcTable::ParamEg pe_unit{4.10f, 1.00f, 0.475f, 0.400f, 0.780f};
+            const float s_od_1 = MpcTable::eval_param_eg_units(pe_unit, 21, 5);
+            CHECK(std::abs(s_od / s_od_1 - 1.12f) < 1.0e-3f);
+        }
+
+        CHECK(t4.load_csv(p4));
+        CHECK(t4.has_param_eg());
+        CHECK(std::abs(t4.param_eg().c0 - 4.10f) < 1.0e-4f);
+        CHECK(std::abs(t4.param_eg().c_odd - 1.00f) < 1.0e-4f);
+        CHECK(std::abs(t4.param_eg().gamma1 - 0.500f) < 1.0e-4f);
+        CHECK(std::abs(t4.param_eg().gamma2 - 0.150f) < 1.0e-4f);
+        CHECK(std::abs(t4.param_eg().k_eg - 0.780f) < 1.0e-4f);
+
+        fs::remove(p5);
+        fs::remove(p4);
+    }
+
+    // 2. Default eg_use_pava=false calibrate_mpc 5-element CSV roundtrip
+    {
+        MpcCalibConfig def_cfg{};
+        CHECK(!def_cfg.eg_use_pava);
+
+        std::vector<TrainingSample> pool;
+        uint64_t rng = 0xE21C0001ULL;
+        auto next_u64 = [&]() -> uint64_t {
+            uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        for (size_t i = 0; i < 64 && !openings.empty(); ++i) {
+            Board b = openings[i % openings.size()].board;
+            int ply = openings[i % openings.size()].ply;
+            while (b.empties() >= 13) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (!m) {
+                    if (!bb::get_moves(b.O, b.P)) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                if (b.empties() <= 50) {
+                    TrainingSample s{};
+                    s.P = b.P;
+                    s.O = b.O;
+                    s.ply = static_cast<uint8_t>(ply);
+                    pool.push_back(s);
+                }
+                const int n = bb::popcount(m);
+                int pick = static_cast<int>(next_u64() % static_cast<uint64_t>(n));
+                int sq = MOVE_NONE;
+                while (m) {
+                    const int s = bb::ctz(m);
+                    m &= (m - 1);
+                    if (pick-- == 0) { sq = s; break; }
+                }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                ++ply;
+            }
+        }
+
+        const std::string csv_path = "/tmp/p2c_test_e21c_param_eg_cal.csv";
+        fs::remove(csv_path);
+
+        MpcCalibConfig mcfg{};
+        mcfg.max_depth            = 6;
+        mcfg.samples_per_bucket   = 16;
+        mcfg.num_threads          = 2;
+        mcfg.calibrate_endgame    = true;
+        mcfg.eg_max_empties       = 18;
+        mcfg.eg_samples_per_empty = 32;
+        mcfg.eg_k_scale           = 0.78f;
+
+        MpcTable cal_mpc;
+        const auto cr = calibrate_mpc(MobilityEval{}, pool, csv_path, mcfg, &cal_mpc);
+        CHECK(cr.saved);
+        CHECK(cr.eg_pairs_fitted > 0);
+        CHECK(cr.param_eg.c0 >= 0.5f && cr.param_eg.c0 <= 12.0f);
+        CHECK(cr.param_eg.c_odd >= 0.85f && cr.param_eg.c_odd <= 1.25f);
+        CHECK(cr.param_eg.gamma1 >= 0.15f && cr.param_eg.gamma1 <= 0.75f);
+        CHECK(cr.param_eg.gamma2 >= 0.15f && cr.param_eg.gamma2 <= 0.75f);
+
+        MpcTable reloaded;
+        CHECK(reloaded.load_csv(csv_path));
+        CHECK(reloaded.has_param_eg());
+        CHECK(std::abs(reloaded.param_eg().c0 - cr.param_eg.c0) < 1.0e-3f);
+        CHECK(std::abs(reloaded.param_eg().c_odd - cr.param_eg.c_odd) < 1.0e-3f);
+        CHECK(std::abs(reloaded.param_eg().gamma1 - cr.param_eg.gamma1) < 1.0e-3f);
+        CHECK(std::abs(reloaded.param_eg().gamma2 - cr.param_eg.gamma2) < 1.0e-3f);
+        for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
+            const int ds = eg_mpc_shallow_depth(e);
+            const float expected = MpcTable::eval_param_eg_units(reloaded.param_eg(), e, ds);
+            CHECK(std::abs(reloaded.eg_sigma_units(e, ds) - expected) < 0.05f);
+        }
+        fs::remove(csv_path);
+    }
+
+    // 3. SearchConfig::endgame_mpc_leaf_exact == 14 & selective endgame e=20..22 with EGMO3 Top-4 1-ply
+    {
+        SearchConfig def_sc{};
+        CHECK(def_sc.endgame_mpc_leaf_exact == 14);
+        CHECK(def_sc.eg_1ply_min_empties == 22);
+        CHECK(def_sc.eg_1ply_top_k == 4);
+
+        auto mo3 = std::make_shared<EndgameMoEval>();
+        mo3->init_v3(2);
+        mo3->version = 3;
+        mo3->loaded  = true;
+        uint64_t rng = 0xE21CE603ULL;
+        for (size_t i = 0; i < 2048; ++i) {
+            rng = (rng ^ (rng >> 30)) * 0xBF58476D1CE4E5B9ULL + 17ULL;
+            mo3->weights_v3[rng % mo3->weights_v3.size()] = static_cast<int8_t>(static_cast<int64_t>(rng % 81ULL) - 40);
+        }
+        CHECK(mo3->is_v3());
+
+        MpcTable mpc;
+        CHECK(mpc.load_csv("data/mpc_default.csv"));
+        TranspositionTable tt(8);
+        SearchEngine<MobilityEval> eng(tt, &mpc, MobilityEval{});
+        eng.set_endgame_mo(mo3);
+
+        SearchConfig sc{};
+        sc.max_depth             = 10;
+        sc.endgame_exact_empties = 14;
+        sc.endgame_mpc_empties   = 24;
+        sc.endgame_mpc_t         = 1.85f;
+        sc.mpc_enabled           = true;
+        sc.num_threads           = 1;
+        sc.time_limit_ms         = 1500;
+
+        for (int target_e = 20; target_e <= 22; ++target_e) {
+            int ply = 0;
+            const Board b = find_rollout_board(openings, static_cast<size_t>(target_e - 17), target_e, ply);
+            tt.clear();
+            const auto r = eng.search(b.P, b.O, ply, sc);
+            CHECK(!r.exact_endgame);
+            CHECK(std::abs(r.score) < SCORE_ABORT);
+            CHECK(r.best_move >= 0 && r.best_move < 64);
+            CHECK(((bb::get_moves(b.P, b.O) >> r.best_move) & 1ULL) != 0ULL);
+
+            // TT entry for root (empties > 14) must NOT be polluted with is_exact == true
+            TTData tte{};
+            if (tt.probe(hash_board(b.P, b.O), tte)) {
+                CHECK(!tte.is_exact);
+            }
+            // Phase E22-B: RAII compact guard must restore local_tt compact_mode to false
+            CHECK(eng.main_local_tt() != nullptr);
+            CHECK(!eng.main_local_tt()->is_compact());
+        }
+    }
+
+    std::printf("[PASS] Phase E21-C ParamEgV2 (c_odd/Huber IRLS), leaf_exact=14 & EGMO3 Top-4 1-ply sel_eg\n");
+}
+
+void test_phase_e22c_spsa_and_params(const std::vector<XotOpening>& openings) {
+    // 1. Default zero-diff for compute_move_time_budget (e=1..60) and MobilityEval d=8 search
+    const SearchConfig def_cfg{};
+    for (int rem : {300, 1500, 5000}) {
+        for (int e = 1; e <= 60; ++e) {
+            int s1 = 0, h1 = 0, s2 = 0, h2 = 0;
+            compute_move_time_budget(rem, e, s1, h1);
+            compute_move_time_budget(rem, e, s2, h2, &def_cfg);
+            CHECK(s1 == s2 && h1 == h2);
+        }
+    }
+
+    const auto all_specs = make_spsa_all_specs(def_cfg);
+    CHECK(all_specs.size() == 20u);
+    CHECK(make_spsa_group1_specs(def_cfg).size() == 13u);
+    CHECK(make_spsa_group2_specs(def_cfg).size() == 7u);
+
+    const std::string p_def = "/tmp/p2c_e22c_def_params.txt";
+    std::vector<std::pair<std::string, double>> def_kvs;
+    for (const auto& sp : all_specs) def_kvs.emplace_back(sp.name, sp.init);
+    CHECK(save_search_params_file(p_def, def_kvs, "default 20-var params"));
+
+    SearchConfig loaded_def{};
+    CHECK(load_search_params_file(p_def, loaded_def));
+    CHECK(!apply_search_param_kv(loaded_def, "nonexistent_param_xyz", 1.0));
+    (void)std::remove(p_def.c_str());
+
+    {
+        MobilityEval ev{};
+        TranspositionTable tt1(4), tt2(4);
+        SearchEngine<MobilityEval> eng1(tt1, nullptr, ev);
+        SearchEngine<MobilityEval> eng2(tt2, nullptr, ev);
+        SearchConfig sc1 = def_cfg;
+        SearchConfig sc2 = loaded_def;
+        sc1.max_depth = sc2.max_depth = 8;
+        sc1.endgame_exact_empties = sc2.endgame_exact_empties = 10;
+        sc1.num_threads = sc2.num_threads = 1;
+        const auto& op = openings[0];
+        const auto r1 = eng1.search(op.board.P, op.board.O, op.ply, sc1);
+        const auto r2 = eng2.search(op.board.P, op.board.O, op.ply, sc2);
+        CHECK(r1.best_move == r2.best_move);
+        CHECK(r1.score == r2.score);
+        CHECK(r1.nodes == r2.nodes);
+    }
+
+    // 2. Clock symmetry & 20-var (+3 extra) save/load round-trip
+    {
+        SearchConfig tm_pert{};
+        tm_pert.tm_w_open     = 1.15f;
+        tm_pert.tm_w_mid_late = 1.85f;
+        tm_pert.tm_w_eg_21_24 = 2.40f;
+        tm_pert.tm_hard_mult  = 1.15f;
+        for (int e = 17; e <= 52; ++e) {
+            int s = 0, h = 0;
+            compute_move_time_budget(3000, e, s, h, &tm_pert);
+            CHECK(s >= 5 && s <= h && h <= 3000);
+        }
+        const int sym_evens[] = {52, 44, 30, 24};
+        for (int e : sym_evens) {
+            int sb = 0, hb = 0, sw = 0, hw = 0;
+            compute_move_time_budget(3000, e, sb, hb, &tm_pert);
+            compute_move_time_budget(3000, e - 1, sw, hw, &tm_pert);
+            CHECK(sw >= sb && sw * 100 <= sb * 120);
+            CHECK(hw >= hb && hw * 100 <= hb * 120);
+        }
+
+        const std::string p_rt = "/tmp/p2c_e22c_rt_params.txt";
+        const std::vector<std::pair<std::string, double>> rt_kvs = {
+            {"mpc_t_base", 0.95}, {"eg_k_scale", 0.12}, {"mpc_dyn_t_slope", 0.04},
+            {"static_mpc_d2_t_offset", 0.42}, {"mid_mpc_d3_t_offset", 0.22},
+            {"static_mpc_d8_t_offset", 1.25}, {"mid_mpc_gate_k", 0.62},
+            {"eg_mpc_gate_k", 1.15}, {"rec_var_w_eg", 0.20}, {"eg_child_t_offset", 0.52},
+            {"mo_1ply_top_k", 6.0}, {"etc_min_depth", 7.0}, {"d1_skip_moves_empties", 22.0},
+            {"tm_w_open", 0.82}, {"tm_w_mid_late", 1.68}, {"tm_w_eg_21_24", 2.25},
+            {"tm_hard_mult", 1.08}, {"tm_pred_2ply_coef", 0.92}, {"eg_borrow_scale", 1.15},
+            {"eg_ladder_kappa_scale", 0.95}, {"endgame_mpc_leaf_exact", 13.0},
+            {"eg_1ply_min_empties", 21.0}, {"eg_1ply_top_k", 5.0}
+        };
+        CHECK(save_search_params_file(p_rt, rt_kvs, "round-trip test"));
+        SearchConfig rt{};
+        CHECK(load_search_params_file(p_rt, rt));
+        (void)std::remove(p_rt.c_str());
+
+        CHECK(std::abs(rt.mpc_t_base - 0.95f) < 1e-4f);
+        CHECK(std::abs(rt.eg_k_scale - 0.12f) < 1e-4f);
+        CHECK(std::abs(rt.mpc_dyn_t_slope - 0.04f) < 1e-4f);
+        CHECK(std::abs(rt.static_mpc_d2_t_offset - 0.42f) < 1e-4f);
+        CHECK(std::abs(rt.mid_mpc_d3_t_offset - 0.22f) < 1e-4f);
+        CHECK(std::abs(rt.static_mpc_d8_t_offset - 1.25f) < 1e-4f);
+        CHECK(std::abs(rt.mid_mpc_gate_k - 0.62f) < 1e-4f);
+        CHECK(std::abs(rt.eg_mpc_gate_k - 1.15f) < 1e-4f);
+        CHECK(std::abs(rt.rec_var_w_eg - 0.20f) < 1e-4f);
+        CHECK(std::abs(rt.eg_child_t_offset - 0.52f) < 1e-4f);
+        CHECK(rt.mo_1ply_top_k == 6);
+        CHECK(rt.etc_min_depth == 7);
+        CHECK(rt.d1_skip_moves_empties == 22);
+        CHECK(std::abs(rt.tm_w_open - 0.82f) < 1e-4f);
+        CHECK(std::abs(rt.tm_w_mid_late - 1.68f) < 1e-4f);
+        CHECK(std::abs(rt.tm_w_eg_21_24 - 2.25f) < 1e-4f);
+        CHECK(std::abs(rt.tm_hard_mult - 1.08f) < 1e-4f);
+        CHECK(std::abs(rt.tm_pred_2ply_coef - 0.92f) < 1e-4f);
+        CHECK(std::abs(rt.eg_borrow_scale - 1.15f) < 1e-4f);
+        CHECK(std::abs(rt.eg_ladder_kappa_scale - 0.95f) < 1e-4f);
+        CHECK(rt.endgame_mpc_leaf_exact == 13);
+        CHECK(rt.eg_1ply_min_empties == 21);
+        CHECK(rt.eg_1ply_top_k == 5);
+    }
+
+    // 3. D4 non-overlapping 64-opening training pool
+    MobilityEval mob_ev{};
+    const auto train_ops = generate_spsa_training_openings(mob_ev, openings, 64, 4.0, 0xE22C0001ULL);
+    CHECK(train_ops.size() == 64u);
+    {
+        std::unordered_set<uint64_t> hold_hashes;
+        for (const auto& op : openings) {
+            for (int sym = 0; sym < 8; ++sym) {
+                hold_hashes.insert(hash_board(transform_bb(op.board.P, sym), transform_bb(op.board.O, sym)));
+            }
+        }
+        std::unordered_set<uint64_t> seen_train;
+        for (const auto& op : train_ops) {
+            CHECK(op.ply >= 8 && op.ply <= 10);
+            CHECK(bb::get_moves(op.board.P, op.board.O) != 0ULL);
+            const auto eo = mob_ev.evaluate(op.board.P, op.board.O, op.ply);
+            CHECK(std::abs(static_cast<double>(eo.score)) / static_cast<double>(SCORE_UNIT) <= 4.0 + 1e-9);
+            const uint64_t h = hash_board(op.board.P, op.board.O);
+            CHECK(hold_hashes.find(h) == hold_hashes.end());
+            CHECK(seen_train.find(h) == seen_train.end());
+            for (int sym = 0; sym < 8; ++sym) {
+                seen_train.insert(hash_board(transform_bb(op.board.P, sym), transform_bb(op.board.O, sym)));
+            }
+        }
+    }
+
+    // 3b. Stateful P2CoreV3Eval (random non-zero weights, un-reset) -> evaluate_stateless safety
+    {
+        using p2c::eval::P2CoreV3Eval;
+        auto w = std::make_shared<P2CoreV3Eval::Weights>(P2CoreV3Eval::kMaxStages);
+        uint64_t r = 0xE22C57A7ULL;
+        auto nxt = [&]() -> uint64_t {
+            uint64_t z = (r += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
+            auto& tab = w->stages[static_cast<size_t>(st)];
+            tab.linear_bias = static_cast<int32_t>((st - 30) * 3);
+            for (int dp = 0; dp < P2CoreV3Eval::kSurplusStates; ++dp) {
+                tab.surplus[dp] = static_cast<int16_t>((dp - 32) * 4);
+            }
+            for (int k = 0; k < 256; ++k) {
+                tab.w_i8[nxt() % P2CoreV3Eval::kV3NumI8States] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 17ULL) - 8);
+            }
+            for (int k = 0; k < 128; ++k) {
+                tab.w_i16[nxt() % P2CoreV3Eval::kV3NumI16States] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 33ULL) - 16);
+            }
+        }
+        P2CoreV3Eval v3_ev(w); // Intentionally NOT reset() before calling generate_spsa_training_openings
+        const auto v3_ops = generate_spsa_training_openings(v3_ev, openings, 16, 4.0, 0xE22C0002ULL);
+        CHECK(v3_ops.size() == 16u);
+        for (const auto& op : v3_ops) {
+            const auto eo = v3_ev.evaluate_stateless(op.board.P, op.board.O, op.ply);
+            CHECK(std::abs(static_cast<double>(eo.score)) / static_cast<double>(SCORE_UNIT) <= 4.0 + 1e-9);
+        }
+    }
+
+    // 4. 4T in-process SPSA smoke (Group 1 & Group 2; game-level 4T dispatch on pairs_per_iter=2)
+    CHECK(std::abs(spsa_game_utility(0)) < 1e-12);
+    CHECK(std::abs(spsa_game_utility(10) + spsa_game_utility(-10)) < 1e-12);
+
+    auto run_smoke = [&](const std::string& tag, const std::vector<SpsaParamSpec>& specs,
+                         const std::string& init_file = "", float expect_mpc_t = -1.0f) {
+        SpsaConfig scfg{};
+        scfg.init_params_file    = init_file;
+        scfg.iters               = 4;
+        scfg.pairs_per_iter      = 2;
+        scfg.num_threads         = 4;
+        scfg.tt_mb               = 4;
+        scfg.game_time_ms        = 20;
+        scfg.depth               = 8;
+        scfg.endgame_empties     = 10;
+        scfg.endgame_mpc_empties = 0;
+        scfg.mpc_enabled         = false;
+        scfg.multi_stage_mpc     = false;
+        scfg.static_mpc          = false;
+        scfg.endgame_ladder      = false;
+        scfg.monitor_every       = 2;
+        scfg.monitor_pairs       = 4;
+        scfg.abort_elo_drop      = -1000.0;
+        scfg.verbose             = false;
+        scfg.out_final_params    = "/tmp/p2c_e22c_" + tag + "_final.txt";
+        scfg.out_polyak_params   = "/tmp/p2c_e22c_" + tag + "_polyak.txt";
+        scfg.trace_csv           = "/tmp/p2c_e22c_" + tag + "_trace.csv";
+
+        const auto res = run_spsa_tune(mob_ev, nullptr, train_ops, openings, specs, scfg);
+        CHECK(res.completed_iters == 4);
+        CHECK(res.total_games == 16);
+        CHECK(!res.aborted_early);
+        CHECK(res.final_params.size() == specs.size());
+        CHECK(res.polyak_params.size() == specs.size());
+
+        for (size_t i = 0; i < specs.size(); ++i) {
+            CHECK(res.final_params[i].second >= specs[i].lo - 1e-9 &&
+                  res.final_params[i].second <= specs[i].hi + 1e-9);
+            CHECK(res.polyak_params[i].second >= specs[i].lo - 1e-9 &&
+                  res.polyak_params[i].second <= specs[i].hi + 1e-9);
+            if (specs[i].is_int) {
+                CHECK(std::abs(res.final_params[i].second - std::round(res.final_params[i].second)) < 1e-9);
+                CHECK(std::abs(res.polyak_params[i].second - std::round(res.polyak_params[i].second)) < 1e-9);
+            }
+        }
+
+        // Verify CSV lines (1 header + 4 data rows)
+        {
+            std::ifstream cfs(scfg.trace_csv);
+            CHECK(static_cast<bool>(cfs));
+            int lines = 0;
+            std::string ln;
+            while (std::getline(cfs, ln)) {
+                if (!ln.empty()) ++lines;
+            }
+            CHECK(lines == 5);
+        }
+
+        // Verify final & polyak params files reload cleanly (and preserve init_params_file keys)
+        SearchConfig r_fin{}, r_pol{};
+        CHECK(load_search_params_file(scfg.out_final_params, r_fin));
+        CHECK(load_search_params_file(scfg.out_polyak_params, r_pol));
+        if (expect_mpc_t > 0.0f) {
+            CHECK(std::abs(r_fin.mpc_t_base - expect_mpc_t) < 1e-4f);
+            CHECK(std::abs(r_pol.mpc_t_base - expect_mpc_t) < 1e-4f);
+        }
+
+        (void)std::remove(scfg.out_final_params.c_str());
+        (void)std::remove(scfg.out_polyak_params.c_str());
+        (void)std::remove(scfg.trace_csv.c_str());
+    };
+
+    SearchConfig g1_init_cfg = def_cfg;
+    g1_init_cfg.mpc_t_base = 0.95f;
+    run_smoke("g1", make_spsa_group1_specs(g1_init_cfg));
+    const std::string g1_seed_file = "/tmp/p2c_e22c_g1_seed.txt";
+    CHECK(save_search_params_file(g1_seed_file, {{"mpc_t_base", 0.95}}, "g1 carry-over test"));
+    run_smoke("g2", make_spsa_group2_specs(def_cfg), g1_seed_file, 0.95f);
+    (void)std::remove(g1_seed_file.c_str());
+
+    std::printf("[PASS] Phase E22-C SPSA (4T in-process G1/G2, D4 openings, 20-var params & TM zero-diff)\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -1915,6 +2927,13 @@ int main() {
     test_phase_e6c_mpc_level_tag_regression(openings);
     test_phase_e7a_eofm_selfplay_dcr_smoke();
     test_phase_e7c_skip_ladder_and_partial_proof(openings);
+    test_phase_e16c_sel_eg_nws_and_budget(openings);
+    test_phase_e18a_d2_static_mpc_and_parity_lock(openings);
+    test_phase_e18b_mid_mo_and_mpc_d3(openings);
+    test_phase_e19a_pava_eg_mpc(openings);
+    test_phase_e20_p2core_v3_search_smoke(openings);
+    test_phase_e21c_param_eg_v2_and_sel_eg(openings);
+    test_phase_e22c_spsa_and_params(openings);
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);

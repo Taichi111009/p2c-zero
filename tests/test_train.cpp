@@ -16,11 +16,13 @@
 #include "eval/eval_l2_hybrid.hpp"
 #include "eval/eval_ntuple.hpp"
 #include "train/mpc_calibrator.hpp"
+#include "train/open_dag.hpp"
 #include "train/quantize.hpp"
 #include "train/ring_buffer.hpp"
 #include "train/selfplay.hpp"
 #include "train/trainer.hpp"
 #include "train/trainer_eofm.hpp"
+#include "train/trainer_p2core.hpp"
 
 using namespace p2c;
 using namespace p2c::train;
@@ -2960,6 +2962,2367 @@ static void test_eofm_trainer_all() {
     }
 }
 
+static void test_p2core_trainer() {
+    const std::string ring_p = "/tmp/test_p2core_ring.bin";
+    const std::string out_p  = "/tmp/test_p2core_out.p2z";
+    std::remove(ring_p.c_str());
+    std::remove(out_p.c_str());
+
+    {
+        MmapRingBufferV2 ring;
+        assert(ring.open(ring_p, 512, true, false));
+        Rng64 rng(0x92C04E77ULL);
+        std::vector<Sample32> singles;
+        for (int g = 0; g < 12; ++g) {
+            Board b = Board::initial();
+            int ply = 0;
+            while (ply < 48) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (!m) {
+                    if (!bb::get_moves(b.O, b.P)) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                Sample32 s{};
+                s.P = b.P;
+                s.O = b.O;
+                s.ply = static_cast<uint8_t>(ply);
+                s.depth_eff = 8u;
+                s.weight_q8 = 256u;
+                s.root_q_q8 = static_cast<int16_t>((static_cast<int>(rng.next() % 17) - 8) * 256);
+                s.gen_id = static_cast<uint16_t>(g < 6 ? 180 : 0); // intentional gen_id inversion test
+                singles.push_back(s);
+                const int cnt = bb::popcount(m);
+                int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                for (int k = 0; k < pick; ++k) m &= (m - 1);
+                int sq = bb::ctz(m);
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                ++ply;
+            }
+        }
+        ring.append_samples(singles, {});
+        ring.close();
+    }
+
+    MmapRingBufferV2 ring_ro;
+    assert(ring_ro.open(ring_p, 0, false, true));
+    P2CoreTrainer trainer(0xC02E1234ULL);
+    P2CoreTrainConfig cfg{};
+    cfg.num_threads   = 2;
+    cfg.batch_size    = 256;
+    cfg.phase1_epochs = 2;
+    cfg.phase2_epochs = 1;
+    cfg.sigma_epochs  = 2;
+    cfg.recent_ratio  = 0.40f;
+    cfg.recent_window = 128ULL;
+    const auto rep = trainer.train_from_ring_v2(ring_ro, out_p, cfg);
+    assert(rep.saved);
+    assert(rep.quant_passed);
+    ring_ro.close();
+
+    auto w1 = std::make_shared<eval::P2CoreEval::Weights>();
+    assert(w1->load(out_p));
+    auto w2 = std::make_shared<eval::P2CoreEval::Weights>(*w1);
+    w2->symmetrize();
+    for (int st = 0; st < eval::P2CoreEval::kNumStages; ++st) {
+        const auto& t1 = w1->stages[static_cast<size_t>(st)];
+        const auto& t2 = w2->stages[static_cast<size_t>(st)];
+        assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+        for (int i = 0; i < eval::P2CoreEval::kVarStates; ++i) {
+            assert(t1.var[i] >= 1u);
+        }
+    }
+    std::remove(ring_p.c_str());
+    std::remove(out_p.c_str());
+    std::printf("[PASS] P2CoreTrainer (Global-1+Coarse-6+Fine-22 D4 symmetry, QuantRMS=%.4f, var>0 100%%)\n",
+                rep.quant_rms_discs);
+
+    // P2Core-60 minimal smoke test (num_stages=60, 4-level residual folding)
+    {
+        const std::string ring60_p = "/tmp/test_p2core60_ring.bin";
+        const std::string out60_p  = "/tmp/test_p2core60_out.p2z";
+        std::remove(ring60_p.c_str());
+        std::remove(out60_p.c_str());
+        {
+            MmapRingBufferV2 ring;
+            assert(ring.open(ring60_p, 512, true, false));
+            Rng64 rng(0x60C04E77ULL);
+            std::vector<Sample32> singles;
+            for (int g = 0; g < 8; ++g) {
+                Board b = Board::initial();
+                int ply = 0;
+                while (ply < 48) {
+                    uint64_t m = bb::get_moves(b.P, b.O);
+                    if (!m) {
+                        if (!bb::get_moves(b.O, b.P)) break;
+                        b = apply_pass(b);
+                        continue;
+                    }
+                    Sample32 s{};
+                    s.P = b.P;
+                    s.O = b.O;
+                    s.ply = static_cast<uint8_t>(ply);
+                    s.depth_eff = 8u;
+                    s.weight_q8 = 256u;
+                    s.root_q_q8 = static_cast<int16_t>((static_cast<int>(rng.next() % 17) - 8) * 256);
+                    singles.push_back(s);
+                    const int cnt = bb::popcount(m);
+                    int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                    for (int k = 0; k < pick; ++k) m &= (m - 1);
+                    int sq = bb::ctz(m);
+                    b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                    ++ply;
+                }
+            }
+            ring.append_samples(singles, {});
+            ring.close();
+        }
+        MmapRingBufferV2 ring_ro60;
+        assert(ring_ro60.open(ring60_p, 0, false, true));
+        P2CoreTrainer tr60(0x602E1234ULL);
+        P2CoreTrainConfig cfg60{};
+        cfg60.num_threads   = 2;
+        cfg60.batch_size    = 256;
+        cfg60.num_stages    = 60;
+        cfg60.phase1_epochs = 1;
+        cfg60.train_nl_head = false;
+        cfg60.train_sigma   = true;
+        cfg60.sigma_epochs  = 1;
+        const auto rep60 = tr60.train_from_ring_v2(ring_ro60, out60_p, cfg60);
+        assert(rep60.saved);
+        assert(rep60.quant_rms_discs < 0.05);
+        ring_ro60.close();
+
+        auto w60 = std::make_shared<eval::P2CoreEval::Weights>();
+        assert(w60->load(out60_p) && w60->num_stages() == 60);
+        auto w60_sym = std::make_shared<eval::P2CoreEval::Weights>(*w60);
+        w60_sym->symmetrize();
+        for (int st = 0; st < 60; ++st) {
+            const auto& t1 = w60->stages[static_cast<size_t>(st)];
+            const auto& t2 = w60_sym->stages[static_cast<size_t>(st)];
+            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            for (int i = 0; i < eval::P2CoreEval::kVarStates; ++i) {
+                assert(t1.var[i] >= 1u);
+            }
+        }
+        std::remove(ring60_p.c_str());
+        std::remove(out60_p.c_str());
+        std::printf("[PASS] P2Core-60 Trainer (4-level residual, 60st, D4 sym, QuantRMS=%.4f, var>0 100%%)\n",
+                    rep60.quant_rms_discs);
+    }
+
+    // P2Core-60 Flat-60 IRLS-PCG smoke test
+    {
+        const std::string ring_pcg_p = "/tmp/test_p2core60_pcg_ring.bin";
+        const std::string out_pcg_p  = "/tmp/test_p2core60_pcg_out.p2z";
+        std::remove(ring_pcg_p.c_str());
+        std::remove(out_pcg_p.c_str());
+        {
+            MmapRingBufferV2 ring;
+            assert(ring.open(ring_pcg_p, 1024, true, false));
+            Rng64 rng(0xE12A0060ULL);
+            std::vector<Sample32> singles;
+            for (int g = 0; g < 16; ++g) {
+                Board b = Board::initial();
+                int ply = 0;
+                while (ply < 50) {
+                    uint64_t m = bb::get_moves(b.P, b.O);
+                    if (!m) {
+                        if (!bb::get_moves(b.O, b.P)) break;
+                        b = apply_pass(b);
+                        continue;
+                    }
+                    Sample32 s{};
+                    s.P = b.P;
+                    s.O = b.O;
+                    s.ply = static_cast<uint8_t>(ply);
+                    s.depth_eff = (ply >= 40) ? 16u : 10u;
+                    s.weight_q8 = 256u;
+                    const int disc_diff = bb::popcount(b.P) - bb::popcount(b.O);
+                    const int noisy = std::clamp(disc_diff + (static_cast<int>(rng.next() % 9) - 4), -24, 24);
+                    s.td_anchor_q8 = static_cast<int16_t>(noisy * 256);
+                    s.leaf_val_q8  = static_cast<int16_t>(noisy * 256);
+                    s.lambda_q8    = 128u;
+                    if ((rng.next() & 7ULL) == 0ULL) s.flags |= S32_IS_LEAF_RESEARCH;
+                    if (ply >= 42) s.flags |= S32_ENDGAME_EXACT;
+                    singles.push_back(s);
+                    const int cnt = bb::popcount(m);
+                    int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                    for (int k = 0; k < pick; ++k) m &= (m - 1);
+                    int sq = bb::ctz(m);
+                    b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                    ++ply;
+                }
+            }
+            ring.append_samples(singles, {});
+            ring.close();
+        }
+        MmapRingBufferV2 ring_ro_pcg;
+        assert(ring_ro_pcg.open(ring_pcg_p, 0, false, true));
+        P2CoreTrainer tr_pcg(0xE12A1234ULL);
+        P2CoreTrainConfig cfg_pcg{};
+        cfg_pcg.num_threads    = 2;
+        cfg_pcg.num_stages     = 60;
+        cfg_pcg.use_pcg        = true;
+        cfg_pcg.pcg_outer      = 3;
+        cfg_pcg.pcg_inner      = 10;
+        cfg_pcg.tail_window    = 256ULL;
+        cfg_pcg.old_weight     = 0.25f;
+        cfg_pcg.d4_leaf_weight = 0.15f;
+        cfg_pcg.skip_d4_leaves = false;
+        cfg_pcg.pcg_lam0       = 3.0f;
+        cfg_pcg.pcg_lameven    = 16.0f;
+        cfg_pcg.pcg_lamodd     = 2.0f;
+        cfg_pcg.train_nl_head  = false;
+        cfg_pcg.train_sigma    = true;
+        cfg_pcg.sigma_epochs   = 1;
+        const auto rep_pcg = tr_pcg.train_from_ring_v2(ring_ro_pcg, out_pcg_p, cfg_pcg);
+        assert(rep_pcg.saved);
+        assert(std::isfinite(rep_pcg.pcg_loss_initial) && std::isfinite(rep_pcg.pcg_loss_final));
+        assert(rep_pcg.pcg_loss_final < rep_pcg.pcg_loss_initial);
+        assert(std::isfinite(rep_pcg.phase1_val.overall_mae_discs));
+        assert(rep_pcg.quant_rms_discs < 0.05);
+        ring_ro_pcg.close();
+
+        auto w_pcg = std::make_shared<eval::P2CoreEval::Weights>();
+        assert(w_pcg->load(out_pcg_p) && w_pcg->num_stages() == 60);
+        auto w_pcg_sym = std::make_shared<eval::P2CoreEval::Weights>(*w_pcg);
+        w_pcg_sym->symmetrize();
+        for (int st = 0; st < 60; ++st) {
+            const auto& t1 = w_pcg->stages[static_cast<size_t>(st)];
+            const auto& t2 = w_pcg_sym->stages[static_cast<size_t>(st)];
+            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            for (int i = 0; i < eval::P2CoreEval::kVarStates; ++i) {
+                assert(t1.var[i] >= 1u);
+            }
+        }
+        std::remove(ring_pcg_p.c_str());
+        std::remove(out_pcg_p.c_str());
+        std::printf("[PASS] P2Core-60 IRLS-PCG Trainer (Loss %.2f->%.2f, 60st, D4 sym, QuantRMS=%.4f, var>0 100%%)\n",
+                    rep_pcg.pcg_loss_initial, rep_pcg.pcg_loss_final, rep_pcg.quant_rms_discs);
+    }
+
+    // Phase E14-A: P2CoreV2Trainer (60st 4-level AdamW + 2-ring concat + extra_skip_d4_leaves + Surplus[65])
+    {
+        const std::string ring1_p = "/tmp/test_p2core_v2_ring1.bin";
+        const std::string ring2_p = "/tmp/test_p2core_v2_ring2.bin";
+        const std::string out_v2  = "/tmp/test_p2core_v2_out.p2z";
+        std::remove(ring1_p.c_str());
+        std::remove(ring2_p.c_str());
+        std::remove(out_v2.c_str());
+
+        auto fill_ring = [](const std::string& rpath, uint64_t seed, bool mark_some_d4) {
+            MmapRingBufferV2 ring;
+            assert(ring.open(rpath, 1024, true, false));
+            Rng64 rng(seed);
+            std::vector<Sample32> singles;
+            std::vector<std::pair<Sample32, Sample32>> pairs;
+            for (int g = 0; g < 12; ++g) {
+                Board b = Board::initial();
+                int ply = 0;
+                while (ply < 50) {
+                    uint64_t m = bb::get_moves(b.P, b.O);
+                    if (!m) {
+                        if (!bb::get_moves(b.O, b.P)) break;
+                        b = apply_pass(b);
+                        continue;
+                    }
+                    Sample32 s{};
+                    s.P = b.P;
+                    s.O = b.O;
+                    s.ply = static_cast<uint8_t>(ply);
+                    s.depth_eff = (ply >= 40) ? 16u : 10u;
+                    s.weight_q8 = 256u;
+                    const int disc_diff = bb::popcount(b.P) - bb::popcount(b.O);
+                    s.td_anchor_q8 = static_cast<int16_t>(std::clamp(disc_diff, -24, 24) * 256);
+                    s.leaf_val_q8  = s.td_anchor_q8;
+                    s.lambda_q8    = 128u;
+                    if (mark_some_d4 && ((rng.next() & 3ULL) == 0ULL)) s.flags |= S32_IS_LEAF_RESEARCH;
+                    if (ply >= 42) s.flags |= S32_ENDGAME_EXACT;
+                    singles.push_back(s);
+
+                    const int cnt = bb::popcount(m);
+                    if (cnt >= 2 && (ply % 5 == 0)) {
+                        const int sq1 = bb::ctz(m);
+                        const int sq2 = bb::ctz(m & (m - 1ULL));
+                        const Board b1 = apply_move(b, sq1, bb::calc_flip(b.P, b.O, sq1));
+                        const Board b2 = apply_move(b, sq2, bb::calc_flip(b.P, b.O, sq2));
+                        std::pair<Sample32, Sample32> pr{};
+                        pr.first.P = b1.P; pr.first.O = b1.O; pr.first.ply = static_cast<uint8_t>(ply + 1);
+                        pr.first.weight_q8 = 256u; pr.first.root_q_q8 = 512; pr.first.pair_salt = static_cast<uint16_t>(100 + g * 10 + ply);
+                        pr.first.td_anchor_q8 = 256; pr.first.leaf_val_q8 = 256; pr.first.lambda_q8 = 128u;
+                        if (mark_some_d4) pr.first.flags |= S32_IS_LEAF_RESEARCH;
+                        pr.second.P = b2.P; pr.second.O = b2.O; pr.second.ply = static_cast<uint8_t>(ply + 1);
+                        pr.second.weight_q8 = 256u; pr.second.root_q_q8 = -512; pr.second.pair_salt = pr.first.pair_salt;
+                        pr.second.td_anchor_q8 = -256; pr.second.leaf_val_q8 = -256; pr.second.lambda_q8 = 128u;
+                        if (mark_some_d4) pr.second.flags |= S32_IS_LEAF_RESEARCH;
+                        pairs.push_back(pr);
+                    }
+
+                    int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                    for (int k = 0; k < pick; ++k) m &= (m - 1);
+                    int sq = bb::ctz(m);
+                    b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                    ++ply;
+                }
+            }
+            ring.append_samples(singles, pairs);
+            ring.close();
+        };
+        fill_ring(ring1_p, 0xE14A1111ULL, false);
+        fill_ring(ring2_p, 0xE14A2222ULL, true);
+
+        MmapRingBufferV2 r1_ro, r2_ro;
+        assert(r1_ro.open(ring1_p, 0, false, true));
+        assert(r2_ro.open(ring2_p, 0, false, true));
+
+        P2CoreV2Trainer tr_v2(0xE14A3333ULL);
+        P2CoreTrainConfig cfg_v2{};
+        cfg_v2.num_threads          = 2;
+        cfg_v2.num_stages           = 60;
+        cfg_v2.batch_size           = 256;
+        cfg_v2.phase1_epochs        = 2;
+        cfg_v2.phase2_epochs        = 0;
+        cfg_v2.train_nl_head        = false;
+        cfg_v2.train_sigma          = true;
+        cfg_v2.sigma_epochs         = 1;
+        cfg_v2.extra_tail_window    = 400ULL;
+        cfg_v2.extra_weight         = 0.75f;
+        cfg_v2.extra_skip_d4_leaves = true;
+        cfg_v2.no_d4_leaf_boost     = true;
+
+        const auto rep_v2 = tr_v2.train_from_ring_v2(r1_ro, out_v2, cfg_v2, &r2_ro);
+        assert(rep_v2.saved);
+        assert(rep_v2.quant_rms_discs < 0.05);
+        r1_ro.close();
+        r2_ro.close();
+
+        auto wv2 = std::make_shared<eval::P2CoreV2Eval::Weights>();
+        assert(wv2->load(out_v2) && wv2->num_stages() == 60);
+        auto wv2_sym = std::make_shared<eval::P2CoreV2Eval::Weights>(*wv2);
+        wv2_sym->symmetrize();
+        bool any_surplus_nonzero = false;
+        for (int st = 0; st < 60; ++st) {
+            const auto& t1 = wv2->stages[static_cast<size_t>(st)];
+            const auto& t2 = wv2_sym->stages[static_cast<size_t>(st)];
+            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            for (int dp = 0; dp < eval::P2CoreV2Eval::kSurplusStates; ++dp) {
+                if (t1.surplus[dp] != 0) any_surplus_nonzero = true;
+            }
+            const uint8_t* vp = wv2->var_ptr(st);
+            for (int i = 0; i < eval::P2CoreV2Eval::kVarStates; ++i) {
+                assert(vp[i] >= 1u);
+            }
+        }
+        assert(any_surplus_nonzero);
+        std::remove(ring1_p.c_str());
+        std::remove(ring2_p.c_str());
+        std::remove(out_v2.c_str());
+        std::printf("[PASS] P2CoreV2-60 Trainer (4-level AdamW + 2-ring concat + extra_skip_d4 + Surplus[65], D4 sym, QuantRMS=%.4f, var>0 100%%)\n",
+                    rep_v2.quant_rms_discs);
+    }
+
+}
+
+static void test_clean_v3_selfplay() {
+    const std::string sp_4t_p = "/tmp/p2c_test_e12b_4t.ring";
+    const std::string sp_1a_p = "/tmp/p2c_test_e12b_1a.ring";
+    const std::string sp_1b_p = "/tmp/p2c_test_e12b_1b.ring";
+    std::remove(sp_4t_p.c_str());
+    std::remove(sp_1a_p.c_str());
+    std::remove(sp_1b_p.c_str());
+
+    auto w60 = std::make_shared<eval::P2CoreEval::Weights>(eval::P2CoreEval::kMaxStages);
+    eval::P2CoreEval ev_sp(w60);
+    std::vector<eval::P2CoreEval> empty_pool;
+
+    // 1. 4T smoke (20 games, d_mid=6, eg_anchor=12, clean_v3=true)
+    {
+        DcrSelfPlayConfig scfg{};
+        scfg.clean_v3          = true;
+        scfg.num_threads       = 4;
+        scfg.num_games         = 20;
+        scfg.tt_mb_per_thread  = 8;
+        scfg.d_mid             = 6;
+        scfg.d_deep            = 6;
+        scfg.p_deep            = 0.0f;
+        scfg.eg_anchor_empties = 12;
+        scfg.early_abort_diff  = 28;
+        scfg.disable_lmr       = true;
+        scfg.seed              = 0xE12B0001ULL;
+
+        MmapRingBufferV2 ring;
+        assert(ring.open(sp_4t_p, 8192, true, false));
+        ForkQueue fq;
+        const auto st = run_selfplay_dcr(ev_sp, empty_pool, nullptr, ring, &fq, scfg);
+        assert(st.games_completed == 20);
+        assert(st.samples_written > 0 && ring.size() == st.samples_written);
+        assert(st.leaf_samples == 0);
+        assert(st.ood_leaf_samples == 0);
+        assert(st.pair_count == 0);
+        assert(st.fork_starts == 0);
+        assert(fq.size() == 0);
+        for (uint64_t i = 0; i < ring.size(); ++i) {
+            const Sample32& s = ring.at(i);
+            assert((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
+        }
+        ring.close();
+        std::remove(sp_4t_p.c_str());
+    }
+
+    // 2. 1T determinism check (same seed -> byte-exact match)
+    {
+        DcrSelfPlayConfig scfg{};
+        scfg.clean_v3          = true;
+        scfg.num_threads       = 1;
+        scfg.num_games         = 8;
+        scfg.tt_mb_per_thread  = 8;
+        scfg.d_mid             = 6;
+        scfg.d_deep            = 6;
+        scfg.p_deep            = 0.2f;
+        scfg.eg_anchor_empties = 12;
+        scfg.early_abort_diff  = 28;
+        scfg.disable_lmr       = true;
+        scfg.seed              = 0xE12B0002ULL;
+
+        MmapRingBufferV2 r1, r2;
+        assert(r1.open(sp_1a_p, 4096, true, false));
+        assert(r2.open(sp_1b_p, 4096, true, false));
+        ForkQueue fq1, fq2;
+        const auto st1 = run_selfplay_dcr(ev_sp, empty_pool, nullptr, r1, &fq1, scfg);
+        const auto st2 = run_selfplay_dcr(ev_sp, empty_pool, nullptr, r2, &fq2, scfg);
+        assert(st1.games_completed == 8 && st2.games_completed == 8);
+        assert(st1.leaf_samples == 0 && st1.ood_leaf_samples == 0);
+        assert(r1.size() > 0 && r1.size() == r2.size());
+        for (uint64_t i = 0; i < r1.size(); ++i) {
+            const Sample32& a = r1.at(i);
+            const Sample32& b = r2.at(i);
+            assert(std::memcmp(&a, &b, sizeof(Sample32)) == 0);
+            assert((a.flags & S32_IS_LEAF_RESEARCH) == 0u);
+        }
+        r1.close();
+        r2.close();
+        std::remove(sp_1a_p.c_str());
+        std::remove(sp_1b_p.c_str());
+        std::printf("[PASS] Phase E12-B Clean Self-Play v3 (4T 20g + 1T deterministic, samples=%llu, leaf=0, ood=0)\n",
+                    static_cast<unsigned long long>(st1.samples_written));
+    }
+}
+
+static void test_clean_v4_selfplay() {
+    const std::string sp_4t_p = "/tmp/p2c_test_e14b_4t.ring";
+    const std::string sp_1a_p = "/tmp/p2c_test_e14b_1a.ring";
+    const std::string sp_1b_p = "/tmp/p2c_test_e14b_1b.ring";
+    std::remove(sp_4t_p.c_str());
+    std::remove(sp_1a_p.c_str());
+    std::remove(sp_1b_p.c_str());
+
+    auto w60 = std::make_shared<eval::P2CoreEval::Weights>(eval::P2CoreEval::kMaxStages);
+    {
+        // Populate non-zero deterministic pattern weights so midgame moves have realistic score gaps
+        uint64_t rng_s = 0xE14B5EEDULL;
+        for (int st = 0; st < eval::P2CoreEval::kMaxStages; ++st) {
+            auto& tbl = w60->stages[static_cast<size_t>(st)];
+            for (int i = 0; i < eval::P2CoreEval::kTotalStates; ++i) {
+                rng_s ^= rng_s << 13;
+                rng_s ^= rng_s >> 7;
+                rng_s ^= rng_s << 17;
+                tbl.w[i] = static_cast<int16_t>(static_cast<int>(rng_s % 2049ULL) - 1024);
+            }
+        }
+        w60->symmetrize();
+    }
+    eval::P2CoreEval ev_sp(w60);
+    std::vector<eval::P2CoreEval> empty_pool;
+
+    // 1. 4T smoke (30 games, d_mid=6, d_deep=8, p_deep=0.35, eg_anchor=12, clean_v4=true)
+    uint64_t smoke_pairs = 0;
+    {
+        DcrSelfPlayConfig scfg{};
+        scfg.clean_v4             = true;
+        scfg.num_threads          = 4;
+        scfg.num_games            = 30;
+        scfg.tt_mb_per_thread     = 8;
+        scfg.d_mid                = 6;
+        scfg.d_deep               = 8;
+        scfg.p_deep               = 0.35f;
+        scfg.eg_anchor_empties    = 12;
+        scfg.early_abort_diff     = 36;
+        scfg.deviate_prob         = 0.30f;
+        scfg.deviate_max_gap_disc = 2;
+        scfg.pair_prob            = 0.25f;
+        scfg.disable_lmr          = true;
+        scfg.seed                 = 0xE14B0001ULL;
+
+        MmapRingBufferV2 ring;
+        assert(ring.open(sp_4t_p, 16384, true, false));
+        ForkQueue fq;
+        const auto st = run_selfplay_dcr(ev_sp, empty_pool, nullptr, ring, &fq, scfg);
+        assert(st.games_completed == 30);
+        assert(st.samples_written > 0 && ring.size() >= st.samples_written);
+        assert(st.leaf_samples == 0);
+        assert(st.ood_leaf_samples == 0);
+        assert(st.pair_count > 0);
+        assert(st.fork_starts == 0);
+        assert(fq.size() == 0);
+
+        uint64_t verified_pairs = 0;
+        for (uint64_t i = 0; i < ring.size(); ++i) {
+            const Sample32& s = ring.at(i);
+            assert((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
+            if ((i & 1ULL) == 0ULL && (i + 1ULL) < ring.size() && s.pair_salt != 0u) {
+                const Sample32& s2 = ring.at(i + 1ULL);
+                assert(s.ply == s2.ply);
+                assert(s.pair_salt == s2.pair_salt);
+                assert(s.pair_salt != 0u);
+                assert(std::abs(static_cast<int>(s.root_q_q8) - static_cast<int>(s2.root_q_q8)) >= 256);
+                assert((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
+                assert((s2.flags & S32_IS_LEAF_RESEARCH) == 0u);
+                assert((s.flags & S32_ROOT_SIGN_NEG) != 0u);
+                assert((s2.flags & S32_ROOT_SIGN_NEG) != 0u);
+                assert((s.flags & S32_PAIR_FIRST) != 0u);
+                assert((s2.flags & S32_PAIR_SECOND) != 0u);
+                ++verified_pairs;
+            }
+        }
+        assert(verified_pairs == st.pair_count);
+        smoke_pairs = verified_pairs;
+        ring.close();
+        std::remove(sp_4t_p.c_str());
+    }
+
+    // 2. 1T determinism check (same seed -> byte-exact match)
+    {
+        DcrSelfPlayConfig scfg{};
+        scfg.clean_v4             = true;
+        scfg.num_threads          = 1;
+        scfg.num_games            = 8;
+        scfg.tt_mb_per_thread     = 8;
+        scfg.d_mid                = 6;
+        scfg.d_deep               = 8;
+        scfg.p_deep               = 0.35f;
+        scfg.eg_anchor_empties    = 12;
+        scfg.early_abort_diff     = 36;
+        scfg.deviate_prob         = 0.30f;
+        scfg.deviate_max_gap_disc = 2;
+        scfg.pair_prob            = 0.25f;
+        scfg.disable_lmr          = true;
+        scfg.seed                 = 0xE14B0002ULL;
+
+        MmapRingBufferV2 r1, r2;
+        assert(r1.open(sp_1a_p, 8192, true, false));
+        assert(r2.open(sp_1b_p, 8192, true, false));
+        ForkQueue fq1, fq2;
+        const auto st1 = run_selfplay_dcr(ev_sp, empty_pool, nullptr, r1, &fq1, scfg);
+        const auto st2 = run_selfplay_dcr(ev_sp, empty_pool, nullptr, r2, &fq2, scfg);
+        assert(st1.games_completed == 8 && st2.games_completed == 8);
+        assert(st1.leaf_samples == 0 && st1.ood_leaf_samples == 0);
+        assert(r1.size() > 0 && r1.size() == r2.size());
+        for (uint64_t i = 0; i < r1.size(); ++i) {
+            const Sample32& a = r1.at(i);
+            const Sample32& b = r2.at(i);
+            assert(std::memcmp(&a, &b, sizeof(Sample32)) == 0);
+            assert((a.flags & S32_IS_LEAF_RESEARCH) == 0u);
+        }
+        r1.close();
+        r2.close();
+        std::remove(sp_1a_p.c_str());
+        std::remove(sp_1b_p.c_str());
+        std::printf("[PASS] Phase E14-B Clean Self-Play v4 (4T 30g pairs=%llu + 1T deterministic, samples=%llu, leaf=0, ood=0)\n",
+                    static_cast<unsigned long long>(smoke_pairs),
+                    static_cast<unsigned long long>(st1.samples_written));
+    }
+}
+
+template <typename TrainerT, typename EvalT>
+static void verify_hier_map_e15a(int exp_ptypes, uint32_t exp_cp, uint32_t exp_cc, size_t exp_apats) {
+        const auto hm = TrainerT::build_hier_parent_map();
+        assert(hm.num_parent_types == exp_ptypes);
+        assert(hm.C_p == exp_cp);
+        assert(hm.C_c == exp_cc);
+        assert(hm.active_parent_pats.size() == exp_apats);
+
+        const auto& tbl = EvalT::tables();
+        std::mt19937_64 rng(0xE15A0001ULL + exp_cp);
+        std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+        std::vector<float> wp(hm.C_p), wc(hm.C_c);
+        for (float& v : wp) v = dist(rng);
+        for (float& v : wc) v = dist(rng);
+
+        // Fold into raw table
+        std::vector<float> w_raw(EvalT::kTotalStates, 0.0f);
+        for (int i = 0; i < EvalT::kTotalStates; ++i) {
+            const uint32_t cid = hm.raw_to_canon[static_cast<size_t>(i)];
+            float val = wc[cid];
+            const uint16_t pid = hm.child_to_parent[cid];
+            if (pid != TrainerT::HierParentMap::kNoParent) {
+                val += wp[pid] * hm.parent_inv_share[pid];
+            }
+            w_raw[static_cast<size_t>(i)] = val;
+        }
+
+        // Verify exact D4 symmetry of folded raw table
+        uint32_t pow3[11];
+        pow3[0] = 1u;
+        for (int i = 1; i <= 10; ++i) pow3[i] = pow3[i - 1] * 3u;
+        for (int tid = 0; tid < EvalT::kNumTypes; ++tid) {
+            const auto& ts = tbl.types[static_cast<size_t>(tid)];
+            if (ts.num_stab <= 1) continue;
+            uint8_t d[10]{};
+            for (uint32_t s = 0u; s < ts.state_count; ++s) {
+                uint32_t tmp = s;
+                for (int i = 0; i < ts.num_cells; ++i) { d[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
+                const float v0 = w_raw[ts.w_offset + s];
+                for (int si = 1; si < ts.num_stab; ++si) {
+                    uint32_t ps = 0u;
+                    for (int i = 0; i < ts.num_cells; ++i) ps += static_cast<uint32_t>(d[ts.stab_perms[si][i]]) * pow3[i];
+                    assert(std::abs(w_raw[ts.w_offset + ps] - v0) < 1e-6f);
+                }
+            }
+        }
+
+        // Verify 100 random boards match pre-fold vs post-fold within < 1e-5
+        double max_err = 0.0;
+        for (int b_i = 0; b_i < 100; ++b_i) {
+            Board b = Board::initial();
+            const int steps = 4 + static_cast<int>(rng() % 45ULL);
+            for (int st = 0; st < steps; ++st) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (m == 0ULL) {
+                    if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                const int cnt = bb::popcount(m);
+                int pick = static_cast<int>(rng() % static_cast<uint64_t>(cnt));
+                int sq = 0;
+                while (m) { sq = bb::ctz(m); m &= (m - 1); if (pick-- == 0) break; }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+            uint16_t eff[EvalT::kNumPatterns];
+            EvalT::extract_indices(b.P, b.O, eff);
+            double pred_pre = 0.0, pred_post = 0.0;
+            for (int p = 0; p < EvalT::kNumPatterns; ++p) {
+                const uint32_t raw_i = tbl.w_off[static_cast<size_t>(p)] + eff[p];
+                pred_pre  += static_cast<double>(wc[hm.raw_to_canon[raw_i]]);
+                pred_post += static_cast<double>(w_raw[raw_i]);
+            }
+            for (const auto& ap : hm.active_parent_pats) {
+                const uint32_t cid = hm.raw_to_canon[tbl.w_off[ap.src_pat_idx] + eff[ap.src_pat_idx]];
+                pred_pre += static_cast<double>(wp[hm.child_to_parent[cid]]);
+            }
+            max_err = std::max(max_err, std::abs(pred_pre - pred_post));
+        }
+        assert(max_err < 1.0e-5);
+}
+
+static void test_p2core_v2_hier_pcg() {
+    // 1. Continuous target formula monotonicity (ply < 24 -> 0, ply 24..41 strictly increasing, ply 42 -> 1.0)
+    {
+        Sample32 s{};
+        s.weight_q8    = 256u;
+        s.depth_eff    = 10u;
+        s.flags        = S32_NONE;
+        s.leaf_val_q8  = 0;
+        s.td_anchor_q8 = 2560; // +10.0 discs
+
+        // Legacy w_fin mode (continuous_w_fin = false): ply < 24 -> 0, ply 24..41 strictly increasing
+        for (int ply = 0; ply < 24; ++ply) {
+            s.ply = static_cast<uint8_t>(ply);
+            double tgt = -999.0;
+            (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt, false);
+            assert(std::abs(tgt - 0.0) < 1e-12);
+        }
+        double prev = 0.0;
+        for (int ply = 24; ply <= 41; ++ply) {
+            s.ply = static_cast<uint8_t>(ply);
+            double tgt = -999.0;
+            (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt, false);
+            assert(tgt > prev && tgt < 10.0);
+            prev = tgt;
+        }
+        // E19-A continuous w_fin mode (default = true): ply < 8 -> 0, ply 8..39 strictly increasing, ply >= 40 -> 1.0
+        for (int ply = 0; ply < 8; ++ply) {
+            s.ply = static_cast<uint8_t>(ply);
+            double tgt = -999.0;
+            (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt, true);
+            assert(std::abs(tgt - 0.0) < 1e-12);
+        }
+        double prev_c = 0.0;
+        for (int ply = 8; ply <= 39; ++ply) {
+            s.ply = static_cast<uint8_t>(ply);
+            double tgt = -999.0;
+            (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt, true);
+            assert(tgt > prev_c && tgt < 10.0);
+            prev_c = tgt;
+        }
+        s.ply = 40u;
+        double tgt40 = -999.0;
+        (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt40, true);
+        assert(std::abs(tgt40 - 10.0) < 1e-12);
+        s.ply = 42u;
+        double tgt42 = -999.0;
+        const double w42 = P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt42);
+        assert(std::abs(tgt42 - 10.0) < 1e-12);
+        s.ply = 54u;
+        double tgt54 = -999.0;
+        const double w54 = P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt54);
+        assert(std::abs(tgt54 - 10.0) < 1e-12);
+        assert(w42 > w54); // 1.45 vs 1.25 endgame ply weight
+
+        // Exact & truncated overrides
+        s.ply = 30u;
+        s.flags = S32_OFFPOLICY_TRUNC;
+        double tgt_tr = -999.0;
+        (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt_tr);
+        assert(std::abs(tgt_tr - 0.0) < 1e-12);
+        s.flags = S32_ENDGAME_EXACT;
+        double tgt_ex = -999.0;
+        (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt_ex);
+        assert(std::abs(tgt_ex - 10.0) < 1e-12);
+    }
+
+    // 2. HierParentMap verification for both v1 and v2: counts, D4 symmetry, lossless fold-back (<1e-5)
+    verify_hier_map_e15a<P2CoreTrainer,   eval::P2CoreEval>(4, 16686u, 215937u, 20u);
+    verify_hier_map_e15a<P2CoreV2Trainer, eval::P2CoreV2Eval>(6, 23652u, 265950u, 28u);
+
+    // 3. Star-Schur + Stage-Thomas preconditioner M^{-1} symmetry & strict SPD check
+    {
+        const auto hm = P2CoreV2Trainer::build_hier_parent_map();
+        const int ns = 8;
+        const size_t C_p = hm.C_p;
+        const size_t C_c = hm.C_c;
+        const size_t stride = C_p + C_c + 1u + eval::P2CoreV2Eval::kSurplusStates;
+        const size_t P_tot = static_cast<size_t>(ns) * stride;
+        const float le_p = 26.0f;
+
+        std::mt19937_64 rng(0xE15A0002ULL);
+        std::uniform_real_distribution<float> u_pos(0.5f, 5.0f);
+        std::uniform_real_distribution<float> u_vec(-1.0f, 1.0f);
+
+        std::vector<float> diag_full(P_tot, 1.0f);
+        std::vector<float> diag_single_c(static_cast<size_t>(ns) * C_c, 0.0f);
+        for (int st = 0; st < ns; ++st) {
+            const float deg_even = ((st >= 2) ? 1.0f : 0.0f) + ((st + 2 < ns) ? 1.0f : 0.0f);
+            float* df  = diag_full.data() + static_cast<size_t>(st) * stride;
+            float* dsc = diag_single_c.data() + static_cast<size_t>(st) * C_c;
+            for (size_t c = 0u; c < C_c; ++c) {
+                const float ds = u_pos(rng);
+                dsc[c] = ds;
+                df[C_p + c] = ds + 6.0f + deg_even * 16.0f;
+            }
+            for (size_t p = 0u; p < C_p; ++p) {
+                float sum_c = 0.0f;
+                for (uint32_t k = hm.p_child_off[p]; k < hm.p_child_off[p + 1u]; ++k) {
+                    sum_c += dsc[hm.p_child_ids[k]];
+                }
+                df[p] = sum_c / static_cast<float>(hm.parent_share_deg[p]) + 1.0f + deg_even * le_p;
+            }
+            for (size_t j = C_p + C_c; j < stride; ++j) df[j] = u_pos(rng) + 1.0f;
+        }
+
+        P2CoreV2Trainer::HierPrecond pre{};
+        pre.init(ns, C_p, C_c, stride, le_p);
+        auto st_par = [&](auto&& fn) { fn(0, 0, ns); };
+        auto p_par  = [&](auto&& fn) { fn(0, static_cast<size_t>(0), C_p); };
+        pre.factorize(hm, diag_full, diag_single_c, st_par, p_par);
+
+        std::vector<float> x(P_tot), y(P_tot), Mx(P_tot, 0.0f), My(P_tot, 0.0f);
+        for (size_t i = 0u; i < P_tot; ++i) { x[i] = u_vec(rng); y[i] = u_vec(rng); }
+        pre.apply(hm, x, Mx, st_par, p_par);
+        pre.apply(hm, y, My, st_par, p_par);
+
+        double xMy = 0.0, yMx = 0.0, xMx = 0.0, yMy = 0.0;
+        for (size_t i = 0u; i < P_tot; ++i) {
+            xMy += static_cast<double>(x[i]) * static_cast<double>(My[i]);
+            yMx += static_cast<double>(y[i]) * static_cast<double>(Mx[i]);
+            xMx += static_cast<double>(x[i]) * static_cast<double>(Mx[i]);
+            yMy += static_cast<double>(y[i]) * static_cast<double>(My[i]);
+        }
+        assert(xMx > 0.0 && yMy > 0.0);
+        const double sym_rel = std::abs(xMy - yMx) / std::max(1.0, std::abs(xMy));
+        assert(sym_rel < 1.0e-5);
+    }
+
+    // 4. 60-stage P2CoreV2 Hierarchical IRLS-PCG + convex PairRank end-to-end test
+    {
+        const std::string ring_p = "/tmp/p2c_test_e15a_hier_pcg.ring";
+        const std::string out_p  = "/tmp/p2c_test_e15a_hier_pcg.p2z";
+        std::remove(ring_p.c_str());
+        std::remove(out_p.c_str());
+
+        MmapRingBufferV2 ring;
+        assert(ring.open(ring_p, 4096, true, false));
+        std::mt19937_64 rng(0xE15A0003ULL);
+        constexpr uint64_t kCorners = 0x8100000000000081ULL;
+        auto synth_val = [&](uint64_t P, uint64_t O) -> double {
+            const int dc = bb::popcount(P & kCorners) - bb::popcount(O & kCorners);
+            const int dd = bb::popcount(P) - bb::popcount(O);
+            return std::clamp(6.0 * dc + 0.5 * dd, -30.0, 30.0);
+        };
+
+        std::vector<Sample32> singles;
+        std::vector<std::pair<Sample32, Sample32>> pairs;
+        for (int g = 0; g < 60; ++g) {
+            Board b = Board::initial();
+            for (int ply = 0; ply < 56; ++ply) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (m == 0ULL) {
+                    if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                const double v = synth_val(b.P, b.O);
+                if ((ply % 3) == 0) {
+                    Sample32 s{};
+                    s.P            = b.P;
+                    s.O            = b.O;
+                    s.leaf_val_q8  = discs_to_q8(v);
+                    s.td_anchor_q8 = discs_to_q8(v);
+                    s.weight_q8    = 256u;
+                    s.ply          = static_cast<uint8_t>(ply);
+                    s.depth_eff    = (ply >= 42) ? 64u : 10u;
+                    s.flags        = (ply >= 42) ? S32_ENDGAME_EXACT : S32_NONE;
+                    singles.push_back(s);
+                }
+                // Synthesize sibling PairRank pairs when >= 2 legal moves have >= 1.5 disc gap
+                if (bb::popcount(m) >= 2 && ply >= 10 && ply <= 44 && pairs.size() < 240u) {
+                    int best_sq = -1, worst_sq = -1;
+                    double best_sc = -1e9, worst_sc = 1e9;
+                    uint64_t mm = m;
+                    while (mm) {
+                        const int sq = bb::ctz(mm);
+                        mm &= (mm - 1);
+                        const Board c = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                        const double rsc = -synth_val(c.P, c.O);
+                        if (rsc > best_sc) { best_sc = rsc; best_sq = sq; }
+                        if (rsc < worst_sc) { worst_sc = rsc; worst_sq = sq; }
+                    }
+                    if (best_sq != worst_sq && (best_sc - worst_sc) >= 1.5) {
+                        const Board c1 = apply_move(b, best_sq, bb::calc_flip(b.P, b.O, best_sq));
+                        const Board c2 = apply_move(b, worst_sq, bb::calc_flip(b.P, b.O, worst_sq));
+                        Sample32 s1{}, s2{};
+                        s1.P = c1.P; s1.O = c1.O; s1.ply = static_cast<uint8_t>(ply + 1);
+                        s1.leaf_val_q8 = s1.td_anchor_q8 = discs_to_q8(-best_sc);
+                        s1.root_q_q8 = discs_to_q8(best_sc);
+                        s1.weight_q8 = 256u; s1.depth_eff = 9u; s1.flags = S32_ROOT_SIGN_NEG; s1.pair_salt = 1u;
+
+                        s2.P = c2.P; s2.O = c2.O; s2.ply = static_cast<uint8_t>(ply + 1);
+                        s2.leaf_val_q8 = s2.td_anchor_q8 = discs_to_q8(-worst_sc);
+                        s2.root_q_q8 = discs_to_q8(worst_sc);
+                        s2.weight_q8 = 256u; s2.depth_eff = 6u;
+                        s2.flags = static_cast<uint8_t>(S32_ROOT_SIGN_NEG | S32_PAIR_SECOND); s2.pair_salt = 1u;
+                        pairs.emplace_back(s1, s2);
+                    }
+                }
+                const int cnt = bb::popcount(m);
+                int pick = static_cast<int>(rng() % static_cast<uint64_t>(cnt));
+                int sq = 0;
+                while (m) { sq = bb::ctz(m); m &= (m - 1); if (pick-- == 0) break; }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+        }
+        ring.append_samples(singles, pairs);
+
+        P2CoreTrainConfig hcfg{};
+        hcfg.num_threads     = 2;
+        hcfg.num_stages      = 60;
+        hcfg.use_pcg         = true;
+        hcfg.pcg_hier        = true;
+        hcfg.pcg_outer       = 4;
+        hcfg.pcg_inner       = 10;
+        hcfg.pcg_pair_weight = 0.35f;
+        hcfg.pcg_pair_tau    = 3.0f;
+        hcfg.train_nl_head   = false;
+        hcfg.train_sigma     = true;
+        hcfg.sigma_epochs    = 2;
+        hcfg.seed            = 0xE15A0004ULL;
+
+        P2CoreV2Trainer tr(hcfg.seed);
+        const auto rep = tr.train_from_ring_v2(ring, out_p, hcfg);
+        assert(rep.saved);
+        assert(rep.pcg_loss_initial > 0.0 && rep.pcg_loss_final < rep.pcg_loss_initial);
+        assert(rep.quant_passed && rep.quant_rms_discs < 0.05);
+        assert(rep.phase1_val.pair_acc >= 0.60);
+
+        auto w = std::make_shared<eval::P2CoreV2Eval::Weights>();
+        assert(w->load(out_p) && w->num_stages() == 60);
+        auto w_sym = std::make_shared<eval::P2CoreV2Eval::Weights>(*w);
+        w_sym->symmetrize();
+        for (int st = 0; st < 60; ++st) {
+            const auto& t1 = w->stages[static_cast<size_t>(st)];
+            const auto& t2 = w_sym->stages[static_cast<size_t>(st)];
+            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            const uint8_t* vp = w->var_ptr(st);
+            for (int i = 0; i < eval::P2CoreV2Eval::kVarStates; ++i) {
+                assert(vp[i] >= 1u);
+            }
+        }
+        ring.close();
+        std::remove(ring_p.c_str());
+        std::remove(out_p.c_str());
+        std::printf("[PASS] Phase E15-A P2CoreV2 Hier-IRLS-PCG (cont-target, v1/v2 HierParentMap fold<1e-5, SPD M^-1, Loss %.1f->%.1f, PairAcc=%.3f, QuantRMS=%.4f)\n",
+                    rep.pcg_loss_initial, rep.pcg_loss_final, rep.phase1_val.pair_acc, rep.quant_rms_discs);
+    }
+}
+
+
+static void test_p2core_v2_mlp_complete() {
+    // 1. GEMM dispatch vs scalar reference (< 1e-4) + finite-difference gradient check (< 1e-3)
+    {
+        std::mt19937_64 rng(0xE15B1001ULL);
+        std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+        const int M = 19, N = 35, K = 26;
+        std::vector<float> A(static_cast<size_t>(M) * K), B_nt(static_cast<size_t>(N) * K);
+        std::vector<float> B_nn(static_cast<size_t>(K) * N), bias(static_cast<size_t>(N));
+        for (float& v : A)    v = dist(rng);
+        for (float& v : B_nt) v = dist(rng);
+        for (float& v : B_nn) v = dist(rng);
+        for (float& v : bias) v = dist(rng);
+
+        std::vector<float> C_ref(static_cast<size_t>(M) * N, 0.0f), C_got(static_cast<size_t>(M) * N, 0.0f);
+        std::vector<float> scratch_bt;
+        mlp_gemm::gemm_nt_add_bias_scalar(M, N, K, A.data(), B_nt.data(), bias.data(), C_ref.data());
+        mlp_gemm::gemm_nt_add_bias(M, N, K, A.data(), B_nt.data(), bias.data(), C_got.data(), scratch_bt);
+        for (size_t i = 0u; i < C_ref.size(); ++i) assert(std::abs(C_ref[i] - C_got[i]) < 1.0e-4f);
+
+        mlp_gemm::gemm_nn_scalar(M, N, K, A.data(), B_nn.data(), C_ref.data());
+        mlp_gemm::gemm_nn(M, N, K, A.data(), B_nn.data(), C_got.data());
+        for (size_t i = 0u; i < C_ref.size(); ++i) assert(std::abs(C_ref[i] - C_got[i]) < 1.0e-4f);
+
+        std::vector<float> At(static_cast<size_t>(K) * M), C_tn_ref(static_cast<size_t>(M) * N, 0.25f);
+        std::vector<float> C_tn_got = C_tn_ref;
+        for (float& v : At) v = dist(rng);
+        mlp_gemm::gemm_tn_accum_scalar(M, N, K, At.data(), B_nn.data(), C_tn_ref.data());
+        mlp_gemm::gemm_tn_accum(M, N, K, At.data(), B_nn.data(), C_tn_got.data());
+        for (size_t i = 0u; i < C_tn_ref.size(); ++i) assert(std::abs(C_tn_ref[i] - C_tn_got[i]) < 1.0e-4f);
+
+        // Finite-difference gradient check on PatternCompletionMLP (H = 16, B = 8)
+        PatternCompletionMLP mlp{};
+        mlp.init(16, 0xE15B1002ULL);
+        const int B = 8;
+        std::vector<float> X(static_cast<size_t>(B) * PatternCompletionMLP::kInDim);
+        std::vector<float> y(static_cast<size_t>(B)), w(static_cast<size_t>(B));
+        for (float& v : X) v = dist(rng);
+        for (int i = 0; i < B; ++i) {
+            y[static_cast<size_t>(i)] = dist(rng) * 4.0f;
+            w[static_cast<size_t>(i)] = 0.3f + std::abs(dist(rng));
+        }
+        (void)mlp.forward_backward_batch(X.data(), y.data(), w.data(), B);
+        const std::vector<float> gW1_an = mlp.gW1, gb1_an = mlp.gb1;
+        const std::vector<float> gW2_an = mlp.gW2, gb2_an = mlp.gb2;
+        const std::vector<float> gW3_an = mlp.gW3;
+        const float gb3_an = mlp.gb3;
+
+        auto eval_loss = [&]() -> double {
+            mlp.forward_batch(X.data(), B);
+            double acc = 0.0;
+            for (int b = 0; b < B; ++b) {
+                const double e  = static_cast<double>(mlp.y_pred[static_cast<size_t>(b)]) - static_cast<double>(y[static_cast<size_t>(b)]);
+                const double ae = std::abs(e);
+                const double d  = static_cast<double>(PatternCompletionMLP::kHuberDelta);
+                const double l  = (ae <= d) ? (0.5 * e * e) : (d * (ae - 0.5 * d));
+                acc += static_cast<double>(w[static_cast<size_t>(b)]) * l;
+            }
+            return acc / static_cast<double>(B);
+        };
+
+        double max_rel = 0.0;
+        auto check_param = [&](float& param, float g_an) {
+            const float orig = param;
+            constexpr float eps = 1.0f / 256.0f; // exact binary step to minimize float32 cancellation
+            const float p_plus  = orig + eps;
+            const float p_minus = orig - eps;
+            param = p_plus;
+            const double lp = eval_loss();
+            param = p_minus;
+            const double lm = eval_loss();
+            param = orig;
+            const double h = static_cast<double>(p_plus) - static_cast<double>(p_minus);
+            const double g_num = (lp - lm) / h;
+            const double denom = std::max(5.0e-2, std::abs(g_num) + std::abs(static_cast<double>(g_an)));
+            const double rel = std::abs(g_num - static_cast<double>(g_an)) / denom;
+            if (rel > max_rel) max_rel = rel;
+            assert(rel < 1.0e-3);
+        };
+        for (size_t i = 0u; i < mlp.W1.size(); i += 17u) check_param(mlp.W1[i], gW1_an[i]);
+        for (size_t i = 0u; i < mlp.b1.size(); i += 3u)  check_param(mlp.b1[i], gb1_an[i]);
+        for (size_t i = 0u; i < mlp.W2.size(); i += 19u) check_param(mlp.W2[i], gW2_an[i]);
+        for (size_t i = 0u; i < mlp.b2.size(); i += 3u)  check_param(mlp.b2[i], gb2_an[i]);
+        for (size_t i = 0u; i < mlp.W3.size(); i += 2u)  check_param(mlp.W3[i], gW3_an[i]);
+        check_param(mlp.b3, gb3_an);
+    }
+
+    // 2. Strict D4 symmetry of baked output for num_stab >= 2 pattern types
+    {
+        const auto hmap = P2CoreV2Trainer::build_hier_parent_map();
+        const auto& tbl = eval::P2CoreV2Eval::tables();
+        const int ns = 4;
+        const size_t C_c = static_cast<size_t>(hmap.C_c);
+        std::vector<float> w_folded(static_cast<size_t>(ns) * C_c, 0.0f);
+        std::vector<uint32_t> obs(static_cast<size_t>(ns) * C_c, 0u);
+        std::mt19937_64 rng(0xE15B2001ULL);
+        std::uniform_real_distribution<float> uval(-2.0f, 2.0f);
+        for (int st = 0; st < ns; ++st) {
+            for (size_t c = 0u; c < C_c; c += 29u) {
+                w_folded[static_cast<size_t>(st) * C_c + c] = uval(rng);
+                obs[static_cast<size_t>(st) * C_c + c] = 12u;
+            }
+        }
+        const auto res = train_and_bake_table_mlps<eval::P2CoreV2Eval>(
+            hmap, w_folded, obs, ns, 16, 2, 5, 32u, 2, 0xE15B2002ULL);
+        assert(res.train_rows > 0u && res.baked_rows > 0u);
+
+        std::array<uint32_t, 11> pow3{};
+        pow3[0] = 1u;
+        for (int i = 1; i <= 10; ++i) pow3[static_cast<size_t>(i)] = pow3[static_cast<size_t>(i - 1)] * 3u;
+        for (int tid = 0; tid < eval::P2CoreV2Eval::kNumTypes; ++tid) {
+            const auto& ts = tbl.types[static_cast<size_t>(tid)];
+            if (ts.num_cells < 9 || ts.num_stab < 2) continue;
+            uint8_t d[10]{};
+            for (uint32_t s = 0u; s < ts.state_count; s += 7u) {
+                uint32_t tmp = s;
+                for (int i = 0; i < ts.num_cells; ++i) { d[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
+                uint32_t ms = 0u;
+                for (int i = 0; i < ts.num_cells; ++i) {
+                    ms += static_cast<uint32_t>(d[ts.stab_perms[1][i]]) * pow3[static_cast<size_t>(i)];
+                }
+                const uint32_t cid0 = hmap.raw_to_canon[ts.w_offset + s];
+                const uint32_t cid1 = hmap.raw_to_canon[ts.w_offset + ms];
+                for (int st = 0; st < ns; ++st) {
+                    const float v0 = res.w_mlp[static_cast<size_t>(st) * C_c + cid0];
+                    const float v1 = res.w_mlp[static_cast<size_t>(st) * C_c + cid1];
+                    assert(std::abs(v0 - v1) < 1.0e-6f);
+                }
+            }
+        }
+    }
+
+    // 3. Tapered De-Shrunk EB formula: n == 0 -> 100% MLP; n > 32 -> bit-identical to w_folded
+    {
+        const float p_prior  = 1.25f;
+        const float w_mlp    = -2.75f;
+        const float lc       = 6.0f;
+        const float kappa    = 12.0f;
+        // n == 0: exact 100% MLP output (even when neighbor stage-smoothness makes w_folded != p_prior)
+        const float v0 = P2CoreV2Trainer::tapered_deshrunk_eb(p_prior, p_prior, w_mlp, 0u, lc, true, kappa);
+        assert(std::abs(v0 - w_mlp) < 1.0e-6f);
+        const float v0_sm = P2CoreV2Trainer::tapered_deshrunk_eb(p_prior + 1.5f, p_prior, w_mlp, 0u, lc, true, 4.0f);
+        assert(std::abs(v0_sm - w_mlp) < 1.0e-6f);
+        // n > 32: bit-identical to w_folded
+        const float w_freq = 3.1415926f;
+        const float v33 = P2CoreV2Trainer::tapered_deshrunk_eb(w_freq, p_prior, w_mlp, 33u, lc, true, kappa);
+        assert(std::memcmp(&v33, &w_freq, sizeof(float)) == 0);
+        // small type: bit-identical to w_folded
+        const float v_sm = P2CoreV2Trainer::tapered_deshrunk_eb(w_freq, p_prior, w_mlp, 0u, lc, false, kappa);
+        assert(std::memcmp(&v_sm, &w_freq, sizeof(float)) == 0);
+        // kappa == 0: bit-identical to w_folded
+        const float v_k0 = P2CoreV2Trainer::tapered_deshrunk_eb(w_freq, p_prior, w_mlp, 0u, lc, true, 0.0f);
+        assert(std::memcmp(&v_k0, &w_freq, sizeof(float)) == 0);
+        // n == 21 (midpoint taper = 0.5)
+        const float w_mid = 2.0f;
+        const float v21 = P2CoreV2Trainer::tapered_deshrunk_eb(w_mid, p_prior, w_mlp, 21u, lc, true, kappa);
+        const float exp_deshrunk = ((21.0f + lc) * w_mid - lc * p_prior + kappa * w_mlp) / (21.0f + kappa);
+        const float exp21 = 0.5f * w_mid + 0.5f * exp_deshrunk;
+        assert(std::abs(v21 - exp21) < 1.0e-5f);
+    }
+
+    // 4. 60-stage P2CoreV2 Hier-IRLS-PCG + --mlp-complete + 1-pass MAP PCG E2E smoke
+    {
+        const std::string ring_p = "/tmp/p2c_test_e15b_mlp.ring";
+        const std::string out_p  = "/tmp/p2c_test_e15b_mlp.p2z";
+        std::remove(ring_p.c_str());
+        std::remove(out_p.c_str());
+
+        MmapRingBufferV2 ring;
+        assert(ring.open(ring_p, 4096, true, false));
+        std::mt19937_64 rng(0xE15B3001ULL);
+        constexpr uint64_t kCorners = 0x8100000000000081ULL;
+        auto synth_val = [&](uint64_t P, uint64_t O) -> double {
+            const int dc = bb::popcount(P & kCorners) - bb::popcount(O & kCorners);
+            const int dd = bb::popcount(P) - bb::popcount(O);
+            return std::clamp(6.0 * dc + 0.5 * dd, -30.0, 30.0);
+        };
+
+        std::vector<Sample32> singles;
+        std::vector<std::pair<Sample32, Sample32>> pairs;
+        for (int g = 0; g < 60; ++g) {
+            Board b = Board::initial();
+            for (int ply = 0; ply < 56; ++ply) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (m == 0ULL) {
+                    if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                const double v = synth_val(b.P, b.O);
+                if ((ply % 3) == 0) {
+                    Sample32 s{};
+                    s.P            = b.P;
+                    s.O            = b.O;
+                    s.leaf_val_q8  = discs_to_q8(v);
+                    s.td_anchor_q8 = discs_to_q8(v);
+                    s.weight_q8    = 256u;
+                    s.ply          = static_cast<uint8_t>(ply);
+                    s.depth_eff    = (ply >= 42) ? 64u : 10u;
+                    s.flags        = (ply >= 42) ? S32_ENDGAME_EXACT : S32_NONE;
+                    singles.push_back(s);
+                }
+                const int cnt = bb::popcount(m);
+                int pick = static_cast<int>(rng() % static_cast<uint64_t>(cnt));
+                int sq = 0;
+                while (m) { sq = bb::ctz(m); m &= (m - 1); if (pick-- == 0) break; }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+        }
+        ring.append_samples(singles, pairs);
+
+        P2CoreTrainConfig mcfg{};
+        mcfg.num_threads     = 2;
+        mcfg.num_stages      = 60;
+        mcfg.use_pcg         = true;
+        mcfg.pcg_hier        = true;
+        mcfg.pcg_outer       = 3;
+        mcfg.pcg_inner       = 8;
+        mcfg.mlp_complete    = true;
+        mcfg.mlp_hidden      = 16;
+        mcfg.mlp_epochs      = 3;
+        mcfg.mlp_min_obs     = 3;
+        mcfg.mlp_kappa       = -1.0f;
+        mcfg.mlp_map_pcg     = true;
+        mcfg.mlp_map_inner   = 6;
+        mcfg.train_nl_head   = false;
+        mcfg.train_sigma     = true;
+        mcfg.sigma_epochs    = 2;
+        mcfg.seed            = 0xE15B3002ULL;
+
+        P2CoreV2Trainer tr(mcfg.seed);
+        const auto rep = tr.train_from_ring_v2(ring, out_p, mcfg);
+        assert(rep.saved);
+        assert(rep.quant_passed && rep.quant_rms_discs < 0.05);
+
+        auto w = std::make_shared<eval::P2CoreV2Eval::Weights>();
+        assert(w->load(out_p) && w->num_stages() == 60);
+        auto w_sym = std::make_shared<eval::P2CoreV2Eval::Weights>(*w);
+        w_sym->symmetrize();
+        for (int st = 0; st < 60; ++st) {
+            const auto& t1 = w->stages[static_cast<size_t>(st)];
+            const auto& t2 = w_sym->stages[static_cast<size_t>(st)];
+            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            const uint8_t* vp = w->var_ptr(st);
+            for (int i = 0; i < eval::P2CoreV2Eval::kVarStates; ++i) {
+                assert(vp[i] >= 1u);
+            }
+        }
+        ring.close();
+        std::remove(ring_p.c_str());
+        std::remove(out_p.c_str());
+        std::printf("[PASS] Phase E15-B P2CoreV2 MLP-Complete + Tapered EB + MAP-PCG (FD<1e-3, D4-sym, EB n=0/n>32, QuantRMS=%.4f)\n",
+                    rep.quant_rms_discs);
+    }
+}
+
+
+static void test_phase_e17_open_dag_and_clean_v5() {
+    // 1. Exact D4-BFS node counts through ply 6: 1, 1, 3, 14, 60, 322, 1773 (total = 2,174)
+    {
+        const OpenDag dag6 = build_open_dag(6);
+        const std::array<size_t, 7> exp_counts = {1u, 1u, 3u, 14u, 60u, 322u, 1773u};
+        assert(dag6.layers.size() == 7u);
+        for (size_t d = 0; d < exp_counts.size(); ++d) {
+            assert(dag6.layers[d].size() == exp_counts[d]);
+        }
+        assert(dag6.total_nodes() == 2174ULL);
+        assert(dag6.leaf_nodes() == 1773ULL);
+        assert(dag6.internal_nodes() == 401ULL);
+    }
+
+    // Create a small randomized D4-symmetric P2CoreV2Eval for DAG labeling & clean_v5
+    auto ev_w = std::make_shared<eval::P2CoreV2Eval::Weights>(60);
+    {
+        Rng64 rng(0xE17DA601ULL);
+        for (int st = 0; st < 60; ++st) {
+            auto& sw = ev_w->stages[static_cast<size_t>(st)];
+            for (int i = 0; i < eval::P2CoreV2Eval::kTotalStates; ++i) {
+                sw.w[i] = static_cast<int16_t>((static_cast<int>(rng.next() % 41ULL) - 20) * 8);
+            }
+            for (int i = 0; i < eval::P2CoreV2Eval::kSurplusStates; ++i) {
+                sw.surplus[i] = static_cast<int16_t>((i - 32) * 4);
+            }
+        }
+        ev_w->symmetrize();
+    }
+    eval::P2CoreV2Eval p2v2_ev(ev_w);
+
+    // 2. 4T parallel frontier leaf labeling (max_ply=4, 60 leaves, d=4) + exact negamax backprop + Ring V2
+    const std::string dag_ring_p = "/tmp/p2c_test_e17_dag.ring";
+    std::remove(dag_ring_p.c_str());
+    {
+        MmapRingBufferV2 dag_ring;
+        assert(dag_ring.open(dag_ring_p, 8192ULL, true, false));
+        OpenDagConfig dcfg{};
+        dcfg.max_ply          = 4;
+        dcfg.leaf_depth       = 4;
+        dcfg.mpc_t            = 0.0f;
+        dcfg.disable_lmr      = true;
+        dcfg.num_threads      = 4;
+        dcfg.tt_mb_per_thread = 4;
+        dcfg.gen_id           = 9;
+
+        OpenDag dag4{};
+        const auto dst = generate_open_dag_ring(p2v2_ev, nullptr, dag_ring, dcfg, &dag4);
+        assert(dst.total_nodes == 79ULL);
+        assert(dst.internal_nodes == 19ULL);
+        assert(dst.leaf_nodes == 60ULL);
+        assert(dag_ring.size() >= 79ULL);
+
+        // Verify exact negamax invariant val[u] == max(-val[c]) for every internal node
+        for (int d = 0; d < dag4.max_ply; ++d) {
+            const auto& cur_layer = dag4.layers[static_cast<size_t>(d)];
+            const auto& nxt_layer = dag4.layers[static_cast<size_t>(d + 1)];
+            const auto& cur_edges = dag4.layer_edges[static_cast<size_t>(d)];
+            for (const auto& u : cur_layer) {
+                assert(!u.is_terminal && u.edge_begin < u.edge_end);
+                int32_t expected_max = -SCORE_INF;
+                for (uint32_t ei = u.edge_begin; ei < u.edge_end; ++ei) {
+                    const int32_t sc = std::clamp(-nxt_layer[cur_edges[ei].child_idx].val_score128, -SCORE_MAX, SCORE_MAX);
+                    if (sc > expected_max) expected_max = sc;
+                }
+                assert(u.val_score128 == expected_max);
+            }
+        }
+        dag_ring.close();
+    }
+
+    // 3. clean_v5 4T smoke (30 games) + 1T determinism (8 games)
+    const std::string v5_ring_p   = "/tmp/p2c_test_e17_v5.ring";
+    const std::string v5_det1_p   = "/tmp/p2c_test_e17_v5_det1.ring";
+    const std::string v5_det2_p   = "/tmp/p2c_test_e17_v5_det2.ring";
+    const std::string extra_ring_p = "/tmp/p2c_test_e17_extra.ring";
+    const std::string out_p2z_p   = "/tmp/p2c_test_e17_out.p2z";
+    std::remove(v5_ring_p.c_str());
+    std::remove(v5_det1_p.c_str());
+    std::remove(v5_det2_p.c_str());
+    std::remove(extra_ring_p.c_str());
+    std::remove(out_p2z_p.c_str());
+
+    DcrSelfPlayStats v5_st{};
+    {
+        MmapRingBufferV2 v5_ring;
+        assert(v5_ring.open(v5_ring_p, 65536ULL, true, false));
+        DcrSelfPlayConfig scfg{};
+        scfg.num_threads          = 4;
+        scfg.num_games            = 30;
+        scfg.tt_mb_per_thread     = 4;
+        scfg.d_mid                = 6;
+        scfg.d_deep               = 8;
+        scfg.p_deep               = 0.25f;
+        scfg.eg_anchor_empties    = 12;
+        scfg.clean_v5             = true;
+        scfg.min_record_ply       = 9;
+        scfg.early_abort_diff     = 36;
+        scfg.deviate_prob         = 0.35f;
+        scfg.deviate_max_gap_disc = 3;
+        scfg.pair_prob            = 0.35f;
+        scfg.eg_ood_prob          = 0.35f;
+        scfg.gen_id               = 9;
+        scfg.seed                 = 0xE17C5001ULL;
+
+        std::vector<eval::P2CoreV2Eval> empty_pool;
+        v5_st = run_selfplay_dcr(p2v2_ev, empty_pool, nullptr, v5_ring, nullptr, scfg);
+        assert(v5_st.games_completed == 30ULL);
+        assert(v5_st.leaf_samples == 0ULL && v5_st.ood_leaf_samples == 0ULL);
+        assert(v5_st.eg_ood_samples > 0ULL);
+        assert(v5_st.pair_count > 0ULL);
+        assert(v5_ring.size() > 0ULL);
+
+        for (uint64_t i = 0; i < v5_ring.size(); ++i) {
+            const Sample32& s = v5_ring.at(i);
+            if (s.weight_q8 == 0u || (s.P == 0ULL && s.O == 0ULL)) continue;
+            assert(static_cast<int>(s.ply) >= 9);
+        }
+        v5_ring.close();
+    }
+
+    // 1T 8-game byte-exact determinism for clean_v5
+    {
+        MmapRingBufferV2 r1, r2;
+        assert(r1.open(v5_det1_p, 16384ULL, true, false));
+        assert(r2.open(v5_det2_p, 16384ULL, true, false));
+        DcrSelfPlayConfig dcfg{};
+        dcfg.num_threads          = 1;
+        dcfg.num_games            = 8;
+        dcfg.tt_mb_per_thread     = 4;
+        dcfg.d_mid                = 6;
+        dcfg.d_deep               = 8;
+        dcfg.p_deep               = 0.25f;
+        dcfg.eg_anchor_empties    = 12;
+        dcfg.clean_v5             = true;
+        dcfg.min_record_ply       = 9;
+        dcfg.early_abort_diff     = 36;
+        dcfg.deviate_prob         = 0.35f;
+        dcfg.deviate_max_gap_disc = 3;
+        dcfg.pair_prob            = 0.35f;
+        dcfg.eg_ood_prob          = 0.35f;
+        dcfg.gen_id               = 9;
+        dcfg.seed                 = 0xE17DE701ULL;
+
+        std::vector<eval::P2CoreV2Eval> empty_pool;
+        const auto s1 = run_selfplay_dcr(p2v2_ev, empty_pool, nullptr, r1, nullptr, dcfg);
+        const auto s2 = run_selfplay_dcr(p2v2_ev, empty_pool, nullptr, r2, nullptr, dcfg);
+        assert(s1.samples_written == s2.samples_written);
+        assert(r1.size() == r2.size() && r1.size() > 0ULL);
+        for (uint64_t i = 0; i < r1.size(); ++i) {
+            assert(std::memcmp(&r1.at(i), &r2.at(i), sizeof(Sample32)) == 0);
+        }
+        r1.close();
+        r2.close();
+    }
+
+    // 4. 3-ring integrated Hier-IRLS-PCG E2E smoke (primary v5 + extra + dag_ring, dag_replace_ply=9)
+    {
+        // Build a small extra ring with opening + midgame samples (including ply < 9 to exercise dag_replace_ply)
+        MmapRingBufferV2 extra_ring;
+        assert(extra_ring.open(extra_ring_p, 8192ULL, true, false));
+        {
+            std::vector<Sample32> singles;
+            std::vector<std::pair<Sample32, Sample32>> pairs;
+            Rng64 rng(0xE17E87A1ULL);
+            for (int g = 0; g < 16; ++g) {
+                Board b = Board::initial();
+                for (int ply = 0; ply < 50; ++ply) {
+                    uint64_t m = bb::get_moves(b.P, b.O);
+                    if (m == 0ULL) {
+                        if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                        b = apply_pass(b);
+                        continue;
+                    }
+                    const double v = static_cast<double>(p2v2_ev.evaluate_stateless(b.P, b.O, ply).score) / static_cast<double>(SCORE_UNIT);
+                    Sample32 s{};
+                    s.P            = b.P;
+                    s.O            = b.O;
+                    s.leaf_val_q8  = discs_to_q8(v);
+                    s.td_anchor_q8 = discs_to_q8(v);
+                    s.weight_q8    = 256u;
+                    s.ply          = static_cast<uint8_t>(ply);
+                    s.depth_eff    = (ply >= 42) ? 64u : 10u;
+                    s.flags        = (ply >= 42) ? S32_ENDGAME_EXACT : S32_NONE;
+                    singles.push_back(s);
+                    const int cnt = bb::popcount(m);
+                    int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                    int sq = 0;
+                    while (m) { sq = bb::ctz(m); m &= (m - 1); if (pick-- == 0) break; }
+                    b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                }
+            }
+            extra_ring.append_samples(singles, pairs);
+        }
+
+        MmapRingBufferV2 primary_ring, dag_ring;
+        assert(primary_ring.open(v5_ring_p, 0ULL, false, true));
+        assert(dag_ring.open(dag_ring_p, 0ULL, false, true));
+
+        P2CoreTrainConfig tcfg{};
+        tcfg.num_threads     = 2;
+        tcfg.num_stages      = 60;
+        tcfg.use_pcg         = true;
+        tcfg.pcg_hier        = true;
+        tcfg.pcg_outer       = 3;
+        tcfg.pcg_inner       = 8;
+        tcfg.extra_weight    = 0.85f;
+        tcfg.dag_weight      = 1.25f;
+        tcfg.dag_replace_ply = 9;
+        tcfg.train_nl_head   = false;
+        tcfg.train_sigma     = true;
+        tcfg.sigma_epochs    = 2;
+        tcfg.seed            = 0xE17C6001ULL;
+
+        P2CoreV2Trainer tr(tcfg.seed);
+        const auto rep = tr.train_from_ring_v2(primary_ring, out_p2z_p, tcfg, &extra_ring, &dag_ring);
+        assert(rep.saved);
+        assert(rep.quant_passed && rep.quant_rms_discs < 0.05);
+
+        auto w = std::make_shared<eval::P2CoreV2Eval::Weights>();
+        assert(w->load(out_p2z_p) && w->num_stages() == 60);
+        auto w_sym = std::make_shared<eval::P2CoreV2Eval::Weights>(*w);
+        w_sym->symmetrize();
+        for (int st = 0; st < 60; ++st) {
+            const auto& t1 = w->stages[static_cast<size_t>(st)];
+            const auto& t2 = w_sym->stages[static_cast<size_t>(st)];
+            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            const uint8_t* vp = w->var_ptr(st);
+            for (int i = 0; i < eval::P2CoreV2Eval::kVarStates; ++i) {
+                assert(vp[i] >= 1u);
+            }
+        }
+        primary_ring.close();
+        extra_ring.close();
+        dag_ring.close();
+
+        std::printf("[PASS] Phase E17 OpenDAG (ply6=2174, ply4 negamax exact) + clean_v5 (eg_ood=%llu pairs=%llu 1T-det) + 3-ring PCG (QuantRMS=%.4f)\n",
+                    static_cast<unsigned long long>(v5_st.eg_ood_samples),
+                    static_cast<unsigned long long>(v5_st.pair_count),
+                    rep.quant_rms_discs);
+    }
+
+    std::remove(dag_ring_p.c_str());
+    std::remove(v5_ring_p.c_str());
+    std::remove(v5_det1_p.c_str());
+    std::remove(v5_det2_p.c_str());
+    std::remove(extra_ring_p.c_str());
+    std::remove(out_p2z_p.c_str());
+}
+
+
+static void test_phase_e19a_multiscale_pcg_and_bounded_pair() {
+    // 1. Strict SPD check for HierPrecond with Child Stage-Thomas & Multi-Scale blocks (total_blocks = ns + 7)
+    {
+        const auto hm = P2CoreV2Trainer::build_hier_parent_map();
+        const int ns = 12;
+        const int total_blocks = ns + 7; // Fine-12 + Coarse-6 + Global-1
+        const size_t C_p = hm.C_p;
+        const size_t C_c = hm.C_c;
+        const size_t active_len = C_p + C_c;
+        const size_t stride = active_len + 1u + eval::P2CoreV2Eval::kSurplusStates;
+        const size_t P_tot = static_cast<size_t>(total_blocks) * stride;
+
+        std::mt19937_64 rng(0xE19A59D1ULL);
+        std::uniform_real_distribution<float> u_pos(0.5f, 8.0f);
+        std::uniform_real_distribution<float> u_vec(-2.0f, 2.0f);
+
+        const float le_p = 30.0f;
+        std::vector<float> le_c_vec(C_c, 24.0f);
+        for (size_t c = 0u; c < C_c; ++c) {
+            if ((c & 7u) == 0u) le_c_vec[c] = 8.0f;
+        }
+
+        std::vector<float> diag_full(P_tot, 1.0f);
+        std::vector<float> diag_single_c(static_cast<size_t>(ns) * C_c, 0.0f);
+        for (int st = 0; st < ns; ++st) {
+            const float deg_even = ((st >= 2) ? 1.0f : 0.0f) + ((st + 2 < ns) ? 1.0f : 0.0f);
+            float* df  = diag_full.data() + static_cast<size_t>(st) * stride;
+            float* dsc = diag_single_c.data() + static_cast<size_t>(st) * C_c;
+            for (size_t c = 0u; c < C_c; ++c) {
+                const float ds = u_pos(rng);
+                dsc[c] = ds;
+                df[C_p + c] = ds + 24.0f + deg_even * le_c_vec[c];
+            }
+            for (size_t p = 0u; p < C_p; ++p) {
+                float sum_c = 0.0f;
+                for (uint32_t k = hm.p_child_off[p]; k < hm.p_child_off[p + 1u]; ++k) {
+                    sum_c += dsc[hm.p_child_ids[k]];
+                }
+                df[p] = sum_c / static_cast<float>(hm.parent_share_deg[p]) + 6.0f + deg_even * le_p;
+            }
+            for (size_t j = active_len; j < stride; ++j) df[j] = u_pos(rng) + 1.0f;
+        }
+        for (int blk = ns; blk < total_blocks; ++blk) {
+            float* df = diag_full.data() + static_cast<size_t>(blk) * stride;
+            for (size_t j = 0u; j < active_len; ++j) df[j] = u_pos(rng) + 2.0f;
+            for (size_t j = active_len; j < stride; ++j) df[j] = 0.0f;
+        }
+
+        P2CoreV2Trainer::HierPrecond pre{};
+        pre.init(ns, C_p, C_c, stride, le_p, total_blocks, true, &le_c_vec);
+        auto st_par = [&](auto&& fn) { fn(0, 0, ns); };
+        auto p_par  = [&](auto&& fn) { fn(0, static_cast<size_t>(0), C_p); };
+        auto c_par  = [&](auto&& fn) { fn(0, static_cast<size_t>(0), C_c); };
+        pre.factorize(hm, diag_full, diag_single_c, st_par, p_par, c_par);
+
+        std::vector<float> x(P_tot), y(P_tot), Mx(P_tot, 0.0f), My(P_tot, 0.0f);
+        for (size_t i = 0u; i < P_tot; ++i) { x[i] = u_vec(rng); y[i] = u_vec(rng); }
+        pre.apply(hm, x, Mx, st_par, p_par, c_par);
+        pre.apply(hm, y, My, st_par, p_par, c_par);
+
+        // Unused bias/surplus slots on Coarse-6 & Global-1 must remain strictly 0
+        for (int blk = ns; blk < total_blocks; ++blk) {
+            const float* mxb = Mx.data() + static_cast<size_t>(blk) * stride;
+            for (size_t j = active_len; j < stride; ++j) {
+                assert(mxb[j] == 0.0f);
+            }
+        }
+
+        double xMy = 0.0, yMx = 0.0, xMx = 0.0, yMy = 0.0;
+        for (size_t i = 0u; i < P_tot; ++i) {
+            xMy += static_cast<double>(x[i]) * static_cast<double>(My[i]);
+            yMx += static_cast<double>(y[i]) * static_cast<double>(Mx[i]);
+            xMx += static_cast<double>(x[i]) * static_cast<double>(Mx[i]);
+            yMy += static_cast<double>(y[i]) * static_cast<double>(My[i]);
+        }
+        assert(xMx > 0.0 && yMy > 0.0);
+        const double sym_rel = std::abs(xMy - yMx) / std::max(1.0, std::abs(xMy));
+        assert(sym_rel < 1.0e-5);
+    }
+
+    // 2. Target-Calibrated Bounded PairRank gradient & boundary check
+    {
+        const float dy_t = 3.5f;
+        const float pw = 0.4f;
+        const float delta = 2.0f;
+        const float over_eps = 0.10f;
+
+        float l0 = 0.0f, g0 = 0.0f, h0 = 0.0f;
+        P2CoreV2Trainer::eval_bounded_pair_loss(dy_t, dy_t, pw, delta, over_eps, l0, g0, h0);
+        assert(std::abs(l0) < 1.0e-7f && std::abs(g0) < 1.0e-7f && h0 > 0.0f);
+
+        const float test_diffs[4] = {-5.0f, -1.0f, 0.75f, 4.5f};
+        const float eps = 1.0e-3f;
+        for (float diff : test_diffs) {
+            const float m = dy_t + diff;
+            float lc = 0.0f, gc = 0.0f, hc = 0.0f;
+            P2CoreV2Trainer::eval_bounded_pair_loss(m, dy_t, pw, delta, over_eps, lc, gc, hc);
+            assert(hc > 0.0f);
+            if (diff < 0.0f) assert(gc < 0.0f);
+            if (diff > 0.0f) assert(gc > 0.0f && gc < pw * delta);
+            float lp = 0.0f, gp = 0.0f, hp = 0.0f;
+            float lm = 0.0f, gm = 0.0f, hm_v = 0.0f;
+            P2CoreV2Trainer::eval_bounded_pair_loss(m + eps, dy_t, pw, delta, over_eps, lp, gp, hp);
+            P2CoreV2Trainer::eval_bounded_pair_loss(m - eps, dy_t, pw, delta, over_eps, lm, gm, hm_v);
+            const float num_g = (lp - lm) / (2.0f * eps);
+            assert(std::abs(num_g - gc) < 2.0e-3f);
+        }
+    }
+
+    // 3. 4-Ring Multi-Scale Hier-IRLS-PCG v2 (60-stage, Global-1 + Coarse-6 + Fine-60, Child Stage-Thomas, Bounded PairRank) E2E
+    {
+        const std::string r1_p  = "/tmp/p2c_test_e19a_r1.ring";
+        const std::string r2_p  = "/tmp/p2c_test_e19a_r2.ring";
+        const std::string r2b_p = "/tmp/p2c_test_e19a_r2b.ring";
+        const std::string rd_p  = "/tmp/p2c_test_e19a_rd.ring";
+        const std::string out_p = "/tmp/p2c_test_e19a_ms.p2z";
+        std::remove(r1_p.c_str());
+        std::remove(r2_p.c_str());
+        std::remove(r2b_p.c_str());
+        std::remove(rd_p.c_str());
+        std::remove(out_p.c_str());
+
+        constexpr uint64_t kCorners = 0x8100000000000081ULL;
+        auto synth_val = [&](uint64_t P, uint64_t O) -> double {
+            const int dc = bb::popcount(P & kCorners) - bb::popcount(O & kCorners);
+            const int dd = bb::popcount(P) - bb::popcount(O);
+            return std::clamp(5.0 * dc + 0.45 * dd, -32.0, 32.0);
+        };
+
+        auto fill_ring = [&](const std::string& path, uint64_t seed, int n_games, int min_ply, int max_ply, bool with_pairs) {
+            MmapRingBufferV2 r;
+            assert(r.open(path, 8192, true, false));
+            Rng64 rng(seed);
+            std::vector<Sample32> singles;
+            std::vector<std::pair<Sample32, Sample32>> pairs;
+            for (int g = 0; g < n_games; ++g) {
+                Board b = Board::initial();
+                for (int ply = 0; ply < max_ply; ++ply) {
+                    uint64_t m = bb::get_moves(b.P, b.O);
+                    if (m == 0ULL) {
+                        if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                        b = apply_pass(b);
+                        continue;
+                    }
+                    if (ply >= min_ply) {
+                        const double v = synth_val(b.P, b.O);
+                        Sample32 s{};
+                        s.P = b.P;
+                        s.O = b.O;
+                        s.leaf_val_q8 = discs_to_q8(v);
+                        s.td_anchor_q8 = discs_to_q8(v);
+                        s.weight_q8 = 256u;
+                        s.ply = static_cast<uint8_t>(ply);
+                        s.depth_eff = (ply >= 42) ? 64u : 10u;
+                        s.flags = (ply >= 42) ? S32_ENDGAME_EXACT : S32_NONE;
+                        singles.push_back(s);
+
+                        if (with_pairs && bb::popcount(m) >= 2 && (ply % 4 == 0)) {
+                            int sq0 = bb::ctz(m);
+                            int sq1 = bb::ctz(m & (m - 1ULL));
+                            Board b0 = apply_move(b, sq0, bb::calc_flip(b.P, b.O, sq0));
+                            Board b1 = apply_move(b, sq1, bb::calc_flip(b.P, b.O, sq1));
+                            const double v0 = -synth_val(b0.P, b0.O);
+                            const double v1 = -synth_val(b1.P, b1.O);
+                            if (std::abs(v0 - v1) >= 0.5) {
+                                Sample32 sp{}, sn{};
+                                const bool p_is_0 = (v0 > v1);
+                                const Board& bp = p_is_0 ? b0 : b1;
+                                const Board& bn = p_is_0 ? b1 : b0;
+                                const double vp = p_is_0 ? v0 : v1;
+                                const double vn = p_is_0 ? v1 : v0;
+                                sp.P = bp.P; sp.O = bp.O; sp.ply = static_cast<uint8_t>(ply + 1);
+                                sp.leaf_val_q8 = discs_to_q8(-vp); sp.td_anchor_q8 = sp.leaf_val_q8; sp.weight_q8 = 256u; sp.depth_eff = 10u;
+                                sn.P = bn.P; sn.O = bn.O; sn.ply = static_cast<uint8_t>(ply + 1);
+                                sn.leaf_val_q8 = discs_to_q8(-vn); sn.td_anchor_q8 = sn.leaf_val_q8; sn.weight_q8 = 256u; sn.depth_eff = 10u;
+                                pairs.emplace_back(sp, sn);
+                            }
+                        }
+                    }
+                    const int cnt = bb::popcount(m);
+                    int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                    int sq = 0;
+                    while (m) { sq = bb::ctz(m); m &= (m - 1ULL); if (pick-- == 0) break; }
+                    b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                }
+            }
+            r.append_samples(singles, pairs);
+            r.close();
+        };
+
+        fill_ring(r1_p,  0xE19A0001ULL, 24, 0, 56, true);
+        fill_ring(r2_p,  0xE19A0002ULL, 14, 6, 54, true);
+        fill_ring(r2b_p, 0xE19A0003ULL, 14, 10, 56, true);
+        fill_ring(rd_p,  0xE19A0004ULL, 12, 0, 9,  true);
+
+        MmapRingBufferV2 r1, r2, r2b, rd;
+        assert(r1.open(r1_p, 0ULL, false, true));
+        assert(r2.open(r2_p, 0ULL, false, true));
+        assert(r2b.open(r2b_p, 0ULL, false, true));
+        assert(rd.open(rd_p, 0ULL, false, true));
+
+        P2CoreTrainConfig tcfg{};
+        tcfg.num_threads       = 2;
+        tcfg.num_stages        = 60;
+        tcfg.use_pcg           = true;
+        tcfg.pcg_hier          = true;
+        tcfg.pcg_multiscale    = true;
+        tcfg.pcg_child_thomas  = true;
+        tcfg.pcg_pair_bounded  = true;
+        tcfg.continuous_w_fin  = true;
+        tcfg.pcg_outer         = 3;
+        tcfg.pcg_inner         = 8;
+        tcfg.extra_weight      = 0.85f;
+        tcfg.extra2_weight     = 0.90f;
+        tcfg.dag_weight        = 1.25f;
+        tcfg.dag_replace_ply   = 9;
+        tcfg.train_nl_head     = false;
+        tcfg.train_sigma       = true;
+        tcfg.sigma_epochs      = 2;
+        tcfg.seed              = 0xE19A6001ULL;
+
+        P2CoreV2Trainer tr(tcfg.seed);
+        const auto rep = tr.train_from_ring_v2(r1, out_p, tcfg, &r2, &rd, &r2b);
+        assert(rep.saved);
+        assert(rep.quant_passed && rep.quant_rms_discs < 0.05);
+
+        auto w = std::make_shared<eval::P2CoreV2Eval::Weights>();
+        assert(w->load(out_p) && w->num_stages() == 60);
+        auto w_sym = std::make_shared<eval::P2CoreV2Eval::Weights>(*w);
+        w_sym->symmetrize();
+        for (int st = 0; st < 60; ++st) {
+            const auto& t1 = w->stages[static_cast<size_t>(st)];
+            const auto& t2 = w_sym->stages[static_cast<size_t>(st)];
+            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            const uint8_t* vp = w->var_ptr(st);
+            for (int i = 0; i < eval::P2CoreV2Eval::kVarStates; ++i) {
+                assert(vp[i] >= 1u);
+            }
+        }
+
+        r1.close(); r2.close(); r2b.close(); rd.close();
+        std::remove(r1_p.c_str());
+        std::remove(r2_p.c_str());
+        std::remove(r2b_p.c_str());
+        std::remove(rd_p.c_str());
+        std::remove(out_p.c_str());
+
+        std::printf("[PASS] Phase E19-A Multi-Scale Hier-IRLS-PCG v2 (Child-Thomas SPD, Bounded PairRank grad, 4-ring QuantRMS=%.4f)\n",
+                    rep.quant_rms_discs);
+    }
+}
+
+void test_phase_e19b_clean_v6_tabularasa() {
+    auto make_rand_eval = [](uint64_t seed) {
+        auto w = std::make_shared<eval::P2CoreV2Eval::Weights>();
+        Rng64 rng(seed);
+        for (int st = 0; st < eval::P2CoreV2Eval::kNumStages; ++st) {
+            auto& tbl = w->stages[static_cast<size_t>(st)];
+            for (size_t i = 0; i < sizeof(tbl.w) / sizeof(tbl.w[0]); ++i) {
+                tbl.w[i] = static_cast<int16_t>((static_cast<int64_t>(rng.next() % 129ULL) - 64) * 2);
+            }
+        }
+        w->symmetrize();
+        return eval::P2CoreV2Eval(w, false, false);
+    };
+
+    const auto champ_ev = make_rand_eval(0xE19B0001ULL);
+    std::vector<eval::P2CoreV2Eval> pool;
+    pool.push_back(make_rand_eval(0xE19B0002ULL));
+
+    const std::string ring_4t_p = "/tmp/p2c_test_e19b_4t.ring";
+    const std::string ring_1a_p = "/tmp/p2c_test_e19b_1a.ring";
+    const std::string ring_1b_p = "/tmp/p2c_test_e19b_1b.ring";
+
+    // 1. 4T 40-game clean_v6 test: pool + fork + mid_ood + pv_leaf + eg_ood(even/odd) + pair
+    {
+        MmapRingBufferV2 ring;
+        assert(ring.open(ring_4t_p, 65536ULL, true, false));
+
+        DcrSelfPlayConfig dcfg{};
+        dcfg.num_threads          = 4;
+        dcfg.num_games            = 40;
+        dcfg.tt_mb_per_thread     = 4;
+        dcfg.d_mid                = 6;
+        dcfg.d_deep               = 8;
+        dcfg.p_deep               = 0.35f;
+        dcfg.eg_anchor_empties    = 12;
+        dcfg.clean_v6             = true;
+        dcfg.pool_prob            = 0.50f;
+        dcfg.fork_prob            = 0.35f;
+        dcfg.ood_leaves_per_game  = 2;
+        dcfg.mid_ood_depth        = 4;
+        dcfg.mid_ood_mpc_t        = 1.80f;
+        dcfg.pv_leaves_per_game   = 2;
+        dcfg.pv_leaf_depth        = 4;
+        dcfg.min_record_ply       = 9;
+        dcfg.early_abort_diff     = 36;
+        dcfg.deviate_prob         = 0.30f;
+        dcfg.deviate_max_gap_disc = 2;
+        dcfg.pair_prob            = 0.30f;
+        dcfg.eg_ood_probe         = true;
+        dcfg.eg_ood_prob          = 0.35f;
+        dcfg.gen_id               = 19;
+        dcfg.seed                 = 0xE19B4001ULL;
+
+        ForkQueue fork_q;
+        const auto st = run_selfplay_dcr(champ_ev, pool, nullptr, ring, &fork_q, dcfg);
+        assert(st.games_completed == 40ULL);
+        assert(st.samples_written > 0ULL);
+        assert(st.pool_games > 0ULL);
+        assert(st.fork_starts > 0ULL);
+        assert(st.ood_leaf_samples > 0ULL);
+        assert(st.leaf_samples > 0ULL);
+        assert(st.eg_ood_samples > 0ULL);
+        assert(st.pair_count > 0ULL);
+
+        uint64_t eg_ood_even = 0, eg_ood_odd = 0;
+        for (uint64_t i = 0; i < ring.size(); ++i) {
+            const Sample32& s = ring.at(i);
+            assert(s.ply >= 9u);
+            assert((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
+            if ((s.flags & (S32_ENDGAME_EXACT | S32_IS_FORK)) == (S32_ENDGAME_EXACT | S32_IS_FORK)) {
+                if ((s.ply & 1u) == 0u) ++eg_ood_even;
+                else ++eg_ood_odd;
+            }
+        }
+        assert(eg_ood_even > 0ULL && eg_ood_odd > 0ULL);
+        ring.close();
+        std::remove(ring_4t_p.c_str());
+
+        std::printf("[PASS] Phase E19-B clean_v6 4T (games=%llu samples=%llu pool=%llu fork=%llu ood=%llu pv_leaf=%llu eg_ood=%llu [even=%llu odd=%llu] pairs=%llu)\n",
+                    static_cast<unsigned long long>(st.games_completed),
+                    static_cast<unsigned long long>(st.samples_written),
+                    static_cast<unsigned long long>(st.pool_games),
+                    static_cast<unsigned long long>(st.fork_starts),
+                    static_cast<unsigned long long>(st.ood_leaf_samples),
+                    static_cast<unsigned long long>(st.leaf_samples),
+                    static_cast<unsigned long long>(st.eg_ood_samples),
+                    static_cast<unsigned long long>(eg_ood_even),
+                    static_cast<unsigned long long>(eg_ood_odd),
+                    static_cast<unsigned long long>(st.pair_count));
+    }
+
+    // 2. 1T 8-game byte-exact determinism with pool + fork queue
+    {
+        MmapRingBufferV2 r1, r2;
+        assert(r1.open(ring_1a_p, 16384ULL, true, false));
+        assert(r2.open(ring_1b_p, 16384ULL, true, false));
+
+        DcrSelfPlayConfig dcfg{};
+        dcfg.num_threads          = 1;
+        dcfg.num_games            = 8;
+        dcfg.tt_mb_per_thread     = 4;
+        dcfg.d_mid                = 6;
+        dcfg.d_deep               = 8;
+        dcfg.p_deep               = 0.35f;
+        dcfg.eg_anchor_empties    = 12;
+        dcfg.clean_v6             = true;
+        dcfg.pool_prob            = 0.50f;
+        dcfg.fork_prob            = 0.30f;
+        dcfg.ood_leaves_per_game  = 2;
+        dcfg.mid_ood_depth        = 4;
+        dcfg.mid_ood_mpc_t        = 1.80f;
+        dcfg.pv_leaves_per_game   = 2;
+        dcfg.pv_leaf_depth        = 4;
+        dcfg.min_record_ply       = 9;
+        dcfg.early_abort_diff     = 36;
+        dcfg.deviate_prob         = 0.30f;
+        dcfg.deviate_max_gap_disc = 2;
+        dcfg.pair_prob            = 0.30f;
+        dcfg.eg_ood_probe         = true;
+        dcfg.eg_ood_prob          = 0.35f;
+        dcfg.gen_id               = 19;
+        dcfg.seed                 = 0xE19BDE71ULL;
+
+        ForkQueue fq1, fq2;
+        const auto s1 = run_selfplay_dcr(champ_ev, pool, nullptr, r1, &fq1, dcfg);
+        const auto s2 = run_selfplay_dcr(champ_ev, pool, nullptr, r2, &fq2, dcfg);
+        assert(s1.samples_written == s2.samples_written);
+        assert(s1.pool_games == s2.pool_games);
+        assert(s1.fork_starts == s2.fork_starts);
+        assert(r1.size() == r2.size() && r1.size() > 0ULL);
+        for (uint64_t i = 0; i < r1.size(); ++i) {
+            assert(std::memcmp(&r1.at(i), &r2.at(i), sizeof(Sample32)) == 0);
+        }
+        r1.close();
+        r2.close();
+        std::remove(ring_1a_p.c_str());
+        std::remove(ring_1b_p.c_str());
+        std::printf("[PASS] Phase E19-B clean_v6 1T determinism (%llu samples byte-exact)\n",
+                    static_cast<unsigned long long>(s1.samples_written));
+    }
+}
+
+void test_phase_e19c_adamw_4t_determinism() {
+    const std::string r1_p   = "/tmp/p2c_test_e19c_r1.ring";
+    const std::string r2_p   = "/tmp/p2c_test_e19c_r2.ring";
+    const std::string r2b_p  = "/tmp/p2c_test_e19c_r2b.ring";
+    const std::string out_1t = "/tmp/p2c_test_e19c_1t.p2z";
+    const std::string out_4t = "/tmp/p2c_test_e19c_4t.p2z";
+    const std::string out_ew = "/tmp/p2c_test_e19c_ew.p2z";
+
+    auto fill_ring = [](const std::string& path, uint64_t seed, int n_games, bool with_pairs) {
+        MmapRingBufferV2 r;
+        assert(r.open(path, 16384ULL, true, false));
+        std::vector<Sample32> singles;
+        std::vector<std::pair<Sample32, Sample32>> pairs;
+        Rng64 rng(seed);
+        for (int g = 0; g < n_games; ++g) {
+            Board b = Board::initial();
+            for (int ply = 0; ply < 58; ++ply) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (m == 0ULL) {
+                    if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                const int ddiff = bb::popcount(b.P) - bb::popcount(b.O);
+                const double val = std::clamp(static_cast<double>(ddiff) * 0.6, -24.0, 24.0);
+                Sample32 s{};
+                s.P            = b.P;
+                s.O            = b.O;
+                s.leaf_val_q8  = discs_to_q8(val);
+                s.td_anchor_q8 = discs_to_q8(val * 0.85);
+                s.weight_q8    = 256u;
+                s.ply          = static_cast<uint8_t>(ply);
+                s.depth_eff    = (ply >= 42) ? 64u : 10u;
+                s.flags        = (ply >= 42) ? S32_ENDGAME_EXACT : S32_NONE;
+                s.lambda_q8    = (ply >= 42) ? 0u : 128u;
+                singles.push_back(s);
+
+                if (with_pairs && bb::popcount(m) >= 2 && (rng.next() % 3ULL) == 0ULL && ply + 1 <= 59) {
+                    const int sq1 = bb::ctz(m);
+                    uint64_t m2 = m & (m - 1ULL);
+                    const int sq2 = bb::ctz(m2);
+                    const Board c1 = apply_move(b, sq1, bb::calc_flip(b.P, b.O, sq1));
+                    const Board c2 = apply_move(b, sq2, bb::calc_flip(b.P, b.O, sq2));
+                    const double v1 = std::clamp(static_cast<double>(bb::popcount(c1.O) - bb::popcount(c1.P)) * 0.6 + 2.0, -24.0, 24.0);
+                    const double v2 = std::clamp(v1 - 2.5, -24.0, 24.0);
+                    Sample32 p1{}, p2{};
+                    p1.P = c1.P; p1.O = c1.O; p1.ply = static_cast<uint8_t>(ply + 1);
+                    p1.leaf_val_q8 = discs_to_q8(-v1); p1.td_anchor_q8 = p1.leaf_val_q8;
+                    p1.root_q_q8 = discs_to_q8(v1); p1.weight_q8 = 256u; p1.depth_eff = 10u;
+                    p1.flags = S32_ROOT_SIGN_NEG; p1.lambda_q8 = 255u; p1.pair_salt = 1u;
+
+                    p2.P = c2.P; p2.O = c2.O; p2.ply = static_cast<uint8_t>(ply + 1);
+                    p2.leaf_val_q8 = discs_to_q8(-v2); p2.td_anchor_q8 = p2.leaf_val_q8;
+                    p2.root_q_q8 = discs_to_q8(v2); p2.weight_q8 = 256u; p2.depth_eff = 10u;
+                    p2.flags = static_cast<uint8_t>(S32_ROOT_SIGN_NEG | S32_PAIR_SECOND);
+                    p2.lambda_q8 = 255u; p2.pair_salt = 1u;
+                    pairs.emplace_back(p1, p2);
+                }
+
+                const int cnt = bb::popcount(m);
+                int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                int sq = 0;
+                while (m) { sq = bb::ctz(m); m &= (m - 1ULL); if (pick-- == 0) break; }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+        }
+        r.append_samples(singles, pairs);
+        r.close();
+    };
+
+    fill_ring(r1_p,  0xE19C0001ULL, 24, true);
+    fill_ring(r2_p,  0xE19C0002ULL, 14, true);
+    fill_ring(r2b_p, 0xE19C0003ULL, 14, true);
+
+    MmapRingBufferV2 r1, r2, r2b;
+    assert(r1.open(r1_p, 0ULL, false, true));
+    assert(r2.open(r2_p, 0ULL, false, true));
+    assert(r2b.open(r2b_p, 0ULL, false, true));
+
+    auto make_cfg = [](int nthreads, float extra2_w) {
+        P2CoreTrainConfig c{};
+        c.num_threads      = nthreads;
+        c.num_stages       = 60;
+        c.use_pcg          = false;
+        c.phase1_epochs    = 2;
+        c.batch_size       = 256;
+        c.pair_weight      = 0.25f;
+        c.extra_weight     = 0.85f;
+        c.extra2_weight    = extra2_w;
+        c.train_nl_head    = false;
+        c.train_sigma      = true;
+        c.sigma_epochs     = 2;
+        c.seed             = 0xE19C6001ULL;
+        return c;
+    };
+
+    P2CoreV2Trainer tr_1t(0xE19C6001ULL);
+    const auto rep_1t = tr_1t.train_from_ring_v2(r1, out_1t, make_cfg(1, 0.55f), &r2, nullptr, &r2b);
+    assert(rep_1t.saved);
+    assert(rep_1t.quant_passed && rep_1t.quant_rms_discs < 0.05);
+
+    P2CoreV2Trainer tr_4t(0xE19C6001ULL);
+    const auto rep_4t = tr_4t.train_from_ring_v2(r1, out_4t, make_cfg(4, 0.55f), &r2, nullptr, &r2b);
+    assert(rep_4t.saved);
+    assert(rep_4t.quant_passed && rep_4t.quant_rms_discs < 0.05);
+
+    const double mae_diff = std::abs(rep_1t.phase1_val.overall_mae_discs - rep_4t.phase1_val.overall_mae_discs);
+    assert(mae_diff < 1.0e-6);
+
+    // 1. Byte-for-byte equality of exported .p2z files
+    auto read_file_bytes = [](const std::string& p) {
+        std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+        assert(ifs.good());
+        const auto sz = ifs.tellg();
+        assert(sz > 0);
+        ifs.seekg(0, std::ios::beg);
+        std::vector<uint8_t> buf(static_cast<size_t>(sz));
+        assert(ifs.read(reinterpret_cast<char*>(buf.data()), sz).good());
+        return buf;
+    };
+    const auto bytes_1t = read_file_bytes(out_1t);
+    const auto bytes_4t = read_file_bytes(out_4t);
+    assert(bytes_1t.size() == bytes_4t.size());
+    assert(std::memcmp(bytes_1t.data(), bytes_4t.data(), bytes_1t.size()) == 0);
+
+    // 2. Verify every stage field (w, surplus, linear_bias, var), D4 symmetry, and var > 0
+    auto w1 = std::make_shared<eval::P2CoreV2Eval::Weights>();
+    auto w4 = std::make_shared<eval::P2CoreV2Eval::Weights>();
+    assert(w1->load(out_1t) && w1->num_stages() == 60);
+    assert(w4->load(out_4t) && w4->num_stages() == 60);
+    auto w4_sym = std::make_shared<eval::P2CoreV2Eval::Weights>(*w4);
+    w4_sym->symmetrize();
+    for (int st = 0; st < 60; ++st) {
+        const auto& s1 = w1->stages[static_cast<size_t>(st)];
+        const auto& s4 = w4->stages[static_cast<size_t>(st)];
+        const auto& ss = w4_sym->stages[static_cast<size_t>(st)];
+        assert(s1.linear_bias == s4.linear_bias);
+        assert(std::memcmp(s1.w, s4.w, sizeof(s1.w)) == 0);
+        assert(std::memcmp(s1.surplus, s4.surplus, sizeof(s1.surplus)) == 0);
+        assert(std::memcmp(s4.w, ss.w, sizeof(s4.w)) == 0);
+        const uint8_t* v1 = w1->var_ptr(st);
+        const uint8_t* v4 = w4->var_ptr(st);
+        assert(std::memcmp(v1, v4, eval::P2CoreV2Eval::kVarStates) == 0);
+        for (int i = 0; i < eval::P2CoreV2Eval::kVarStates; ++i) {
+            assert(v4[i] >= 1u);
+        }
+    }
+
+    // 3. Verify extra2_weight actually takes effect
+    P2CoreV2Trainer tr_ew(0xE19C6001ULL);
+    const auto rep_ew = tr_ew.train_from_ring_v2(r1, out_ew, make_cfg(4, 1.50f), &r2, nullptr, &r2b);
+    assert(rep_ew.saved);
+    const auto bytes_ew = read_file_bytes(out_ew);
+    assert(bytes_ew != bytes_4t);
+
+    r1.close(); r2.close(); r2b.close();
+    std::remove(r1_p.c_str());
+    std::remove(r2_p.c_str());
+    std::remove(r2b_p.c_str());
+    std::remove(out_1t.c_str());
+    std::remove(out_4t.c_str());
+    std::remove(out_ew.c_str());
+
+    std::printf("[PASS] Phase E19-C AdamW 4T bit-exact determinism (1T==4T .p2z %zu B, ValMAE diff=%.2e, QuantRMS=%.4f, extra2_weight verified)\n",
+                bytes_4t.size(), mae_diff, rep_4t.quant_rms_discs);
+}
+
+
+static void test_phase_e20_p2core_v3_trainers() {
+    using p2c::eval::P2CoreV3Eval;
+    const std::string r_p     = "/tmp/p2c_test_e20_ring.ring";
+    const std::string out_1t  = "/tmp/p2c_test_e20_adamw_1t.p2z";
+    const std::string out_4t  = "/tmp/p2c_test_e20_adamw_4t.p2z";
+    const std::string out_pcg = "/tmp/p2c_test_e20_pcg.p2z";
+
+    // Verify HierParentMap v3 structural invariants
+    {
+        const auto hp = P2CoreV3Trainer::build_hier_parent_map();
+        assert(hp.active_parent_pats.size() == 46u);
+        assert(hp.num_parent_types == 11);
+        assert(hp.C_p == 40257u);
+        assert(hp.C_c == 423225u);
+    }
+
+    // Build synthetic V2 ring with singles + pairs across all plies
+    {
+        MmapRingBufferV2 r;
+        assert(r.open(r_p, 8192ULL, true));
+        std::vector<Sample32> singles;
+        std::vector<std::pair<Sample32, Sample32>> pairs;
+        struct Rng {
+            uint64_t s;
+            uint64_t next() {
+                uint64_t z = (s += 0x9E3779B97F4A7C15ULL);
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                return z ^ (z >> 31);
+            }
+        } rng{0xE2012345ULL};
+
+        for (int g = 0; g < 36; ++g) {
+            Board b = Board::initial();
+            for (int ply = 0; ply < 58; ++ply) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (!m) {
+                    if (!bb::get_moves(b.O, b.P)) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                const int ddiff = bb::popcount(b.P) - bb::popcount(b.O);
+                const int mdiff = bb::popcount(m) - bb::popcount(bb::get_moves(b.O, b.P));
+                const double val = std::clamp(0.45 * static_cast<double>(ddiff) + 0.55 * static_cast<double>(mdiff), -28.0, 28.0);
+                Sample32 s{};
+                s.P            = b.P;
+                s.O            = b.O;
+                s.leaf_val_q8  = discs_to_q8(val);
+                s.td_anchor_q8 = discs_to_q8(val * 0.85);
+                s.weight_q8    = 256u;
+                s.ply          = static_cast<uint8_t>(ply);
+                s.depth_eff    = (ply >= 42) ? 64u : 10u;
+                s.flags        = (ply >= 42) ? S32_ENDGAME_EXACT : S32_NONE;
+                s.lambda_q8    = (ply >= 42) ? 0u : 128u;
+                singles.push_back(s);
+
+                if (bb::popcount(m) >= 2 && (rng.next() % 4ULL) == 0ULL && ply + 1 <= 59) {
+                    const int sq1 = bb::ctz(m);
+                    uint64_t m2 = m & (m - 1ULL);
+                    const int sq2 = bb::ctz(m2);
+                    const Board c1 = apply_move(b, sq1, bb::calc_flip(b.P, b.O, sq1));
+                    const Board c2 = apply_move(b, sq2, bb::calc_flip(b.P, b.O, sq2));
+                    const double v1 = std::clamp(static_cast<double>(bb::popcount(c1.O) - bb::popcount(c1.P)) * 0.5 + 2.0, -24.0, 24.0);
+                    const double v2 = std::clamp(v1 - 2.5, -24.0, 24.0);
+                    Sample32 p1{}, p2{};
+                    p1.P = c1.P; p1.O = c1.O; p1.ply = static_cast<uint8_t>(ply + 1);
+                    p1.leaf_val_q8 = discs_to_q8(-v1); p1.td_anchor_q8 = p1.leaf_val_q8;
+                    p1.root_q_q8 = discs_to_q8(v1); p1.weight_q8 = 256u; p1.depth_eff = 10u;
+                    p1.flags = S32_ROOT_SIGN_NEG; p1.lambda_q8 = 255u; p1.pair_salt = 1u;
+
+                    p2.P = c2.P; p2.O = c2.O; p2.ply = static_cast<uint8_t>(ply + 1);
+                    p2.leaf_val_q8 = discs_to_q8(-v2); p2.td_anchor_q8 = p2.leaf_val_q8;
+                    p2.root_q_q8 = discs_to_q8(v2); p2.weight_q8 = 256u; p2.depth_eff = 10u;
+                    p2.flags = static_cast<uint8_t>(S32_ROOT_SIGN_NEG | S32_PAIR_SECOND);
+                    p2.lambda_q8 = 255u; p2.pair_salt = 1u;
+                    pairs.emplace_back(p1, p2);
+                }
+
+                const int cnt = bb::popcount(m);
+                int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                int sq = 0;
+                while (m) { sq = bb::ctz(m); m &= (m - 1ULL); if (pick-- == 0) break; }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+        }
+        r.append_samples(singles, pairs);
+        r.close();
+    }
+
+    MmapRingBufferV2 ring;
+    assert(ring.open(r_p, 0ULL, false, true));
+
+    auto read_file_bytes = [](const std::string& p) {
+        std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+        assert(ifs.good());
+        const auto sz = ifs.tellg();
+        assert(sz > 0);
+        ifs.seekg(0, std::ios::beg);
+        std::vector<uint8_t> buf(static_cast<size_t>(sz));
+        assert(ifs.read(reinterpret_cast<char*>(buf.data()), sz).good());
+        return buf;
+    };
+
+    // 1. 4T AdamW + Phase 2a QuadBilinear + mixed quant: 1T == 4T byte-for-byte
+    auto make_adamw_cfg = [](int nthreads) {
+        P2CoreTrainConfig c{};
+        c.num_threads   = nthreads;
+        c.num_stages    = 60;
+        c.use_pcg       = false;
+        c.phase1_epochs = 2;
+        c.batch_size    = 256;
+        c.pair_weight   = 0.25f;
+        c.train_nl_head = true;
+        c.train_sigma   = true;
+        c.sigma_epochs  = 2;
+        c.seed          = 0xE20A0001ULL;
+        return c;
+    };
+
+    P2CoreV3Trainer tr1(0xE20A0001ULL);
+    const auto rep1 = tr1.train_from_ring_v2(ring, out_1t, make_adamw_cfg(1));
+    assert(rep1.saved);
+    assert(rep1.quant_passed && rep1.quant_rms_discs < 0.28);
+
+    P2CoreV3Trainer tr4(0xE20A0001ULL);
+    const auto rep4 = tr4.train_from_ring_v2(ring, out_4t, make_adamw_cfg(4));
+    assert(rep4.saved);
+    assert(rep4.quant_passed && rep4.quant_rms_discs < 0.28);
+    assert(std::abs(rep1.phase1_val.overall_mae_discs - rep4.phase1_val.overall_mae_discs) < 1.0e-6);
+    assert(std::abs(rep1.phase2_val.overall_mae_discs - rep4.phase2_val.overall_mae_discs) < 1.0e-6);
+
+    const auto b1 = read_file_bytes(out_1t);
+    const auto b4 = read_file_bytes(out_4t);
+    assert(b1.size() == b4.size() && std::memcmp(b1.data(), b4.data(), b1.size()) == 0);
+
+    // Reloaded weights: D4 symmetry + var >= 1
+    {
+        auto w = std::make_shared<P2CoreV3Eval::Weights>();
+        assert(w->load(out_4t) && w->num_stages() == 60);
+        auto w_sym = std::make_shared<P2CoreV3Eval::Weights>(*w);
+        w_sym->symmetrize();
+        for (int st = 0; st < 60; ++st) {
+            const auto& s4 = w->stages[static_cast<size_t>(st)];
+            const auto& ss = w_sym->stages[static_cast<size_t>(st)];
+            assert(std::memcmp(s4.w_i8, ss.w_i8, sizeof(s4.w_i8)) == 0);
+            assert(std::memcmp(s4.w_i16, ss.w_i16, sizeof(s4.w_i16)) == 0);
+            assert(std::memcmp(s4.parity_lut, ss.parity_lut, sizeof(s4.parity_lut)) == 0);
+            const uint8_t* vp = w->var_ptr(st);
+            for (int i = 0; i < P2CoreV3Eval::kVarStates; ++i) {
+                assert(vp[i] >= 1u);
+            }
+        }
+    }
+
+    // 2. Multi-Scale Hier-IRLS-PCG v2 (60 stages) + Phase 2a QuadBilinear + mixed quant
+    {
+        P2CoreTrainConfig c{};
+        c.num_threads      = 4;
+        c.num_stages       = 60;
+        c.use_pcg          = true;
+        c.pcg_hier         = true;
+        c.pcg_multiscale   = true;
+        c.pcg_child_thomas = true;
+        c.pcg_outer        = 2;
+        c.pcg_inner        = 4;
+        c.pcg_pair_bounded = true;
+        c.pcg_pair_weight  = 0.25f;
+        c.train_nl_head    = true;
+        c.train_sigma      = true;
+        c.sigma_epochs     = 1;
+        c.seed             = 0xE20B0001ULL;
+
+        P2CoreV3Trainer tr_pcg(c.seed);
+        const auto rep_pcg = tr_pcg.train_from_ring_v2(ring, out_pcg, c);
+        assert(rep_pcg.saved);
+        assert(rep_pcg.quant_passed && rep_pcg.quant_rms_discs < 0.28);
+
+        auto wp = std::make_shared<P2CoreV3Eval::Weights>();
+        assert(wp->load(out_pcg) && wp->num_stages() == 60);
+        auto wp_sym = std::make_shared<P2CoreV3Eval::Weights>(*wp);
+        wp_sym->symmetrize();
+        for (int st = 0; st < 60; ++st) {
+            assert(std::memcmp(wp->stages[static_cast<size_t>(st)].w_i8,
+                               wp_sym->stages[static_cast<size_t>(st)].w_i8,
+                               sizeof(wp->stages[0].w_i8)) == 0);
+            assert(std::memcmp(wp->stages[static_cast<size_t>(st)].w_i16,
+                               wp_sym->stages[static_cast<size_t>(st)].w_i16,
+                               sizeof(wp->stages[0].w_i16)) == 0);
+        }
+        std::printf("[PASS] Phase E20 P2CoreV3Trainer (AdamW 1T==4T %zu B QuantRMS=%.4f nl=%d/60; Multi-Scale PCG v2 QuantRMS=%.4f nl=%d/60)\n",
+                    b4.size(), rep4.quant_rms_discs, rep4.nl_stages_enabled,
+                    rep_pcg.quant_rms_discs, rep_pcg.nl_stages_enabled);
+    }
+
+    ring.close();
+    std::remove(r_p.c_str());
+    std::remove(out_1t.c_str());
+    std::remove(out_4t.c_str());
+    std::remove(out_pcg.c_str());
+}
+
+static void test_phase_e22a_p2core_v3_qat_and_stage_shifts() {
+    using p2c::eval::P2CoreV3Eval;
+    const std::string r_p     = "/tmp/p2c_test_e22a_ring.bin";
+    const std::string out_ptq = "/tmp/p2c_test_e22a_ptq.p2z";
+    const std::string out_q1  = "/tmp/p2c_test_e22a_qat_1t.p2z";
+    const std::string out_q4  = "/tmp/p2c_test_e22a_qat_4t.p2z";
+    const std::string out_a1  = "/tmp/p2c_test_e22a_adamw_qat_1t.p2z";
+    const std::string out_a4  = "/tmp/p2c_test_e22a_adamw_qat_4t.p2z";
+    std::remove(r_p.c_str());
+    std::remove(out_ptq.c_str());
+    std::remove(out_q1.c_str());
+    std::remove(out_q4.c_str());
+
+    {
+        MmapRingBufferV2 r;
+        assert(r.open(r_p, 8192ULL, true));
+        Rng64 rng(0xE22A2026ULL);
+        std::vector<Sample32> singles;
+        std::vector<std::pair<Sample32, Sample32>> pairs;
+        singles.reserve(2400);
+        pairs.reserve(300);
+
+        for (int g = 0; g < 60; ++g) {
+            Board b = Board::initial();
+            int consec = 0;
+            for (int ply = 0; ply < 56 && consec < 2; ++ply) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (!m) {
+                    if (!bb::get_moves(b.O, b.P)) break;
+                    b = apply_pass(b);
+                    ++consec;
+                    continue;
+                }
+                consec = 0;
+                const int md = bb::popcount(m) - bb::popcount(bb::get_moves(b.O, b.P));
+                const int dd = bb::popcount(b.P) - bb::popcount(b.O);
+                const int cd = bb::popcount_corners(b.P) - bb::popcount_corners(b.O);
+                const double y = std::clamp(0.55 * md + 0.30 * dd + 3.5 * cd, -48.0, 48.0);
+
+                Sample32 s{};
+                s.P = b.P; s.O = b.O;
+                s.leaf_val_q8  = discs_to_q8(y);
+                s.td_anchor_q8 = discs_to_q8(y * 0.9);
+                s.root_q_q8    = s.leaf_val_q8;
+                s.weight_q8    = 256u;
+                s.ply          = static_cast<uint8_t>(ply);
+                s.depth_eff    = (ply >= 44) ? 64u : 10u;
+                s.flags        = (ply >= 44) ? S32_ENDGAME_EXACT : S32_IS_LEAF_RESEARCH;
+                s.lambda_q8    = 128u;
+                singles.push_back(s);
+
+                if (pairs.size() < 300u && bb::popcount(m) >= 2 && (rng.next() & 7ULL) == 0ULL) {
+                    int sq1 = bb::ctz(m);
+                    uint64_t m2 = m & (m - 1ULL);
+                    int sq2 = bb::ctz(m2);
+                    Board b1 = apply_move(b, sq1, bb::calc_flip(b.P, b.O, sq1));
+                    Board b2 = apply_move(b, sq2, bb::calc_flip(b.P, b.O, sq2));
+                    const double y1 = std::clamp(0.4 * (bb::popcount(b1.P) - bb::popcount(b1.O))
+                                               + 3.0 * (bb::popcount_corners(b1.P) - bb::popcount_corners(b1.O)), -40.0, 40.0);
+                    const double y2 = std::clamp(0.4 * (bb::popcount(b2.P) - bb::popcount(b2.O))
+                                               + 3.0 * (bb::popcount_corners(b2.P) - bb::popcount_corners(b2.O)), -40.0, 40.0);
+                    if (std::abs(y1 - y2) >= 0.5) {
+                        Sample32 s1{}, s2{};
+                        s1.P = b1.P; s1.O = b1.O; s1.ply = static_cast<uint8_t>(std::min(ply + 1, 59));
+                        s2.P = b2.P; s2.O = b2.O; s2.ply = static_cast<uint8_t>(std::min(ply + 1, 59));
+                        s1.weight_q8 = s2.weight_q8 = 256u;
+                        s1.leaf_val_q8 = s1.td_anchor_q8 = s1.root_q_q8 = discs_to_q8(y1);
+                        s2.leaf_val_q8 = s2.td_anchor_q8 = s2.root_q_q8 = discs_to_q8(y2);
+                        s1.flags = S32_PAIR_FIRST | S32_ROOT_SIGN_NEG;
+                        s2.flags = S32_PAIR_SECOND | S32_ROOT_SIGN_NEG;
+                        s1.depth_eff = s2.depth_eff = 10u;
+                        s1.lambda_q8 = s2.lambda_q8 = 128u;
+                        pairs.emplace_back(s1, s2);
+                    }
+                }
+
+                int cnt = bb::popcount(m);
+                int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                int sq = 0;
+                while (m) { sq = bb::ctz(m); m &= (m - 1ULL); if (pick-- == 0) break; }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+        }
+        r.append_samples(singles, pairs);
+        r.close();
+    }
+
+    MmapRingBufferV2 ring;
+    assert(ring.open(r_p, 0ULL, false, true));
+
+    auto read_file_bytes = [](const std::string& p) {
+        std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+        assert(ifs.good());
+        const auto sz = ifs.tellg();
+        assert(sz > 0);
+        ifs.seekg(0, std::ios::beg);
+        std::vector<uint8_t> buf(static_cast<size_t>(sz));
+        assert(ifs.read(reinterpret_cast<char*>(buf.data()), sz).good());
+        return buf;
+    };
+
+    auto make_cfg = [](int nthreads, bool use_pcg, bool enable_qat, bool qat_shifts) {
+        P2CoreTrainConfig c{};
+        c.num_threads      = nthreads;
+        c.num_stages       = 60;
+        c.use_pcg          = use_pcg;
+        c.pcg_hier         = true;
+        c.pcg_multiscale   = true;
+        c.pcg_child_thomas = true;
+        c.pcg_outer        = 2;
+        c.pcg_inner        = 5;
+        c.pcg_pair_bounded = true;
+        c.pcg_pair_weight  = 0.25f;
+        c.phase1_epochs    = 2;
+        c.batch_size       = 256;
+        c.train_nl_head    = true;
+        c.train_sigma      = true;
+        c.sigma_epochs     = 1;
+        c.enable_qat       = enable_qat;
+        c.qat_epochs       = 2;
+        c.qat_stage_shifts = qat_shifts;
+        c.seed             = 0xE22A0001ULL;
+        return c;
+    };
+
+    // 1. PTQ baseline (--no-qat --no-qat-stage-shifts) on PCG
+    P2CoreV3Trainer tr_ptq(0xE22A0001ULL);
+    const auto rep_ptq = tr_ptq.train_from_ring_v2(ring, out_ptq, make_cfg(4, true, false, false));
+    assert(rep_ptq.saved && rep_ptq.quant_passed);
+    assert(rep_ptq.avg_shift_a == 7.0 && rep_ptq.avg_shift_b == 6.0 && rep_ptq.avg_shift_c == 6.0);
+    assert(rep_ptq.quant_val.count > 0 && rep_ptq.quant_val.overall_mae_discs > 0.0);
+
+    // 2. QAT + stage shifts on PCG: lower QuantRMS, finer shifts, valid QuantVal
+    P2CoreV3Trainer tr_q4(0xE22A0001ULL);
+    const auto rep_q4 = tr_q4.train_from_ring_v2(ring, out_q4, make_cfg(4, true, true, true));
+    assert(rep_q4.saved && rep_q4.quant_passed);
+    assert(rep_q4.quant_rms_discs < rep_ptq.quant_rms_discs);
+    assert(rep_q4.quant_rms_discs < 0.15);
+    assert(rep_q4.avg_shift_a < 7.0 || rep_q4.avg_shift_c < 6.0);
+    assert(rep_q4.quant_val.count == rep_ptq.quant_val.count && rep_q4.quant_val.overall_mae_discs > 0.0);
+
+    // 3. QAT + stage shifts: 1T vs 4T byte-for-byte determinism (AdamW + Phase 1.5 QAT + shifts)
+    P2CoreV3Trainer tr_a1(0xE22A0001ULL);
+    const auto rep_a1 = tr_a1.train_from_ring_v2(ring, out_a1, make_cfg(1, false, true, true));
+    assert(rep_a1.saved && rep_a1.quant_passed);
+    P2CoreV3Trainer tr_a4(0xE22A0001ULL);
+    const auto rep_a4 = tr_a4.train_from_ring_v2(ring, out_a4, make_cfg(4, false, true, true));
+    assert(rep_a4.saved && rep_a4.quant_passed);
+    assert(std::abs(rep_a1.quant_val.overall_mae_discs - rep_a4.quant_val.overall_mae_discs) < 1.0e-12);
+    assert(rep_a1.avg_shift_a == rep_a4.avg_shift_a && rep_a1.avg_shift_b == rep_a4.avg_shift_b && rep_a1.avg_shift_c == rep_a4.avg_shift_c);
+
+    const auto b1 = read_file_bytes(out_a1);
+    const auto b4 = read_file_bytes(out_a4);
+    assert(b1.size() == b4.size() && std::memcmp(b1.data(), b4.data(), b1.size()) == 0);
+    (void)out_q1;
+
+    // Reloaded weights: valid shift range [4, 7] and exact D4 symmetry
+    {
+        auto w = std::make_shared<P2CoreV3Eval::Weights>();
+        assert(w->load(out_q4) && w->num_stages() == 60);
+        auto w_sym = std::make_shared<P2CoreV3Eval::Weights>(*w);
+        w_sym->symmetrize();
+        for (int st = 0; st < 60; ++st) {
+            const auto& s4 = w->stages[static_cast<size_t>(st)];
+            const auto& ss = w_sym->stages[static_cast<size_t>(st)];
+            assert(s4.stage_shift_a >= 4u && s4.stage_shift_a <= 7u);
+            assert(s4.stage_shift_b >= 4u && s4.stage_shift_b <= 7u);
+            assert(s4.stage_shift_c >= 4u && s4.stage_shift_c <= 7u);
+            assert(std::memcmp(s4.w_i8, ss.w_i8, sizeof(s4.w_i8)) == 0);
+            assert(std::memcmp(s4.w_i16, ss.w_i16, sizeof(s4.w_i16)) == 0);
+            assert(std::memcmp(s4.parity_lut, ss.parity_lut, sizeof(s4.parity_lut)) == 0);
+        }
+    }
+
+    std::printf("[PASS] Phase E22-A P2CoreV3 QAT+Shifts (PTQ QuantRMS=%.4f -> QAT QuantRMS=%.4f, Shifts A=%.2f B=%.2f C=%.2f, QuantVal MAE=%.3f, 1T==4T %zu B)\n",
+                rep_ptq.quant_rms_discs, rep_q4.quant_rms_discs,
+                rep_q4.avg_shift_a, rep_q4.avg_shift_b, rep_q4.avg_shift_c,
+                rep_q4.quant_val.overall_mae_discs, b4.size());
+
+    ring.close();
+    std::remove(r_p.c_str());
+    std::remove(out_ptq.c_str());
+    std::remove(out_q1.c_str());
+    std::remove(out_q4.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -2990,6 +5353,17 @@ int main() {
     test_cand_a_phase2_merge_quant_gate();
     test_adamw_rollback_step_bound();
     test_eofm_trainer_all();
+    test_p2core_trainer();
+    test_clean_v3_selfplay();
+    test_clean_v4_selfplay();
+    test_p2core_v2_hier_pcg();
+    test_p2core_v2_mlp_complete();
+    test_phase_e17_open_dag_and_clean_v5();
+    test_phase_e19a_multiscale_pcg_and_bounded_pair();
+    test_phase_e19b_clean_v6_tabularasa();
+    test_phase_e19c_adamw_4t_determinism();
+    test_phase_e20_p2core_v3_trainers();
+    test_phase_e22a_p2core_v3_qat_and_stage_shifts();
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }

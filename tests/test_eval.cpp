@@ -1,3 +1,4 @@
+#include <random>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -12,7 +13,9 @@
 #include "eval/eval_baseline.hpp"
 #include "eval/eval_common.hpp"
 #include "eval/endgame_mo.hpp"
+#include "eval/midgame_mo.hpp"
 #include "eval/eval_eofm.hpp"
+#include "eval/eval_p2core.hpp"
 #include "eval/eval_l2_hybrid.hpp"
 #include "eval/eval_ntuple.hpp"
 
@@ -744,7 +747,394 @@ void test_egmo_v2(const std::vector<SamplePos>& positions) {
                 d1_checked, d2_checked);
 }
 
+
+static void test_mid_mo_v1(const std::vector<SamplePos>& positions) {
+    using p2c::eval::EndgameMoEval;
+    using p2c::eval::MidMoEval;
+
+    MidMoEval mo;
+    mo.init();
+    Rng64 rng(0xE18B0001ULL);
+    for (int st = 0; st < MidMoEval::kNumStages; ++st) {
+        mo.bias[st][0] = static_cast<int32_t>((st - 3) * 7 + 3);
+        mo.bias[st][1] = static_cast<int32_t>((st - 3) * 5 - 4);
+        int8_t* w = mo.weights.data() + static_cast<size_t>(st) * static_cast<size_t>(MidMoEval::kNumStates);
+        for (int k = 0; k < 2048; ++k) {
+            const uint32_t idx = static_cast<uint32_t>(rng.next() % MidMoEval::kNumStates);
+            w[idx] = static_cast<int8_t>(static_cast<int64_t>(rng.next() % 121ULL) - 60);
+        }
+    }
+    mo.symmetrize();
+    mo.loaded = true;
+    assert(mo.is_valid());
+
+    // 1. 2,000 random boards across all 6 stages (ply=0..59): evaluate_state(init_state_v3) == evaluate_scalar_ref
+    const size_t n_chk = std::min<size_t>(2000u, positions.size());
+    assert(n_chk >= 2000u);
+    size_t inc_checks = 0;
+    for (size_t i = 0; i < n_chk; ++i) {
+        const auto& pos = positions[i];
+        const int test_ply = static_cast<int>(i % 60u);
+        const auto st0 = EndgameMoEval::init_state_v3(pos.P, pos.O);
+        const int32_t s_fast = mo.evaluate_state(st0, test_ply);
+        const int32_t s_eval = mo.evaluate(pos.P, pos.O, test_ply);
+        const int32_t s_ref  = mo.evaluate_scalar_ref(pos.P, pos.O, test_ply);
+        assert(s_fast == s_ref);
+        assert(s_eval == s_ref);
+
+        // 2. invert_v3 (pass) + step_from_inv_v3 (1-ply & 2-ply) incremental bit-exact match
+        const auto inv0 = EndgameMoEval::invert_v3(st0);
+        assert(mo.evaluate_state(inv0, test_ply) == mo.evaluate_scalar_ref(pos.O, pos.P, test_ply));
+        ++inc_checks;
+
+        if (i < 400u) {
+            const uint64_t m1 = bb::get_moves(pos.P, pos.O);
+            uint64_t mm = m1;
+            int lim1 = 0;
+            while (mm && lim1 < 4) {
+                const int sq1 = bb::ctz(mm);
+                mm &= (mm - 1ULL);
+                const uint64_t fl1 = bb::calc_flip(pos.P, pos.O, sq1);
+                const uint64_t cP = pos.O ^ fl1;
+                const uint64_t cO = pos.P ^ fl1 ^ (1ULL << sq1);
+                const int ply1 = std::min(59, test_ply + 1);
+                const auto st1 = EndgameMoEval::step_from_inv_v3(inv0, sq1, fl1);
+                assert(mo.evaluate_state(st1, ply1) == mo.evaluate_scalar_ref(cP, cO, ply1));
+                ++inc_checks;
+
+                const auto inv1 = EndgameMoEval::invert_v3(st1);
+                const uint64_t m2 = bb::get_moves(cP, cO);
+                if (m2 != 0ULL) {
+                    const int sq2 = bb::ctz(m2);
+                    const uint64_t fl2 = bb::calc_flip(cP, cO, sq2);
+                    const uint64_t gcP = cO ^ fl2;
+                    const uint64_t gcO = cP ^ fl2 ^ (1ULL << sq2);
+                    const int ply2 = std::min(59, ply1 + 1);
+                    const auto st2 = EndgameMoEval::step_from_inv_v3(inv1, sq2, fl2);
+                    assert(mo.evaluate_state(st2, ply2) == mo.evaluate_scalar_ref(gcP, gcO, ply2));
+                    ++inc_checks;
+                }
+                ++lim1;
+            }
+        }
+    }
+
+    // 3. D4 symmetry (all 8 symmetries) across all 6 stages
+    for (size_t i = 0; i < 120u && i < positions.size(); ++i) {
+        const auto& pos = positions[i];
+        const int test_ply = static_cast<int>((i * 7u) % 60u);
+        const int32_t ref0 = mo.evaluate(pos.P, pos.O, test_ply);
+        for (int sym = 1; sym < 8; ++sym) {
+            const uint64_t sP = transform_bb(pos.P, sym);
+            const uint64_t sO = transform_bb(pos.O, sym);
+            assert(mo.evaluate(sP, sO, test_ply) == ref0);
+        }
+    }
+
+    // 4. save() / load() round-trip + corrupted checksum & bad magic rejection
+    const std::string p_ok = "/tmp/p2c_test_midmo_v1.midmo";
+    assert(mo.save(p_ok));
+    MidMoEval mo_rel;
+    assert(mo_rel.load(p_ok));
+    assert(mo_rel.is_valid());
+    for (size_t i = 0; i < 200u; ++i) {
+        const auto& pos = positions[i];
+        const int test_ply = static_cast<int>(i % 60u);
+        assert(mo_rel.evaluate(pos.P, pos.O, test_ply) == mo.evaluate(pos.P, pos.O, test_ply));
+    }
+    // Corrupt one payload byte -> load must reject
+    {
+        std::fstream fs(p_ok, std::ios::in | std::ios::out | std::ios::binary);
+        assert(static_cast<bool>(fs));
+        fs.seekg(64);
+        char c = 0;
+        fs.get(c);
+        fs.seekp(64);
+        c = static_cast<char>(c ^ 0x55);
+        fs.put(c);
+        fs.flush();
+    }
+    {
+        MidMoEval mo_bad;
+        assert(!mo_bad.load(p_ok));
+    }
+    // Corrupt magic -> load must reject
+    {
+        std::fstream fs(p_ok, std::ios::in | std::ios::out | std::ios::binary);
+        assert(static_cast<bool>(fs));
+        fs.seekp(0);
+        fs.write("BADMAGIC", 8);
+        fs.flush();
+    }
+    {
+        MidMoEval mo_bad2;
+        assert(!mo_bad2.load(p_ok));
+    }
+    std::remove(p_ok.c_str());
+
+    std::printf("[PASS] Phase E18-B MidMoEval v1 (6-stage, %zu boards, %zu inc checks, D4 sym, save/load & checksum)\n",
+                n_chk, inc_checks);
+}
+
+void test_egmo_v3(const std::vector<SamplePos>& positions) {
+    static_assert(EndgameMoEval::kV3NumTypes == 4);
+    static_assert(EndgameMoEval::kV3NumPatterns == 14);
+    static_assert(EndgameMoEval::kV3PaddedLanes == 16);
+    static_assert(EndgameMoEval::kV3NumStates == 91854);
+    static_assert(EndgameMoEval::kV3Scale == 8);
+
+    const auto& cmap = EndgameMoEval::tables_v3().canon_map;
+    uint64_t rng = 0xE6303026ULL;
+    auto next_u64 = [&]() -> uint64_t {
+        uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+
+    size_t d1_tot = 0, d2_tot = 0, pass_tot = 0;
+    for (int stages : {1, 2}) {
+        EndgameMoEval mo;
+        mo.init_v3(stages);
+        assert(mo.is_v3() && !mo.is_v2());
+        assert(mo.num_stages_v3 == stages);
+        assert(mo.weights_v3.byte_size() == static_cast<size_t>(stages) * 91854u);
+
+        mo.bias_v3[0] = static_cast<int32_t>(next_u64() % 25u) - 12;
+        mo.bias_v3[1] = static_cast<int32_t>(next_u64() % 25u) - 12;
+        for (int st = 0; st < stages; ++st) {
+            int8_t* wp = mo.weights_v3.data() + static_cast<size_t>(st) * EndgameMoEval::kV3NumStates;
+            for (int s = 0; s < EndgameMoEval::kV3NumStates; ++s) {
+                if (cmap[static_cast<size_t>(s)] == static_cast<uint32_t>(s)) {
+                    wp[s] = static_cast<int8_t>(static_cast<int>(next_u64() % 255u) - 127);
+                }
+            }
+        }
+        mo.symmetrize();
+        mo.loaded = true;
+
+        // 1. 16-symmetry invariance: 8 D4 on (P, O) and 8 D4 on (O, P) across 1,000 positions
+        for (size_t i = 0; i < 1000u; ++i) {
+            const auto& pos = positions[i];
+            const int emp = 60 - pos.ply;
+            const int32_t ref_p = mo.evaluate(pos.P, pos.O, emp);
+            const int32_t ref_o = mo.evaluate(pos.O, pos.P, emp);
+            for (int sym = 0; sym < 8; ++sym) {
+                const uint64_t Ps = transform_bb(pos.P, sym);
+                const uint64_t Os = transform_bb(pos.O, sym);
+                assert(mo.evaluate(Ps, Os, emp) == ref_p);
+                assert(mo.evaluate(Os, Ps, emp) == ref_o);
+            }
+        }
+
+        // 2. evaluate() == evaluate_scalar_ref() on 10,000 positions
+        for (size_t i = 0; i < 10000u; ++i) {
+            const auto& pos = positions[i];
+            const int emp = 60 - pos.ply;
+            assert(mo.evaluate(pos.P, pos.O, emp) == mo.evaluate_scalar_ref(pos.P, pos.O, emp));
+        }
+
+        // 3. 2-Q tree-incremental init_state_v3 / invert_v3 / step_from_inv_v3 (1-ply, 2-ply, pass) vs stateless
+        for (size_t i = 0; i < 2000u; ++i) {
+            const auto& pos = positions[i];
+            const int emp = 60 - pos.ply;
+            if (emp < 3) continue;
+            const auto st0 = EndgameMoEval::init_state_v3(pos.P, pos.O);
+            assert(mo.evaluate_state_v3(st0, emp) == mo.evaluate(pos.P, pos.O, emp));
+            const auto inv0 = EndgameMoEval::invert_v3(st0);
+            assert(mo.evaluate_state_v3(inv0, emp) == mo.evaluate(pos.O, pos.P, emp));
+            ++pass_tot;
+
+            uint64_t m1 = bb::get_moves(pos.P, pos.O);
+            while (m1) {
+                const int sq1 = bb::ctz(m1);
+                m1 &= (m1 - 1);
+                const uint64_t fl1 = bb::calc_flip(pos.P, pos.O, sq1);
+                const uint64_t cP1 = pos.O ^ fl1;
+                const uint64_t cO1 = pos.P ^ fl1 ^ (1ULL << sq1);
+                const auto st1 = EndgameMoEval::step_from_inv_v3(inv0, sq1, fl1);
+                assert(mo.evaluate_state_v3(st1, emp - 1) == mo.evaluate(cP1, cO1, emp - 1));
+                ++d1_tot;
+
+                if (d1_tot % 4u == 0u && cP1 != 0ULL) {
+                    const auto inv1 = EndgameMoEval::invert_v3(st1);
+                    uint64_t m2 = bb::get_moves(cP1, cO1);
+                    while (m2) {
+                        const int sq2 = bb::ctz(m2);
+                        m2 &= (m2 - 1);
+                        const uint64_t fl2 = bb::calc_flip(cP1, cO1, sq2);
+                        const uint64_t cP2 = cO1 ^ fl2;
+                        const uint64_t cO2 = cP1 ^ fl2 ^ (1ULL << sq2);
+                        const auto st2 = EndgameMoEval::step_from_inv_v3(inv1, sq2, fl2);
+                        assert(mo.evaluate_state_v3(st2, emp - 2) == mo.evaluate(cP2, cO2, emp - 2));
+                        ++d2_tot;
+                    }
+                }
+            }
+        }
+
+        // 4. EGMO3 save/load round-trip (auto-detect stages) & FNV-1a corruption rejection
+        const std::string v3_p = (stages == 1) ? "/tmp/p2c_test_egmo_v3_1s.egmo" : "/tmp/p2c_test_egmo_v3_2s.egmo";
+        assert(mo.save(v3_p));
+        EndgameMoEval mo_reload;
+        assert(mo_reload.load(v3_p) && mo_reload.is_v3() && mo_reload.num_stages_v3 == stages && mo_reload.loaded);
+        assert(mo_reload.bias_v3[0] == mo.bias_v3[0] && mo_reload.bias_v3[1] == mo.bias_v3[1]);
+        for (size_t i = 0; i < 200u; ++i) {
+            const auto& pos = positions[i];
+            const int emp = 60 - pos.ply;
+            assert(mo_reload.evaluate(pos.P, pos.O, emp) == mo.evaluate(pos.P, pos.O, emp));
+        }
+        {
+            std::fstream fs(v3_p, std::ios::in | std::ios::out | std::ios::binary);
+            assert(static_cast<bool>(fs));
+            fs.seekg(64);
+            char c = 0;
+            fs.read(&c, 1);
+            c ^= 0x5A;
+            fs.seekp(64);
+            fs.write(&c, 1);
+            fs.flush();
+        }
+        EndgameMoEval mo_bad;
+        assert(!mo_bad.load(v3_p));
+        std::remove(v3_p.c_str());
+    }
+    assert(d1_tot > 5000u && d2_tot > 5000u && pass_tot > 3000u);
+    std::printf("[PASS] EndgameMoEval v3 (EGMO3 1-stage 89.7 KiB + 2-parity 179.4 KiB, 16-sym, 2-Q tree delta 1p=%zu 2p=%zu, FNV-1a)\n",
+                d1_tot, d2_tot);
+}
+
 } // namespace
+
+
+static void test_p2core_eval(const std::vector<SamplePos>& positions) {
+    using p2c::eval::P2CoreEval;
+    using p2c::eval::EvalOutput;
+
+    static_assert(sizeof(P2CoreEval::StageTable) < 1024u * 1024u, "StageTable must fit in 1 MiB L2");
+    static_assert(offsetof(P2CoreEval::StageTable, var) < 750u * 1024u, "Hot linear+NL block must fit in 750 KiB");
+
+    auto w = std::make_shared<P2CoreEval::Weights>();
+    std::mt19937 rng(0x52C06401u);
+    std::uniform_int_distribution<int> wdist(-800, 800);
+    std::uniform_int_distribution<int> vdist(0, 120);
+    std::uniform_int_distribution<int> w1dist(-160, 160);
+    std::uniform_int_distribution<int> w2dist(-40, 40);
+
+    for (int st = 0; st < P2CoreEval::kNumStages; ++st) {
+        auto& tab = w->stages[static_cast<size_t>(st)];
+        tab.linear_bias = wdist(rng);
+        for (int i = 0; i < P2CoreEval::kTotalStates; ++i) {
+            tab.w[i] = static_cast<int16_t>(wdist(rng));
+        }
+        for (int i = 0; i < P2CoreEval::kVarStates; ++i) {
+            tab.var[i] = static_cast<uint8_t>(vdist(rng));
+        }
+        tab.nl_enabled = 1u;
+        for (int j = 0; j < P2CoreEval::kNlHidden; ++j) {
+            tab.nl_b1[j] = wdist(rng);
+            tab.nl_w2[j] = static_cast<int16_t>(w2dist(rng));
+            for (int k = 0; k < P2CoreEval::kNumGroups; ++k) {
+                tab.nl_w1[j][k] = static_cast<int16_t>(w1dist(rng));
+            }
+        }
+    }
+    w->symmetrize();
+
+    // Save / load round-trip with FNV-1a64 checksum verification
+    const std::string tmp_path = "/tmp/test_p2core_weights.p2z";
+    assert(w->save(tmp_path));
+    auto w2 = std::make_shared<P2CoreEval::Weights>();
+    assert(w2->load(tmp_path));
+    std::remove(tmp_path.c_str());
+
+    P2CoreEval ev_full(w2, true, true);
+    P2CoreEval ev_lin(w2, false, false);
+    size_t checked = 0;
+    size_t nl_diff_cnt = 0;
+    size_t sig_nz_cnt = 0;
+
+    const size_t limit = std::min<size_t>(positions.size(), 400u);
+    for (size_t idx = 0; idx < limit; ++idx) {
+        const auto& pos = positions[idx];
+        const uint64_t mP = p2c::bb::get_moves(pos.P, pos.O);
+        if (!mP) continue;
+
+        for (int pass_toggle = 0; pass_toggle < 2; ++pass_toggle) {
+            ev_full.reset(pos.P, pos.O);
+            ev_lin.reset(pos.P, pos.O);
+            if (pass_toggle == 1) {
+                // Exercise stm=1 path via make_pass / unmake_pass around a virtual parent
+                ev_full.reset(pos.O, pos.P);
+                ev_full.make_pass();
+                ev_lin.reset(pos.O, pos.P);
+                ev_lin.make_pass();
+            }
+
+            const EvalOutput e_full = ev_full.evaluate(pos.P, pos.O, pos.ply);
+            const EvalOutput e_stat = ev_full.evaluate_stateless(pos.P, pos.O, pos.ply);
+            assert(e_full.score == e_stat.score && e_full.sigma == e_stat.sigma);
+            if (e_full.sigma > 0u) ++sig_nz_cnt;
+
+            const EvalOutput e_lin = ev_lin.evaluate(pos.P, pos.O, pos.ply);
+            const EvalOutput e_lin_fast = ev_lin.evaluate_stateless_fast(pos.P, pos.O, pos.ply);
+            assert(e_lin.score == e_lin_fast.score);
+            assert(e_lin.sigma == 0u);
+            if (e_full.score != e_lin.score) ++nl_diff_cnt;
+
+            P2CoreEval::PreInvertedState d1_st{};
+            ev_full.prepare_d1_state(d1_st);
+
+            const int sq = p2c::bb::ctz(mP);
+            const uint64_t fl = p2c::bb::calc_flip_unchecked(pos.P, pos.O, sq);
+            const uint64_t cP = pos.O ^ fl;
+            const uint64_t cO = pos.P ^ fl ^ (1ULL << sq);
+            const int cply = std::min(pos.ply + 1, 59);
+
+            const EvalOutput e_d1 = ev_full.evaluate_d1_child(
+                d1_st, sq, fl, cP, cO, cply, -p2c::SCORE_MAX, p2c::SCORE_MAX, 0, false, ~0ULL
+            );
+            const int16_t mo_sc = ev_full.eval_mo_delta_neon(d1_st, sq, fl, cply);
+
+            ev_full.make_move(pos.P, pos.O, sq, fl);
+            const EvalOutput e_child_inc = ev_full.evaluate(cP, cO, cply);
+            P2CoreEval::PreInvertedState d1_after_make{};
+            ev_full.prepare_d1_state(d1_after_make);
+            ev_full.unmake_move(pos.P, pos.O, sq, fl);
+
+            // Verify zero-make d=2 -> d=1 state chaining matches make_move + prepare_d1_state bit-exact
+            P2CoreEval::PreInvertedState e2_st{};
+            P2CoreEval::PreInvertedState d1_from_d2{};
+            ev_full.prepare_d2_state(e2_st);
+            ev_full.compute_d2_to_d1_state(e2_st, sq, fl, d1_from_d2);
+            assert(std::memcmp(&d1_from_d2, &d1_after_make, sizeof(d1_from_d2)) == 0);
+
+            ev_lin.make_move(pos.P, pos.O, sq, fl);
+            const EvalOutput e_child_lin = ev_lin.evaluate(cP, cO, cply);
+            ev_lin.unmake_move(pos.P, pos.O, sq, fl);
+
+            const EvalOutput e_d1_lin = ev_lin.evaluate_d1_child(
+                d1_st, sq, fl, cP, cO, cply, -p2c::SCORE_MAX, p2c::SCORE_MAX, 0, false, ~0ULL
+            );
+            assert(e_d1_lin.score == e_child_lin.score && e_d1_lin.sigma == 0u);
+            assert(e_d1.score == e_child_inc.score);
+            assert(e_d1.sigma == 0u); // d=1 leaf MUST NOT touch cold var[]
+            assert(mo_sc == e_child_lin.score);
+
+            // Verify unmake restored exact parent evaluation
+            const EvalOutput e_after = ev_full.evaluate(pos.P, pos.O, pos.ply);
+            assert(e_after.score == e_full.score && e_after.sigma == e_full.sigma);
+            ++checked;
+        }
+    }
+    assert(checked > 400);
+    assert(nl_diff_cnt > 0);
+    assert(sig_nz_cnt == checked);
+    std::printf("[PASS] P2CoreEval L2-resident (%.1f KiB/stage, hot=%.1f KiB): inc/d1/MO/NL/sigma/save-load exact (%zu checks)\n",
+                static_cast<double>(sizeof(P2CoreEval::StageTable)) / 1024.0,
+                static_cast<double>(offsetof(P2CoreEval::StageTable, var)) / 1024.0,
+                checked);
+}
 
 int main() {
     // Verify Candidate A pattern state breakdown invariants
@@ -1191,6 +1581,789 @@ int main() {
 
     test_eofm_all(positions);
     test_egmo_v2(positions);
+    test_egmo_v3(positions);
+    test_mid_mo_v1(positions);
+    test_p2core_eval(positions);
+
+    // P2Core-60 (60-stage) init, symmetrize, save/load, NEON vs scalar, and d=2->d=1 exact match
+    {
+        auto w60 = std::make_shared<P2CoreEval::Weights>(P2CoreEval::kMaxStages);
+        assert(w60->num_stages() == 60);
+        Rng64 rng60(0x6060C0DEULL);
+        for (int st = 0; st < 60; ++st) {
+            auto& tab = w60->stages[static_cast<size_t>(st)];
+            tab.linear_bias = static_cast<int32_t>((st - 30) * 16);
+            for (int k = 0; k < 256; ++k) {
+                const uint32_t idx = static_cast<uint32_t>(rng60.next() % P2CoreEval::kTotalStates);
+                tab.w[idx] = static_cast<int16_t>(static_cast<int64_t>(rng60.next() % 1025ULL) - 512);
+            }
+        }
+        w60->symmetrize();
+        const std::string p60 = "/tmp/p2c_test_p2core60.p2z";
+        assert(w60->save(p60));
+        auto w60_rel = std::make_shared<P2CoreEval::Weights>();
+        assert(w60_rel->load(p60) && w60_rel->num_stages() == 60);
+        std::remove(p60.c_str());
+
+        P2CoreEval ev60(w60_rel, false, false);
+        P2CoreEval ev60_ref(w60, false, false);
+        for (size_t i = 0; i < 200u && i < positions.size(); ++i) {
+            const auto& pos = positions[i];
+            ev60.reset(pos.P, pos.O);
+            const EvalOutput eo_inc = ev60.evaluate(pos.P, pos.O, pos.ply);
+            const EvalOutput eo_ref = ev60_ref.evaluate_stateless_fast(pos.P, pos.O, pos.ply);
+            assert(eo_inc.score == eo_ref.score);
+
+            const uint64_t mP = bb::get_moves(pos.P, pos.O);
+            if (mP != 0ULL) {
+                P2CoreEval::PreInvertedState e2{};
+                ev60.prepare_d2_state(e2);
+                const int sq = bb::ctz(mP);
+                const uint64_t fl = bb::calc_flip(pos.P, pos.O, sq);
+                const uint64_t cP = pos.O ^ fl;
+                const uint64_t cO = pos.P ^ fl ^ (1ULL << sq);
+                const int cply = std::min(pos.ply + 1, 59);
+                P2CoreEval::PreInvertedState d1_st{};
+                ev60.compute_d2_to_d1_state(e2, sq, fl, d1_st);
+                const uint64_t cm = bb::get_moves(cP, cO);
+                if (cm != 0ULL) {
+                    const int sq2 = bb::ctz(cm);
+                    const uint64_t fl2 = bb::calc_flip(cP, cO, sq2);
+                    const uint64_t gcP = cO ^ fl2;
+                    const uint64_t gcO = cP ^ fl2 ^ (1ULL << sq2);
+                    const int gcply = std::min(cply + 1, 59);
+                    const int16_t d1_sc = ev60.evaluate_d1_child(
+                        d1_st, sq2, fl2, gcP, gcO, gcply, -SCORE_MAX, SCORE_MAX, 0, false
+                    ).score;
+                    const int16_t ref_sc = ev60_ref.evaluate_stateless_fast(gcP, gcO, gcply).score;
+                    assert(d1_sc == ref_sc);
+                }
+            }
+        }
+        std::printf("[PASS] P2Core-60 (60-stage init, symmetrize, save/load, NEON==scalar, d2->d1 exact)\n");
+    }
+
+
+    // Phase E14-A: P2CoreV2Eval (60st, CornerCross10 + MidWedge10 + Surplus[65] + split VarStageTable)
+    {
+        using p2c::eval::P2CoreV2Eval;
+        static_assert(sizeof(P2CoreV2Eval::StageTable) % 64u == 0u, "P2CoreV2 StageTable 64B align");
+        static_assert(sizeof(P2CoreV2Eval::StageTable) < 960u * 1024u, "P2CoreV2 StageTable < 960 KiB L2");
+        static_assert(sizeof(P2CoreV2Eval::VarStageTable) % 64u == 0u, "P2CoreV2 VarStageTable 64B align");
+
+        auto wv2 = std::make_shared<P2CoreV2Eval::Weights>(P2CoreV2Eval::kMaxStages);
+        assert(wv2->num_stages() == 60);
+        assert(wv2->var_stages.size() == 60u);
+        Rng64 rngv2(0xE14A0002ULL);
+        for (int st = 0; st < 60; ++st) {
+            auto& tab = wv2->stages[static_cast<size_t>(st)];
+            tab.linear_bias = static_cast<int32_t>((st - 30) * 19);
+            for (int dp = 0; dp < P2CoreV2Eval::kSurplusStates; ++dp) {
+                tab.surplus[dp] = static_cast<int16_t>((dp - 32) * 37 + (st - 30) * 5);
+            }
+            for (int k = 0; k < 512; ++k) {
+                const uint32_t idx = static_cast<uint32_t>(rngv2.next() % P2CoreV2Eval::kTotalStates);
+                tab.w[idx] = static_cast<int16_t>(static_cast<int64_t>(rngv2.next() % 1025ULL) - 512);
+            }
+            tab.nl_enabled = 1u;
+            for (int j = 0; j < P2CoreV2Eval::kNlHidden; ++j) {
+                tab.nl_b1[j] = static_cast<int32_t>(static_cast<int64_t>(rngv2.next() % 1025ULL) - 512);
+                tab.nl_w2[j] = static_cast<int16_t>(static_cast<int64_t>(rngv2.next() % 257ULL) - 128);
+                for (int g = 0; g < P2CoreV2Eval::kNumGroups; ++g) {
+                    tab.nl_w1[j][g] = static_cast<int16_t>(static_cast<int64_t>(rngv2.next() % 257ULL) - 128);
+                }
+            }
+            auto& vtab = wv2->var_stages[static_cast<size_t>(st)];
+            for (int k = 0; k < 256; ++k) {
+                const uint32_t vi = static_cast<uint32_t>(rngv2.next() % P2CoreV2Eval::kVarStates);
+                vtab.var[vi] = static_cast<uint8_t>(1u + (rngv2.next() % 120u));
+            }
+        }
+        wv2->symmetrize();
+
+        // Save/load version=2 round-trip + cross-version rejection (v1 <-> v2)
+        const std::string pv2 = "/tmp/p2c_test_p2core_v2_60.p2z";
+        const std::string pv1 = "/tmp/p2c_test_p2core_v1_tmp.p2z";
+        assert(wv2->save(pv2));
+        auto wv2_rel = std::make_shared<P2CoreV2Eval::Weights>();
+        assert(wv2_rel->load(pv2) && wv2_rel->num_stages() == 60);
+        // v1 must reject v2 file
+        {
+            auto wv1_bad = std::make_shared<P2CoreEval::Weights>();
+            assert(!wv1_bad->load(pv2));
+            auto wv1_ok = std::make_shared<P2CoreEval::Weights>();
+            assert(wv1_ok->save(pv1));
+            auto wv2_bad = std::make_shared<P2CoreV2Eval::Weights>();
+            assert(!wv2_bad->load(pv1));
+        }
+        std::remove(pv2.c_str());
+        std::remove(pv1.c_str());
+
+        // D4 symmetry check (8 rotations/reflections) with non-zero surplus[65]
+        P2CoreV2Eval ev_full(wv2_rel, true, true);
+        P2CoreV2Eval ev_lin(wv2_rel, false, false);
+        for (size_t i = 0; i < 200u && i < positions.size(); ++i) {
+            const auto& pos = positions[i];
+            const EvalOutput ref0 = ev_full.evaluate_stateless(pos.P, pos.O, pos.ply);
+            for (int sym = 1; sym < 8; ++sym) {
+                const uint64_t sP = transform_bb(pos.P, sym);
+                const uint64_t sO = transform_bb(pos.O, sym);
+                const EvalOutput eo = ev_full.evaluate_stateless(sP, sO, pos.ply);
+                assert(eo.score == ref0.score && eo.sigma == ref0.sigma);
+            }
+        }
+
+        // 1,000 random boards: all legal moves, pass, d=2->d=1 chain, bit-exact across all paths
+        size_t v2_checks = 0;
+        const size_t n_pos = std::min<size_t>(1000u, positions.size());
+        for (size_t i = 0; i < n_pos; ++i) {
+            const auto& pos = positions[i];
+            ev_full.reset(pos.P, pos.O);
+            ev_lin.reset(pos.P, pos.O);
+
+            const EvalOutput eo_f_inc  = ev_full.evaluate(pos.P, pos.O, pos.ply);
+            const EvalOutput eo_f_stat = ev_full.evaluate_stateless(pos.P, pos.O, pos.ply);
+            const EvalOutput eo_l_inc  = ev_lin.evaluate(pos.P, pos.O, pos.ply);
+            const EvalOutput eo_l_fast = ev_lin.evaluate_stateless_fast(pos.P, pos.O, pos.ply);
+            assert(eo_f_inc.score == eo_f_stat.score && eo_f_inc.sigma == eo_f_stat.sigma);
+            assert(eo_l_inc.score == eo_l_fast.score);
+            ++v2_checks;
+
+            // Pass / unmake_pass exactness
+            ev_full.make_pass();
+            const EvalOutput eo_pass = ev_full.evaluate(pos.O, pos.P, pos.ply);
+            const EvalOutput eo_pass_ref = ev_full.evaluate_stateless(pos.O, pos.P, pos.ply);
+            assert(eo_pass.score == eo_pass_ref.score && eo_pass.sigma == eo_pass_ref.sigma);
+            ev_full.unmake_pass();
+            assert(ev_full.evaluate(pos.P, pos.O, pos.ply).score == eo_f_inc.score);
+
+            // All legal moves: d1_child, eval_mo_delta_neon, make_move/unmake_move, and d2->d1 chain
+            const uint64_t mP = bb::get_moves(pos.P, pos.O);
+            if (mP != 0ULL) {
+                P2CoreV2Eval::PreInvertedState d1_f{}, d1_l{}, e2_l{};
+                ev_full.prepare_d1_state(d1_f);
+                ev_lin.prepare_d1_state(d1_l);
+                ev_lin.prepare_d2_state(e2_l);
+
+                uint64_t mm = mP;
+                int child_tested_d2 = 0;
+                while (mm) {
+                    const int sq = bb::ctz(mm);
+                    mm &= (mm - 1ULL);
+                    const uint64_t fl = bb::calc_flip(pos.P, pos.O, sq);
+                    const uint64_t cP = pos.O ^ fl;
+                    const uint64_t cO = pos.P ^ fl ^ (1ULL << sq);
+                    const int cply = std::min(pos.ply + 1, 59);
+
+                    const int16_t d1_sc_f = ev_full.evaluate_d1_child(d1_f, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false).score;
+                    const int16_t ref_f   = ev_full.evaluate_stateless(cP, cO, cply).score;
+                    assert(d1_sc_f == ref_f);
+
+                    const int16_t d1_sc_l = ev_lin.evaluate_d1_child(d1_l, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false).score;
+                    const int16_t mo_sc   = ev_lin.eval_mo_delta_neon(d1_l, sq, fl, cply);
+                    const int16_t ref_l   = ev_lin.evaluate_stateless_fast(cP, cO, cply).score;
+                    assert(d1_sc_l == ref_l);
+                    assert(mo_sc   == ref_l);
+
+                    ev_full.make_move(pos.P, pos.O, sq, fl);
+                    const EvalOutput inc_c = ev_full.evaluate(cP, cO, cply);
+                    const EvalOutput ref_c = ev_full.evaluate_stateless(cP, cO, cply);
+                    assert(inc_c.score == ref_c.score && inc_c.sigma == ref_c.sigma);
+                    ev_full.unmake_move(pos.P, pos.O, sq, fl);
+                    ++v2_checks;
+
+                    if (child_tested_d2 < 2) {
+                        ++child_tested_d2;
+                        P2CoreV2Eval::PreInvertedState d1_from_d2{};
+                        ev_lin.compute_d2_to_d1_state(e2_l, sq, fl, d1_from_d2);
+                        const uint64_t cm = bb::get_moves(cP, cO);
+                        if (cm != 0ULL) {
+                            const int sq2 = bb::ctz(cm);
+                            const uint64_t fl2 = bb::calc_flip(cP, cO, sq2);
+                            const uint64_t gcP = cO ^ fl2;
+                            const uint64_t gcO = cP ^ fl2 ^ (1ULL << sq2);
+                            const int gcply = std::min(cply + 1, 59);
+                            const int16_t d2d1_sc = ev_lin.evaluate_d1_child(d1_from_d2, sq2, fl2, gcP, gcO, gcply, -SCORE_MAX, SCORE_MAX, 0, false).score;
+                            const int16_t gc_ref  = ev_lin.evaluate_stateless_fast(gcP, gcO, gcply).score;
+                            assert(d2d1_sc == gc_ref);
+                            ++v2_checks;
+                        }
+                    }
+                }
+                assert(ev_full.evaluate(pos.P, pos.O, pos.ply).score == eo_f_inc.score);
+            }
+        }
+        std::printf("[PASS] P2CoreV2-60 (%.2f KiB/stage hot, split var, CornerCross10+MidWedge10+Surplus[65], D4/save-load/d1/d2->d1/MO exact, %zu checks)\n",
+                    static_cast<double>(sizeof(P2CoreV2Eval::StageTable)) / 1024.0, v2_checks);
+    }
+
+    // Phase E18-A: Copy-on-Make 8-Q ply stack (6-ply make/pass/unmake), fused out_nf,
+    // evaluate_score_only, eval_score_from_d2_state, EGMO v2/v3 direct lane extract, popcount_corners
+    {
+        auto w2 = std::make_shared<P2CoreV2Eval::Weights>(P2CoreV2Eval::kMaxStages);
+        Rng64 mrng(0xE18A0001ULL);
+        for (int st = 0; st < P2CoreV2Eval::kMaxStages; ++st) {
+            auto& tab = w2->stages[static_cast<size_t>(st)];
+            tab.linear_bias = static_cast<int32_t>((st - 30) * 13);
+            for (int dp = 0; dp < P2CoreV2Eval::kSurplusStates; ++dp) {
+                tab.surplus[dp] = static_cast<int16_t>((dp - 32) * 29 + (st - 30) * 3);
+            }
+            for (int k = 0; k < 512; ++k) {
+                const uint32_t idx = static_cast<uint32_t>(mrng.next() % P2CoreV2Eval::kTotalStates);
+                tab.w[idx] = static_cast<int16_t>(static_cast<int64_t>(mrng.next() % 1025ULL) - 512);
+            }
+            tab.nl_enabled = 1u;
+            for (int j = 0; j < P2CoreV2Eval::kNlHidden; ++j) {
+                tab.nl_b1[j] = static_cast<int32_t>(static_cast<int64_t>(mrng.next() % 1025ULL) - 512);
+                tab.nl_w2[j] = static_cast<int16_t>(static_cast<int64_t>(mrng.next() % 257ULL) - 128);
+                for (int g = 0; g < P2CoreV2Eval::kNumGroups; ++g) {
+                    tab.nl_w1[j][g] = static_cast<int16_t>(static_cast<int64_t>(mrng.next() % 257ULL) - 128);
+                }
+            }
+            auto& vtab = w2->var_stages[static_cast<size_t>(st)];
+            for (int k = 0; k < 256; ++k) {
+                const uint32_t vi = static_cast<uint32_t>(mrng.next() % P2CoreV2Eval::kVarStates);
+                vtab.var[vi] = static_cast<uint8_t>(1u + (mrng.next() % 120u));
+            }
+        }
+        w2->symmetrize();
+        P2CoreV2Eval ev_sig(w2, true, true);
+        P2CoreV2Eval ev_nosig(w2, true, false);
+        P2CoreV2Eval ev_lin(w2, false, false);
+
+        EndgameMoEval mo_v2;
+        mo_v2.version = 2;
+        mo_v2.weights_v2.resize(static_cast<size_t>(EndgameMoEval::kV2NumStages) * EndgameMoEval::kV2NumStates);
+        for (auto& v : mo_v2.weights_v2) v = static_cast<int8_t>(static_cast<int>(mrng.next() % 121) - 60);
+        for (int s = 0; s < EndgameMoEval::kV2NumStages; ++s) mo_v2.bias_v2[s] = static_cast<int32_t>(s * 5 - 10);
+
+        EndgameMoEval mo_v3;
+        mo_v3.version = 3;
+        mo_v3.num_stages_v3 = 2;
+        mo_v3.weights_v3.resize(static_cast<size_t>(2) * EndgameMoEval::kV3NumStates);
+        for (auto& v : mo_v3.weights_v3) v = static_cast<int8_t>(static_cast<int>(mrng.next() % 121) - 60);
+        mo_v3.bias_v3[0] = -7;
+        mo_v3.bias_v3[1] = 11;
+
+        size_t e18a_checks = 0;
+        const size_t n_boards = std::min<size_t>(500, positions.size());
+        for (size_t i = 0; i < n_boards; ++i) {
+            const auto& pos = positions[i];
+            // popcount_corners & get_weighted_potential_mobility bit-exact
+            constexpr uint64_t kC = 0x8100000000000081ULL;
+            assert(bb::popcount_corners(pos.P) == __builtin_popcountll(pos.P & kC));
+            assert(bb::popcount_corners(pos.O) == __builtin_popcountll(pos.O & kC));
+            const uint64_t pot = bb::get_potential_mobility_bb(pos.P, pos.O);
+            assert(bb::get_weighted_potential_mobility(pos.P, pos.O) ==
+                   __builtin_popcountll(pot) + __builtin_popcountll(pot & kC));
+
+            ev_sig.reset(pos.P, pos.O);
+            ev_nosig.reset(pos.P, pos.O);
+            ev_lin.reset(pos.P, pos.O);
+
+            const EvalOutput ref_sig = ev_sig.evaluate_stateless(pos.P, pos.O, pos.ply);
+            const EvalOutput ref_nos = ev_nosig.evaluate_stateless(pos.P, pos.O, pos.ply);
+            assert(ref_sig.score == ref_nos.score);
+            assert(ev_sig.evaluate_score_only(pos.ply) == ref_sig.score);
+            assert(ev_nosig.evaluate(pos.P, pos.O, pos.ply).score == ref_nos.score);
+            assert(ev_nosig.evaluate(pos.P, pos.O, pos.ply).sigma == 0u);
+
+            P2CoreV2Eval::PreInvertedState d2_st{};
+            ev_sig.prepare_d2_state(d2_st);
+            assert(ev_sig.eval_score_from_d2_state(pos.ply, d2_st) == ref_sig.score);
+            ++e18a_checks;
+
+            // 6-ply make_move / make_pass / unmake_pass / unmake_move stack round-trip
+            struct StepRec { uint64_t P, O, fl; int sq; bool is_pass; };
+            std::vector<StepRec> path;
+            uint64_t curP = pos.P, curO = pos.O;
+            int cur_ply = pos.ply;
+            for (int depth = 0; depth < 6; ++depth) {
+                const uint64_t m = bb::get_moves(curP, curO);
+                if (m == 0ULL) {
+                    if (bb::get_moves(curO, curP) == 0ULL) break;
+                    ev_sig.make_pass();
+                    ev_nosig.make_pass();
+                    path.push_back(StepRec{curP, curO, 0ULL, -1, true});
+                    std::swap(curP, curO);
+                } else {
+                    const int sq = bb::ctz(m);
+                    const uint64_t fl = bb::calc_flip(curP, curO, sq);
+                    ev_sig.make_move(curP, curO, sq, fl);
+                    ev_nosig.make_move(curP, curO, sq, fl);
+                    path.push_back(StepRec{curP, curO, fl, sq, false});
+                    const uint64_t nP = curO ^ fl;
+                    const uint64_t nO = curP ^ fl ^ (1ULL << sq);
+                    curP = nP;
+                    curO = nO;
+                    cur_ply = std::min(59, cur_ply + 1);
+                }
+                const EvalOutput inc_s = ev_sig.evaluate(curP, curO, cur_ply);
+                const EvalOutput ref_s = ev_sig.evaluate_stateless(curP, curO, cur_ply);
+                assert(inc_s.score == ref_s.score && inc_s.sigma == ref_s.sigma);
+                assert(ev_nosig.evaluate_score_only(cur_ply) == ref_s.score);
+                ++e18a_checks;
+            }
+            for (auto it = path.rbegin(); it != path.rend(); ++it) {
+                if (it->is_pass) {
+                    ev_sig.unmake_pass();
+                    ev_nosig.unmake_pass();
+                } else {
+                    ev_sig.unmake_move(it->P, it->O, it->sq, it->fl);
+                    ev_nosig.unmake_move(it->P, it->O, it->sq, it->fl);
+                }
+            }
+            const EvalOutput unwound = ev_sig.evaluate(pos.P, pos.O, pos.ply);
+            assert(unwound.score == ref_sig.score && unwound.sigma == ref_sig.sigma);
+            assert(ev_nosig.evaluate_score_only(pos.ply) == ref_sig.score);
+
+            // EGMO v2 & v3 direct register extraction bit-exact check
+            const uint64_t mP = bb::get_moves(pos.P, pos.O);
+            if (mP != 0ULL) {
+                const int emp = 64 - bb::popcount(pos.P | pos.O);
+                EndgameMoEval::D1State v2_st{};
+                EndgameMoEval::prepare_d1_state(pos.P, pos.O, v2_st);
+                const auto v3_inv = EndgameMoEval::invert_v3(EndgameMoEval::init_state_v3(pos.P, pos.O));
+                uint64_t mm = mP;
+                while (mm) {
+                    const int sq = bb::ctz(mm);
+                    mm &= (mm - 1ULL);
+                    const uint64_t fl = bb::calc_flip(pos.P, pos.O, sq);
+                    const uint64_t cP = pos.O ^ fl;
+                    const uint64_t cO = pos.P ^ fl ^ (1ULL << sq);
+                    const int cemp = emp - 1;
+                    assert(mo_v2.evaluate_d1_child(v2_st, sq, fl, cemp) == mo_v2.evaluate(cP, cO, cemp));
+                    const auto c_v3 = EndgameMoEval::step_from_inv_v3(v3_inv, sq, fl);
+                    assert(mo_v3.evaluate_state_v3(c_v3, cemp) == mo_v3.evaluate(cP, cO, cemp));
+                    ++e18a_checks;
+                }
+            }
+        }
+        std::printf("[PASS] Phase E18-A bit-exact (500 boards, 6-ply stack, fused out_nf, score_only, d2_state, EGMO v2/v3, %zu checks)\n",
+                    e18a_checks);
+    }
+
+
+    // Phase E20: P2CoreV3Eval (16 types / 64 inst / 800,442 states / mixed i8+i16 814.125 KiB L2,
+    // 3 global features + D4-equivariant 4-quadrant bilinear residual head)
+    {
+        using p2c::eval::P2CoreV3Eval;
+        using p2c::eval::EvalOutput;
+        static_assert(sizeof(P2CoreV3Eval::StageTable) == 833664u, "StageTableV3 must be 833,664 B (814.125 KiB)");
+        static_assert(alignof(P2CoreV3Eval::StageTable) >= 64u, "StageTableV3 must be 64B aligned");
+        static_assert(P2CoreV3Eval::kNumTypes == 16);
+        static_assert(P2CoreV3Eval::kNumPatterns == 64);
+        static_assert(P2CoreV3Eval::kTotalStates == 800442);
+        static_assert(P2CoreV3Eval::kV3NumI8States == 767637);
+        static_assert(P2CoreV3Eval::kV3NumI16States == 32805);
+
+        auto w3 = std::make_shared<P2CoreV3Eval::Weights>(P2CoreV3Eval::kMaxStages);
+        Rng64 mrng(0xE2000001ULL);
+        for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
+            auto& tab = w3->stages[static_cast<size_t>(st)];
+            tab.linear_bias = static_cast<int32_t>((st - 30) * 17);
+            for (int dp = 0; dp < P2CoreV3Eval::kSurplusStates; ++dp) {
+                tab.surplus[dp] = static_cast<int16_t>((dp - 32) * 23 + (st - 30) * 2);
+            }
+            for (int pm = 0; pm < P2CoreV3Eval::kParityStates; ++pm) {
+                tab.parity_lut[pm] = static_cast<int16_t>(static_cast<int64_t>(mrng.next() % 401ULL) - 200);
+            }
+            for (int m = 0; m < P2CoreV3Eval::kPotMobStates; ++m) {
+                tab.potmob_diff[m] = static_cast<int16_t>((m - 32) * 19 + (st & 3) * 5);
+            }
+            for (int e = 0; e < P2CoreV3Eval::kEdgeStabStates; ++e) {
+                tab.edge_stab_diff[e] = static_cast<int16_t>((e - 16) * 31 - (st & 3) * 3);
+            }
+            for (int idx = 0; idx < P2CoreV3Eval::kV3NumI8States; ++idx) {
+                tab.w_i8[idx] = static_cast<int8_t>(static_cast<int>((static_cast<uint32_t>(idx * 2654435761u + st * 97u) >> 24) % 121u) - 60);
+            }
+            for (int idx = 0; idx < P2CoreV3Eval::kV3NumI16States; ++idx) {
+                tab.w_i16[idx] = static_cast<int16_t>(static_cast<int>((static_cast<uint32_t>(idx * 2246822519u + st * 131u) >> 20) % 1025u) - 512);
+            }
+            tab.qb_enabled = 1u;
+            for (int k = 0; k < P2CoreV3Eval::kQuadBilinearDim; ++k) {
+                tab.qb_w[k] = static_cast<int16_t>(static_cast<int64_t>(mrng.next() % 601ULL) - 300);
+            }
+            auto& vtab = w3->var_stages[static_cast<size_t>(st)];
+            for (int k = 0; k < 512; ++k) {
+                const uint32_t vi = static_cast<uint32_t>(mrng.next() % P2CoreV3Eval::kVarStates);
+                vtab.var[vi] = static_cast<uint8_t>(1u + (mrng.next() % 120u));
+            }
+        }
+        w3->symmetrize();
+
+        // Save / load round-trip + FNV-1a corruption rejection
+        const std::string p2z_v3 = "/tmp/p2c_test_p2core_v3.p2z";
+        assert(w3->save(p2z_v3));
+        auto w3_rel = std::make_shared<P2CoreV3Eval::Weights>();
+        assert(w3_rel->load(p2z_v3));
+        assert(w3_rel->num_stages() == P2CoreV3Eval::kMaxStages);
+        for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
+            assert(std::memcmp(&w3->stages[static_cast<size_t>(st)],
+                               &w3_rel->stages[static_cast<size_t>(st)],
+                               sizeof(P2CoreV3Eval::StageTable)) == 0);
+            assert(std::memcmp(w3->var_ptr(st), w3_rel->var_ptr(st), P2CoreV3Eval::kVarStates) == 0);
+        }
+        {
+            std::fstream fs(p2z_v3, std::ios::in | std::ios::out | std::ios::binary);
+            assert(static_cast<bool>(fs));
+            fs.seekg(128);
+            char c = 0;
+            fs.read(&c, 1);
+            c ^= 0x3C;
+            fs.seekp(128);
+            fs.write(&c, 1);
+            fs.flush();
+        }
+        auto w3_bad = std::make_shared<P2CoreV3Eval::Weights>();
+        assert(!w3_bad->load(p2z_v3));
+        std::remove(p2z_v3.c_str());
+
+        P2CoreV3Eval ev_full(w3_rel, true, false);
+        P2CoreV3Eval ev_lin(w3_rel, false, false);
+        P2CoreV3Eval ev_sig(w3_rel, true, true);
+
+        size_t v3_checks = 0;
+        size_t qb_diff_cnt = 0;
+        const size_t n_boards = std::min<size_t>(500u, positions.size());
+        for (size_t i = 0; i < n_boards; ++i) {
+            const auto& pos = positions[i];
+            const EvalOutput ref_f    = ev_full.evaluate_stateless(pos.P, pos.O, pos.ply);
+            const EvalOutput ref_l    = ev_lin.evaluate_stateless(pos.P, pos.O, pos.ply);
+            const EvalOutput ref_fast = ev_lin.evaluate_stateless_fast(pos.P, pos.O, pos.ply);
+            const EvalOutput ref_s    = ev_sig.evaluate_stateless(pos.P, pos.O, pos.ply);
+            assert(ref_f.score == ref_s.score);
+            assert(ref_f.sigma == 0u);
+            if (ref_f.score != ref_l.score) ++qb_diff_cnt;
+
+            // Exact 8-way D4 invariance (linear + global features + 4-quadrant bilinear + sigma)
+            for (int sym = 0; sym < 8; ++sym) {
+                const uint64_t Ps = transform_bb(pos.P, sym);
+                const uint64_t Os = transform_bb(pos.O, sym);
+                const EvalOutput ef    = ev_full.evaluate_stateless(Ps, Os, pos.ply);
+                const EvalOutput el    = ev_lin.evaluate_stateless(Ps, Os, pos.ply);
+                const EvalOutput efast = ev_lin.evaluate_stateless_fast(Ps, Os, pos.ply);
+                const EvalOutput es    = ev_sig.evaluate_stateless(Ps, Os, pos.ply);
+                assert(ef.score == ref_f.score && ef.sigma == 0u);
+                assert(el.score == ref_l.score && el.sigma == 0u);
+                assert(efast.score == ref_fast.score && efast.sigma == 0u);
+                assert(es.score == ref_s.score && es.sigma == ref_s.sigma);
+                ++v3_checks;
+            }
+
+            // Incremental / d1 / d2->d1 / MO / score_only / 6-ply make/pass/unmake bit-exactness
+            ev_full.reset(pos.P, pos.O);
+            ev_lin.reset(pos.P, pos.O);
+            ev_sig.reset(pos.P, pos.O);
+            assert(ev_full.evaluate(pos.P, pos.O, pos.ply).score == ref_f.score);
+            assert(ev_full.evaluate_score_only(pos.ply) == ref_f.score);
+            assert(ev_lin.evaluate(pos.P, pos.O, pos.ply).score == ref_l.score);
+            assert(ev_sig.evaluate(pos.P, pos.O, pos.ply).score == ref_s.score);
+            assert(ev_sig.evaluate(pos.P, pos.O, pos.ply).sigma == ref_s.sigma);
+
+            P2CoreV3Eval::PreInvertedState d2_st{};
+            ev_full.prepare_d2_state(d2_st);
+            assert(ev_full.eval_score_from_d2_state(pos.ply, d2_st) == ref_f.score);
+
+            const uint64_t mP = bb::get_moves(pos.P, pos.O);
+            if (mP != 0ULL) {
+                P2CoreV3Eval::PreInvertedState d1_st{};
+                ev_full.prepare_d1_state(d1_st);
+                const int sq = bb::ctz(mP);
+                const uint64_t fl = bb::calc_flip(pos.P, pos.O, sq);
+                const uint64_t cP = pos.O ^ fl;
+                const uint64_t cO = pos.P ^ fl ^ (1ULL << sq);
+                const int cply = std::min(59, pos.ply + 1);
+
+                const EvalOutput e_d1_f = ev_full.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false);
+                const EvalOutput e_d1_l = ev_lin.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false);
+                const int16_t mo_sc = ev_full.eval_mo_delta_neon(d1_st, sq, fl, cply);
+                assert(e_d1_f.score == ev_full.evaluate_stateless(cP, cO, cply).score && e_d1_f.sigma == 0u);
+                assert(e_d1_l.score == ev_lin.evaluate_stateless(cP, cO, cply).score && e_d1_l.sigma == 0u);
+                assert(mo_sc == ev_full.evaluate_stateless_fast(cP, cO, cply).score);
+
+                P2CoreV3Eval::PreInvertedState d1_from_d2{};
+                ev_full.compute_d2_to_d1_state(d2_st, sq, fl, d1_from_d2);
+                const uint64_t cm = bb::get_moves(cP, cO);
+                if (cm != 0ULL) {
+                    const int sq2 = bb::ctz(cm);
+                    const uint64_t fl2 = bb::calc_flip(cP, cO, sq2);
+                    const uint64_t gcP = cO ^ fl2;
+                    const uint64_t gcO = cP ^ fl2 ^ (1ULL << sq2);
+                    const int gcply = std::min(59, cply + 1);
+                    const EvalOutput e_gc = ev_full.evaluate_d1_child(d1_from_d2, sq2, fl2, gcP, gcO, gcply, -SCORE_MAX, SCORE_MAX, 0, false);
+                    assert(e_gc.score == ev_full.evaluate_stateless(gcP, gcO, gcply).score);
+                    ++v3_checks;
+                }
+            }
+
+            // 6-ply make/pass/unmake stack round-trip
+            struct StepRec { uint64_t P, O, fl; int sq; bool is_pass; };
+            std::vector<StepRec> path;
+            uint64_t curP = pos.P, curO = pos.O;
+            int cur_ply = pos.ply;
+            for (int depth = 0; depth < 6; ++depth) {
+                const uint64_t m = bb::get_moves(curP, curO);
+                if (m == 0ULL) {
+                    if (bb::get_moves(curO, curP) == 0ULL) break;
+                    ev_full.make_pass();
+                    ev_sig.make_pass();
+                    path.push_back(StepRec{curP, curO, 0ULL, -1, true});
+                    std::swap(curP, curO);
+                } else {
+                    const int sq = bb::ctz(m);
+                    const uint64_t fl = bb::calc_flip(curP, curO, sq);
+                    ev_full.make_move(curP, curO, sq, fl);
+                    ev_sig.make_move(curP, curO, sq, fl);
+                    path.push_back(StepRec{curP, curO, fl, sq, false});
+                    const uint64_t nP = curO ^ fl;
+                    const uint64_t nO = curP ^ fl ^ (1ULL << sq);
+                    curP = nP;
+                    curO = nO;
+                    cur_ply = std::min(59, cur_ply + 1);
+                }
+                const EvalOutput inc_f = ev_full.evaluate(curP, curO, cur_ply);
+                const EvalOutput st_f  = ev_full.evaluate_stateless(curP, curO, cur_ply);
+                const EvalOutput inc_s = ev_sig.evaluate(curP, curO, cur_ply);
+                const EvalOutput st_s  = ev_sig.evaluate_stateless(curP, curO, cur_ply);
+                assert(inc_f.score == st_f.score && ev_full.evaluate_score_only(cur_ply) == st_f.score);
+                assert(inc_s.score == st_s.score && inc_s.sigma == st_s.sigma);
+                ++v3_checks;
+            }
+            for (auto it = path.rbegin(); it != path.rend(); ++it) {
+                if (it->is_pass) { ev_full.unmake_pass(); ev_sig.unmake_pass(); }
+                else { ev_full.unmake_move(it->P, it->O, it->sq, it->fl); ev_sig.unmake_move(it->P, it->O, it->sq, it->fl); }
+            }
+            assert(ev_full.evaluate_score_only(pos.ply) == ref_f.score);
+            const EvalOutput unw = ev_sig.evaluate(pos.P, pos.O, pos.ply);
+            assert(unw.score == ref_s.score && unw.sigma == ref_s.sigma);
+        }
+        assert(qb_diff_cnt > 100u);
+
+        // Phase E22-B: 50,000 random non-overlapping boards exactness verification
+        // for 9-op GPR quad_parity_mask, separable potmob_diff_idx, and 1 KiB LUT / NEON edge_stab_diff_idx
+        {
+            auto ref_quad_parity = [](uint64_t P, uint64_t O) noexcept -> uint8_t {
+                constexpr uint64_t kQ0 = 0x000000000F0F0F0FULL;
+                constexpr uint64_t kQ1 = 0x00000000F0F0F0F0ULL;
+                constexpr uint64_t kQ2 = 0xF0F0F0F000000000ULL;
+                constexpr uint64_t kQ3 = 0x0F0F0F0F00000000ULL;
+                const uint64_t emp = ~(P | O);
+                return static_cast<uint8_t>(
+                    (bb::popcount(emp & kQ0) & 1)
+                  | ((bb::popcount(emp & kQ1) & 1) << 1)
+                  | ((bb::popcount(emp & kQ2) & 1) << 2)
+                  | ((bb::popcount(emp & kQ3) & 1) << 3));
+            };
+            auto ref_potmob_diff = [](uint64_t P, uint64_t O) noexcept -> uint8_t {
+                const int cnt_P = bb::popcount(bb::get_potential_mobility_bb(P, O));
+                const int cnt_O = bb::popcount(bb::get_potential_mobility_bb(O, P));
+                return static_cast<uint8_t>(std::clamp(cnt_P - cnt_O + 32, 0, 64));
+            };
+            auto ref_edge_cnt_side = [](uint64_t P, uint64_t O) noexcept -> int {
+                auto edge_line = [](uint8_t pe, uint8_t oe) noexcept -> int {
+                    if (static_cast<uint8_t>(pe | oe) == 0xFFu) {
+                        return __builtin_popcount(static_cast<unsigned>(pe));
+                    }
+                    uint8_t pre = 0u, suf = 0u;
+                    for (int i = 0; i < 8 && ((pe >> i) & 1); ++i) pre |= static_cast<uint8_t>(1u << i);
+                    for (int i = 7; i >= 0 && ((pe >> i) & 1); --i) suf |= static_cast<uint8_t>(1u << i);
+                    return __builtin_popcount(static_cast<unsigned>(pre | suf));
+                };
+                const uint8_t p_top = static_cast<uint8_t>(P & 0xFFULL);
+                const uint8_t o_top = static_cast<uint8_t>(O & 0xFFULL);
+                const uint8_t p_bot = static_cast<uint8_t>(P >> 56);
+                const uint8_t o_bot = static_cast<uint8_t>(O >> 56);
+                uint8_t p_lft = 0u, o_lft = 0u, p_rgt = 0u, o_rgt = 0u;
+                for (int r = 0; r < 8; ++r) {
+                    if ((P >> (r * 8)) & 1ULL)     p_lft |= static_cast<uint8_t>(1u << r);
+                    if ((O >> (r * 8)) & 1ULL)     o_lft |= static_cast<uint8_t>(1u << r);
+                    if ((P >> (r * 8 + 7)) & 1ULL) p_rgt |= static_cast<uint8_t>(1u << r);
+                    if ((O >> (r * 8 + 7)) & 1ULL) o_rgt |= static_cast<uint8_t>(1u << r);
+                }
+                const int raw = edge_line(p_top, o_top) + edge_line(p_bot, o_bot)
+                              + edge_line(p_lft, o_lft) + edge_line(p_rgt, o_rgt);
+                return raw - bb::popcount_corners(P);
+            };
+            auto ref_edge_stab_diff = [&](uint64_t P, uint64_t O) noexcept -> uint8_t {
+                const int sP = ref_edge_cnt_side(P, O);
+                const int sO = ref_edge_cnt_side(O, P);
+                return static_cast<uint8_t>(std::clamp(sP - sO + 16, 0, 32));
+            };
+
+            uint64_t grng = 0xE22B50000ULL;
+            auto gnext = [&]() -> uint64_t {
+                uint64_t z = (grng += 0x9E3779B97F4A7C15ULL);
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                return z ^ (z >> 31);
+            };
+            for (int i = 0; i < 50000; ++i) {
+                const uint64_t a = gnext();
+                const uint64_t b = gnext();
+                const uint64_t P = a & b;
+                const uint64_t O = (~a) & gnext();
+                assert((P & O) == 0ULL);
+                assert(P2CoreV3Eval::quad_parity_mask(P, O) == ref_quad_parity(P, O));
+                assert(P2CoreV3Eval::potmob_diff_idx(P, O) == ref_potmob_diff(P, O));
+                assert(P2CoreV3Eval::edge_stab_diff_idx(P, O) == ref_edge_stab_diff(P, O));
+            }
+            // Edge cases: empty, full-P, full-O, full edges mixed
+            const uint64_t edges_cases[][2] = {
+                {0ULL, 0ULL},
+                {~0ULL, 0ULL},
+                {0ULL, ~0ULL},
+                {0xFF000000000000FFULL, 0x0081818181818100ULL},
+                {0x8181818181818181ULL, 0x7E0000000000007EULL},
+                {0x01010101010101FFULL, 0xFE80808080808000ULL}
+            };
+            for (const auto& ec : edges_cases) {
+                assert(P2CoreV3Eval::quad_parity_mask(ec[0], ec[1]) == ref_quad_parity(ec[0], ec[1]));
+                assert(P2CoreV3Eval::potmob_diff_idx(ec[0], ec[1]) == ref_potmob_diff(ec[0], ec[1]));
+                assert(P2CoreV3Eval::edge_stab_diff_idx(ec[0], ec[1]) == ref_edge_stab_diff(ec[0], ec[1]));
+            }
+        }
+
+        // Phase E22-A: StageTableV3 3-group power-of-2 stage shifts (833,664 B + legacy compat + validation)
+        {
+            static_assert(sizeof(P2CoreV3Eval::StageTable) == 833664u, "StageTableV3 exact size 833,664 B");
+            auto ws = std::make_shared<P2CoreV3Eval::Weights>(*w3_rel);
+            const uint8_t shift_triples[3][3] = {
+                {4u, 5u, 6u},
+                {5u, 5u, 4u},
+                {7u, 6u, 5u}
+            };
+            for (int st = 0; st < 60; ++st) {
+                auto& tab = ws->stages[static_cast<size_t>(st)];
+                tab.stage_shift_a = shift_triples[st % 3][0];
+                tab.stage_shift_b = shift_triples[st % 3][1];
+                tab.stage_shift_c = shift_triples[st % 3][2];
+            }
+
+            // Save / Load round-trip with kV3FlagStageShifts
+            const std::string p_sh = "/tmp/p2c_test_e22a_shifts.p2z";
+            assert(ws->save(p_sh));
+            auto ws_rel = std::make_shared<P2CoreV3Eval::Weights>();
+            assert(ws_rel->load(p_sh) && ws_rel->num_stages() == 60);
+            for (int st = 0; st < 60; ++st) {
+                assert(ws_rel->stages[static_cast<size_t>(st)].stage_shift_a == shift_triples[st % 3][0]);
+                assert(ws_rel->stages[static_cast<size_t>(st)].stage_shift_b == shift_triples[st % 3][1]);
+                assert(ws_rel->stages[static_cast<size_t>(st)].stage_shift_c == shift_triples[st % 3][2]);
+            }
+
+            // Bit-exact across evaluate_stateless, evaluate, evaluate_d1_child, eval_score_from_d2_state (nl=true & false)
+            P2CoreV3Eval ev_sh_f(ws_rel, true, true);
+            P2CoreV3Eval ev_sh_l(ws_rel, false, false);
+            const size_t n_sh = std::min<size_t>(200u, positions.size());
+            for (size_t i = 0; i < n_sh; ++i) {
+                const auto& pos = positions[i];
+                ev_sh_f.reset(pos.P, pos.O);
+                ev_sh_l.reset(pos.P, pos.O);
+                const EvalOutput f_st  = ev_sh_f.evaluate_stateless(pos.P, pos.O, pos.ply);
+                const EvalOutput f_inc = ev_sh_f.evaluate(pos.P, pos.O, pos.ply);
+                const EvalOutput l_st  = ev_sh_l.evaluate_stateless(pos.P, pos.O, pos.ply);
+                const EvalOutput l_inc = ev_sh_l.evaluate(pos.P, pos.O, pos.ply);
+                assert(f_st.score == f_inc.score && f_st.sigma == f_inc.sigma);
+                assert(l_st.score == l_inc.score);
+
+                const uint64_t mP = bb::get_moves(pos.P, pos.O);
+                if (mP != 0ULL) {
+                    P2CoreV3Eval::PreInvertedState d1_f{}, d1_l{}, e2_f{}, e2_l{};
+                    ev_sh_f.prepare_d1_state(d1_f);
+                    ev_sh_l.prepare_d1_state(d1_l);
+                    ev_sh_f.prepare_d2_state(e2_f);
+                    ev_sh_l.prepare_d2_state(e2_l);
+                    assert(ev_sh_f.eval_score_from_d2_state(pos.ply, e2_f) == f_st.score);
+                    assert(ev_sh_l.eval_score_from_d2_state(pos.ply, e2_l) == l_st.score);
+                    uint64_t mm = mP;
+                    while (mm) {
+                        const int sq = bb::ctz(mm);
+                        mm &= (mm - 1ULL);
+                        const uint64_t fl = bb::calc_flip(pos.P, pos.O, sq);
+                        const uint64_t cP = pos.O ^ fl;
+                        const uint64_t cO = pos.P ^ fl ^ (1ULL << sq);
+                        const int cply = std::min(pos.ply + 1, 59);
+                        assert(ev_sh_f.evaluate_d1_child(d1_f, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false).score
+                               == ev_sh_f.evaluate_stateless(cP, cO, cply).score);
+                        assert(ev_sh_l.evaluate_d1_child(d1_l, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false).score
+                               == ev_sh_l.evaluate_stateless(cP, cO, cply).score);
+                    }
+                }
+            }
+
+            // Legacy .p2z compatibility: reserved[0]==0 & shift bytes zeroed -> auto-fill {7, 6, 6}
+            {
+                std::vector<uint8_t> raw;
+                {
+                    FILE* fp = std::fopen(p_sh.c_str(), "rb");
+                    assert(fp != nullptr);
+                    std::fseek(fp, 0, SEEK_END);
+                    const long sz = std::ftell(fp);
+                    assert(sz > 64);
+                    std::fseek(fp, 0, SEEK_SET);
+                    raw.resize(static_cast<size_t>(sz));
+                    assert(std::fread(raw.data(), 1, raw.size(), fp) == raw.size());
+                    std::fclose(fp);
+                }
+                auto write_rehashed = [](const std::string& path, std::vector<uint8_t> buf) {
+                    P2CoreV3Eval::P2CoreHeader hdr{};
+                    std::memcpy(&hdr, buf.data(), sizeof(hdr));
+                    uint64_t csum = 0xCBF29CE484222325ULL;
+                    for (size_t i = sizeof(hdr); i < buf.size(); ++i) {
+                        csum ^= static_cast<uint64_t>(buf[i]);
+                        csum *= 0x100000001B3ULL;
+                    }
+                    hdr.checksum_fnv1a64 = csum;
+                    std::memcpy(buf.data(), &hdr, sizeof(hdr));
+                    FILE* fp = std::fopen(path.c_str(), "wb");
+                    assert(fp != nullptr);
+                    assert(std::fwrite(buf.data(), 1, buf.size(), fp) == buf.size());
+                    std::fclose(fp);
+                };
+
+                // 1) Legacy header: reserved[0] = 0 and stage_shift_{a,b,c} = 0
+                std::vector<uint8_t> leg = raw;
+                P2CoreV3Eval::P2CoreHeader hdr_leg{};
+                std::memcpy(&hdr_leg, leg.data(), sizeof(hdr_leg));
+                hdr_leg.reserved[0] = 0u;
+                std::memcpy(leg.data(), &hdr_leg, sizeof(hdr_leg));
+                const size_t off_a = offsetof(P2CoreV3Eval::StageTable, stage_shift_a);
+                for (int st = 0; st < 60; ++st) {
+                    const size_t base = sizeof(hdr_leg) + static_cast<size_t>(st) * sizeof(P2CoreV3Eval::StageTable);
+                    leg[base + off_a + 0] = 0u;
+                    leg[base + off_a + 1] = 0u;
+                    leg[base + off_a + 2] = 0u;
+                }
+                const std::string p_leg = "/tmp/p2c_test_e22a_legacy.p2z";
+                write_rehashed(p_leg, leg);
+                auto w_leg = std::make_shared<P2CoreV3Eval::Weights>();
+                assert(w_leg->load(p_leg));
+                for (int st = 0; st < 60; ++st) {
+                    assert(w_leg->stages[static_cast<size_t>(st)].stage_shift_a == 7u);
+                    assert(w_leg->stages[static_cast<size_t>(st)].stage_shift_b == 6u);
+                    assert(w_leg->stages[static_cast<size_t>(st)].stage_shift_c == 6u);
+                }
+                std::remove(p_leg.c_str());
+
+                // 2) Corrupt shifts (3 or 8) with kV3FlagStageShifts set -> load() must reject
+                const std::string p_bad = "/tmp/p2c_test_e22a_bad_shift.p2z";
+                for (uint8_t bad_val : {uint8_t{3u}, uint8_t{8u}}) {
+                    std::vector<uint8_t> bad = raw;
+                    const size_t base = sizeof(P2CoreV3Eval::P2CoreHeader) + 5u * sizeof(P2CoreV3Eval::StageTable);
+                    bad[base + off_a + 1] = bad_val;
+                    write_rehashed(p_bad, bad);
+                    auto w_bad = std::make_shared<P2CoreV3Eval::Weights>();
+                    assert(!w_bad->load(p_bad));
+                }
+                std::remove(p_bad.c_str());
+            }
+            std::remove(p_sh.c_str());
+            std::printf("[PASS] Phase E22-A StageTableV3 3-group shifts (833,664 B, (4,5,6)/(5,5,4)/(7,6,5) exact, legacy {7,6,6}, corrupt shift reject)\n");
+        }
+
+        std::printf("[PASS] Phase E20/E22-B P2CoreV3Eval (%.3f KiB/stage, 16 types/64 inst, 50k global-feat + 500x8 D4 + 6-ply stack + d1/d2->d1/MO + FNV-1a, %zu checks)\n",
+                    static_cast<double>(sizeof(P2CoreV3Eval::StageTable)) / 1024.0, v3_checks);
+    }
 
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;

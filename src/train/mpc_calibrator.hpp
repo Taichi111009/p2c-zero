@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
@@ -14,6 +15,7 @@
 #include <vector>
 
 #include "core/bitboard_simd.hpp"
+#include "core/board.hpp"
 #include "core/types.hpp"
 #include "search/mpc.hpp"
 #include "search/search.hpp"
@@ -23,15 +25,17 @@
 namespace p2c::train {
 
 struct MpcCalibConfig {
-    int      max_depth            = 8; // Supports up to 16 (two-stage d=11..14 + extrap d=15..16)
-    int      samples_per_bucket   = 128;
-    int      high_depth_samples   = 32; // Per-bucket samples for Step 1B d=11..max_depth
+    int      max_depth            = 8; // Supports up to 24 (parametric extrapolation from d=0..10)
+    int      samples_per_bucket   = 384;
+    int      high_depth_samples   = 0; // Deprecated (Step 1B circular 2-stage removed in E10-B)
     int      num_threads          = 4;
     size_t   tt_mb_per_thread     = 16;
     uint64_t seed                 = 0x39CCA11BULL;
     bool     calibrate_endgame    = true;
     int      eg_max_empties       = 22;
     int      eg_samples_per_empty = 192;
+    float    eg_k_scale           = 0.78f;
+    bool     eg_use_pava          = false;
 };
 
 struct MpcCalibResult {
@@ -39,6 +43,10 @@ struct MpcCalibResult {
     int eg_pairs_fitted = 0;
     uint64_t nodes      = 0;
     double elapsed_sec  = 0.0;
+    double mid_r2       = 0.0;
+    double eg_r2        = 0.0;
+    search::MpcTable::ParamMid param_mid{};
+    search::MpcTable::ParamEg  param_eg{};
     std::array<float, search::MpcTable::kNumBuckets> mean_leaf_sigma{};
     std::array<float, search::MpcTable::kNumBuckets> fast_gate_sigma{};
     bool saved          = false;
@@ -72,15 +80,19 @@ inline std::vector<TrainingSample> collect_calib_pool(const MmapRingBuffer& ring
     return out;
 }
 
+// E10-B: Sample from trailing 8M ring window and expand 1 random legal move on 50% of samples
+// to match internal non-PV branch variance.
 inline std::vector<TrainingSample> collect_calib_pool_v2(const MmapRingBufferV2& ring,
                                                          size_t max_scan = 50000,
                                                          uint64_t seed = 0xCA11B002ULL) {
     std::vector<TrainingSample> out;
     const uint64_t sz = ring.size();
     if (sz == 0) return out;
-    const size_t target_n = static_cast<size_t>(std::min<uint64_t>(sz, max_scan));
+    const uint64_t win_start = (sz > 8000000ULL) ? (sz - 8000000ULL) : 0ULL;
+    const uint64_t win_len   = sz - win_start;
+    const size_t target_n    = static_cast<size_t>(std::min<uint64_t>(win_len, max_scan));
     const size_t scan_budget = static_cast<size_t>(
-        std::min<uint64_t>(sz * 8ULL, static_cast<uint64_t>(max_scan) * 12ULL)
+        std::min<uint64_t>(win_len * 8ULL, static_cast<uint64_t>(max_scan) * 12ULL)
     );
     out.reserve(target_n);
 
@@ -93,9 +105,10 @@ inline std::vector<TrainingSample> collect_calib_pool_v2(const MmapRingBufferV2&
     };
 
     for (size_t i = 0; i < scan_budget && out.size() < target_n; ++i) {
-        const Sample32& s = ring.at(rng() % sz);
+        const Sample32& s = ring.at(win_start + (rng() % win_len));
         if (s.weight_q8 == 0u) continue;
         if ((s.flags & S32_IS_LEAF_RESEARCH) != 0u) continue;
+
         TrainingSample ts{};
         ts.P            = s.P;
         ts.O            = s.O;
@@ -106,6 +119,107 @@ inline std::vector<TrainingSample> collect_calib_pool_v2(const MmapRingBufferV2&
     }
     return out;
 }
+
+namespace detail {
+
+inline double quantile_sorted(const std::vector<double>& sorted, double q) noexcept {
+    if (sorted.empty()) return 0.0;
+    const double pos = q * static_cast<double>(sorted.size() - 1);
+    const size_t lo = static_cast<size_t>(pos);
+    const size_t hi = std::min(lo + 1, sorted.size() - 1);
+    const double frac = pos - static_cast<double>(lo);
+    return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+}
+
+inline double compute_sigma_target_discs(std::vector<double>& errs_discs) noexcept {
+    if (errs_discs.empty()) return 0.0;
+    double ss = 0.0;
+    for (double e : errs_discs) ss += e * e;
+    const double rms = std::sqrt(ss / static_cast<double>(errs_discs.size()));
+    std::sort(errs_discs.begin(), errs_discs.end());
+    const double q875_pos = quantile_sorted(errs_discs, 0.875);
+    const double q875_neg = -quantile_sorted(errs_discs, 0.125);
+    const double sig_q = std::max(q875_pos, q875_neg) / 1.15035;
+    return std::max(0.5, std::max(rms, sig_q));
+}
+
+inline double compute_eg_sigma_target_discs(std::vector<double>& errs_discs) noexcept {
+    if (errs_discs.empty()) return 0.0;
+    std::sort(errs_discs.begin(), errs_discs.end());
+    const double q875_pos = quantile_sorted(errs_discs, 0.875);
+    const double q875_neg = -quantile_sorted(errs_discs, 0.125);
+    const double sig_q = 0.5 * (q875_pos + q875_neg) / 1.15035;
+    return std::max(0.25, sig_q);
+}
+
+// Solve 3x3 symmetric positive-semidefinite linear system A * x = b with tiny ridge
+inline bool solve_3x3(double A[3][3], double b[3], double x[3]) noexcept {
+    for (int i = 0; i < 3; ++i) A[i][i] += 1.0e-6;
+    for (int col = 0; col < 3; ++col) {
+        int piv = col;
+        for (int r = col + 1; r < 3; ++r) {
+            if (std::abs(A[r][col]) > std::abs(A[piv][col])) piv = r;
+        }
+        if (std::abs(A[piv][col]) < 1.0e-12) return false;
+        if (piv != col) {
+            for (int c = col; c < 3; ++c) std::swap(A[col][c], A[piv][c]);
+            std::swap(b[col], b[piv]);
+        }
+        const double inv = 1.0 / A[col][col];
+        for (int r = col + 1; r < 3; ++r) {
+            const double f = A[r][col] * inv;
+            for (int c = col; c < 3; ++c) A[r][c] -= f * A[col][c];
+            b[r] -= f * b[col];
+        }
+    }
+    for (int i = 2; i >= 0; --i) {
+        double s = b[i];
+        for (int c = i + 1; c < 3; ++c) s -= A[i][c] * x[c];
+        x[i] = s / A[i][i];
+    }
+    return true;
+}
+
+// O(n) stack-based weighted Pool Adjacent Violators Algorithm (non-decreasing)
+inline std::vector<double> weighted_pava_nondecreasing(const std::vector<double>& y,
+                                                       const std::vector<double>& w) {
+    const size_t n = y.size();
+    if (n == 0u) return {};
+    struct Block {
+        double sum_wy = 0.0;
+        double sum_w  = 0.0;
+        size_t count  = 0u;
+        double mean() const noexcept { return (sum_w > 0.0) ? (sum_wy / sum_w) : 0.0; }
+    };
+    std::vector<Block> blocks;
+    blocks.reserve(n);
+    for (size_t i = 0u; i < n; ++i) {
+        const double wi = (i < w.size() && w[i] > 0.0) ? w[i] : 1.0;
+        blocks.push_back(Block{wi * y[i], wi, 1u});
+        while (blocks.size() >= 2u) {
+            const size_t m = blocks.size();
+            if (blocks[m - 2u].mean() > blocks[m - 1u].mean()) {
+                blocks[m - 2u].sum_wy += blocks[m - 1u].sum_wy;
+                blocks[m - 2u].sum_w  += blocks[m - 1u].sum_w;
+                blocks[m - 2u].count  += blocks[m - 1u].count;
+                blocks.pop_back();
+            } else {
+                break;
+            }
+        }
+    }
+    std::vector<double> out;
+    out.reserve(n);
+    for (const auto& b : blocks) {
+        const double val = b.mean();
+        for (size_t k = 0u; k < b.count; ++k) {
+            out.push_back(val);
+        }
+    }
+    return out;
+}
+
+} // namespace detail
 
 template <typename Eval>
 inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
@@ -142,29 +256,52 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
     std::vector<CalItem> items;
     items.reserve(static_cast<size_t>(kBuckets * cfg.samples_per_bucket));
 
-    std::array<int, kBuckets> hi_cnt{};
-    std::vector<CalItem> hi_items;
-    if (max_d > 10 && cfg.high_depth_samples > 0) {
-        hi_items.reserve(static_cast<size_t>(kBuckets * cfg.high_depth_samples));
-    }
-
     std::array<std::vector<EgCalItem>, kEgMaxAll + 1> eg_buckets{};
     const size_t eg_cand_cap = static_cast<size_t>(std::max(1, cfg.eg_samples_per_empty)) * 6u;
+
+    uint64_t mid_rng_st = cfg.seed ^ 0x517CC1B727220A95ULL;
+    auto mid_rng = [&]() -> uint64_t {
+        uint64_t z = (mid_rng_st += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
 
     for (const auto& s : pool) {
         if ((s.flags & FLAG_TREESTRAP_NODE) != 0u) continue;
         if (bb::get_moves(s.P, s.O) == 0ULL) continue;
         const int empties = 64 - bb::popcount(s.P | s.O);
 
-        const int pb = std::clamp(static_cast<int>(s.ply) / 10, 0, kBuckets - 1);
-        if (bucket_cnt[pb] < cfg.samples_per_bucket && empties > low_max_d + 1) {
-            items.push_back(CalItem{s.P, s.O, static_cast<int>(s.ply), pb});
-            ++bucket_cnt[pb];
-        }
-        if (max_d > 10 && cfg.high_depth_samples > 0 &&
-            hi_cnt[pb] < cfg.high_depth_samples && empties > max_d + 1) {
-            hi_items.push_back(CalItem{s.P, s.O, static_cast<int>(s.ply), pb});
-            ++hi_cnt[pb];
+        {
+            uint64_t mP = s.P;
+            uint64_t mO = s.O;
+            int m_ply = static_cast<int>(s.ply);
+            int m_empties = empties;
+            if ((mid_rng() & 1ULL) == 0ULL) {
+                const uint64_t moves = bb::get_moves(mP, mO);
+                if (moves != 0ULL) {
+                    const int cnt = bb::popcount(moves);
+                    const int pick = static_cast<int>(mid_rng() % static_cast<uint64_t>(cnt));
+                    uint64_t m = moves;
+                    for (int k = 0; k < pick; ++k) m &= (m - 1ULL);
+                    const int sq = bb::ctz(m);
+                    const uint64_t fl = bb::calc_flip_unchecked(mP, mO, sq);
+                    const uint64_t cP = mO ^ fl;
+                    const uint64_t cO = mP ^ fl ^ (1ULL << sq);
+                    const int c_emp = 64 - bb::popcount(cP | cO);
+                    if (bb::get_moves(cP, cO) != 0ULL && m_ply < 59 && c_emp > low_max_d + 1) {
+                        mP = cP;
+                        mO = cO;
+                        ++m_ply;
+                        m_empties = c_emp;
+                    }
+                }
+            }
+            const int pb = std::clamp(m_ply / 10, 0, kBuckets - 1);
+            if (bucket_cnt[pb] < cfg.samples_per_bucket && m_empties > low_max_d + 1) {
+                items.push_back(CalItem{mP, mO, m_ply, pb});
+                ++bucket_cnt[pb];
+            }
         }
 
         if (cfg.calibrate_endgame && empties >= kEgMin && empties <= eg_max &&
@@ -173,7 +310,6 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
         }
     }
 
-    // Deduplicate & shuffle endgame items deterministically per empties count (cap 21..22 at 64)
     std::vector<EgCalItem> eg_items;
     if (cfg.calibrate_endgame && cfg.eg_samples_per_empty > 0) {
         for (int e = kEgMin; e <= eg_max; ++e) {
@@ -196,7 +332,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                 std::swap(vec[i - 1], vec[j]);
             }
             const size_t per_e = static_cast<size_t>(std::max(
-                1, (e >= 21) ? std::min(cfg.eg_samples_per_empty, 64) : cfg.eg_samples_per_empty
+                1, (e >= 21) ? std::min(cfg.eg_samples_per_empty, 96) : cfg.eg_samples_per_empty
             ));
             const size_t take = std::min(per_e, vec.size());
             for (size_t i = 0; i < take; ++i) {
@@ -207,59 +343,10 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
 
     if (items.empty() && eg_items.empty()) return res;
 
-    struct PairAccum {
-        double sum_x = 0.0;
-        double sum_y = 0.0;
-        double sum_xx = 0.0;
-        double sum_yy = 0.0;
-        double sum_xy = 0.0;
-        int    cnt = 0;
-    };
-
-    auto merge_pa = [](PairAccum& dst, const PairAccum& s) {
-        dst.sum_x  += s.sum_x;
-        dst.sum_y  += s.sum_y;
-        dst.sum_xx += s.sum_xx;
-        dst.sum_yy += s.sum_yy;
-        dst.sum_xy += s.sum_xy;
-        dst.cnt    += s.cnt;
-    };
-
-    auto fit_ols = [](const PairAccum& p, int min_cnt,
-                      double a_lo, double a_hi, double b_abs_max,
-                      search::MpcEntry& out) -> bool {
-        if (p.cnt < min_cnt) return false;
-        const double n    = static_cast<double>(p.cnt);
-        const double mx   = p.sum_x / n;
-        const double my   = p.sum_y / n;
-        const double varx = std::max(0.0, (p.sum_xx / n) - mx * mx);
-        const double cov  = (p.sum_xy / n) - mx * my;
-        const double a    = (varx > 1.0) ? std::clamp(cov / varx, a_lo, a_hi) : 1.0;
-        double b          = my - a * mx;
-        if (b_abs_max >= 0.0) {
-            b = std::clamp(b, -b_abs_max, b_abs_max);
-        }
-        // Residual SSE evaluated with clamped (a, b)
-        const double sse  = p.sum_yy
-                          + a * a * p.sum_xx
-                          + n * b * b
-                          - 2.0 * a * p.sum_xy
-                          - 2.0 * b * p.sum_y
-                          + 2.0 * a * b * p.sum_x;
-        const double mse  = std::max(0.0, sse / n);
-        const double sig  = std::max(64.0, std::sqrt(mse));
-        out = search::MpcEntry{
-            static_cast<float>(a),
-            static_cast<float>(b),
-            static_cast<float>(sig),
-            true
-        };
-        return true;
-    };
-
+    // Residual vectors per (bucket, d, ds_kind: 0=ds0, 1=ds_eg_d2)
     struct ThreadAccum {
-        std::array<std::array<PairAccum, kDepthDim>, kBuckets> stats{};
-        std::array<PairAccum, kEgMaxAll + 1> eg_stats{};
+        std::array<std::array<std::array<std::vector<double>, 2>, kDepthDim>, kBuckets> mid_errs;
+        std::array<std::vector<double>, kEgMaxAll + 1> eg_errs;
         std::array<double, kBuckets> sig_sum{};
         std::array<int, kBuckets> sig_cnt{};
         std::array<double, kBuckets> fg_sse{};
@@ -267,13 +354,13 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
         uint64_t nodes = 0;
     };
 
-    const size_t total_jobs = std::max({items.size(), hi_items.size(), eg_items.size()});
+    const size_t total_jobs = std::max(items.size(), eg_items.size());
     const int nthreads = std::max(1, std::min<int>(cfg.num_threads, static_cast<int>(total_jobs)));
     std::vector<ThreadAccum> t_acc(static_cast<size_t>(nthreads));
 
     const auto t0 = std::chrono::steady_clock::now();
 
-    // 1A. Midgame d = 3..min(max_d, 10) calibration (non-MPC full-width ID)
+    // 1. Clean 1-stage Midgame calibration d = 0..min(max_d, 10) (mpc=OFF, lmr=OFF, tt.clear() per depth)
     if (!items.empty()) {
         std::atomic<size_t> next_idx{0};
         const int n_mid = std::max(1, std::min<int>(nthreads, static_cast<int>(items.size())));
@@ -294,35 +381,40 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                     if (i >= items.size()) break;
                     const auto& it = items[i];
 
-                    if constexpr (Eval::kHasSigma || Eval::kHasFastGate) {
-                        const auto eo = leaf_ev.evaluate_stateless(it.P, it.O, it.ply);
-                        if constexpr (Eval::kHasSigma) {
-                            if (eo.sigma > 0) {
-                                acc.sig_sum[it.bucket] += static_cast<double>(eo.sigma);
-                                ++acc.sig_cnt[it.bucket];
-                            }
-                        }
-                        if constexpr (Eval::kHasFastGate) {
-                            const auto fo = leaf_ev.evaluate_stateless_fast(it.P, it.O, it.ply);
-                            const double diff = static_cast<double>(eo.score) - static_cast<double>(fo.score);
-                            acc.fg_sse[it.bucket] += diff * diff;
-                            ++acc.fg_cnt[it.bucket];
+                    const auto eo = leaf_ev.evaluate_stateless(it.P, it.O, it.ply);
+                    scores[0] = std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
+                    valid[0]  = true;
+
+                    if constexpr (Eval::kHasSigma) {
+                        if (eo.sigma > 0) {
+                            acc.sig_sum[it.bucket] += static_cast<double>(eo.sigma);
+                            ++acc.sig_cnt[it.bucket];
                         }
                     }
+                    if constexpr (Eval::kHasFastGate) {
+                        const auto fo = leaf_ev.evaluate_stateless_fast(it.P, it.O, it.ply);
+                        const double diff = static_cast<double>(eo.score) - static_cast<double>(fo.score);
+                        acc.fg_sse[it.bucket] += diff * diff;
+                        ++acc.fg_cnt[it.bucket];
+                    }
 
-                    engine.search_depths_for_mpc(it.P, it.O, it.ply, low_max_d, scores, valid, acc.nodes);
+                    for (int d = 1; d <= low_max_d; ++d) {
+                        valid[d] = engine.search_single_depth_clean(it.P, it.O, it.ply, d, scores[d], acc.nodes);
+                    }
+
                     for (int d = 2; d <= low_max_d; ++d) {
+                        if (!valid[d] || std::abs(scores[d]) >= 63 * SCORE_UNIT) continue;
+                        // ds = 0 (0-ply -> d error)
+                        if (valid[0] && std::abs(scores[0]) < 63 * SCORE_UNIT) {
+                            const double e0 = static_cast<double>(scores[d] - scores[0]) / 128.0;
+                            acc.mid_errs[it.bucket][d][0].push_back(e0);
+                        }
+                        // ds = eg_d2_shallow_depth(d)
                         const int ds = search::eg_d2_shallow_depth(d);
-                        if (ds < 0 || !valid[d] || !valid[ds]) continue;
-                        const double x = static_cast<double>(scores[ds]);
-                        const double y = static_cast<double>(scores[d]);
-                        auto& pa = acc.stats[it.bucket][d];
-                        pa.sum_x  += x;
-                        pa.sum_y  += y;
-                        pa.sum_xx += x * x;
-                        pa.sum_yy += y * y;
-                        pa.sum_xy += x * y;
-                        ++pa.cnt;
+                        if (ds >= 1 && valid[ds] && std::abs(scores[ds]) < 63 * SCORE_UNIT) {
+                            const double eds = static_cast<double>(scores[d] - scores[ds]) / 128.0;
+                            acc.mid_errs[it.bucket][d][1].push_back(eds);
+                        }
                     }
                 }
             });
@@ -330,201 +422,17 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
         for (auto& th : workers) th.join();
     }
 
-    // Fit d=2..low_max_d midgame table & conservatively extrapolate higher depths as bootstrap for Step 1B
-    std::array<std::array<PairAccum, kDepthDim>, kBuckets> agg{};
-    std::array<double, kBuckets> sig_sum{};
-    std::array<int, kBuckets> sig_cnt{};
-    std::array<double, kBuckets> fg_sse{};
-    std::array<int, kBuckets> fg_cnt{};
-    for (const auto& ta : t_acc) {
-        for (int pb = 0; pb < kBuckets; ++pb) {
-            sig_sum[pb] += ta.sig_sum[pb];
-            sig_cnt[pb] += ta.sig_cnt[pb];
-            fg_sse[pb]  += ta.fg_sse[pb];
-            fg_cnt[pb]  += ta.fg_cnt[pb];
-            for (int d = 2; d <= low_max_d; ++d) {
-                merge_pa(agg[pb][d], ta.stats[pb][d]);
-            }
-        }
-    }
-    if constexpr (Eval::kHasFastGate) {
-        bool need_extra = false;
-        for (int pb = 0; pb < kBuckets; ++pb) {
-            if (fg_cnt[pb] == 0) { need_extra = true; break; }
-        }
-        if (need_extra) {
-            Eval extra_ev = base_eval;
-            const int cap = std::max(1, cfg.samples_per_bucket);
-            for (const auto& s : pool) {
-                if ((s.flags & FLAG_TREESTRAP_NODE) != 0u) continue;
-                if (bb::get_moves(s.P, s.O) == 0ULL) continue;
-                const int pb = std::clamp(static_cast<int>(s.ply) / 10, 0, kBuckets - 1);
-                if (fg_cnt[pb] >= cap) continue;
-                const auto eo = extra_ev.evaluate_stateless(s.P, s.O, static_cast<int>(s.ply));
-                const auto fo = extra_ev.evaluate_stateless_fast(s.P, s.O, static_cast<int>(s.ply));
-                const double diff = static_cast<double>(eo.score) - static_cast<double>(fo.score);
-                fg_sse[pb] += diff * diff;
-                ++fg_cnt[pb];
-            }
-        }
-        for (int pb = 0; pb < kBuckets; ++pb) {
-            if (fg_cnt[pb] > 0) {
-                res.fast_gate_sigma[pb] = std::max(
-                    64.0f, static_cast<float>(std::sqrt(fg_sse[pb] / static_cast<double>(fg_cnt[pb])))
-                );
-            }
-        }
-    }
-    for (int pb = 0; pb < kBuckets; ++pb) {
-        if (sig_cnt[pb] > 0) {
-            res.mean_leaf_sigma[pb] = std::max(
-                64.0f, static_cast<float>(sig_sum[pb] / static_cast<double>(sig_cnt[pb]))
-            );
-        }
-    }
-
-    std::array<std::array<search::MpcEntry, kDepthDim>, kBuckets> fitted{};
-    for (int pb = 0; pb < kBuckets; ++pb) {
-        for (int d = 2; d <= low_max_d; ++d) {
-            if (fit_ols(agg[pb][d], 4, 0.50, 1.50, -1.0, fitted[pb][d])) {
-                ++res.pairs_fitted;
-            }
-        }
-    }
-
-    search::MpcTable table;
-    table.set_mean_leaf_sigma(res.mean_leaf_sigma);
-    if (res.pairs_fitted > 0) {
-        for (int pb = 0; pb < kBuckets; ++pb) {
-            for (int d = 2; d <= low_max_d; ++d) {
-                if (!fitted[pb][d].valid) {
-                    int best_dist = 999;
-                    for (int qb = 0; qb < kBuckets; ++qb) {
-                        if (fitted[qb][d].valid && std::abs(qb - pb) < best_dist) {
-                            best_dist = std::abs(qb - pb);
-                            fitted[pb][d] = fitted[qb][d];
-                        }
-                    }
-                    if (!fitted[pb][d].valid) {
-                        fitted[pb][d] = search::MpcEntry{1.0f, 0.0f, 320.0f, true};
-                    }
-                }
-                table.set_entry(pb, d, fitted[pb][d]);
-            }
-        }
-        table.extrapolate_high_depths();
-    }
-
-    // 1B. Two-stage empirical d = 11..max_d calibration using wide MPC t=2.40 (y) vs ds with MPC t=1.55 (x)
-    if (max_d > 10 && !hi_items.empty() && res.pairs_fitted > 0) {
-        int ds_max = 0;
-        for (int d = 11; d <= max_d; ++d) {
-            ds_max = std::max(ds_max, search::eg_d2_shallow_depth(d));
-        }
-        std::atomic<size_t> next_hi{0};
-        const int n_hi = std::max(1, std::min<int>(nthreads, static_cast<int>(hi_items.size())));
-        std::vector<std::thread> hi_workers;
-        hi_workers.reserve(static_cast<size_t>(n_hi));
-
-        for (int tid = 0; tid < n_hi; ++tid) {
-            hi_workers.emplace_back([&, tid]() {
-                search::TranspositionTable tt_x(4);
-                search::SearchEngine<Eval> sh_engine(tt_x, &table, base_eval);
-                search::TranspositionTable tt_y(cfg.tt_mb_per_thread);
-                search::SearchEngine<Eval> deep_engine(tt_y, &table, base_eval);
-                auto& acc = t_acc[static_cast<size_t>(tid)];
-                std::array<int, kDepthDim> x_scores{};
-                std::array<bool, kDepthDim> x_valid{};
-                std::array<int, kDepthDim> y_scores{};
-                std::array<bool, kDepthDim> y_valid{};
-
-                while (true) {
-                    const size_t i = next_hi.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= hi_items.size()) break;
-                    const auto& it = hi_items[i];
-
-                    if (ds_max >= 5) {
-                        sh_engine.search_depths_for_mpc_with_table(
-                            it.P, it.O, it.ply, ds_max, 1.55f, x_scores, x_valid, acc.nodes
-                        );
-                    } else {
-                        sh_engine.search_depths_for_mpc(
-                            it.P, it.O, it.ply, ds_max, x_scores, x_valid, acc.nodes
-                        );
-                    }
-                    deep_engine.search_depths_for_mpc_with_table(
-                        it.P, it.O, it.ply, max_d, 2.40f, y_scores, y_valid, acc.nodes
-                    );
-
-                    for (int d = 11; d <= max_d; ++d) {
-                        const int ds = search::eg_d2_shallow_depth(d);
-                        if (ds < 1 || !y_valid[d] || !x_valid[ds]) continue;
-                        const double x = static_cast<double>(x_scores[ds]);
-                        const double y = static_cast<double>(y_scores[d]);
-                        auto& pa = acc.stats[it.bucket][d];
-                        pa.sum_x  += x;
-                        pa.sum_y  += y;
-                        pa.sum_xx += x * x;
-                        pa.sum_yy += y * y;
-                        pa.sum_xy += x * y;
-                        ++pa.cnt;
-                    }
-                }
-            });
-        }
-        for (auto& th : hi_workers) th.join();
-
-        for (const auto& ta : t_acc) {
-            for (int pb = 0; pb < kBuckets; ++pb) {
-                for (int d = 11; d <= max_d; ++d) {
-                    merge_pa(agg[pb][d], ta.stats[pb][d]);
-                }
-            }
-        }
-        for (int pb = 0; pb < kBuckets; ++pb) {
-            for (int d = 11; d <= max_d; ++d) {
-                if (fit_ols(agg[pb][d], 8, 0.75, 1.30, -1.0, fitted[pb][d])) {
-                    ++res.pairs_fitted;
-                }
-            }
-        }
-        for (int d = 11; d <= max_d; ++d) {
-            bool any_valid = false;
-            for (int pb = 0; pb < kBuckets; ++pb) {
-                if (fitted[pb][d].valid) { any_valid = true; break; }
-            }
-            if (!any_valid) continue;
-            for (int pb = 0; pb < kBuckets; ++pb) {
-                if (!fitted[pb][d].valid) {
-                    int best_dist = 999;
-                    for (int qb = 0; qb < kBuckets; ++qb) {
-                        if (fitted[qb][d].valid && std::abs(qb - pb) < best_dist) {
-                            best_dist = std::abs(qb - pb);
-                            fitted[pb][d] = fitted[qb][d];
-                        }
-                    }
-                }
-                if (fitted[pb][d].valid) {
-                    table.set_entry(pb, d, fitted[pb][d]);
-                }
-            }
-        }
-        table.clear_entries_above(max_d);
-        table.extrapolate_high_depths();
-    }
-
-    // 2. Endgame MPC calibration (close games |diff| <= 24, separate TTs, recursive midgame MPC for ds >= 5)
+    // 2. Clean Endgame calibration (empties = 15..22, non-MPC/non-LMR shallow with tt.clear(), wipeout-only filter)
     if (cfg.calibrate_endgame && !eg_items.empty()) {
         std::atomic<size_t> next_eg{0};
         const int n_eg = std::max(1, std::min<int>(nthreads, static_cast<int>(eg_items.size())));
-        const search::MpcTable* const mid_mpc_ptr = (res.pairs_fitted > 0) ? &table : nullptr;
         std::vector<std::thread> eg_workers;
         eg_workers.reserve(static_cast<size_t>(n_eg));
 
         for (int tid = 0; tid < n_eg; ++tid) {
             eg_workers.emplace_back([&, tid]() {
                 search::TranspositionTable tt_sh(4);
-                search::SearchEngine<Eval> sh_engine(tt_sh, mid_mpc_ptr, base_eval);
+                search::SearchEngine<Eval> sh_engine(tt_sh, nullptr, base_eval);
                 search::TranspositionTable tt_ex(cfg.tt_mb_per_thread);
                 auto& acc = t_acc[static_cast<size_t>(tid)];
 
@@ -534,11 +442,9 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                     const auto& it = eg_items[i];
 
                     const int ds = search::eg_mpc_shallow_depth(it.empties);
-                    const bool use_mid_mpc = (mid_mpc_ptr != nullptr && ds >= 5);
-                    const int x_sc = sh_engine.search_fixed_depth_for_eg_calib(
-                        it.P, it.O, it.ply, ds, use_mid_mpc, 1.55f, acc.nodes
-                    );
-                    if (std::abs(x_sc) > 24 * SCORE_UNIT) continue;
+                    int x_sc = 0;
+                    if (!sh_engine.search_single_depth_clean(it.P, it.O, it.ply, ds, x_sc, acc.nodes)) continue;
+                    if (std::abs(x_sc) >= 63 * SCORE_UNIT) continue;
 
                     int dummy_mv = MOVE_NONE;
                     uint64_t ex_nodes = 0;
@@ -548,15 +454,8 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                     acc.nodes += ex_nodes;
                     if (std::abs(ex_disc) > 24) continue;
 
-                    const double x = static_cast<double>(x_sc);
-                    const double y = static_cast<double>(ex_disc * SCORE_UNIT);
-                    auto& pa = acc.eg_stats[it.empties];
-                    pa.sum_x  += x;
-                    pa.sum_y  += y;
-                    pa.sum_xx += x * x;
-                    pa.sum_yy += y * y;
-                    pa.sum_xy += x * y;
-                    ++pa.cnt;
+                    const double err_discs = static_cast<double>(ex_disc * SCORE_UNIT - x_sc) / 128.0;
+                    acc.eg_errs[it.empties].push_back(err_discs);
                 }
             });
         }
@@ -566,34 +465,505 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
     const auto t1 = std::chrono::steady_clock::now();
     res.elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
 
-    std::array<PairAccum, kEgMaxAll + 1> eg_agg{};
+    // Merge thread accumulators
+    std::array<double, kBuckets> sig_sum{};
+    std::array<int, kBuckets> sig_cnt{};
+    std::array<double, kBuckets> fg_sse{};
+    std::array<int, kBuckets> fg_cnt{};
+    std::array<std::array<std::array<std::vector<double>, 2>, kDepthDim>, kBuckets> mid_errs;
+    std::array<std::vector<double>, kEgMaxAll + 1> eg_errs;
+
     for (const auto& ta : t_acc) {
         res.nodes += ta.nodes;
+        for (int pb = 0; pb < kBuckets; ++pb) {
+            sig_sum[pb] += ta.sig_sum[pb];
+            sig_cnt[pb] += ta.sig_cnt[pb];
+            fg_sse[pb]  += ta.fg_sse[pb];
+            fg_cnt[pb]  += ta.fg_cnt[pb];
+            for (int d = 2; d <= low_max_d; ++d) {
+                for (int k = 0; k < 2; ++k) {
+                    const auto& v = ta.mid_errs[pb][d][k];
+                    mid_errs[pb][d][k].insert(mid_errs[pb][d][k].end(), v.begin(), v.end());
+                }
+            }
+        }
         for (int e = kEgMin; e <= eg_max; ++e) {
-            merge_pa(eg_agg[e], ta.eg_stats[e]);
+            const auto& v = ta.eg_errs[e];
+            eg_errs[e].insert(eg_errs[e].end(), v.begin(), v.end());
         }
     }
 
-    if (cfg.calibrate_endgame) {
-        for (int e = kEgMin; e <= eg_max; ++e) {
-            search::MpcEntry ee{};
-            if (fit_ols(eg_agg[e], 12, 0.85, 1.15, 128.0, ee)) {
-                table.set_eg_entry(e, ee);
-                ++res.eg_pairs_fitted;
+    for (int pb = 0; pb < kBuckets; ++pb) {
+        if (sig_cnt[pb] > 0) {
+            res.mean_leaf_sigma[pb] = std::max(
+                64.0f, static_cast<float>(sig_sum[pb] / static_cast<double>(sig_cnt[pb]))
+            );
+        }
+        if (fg_cnt[pb] > 0) {
+            res.fast_gate_sigma[pb] = std::max(
+                64.0f, static_cast<float>(std::sqrt(fg_sse[pb] / static_cast<double>(fg_cnt[pb])))
+            );
+        }
+    }
+
+    // Fit parametric midgame sigma model across all clean (pb, d, ds) cells
+    struct MidCell {
+        double u;
+        int d;
+        int ds;
+        double target; // in discs
+    };
+    std::vector<MidCell> mid_cells;
+    for (int pb = 0; pb < kBuckets; ++pb) {
+        const double u = static_cast<double>(pb * 10 + 5) / 60.0;
+        for (int d = 2; d <= low_max_d; ++d) {
+            if (mid_errs[pb][d][0].size() >= 4u) {
+                const double s0 = detail::compute_sigma_target_discs(mid_errs[pb][d][0]);
+                mid_cells.push_back(MidCell{u, d, 0, s0});
+            }
+            const int ds = search::eg_d2_shallow_depth(d);
+            if (ds >= 1 && mid_errs[pb][d][1].size() >= 4u) {
+                const double s1 = detail::compute_sigma_target_discs(mid_errs[pb][d][1]);
+                mid_cells.push_back(MidCell{u, d, ds, s1});
             }
         }
-        if (res.pairs_fitted > 0 || res.eg_pairs_fitted > 0) {
-            table.extrapolate_eg_entries();
+    }
+
+    search::MpcTable table;
+    table.set_mean_leaf_sigma(res.mean_leaf_sigma);
+    table.set_fast_gate_sigma(res.fast_gate_sigma);
+
+    if (!mid_cells.empty()) {
+        auto fit_w_for_ab = [&](double alpha, double beta, double w_out[3]) -> double {
+            double A[3][3]{};
+            double b[3]{};
+            for (const auto& mc : mid_cells) {
+                const double g = std::pow(static_cast<double>(std::max(1, mc.d - mc.ds)) / 4.0, alpha)
+                               * std::pow(static_cast<double>(mc.ds + 2) / 4.0, -beta);
+                const double f[3] = {g, g * mc.u, g * mc.u * mc.u};
+                for (int r = 0; r < 3; ++r) {
+                    b[r] += f[r] * mc.target;
+                    for (int c = 0; c < 3; ++c) A[r][c] += f[r] * f[c];
+                }
+            }
+            if (!detail::solve_3x3(A, b, w_out)) {
+                w_out[0] = 1.60; w_out[1] = 0.0; w_out[2] = 0.0;
+            }
+            double sse = 0.0;
+            for (const auto& mc : mid_cells) {
+                const double g = std::pow(static_cast<double>(std::max(1, mc.d - mc.ds)) / 4.0, alpha)
+                               * std::pow(static_cast<double>(mc.ds + 2) / 4.0, -beta);
+                const double base = std::max(0.25, w_out[0] + w_out[1] * mc.u + w_out[2] * mc.u * mc.u);
+                const double pred = base * g;
+                const double diff = pred - mc.target;
+                sse += diff * diff;
+            }
+            return sse;
+        };
+
+        double best_sse = 1.0e30;
+        double best_a = 0.35, best_b = 0.15, best_w[3] = {1.60, 0.0, 0.0};
+        for (int ia = 0; ia <= 16; ++ia) {
+            const double a = 0.15 + 0.025 * static_cast<double>(ia);
+            for (int ib = 0; ib <= 16; ++ib) {
+                const double b = 0.05 + 0.025 * static_cast<double>(ib);
+                double w[3]{};
+                const double sse = fit_w_for_ab(a, b, w);
+                if (sse < best_sse) {
+                    best_sse = sse;
+                    best_a = a;
+                    best_b = b;
+                    best_w[0] = w[0]; best_w[1] = w[1]; best_w[2] = w[2];
+                }
+            }
         }
+        // Local refinement
+        double step = 0.01;
+        for (int iter = 0; iter < 12; ++iter) {
+            for (int da = -1; da <= 1; ++da) {
+                for (int db = -1; db <= 1; ++db) {
+                    const double a = std::clamp(best_a + da * step, 0.15, 0.55);
+                    const double b = std::clamp(best_b + db * step, 0.05, 0.45);
+                    double w[3]{};
+                    const double sse = fit_w_for_ab(a, b, w);
+                    if (sse < best_sse) {
+                        best_sse = sse;
+                        best_a = a;
+                        best_b = b;
+                        best_w[0] = w[0]; best_w[1] = w[1]; best_w[2] = w[2];
+                    }
+                }
+            }
+            step *= 0.6;
+        }
+        double mean_t = 0.0;
+        for (const auto& mc : mid_cells) mean_t += mc.target;
+        mean_t /= static_cast<double>(mid_cells.size());
+        double sst = 0.0;
+        for (const auto& mc : mid_cells) {
+            const double dt = mc.target - mean_t;
+            sst += dt * dt;
+        }
+        res.mid_r2 = (sst > 1.0e-9) ? (1.0 - best_sse / sst) : 1.0;
+
+        res.param_mid = search::MpcTable::ParamMid{
+            static_cast<float>(best_w[0]),
+            static_cast<float>(best_w[1]),
+            static_cast<float>(best_w[2]),
+            static_cast<float>(best_a),
+            static_cast<float>(best_b),
+            1.00f
+        };
+        table.set_param_mid(res.param_mid);
+
+        for (int pb = 0; pb < kBuckets; ++pb) {
+            for (int d = 2; d <= search::MpcTable::kMaxDepth; ++d) {
+                const int ds = search::eg_d2_shallow_depth(d);
+                const float sig = search::MpcTable::eval_param_mid_units(res.param_mid, pb * 10 + 5, d, ds);
+                table.set_entry(pb, d, search::MpcEntry{1.0f, 0.0f, sig, true});
+            }
+        }
+        res.pairs_fitted = static_cast<int>(mid_cells.size());
+    }
+
+    // Fit endgame sigma model across empties = 13..eg_max (E19-A: parity-split weighted PAVA or legacy parametric)
+    struct EgCell {
+        int emp;
+        int ds;
+        double target;
+        double weight;
+    };
+    std::vector<EgCell> eg_cells;
+    for (int e = kEgMin; e <= eg_max; ++e) {
+        if (eg_errs[e].size() >= 8u) {
+            const double s = detail::compute_eg_sigma_target_discs(eg_errs[e]);
+            eg_cells.push_back(EgCell{e, search::eg_mpc_shallow_depth(e), s, static_cast<double>(eg_errs[e].size())});
+        }
+    }
+
+    struct ParityPavaLog {
+        std::vector<int>    emps;
+        std::vector<double> obs;
+        std::vector<double> fitted;
+        double              r2 = 0.0;
+    };
+    ParityPavaLog pava_even{}, pava_odd{};
+
+    if (cfg.calibrate_endgame && !eg_cells.empty()) {
+        // Phase E21-C: ParamEgV2 deterministic 2D grid (gamma1, gamma2 in [0.15, 0.75], 25x25)
+        // + 2-iter log-space weighted Huber IRLS (delta=0.15) for (c0, c_odd).
+        struct EgFitPt {
+            double y;
+            double x1;
+            double x2;
+            double odd;
+            double w;
+        };
+        std::vector<EgFitPt> pts;
+        pts.reserve(eg_cells.size());
+        for (const auto& ec : eg_cells) {
+            if (ec.target <= 0.1) continue;
+            pts.push_back(EgFitPt{
+                std::log(ec.target),
+                std::log(static_cast<double>(std::max(1, ec.emp - ec.ds)) / 12.0),
+                std::log(static_cast<double>(ec.ds + 2) / 4.0),
+                ((ec.emp & 1) != 0) ? 1.0 : 0.0,
+                std::max(1.0, ec.weight)
+            });
+        }
+
+        double best_g1 = 0.50;
+        double best_g2 = 0.42;
+        double best_c0 = 3.50;
+        double best_c_odd = 1.00;
+        if (!pts.empty()) {
+            constexpr double kHuberDelta = 0.15;
+            const double kOddLo = std::log(0.85);
+            const double kOddHi = std::log(1.25);
+            double best_loss = 1.0e300;
+            double best_a0 = std::log(3.50);
+            double best_a_odd = 0.0;
+
+            const bool full_grid = (pts.size() >= 5u);
+            const int n1 = full_grid ? 25 : 1;
+            const int n2 = full_grid ? 25 : 1;
+            for (int i1 = 0; i1 < n1; ++i1) {
+                const double g1 = full_grid ? (0.15 + 0.025 * static_cast<double>(i1)) : 0.50;
+                for (int i2 = 0; i2 < n2; ++i2) {
+                    const double g2 = full_grid ? (0.15 + 0.025 * static_cast<double>(i2)) : 0.30;
+                    double w_ev = 0.0, wr_ev = 0.0;
+                    double w_od = 0.0, wr_od = 0.0;
+                    for (const auto& pt : pts) {
+                        const double r = pt.y - g1 * pt.x1 + g2 * pt.x2;
+                        if (pt.odd > 0.5) {
+                            w_od += pt.w;
+                            wr_od += pt.w * r;
+                        } else {
+                            w_ev += pt.w;
+                            wr_ev += pt.w * r;
+                        }
+                    }
+                    double a_odd = (w_ev > 0.0 && w_od > 0.0)
+                        ? std::clamp((wr_od / w_od) - (wr_ev / w_ev), kOddLo, kOddHi)
+                        : 0.0;
+                    double a0 = (wr_ev + wr_od - a_odd * w_od) / std::max(1.0e-12, w_ev + w_od);
+
+                    for (int iter = 0; iter < 2; ++iter) {
+                        double h_ev = 0.0, hr_ev = 0.0;
+                        double h_od = 0.0, hr_od = 0.0;
+                        for (const auto& pt : pts) {
+                            const double r = pt.y - g1 * pt.x1 + g2 * pt.x2;
+                            const double e = r - (a0 + a_odd * pt.odd);
+                            const double ae = std::abs(e);
+                            const double hw = pt.w * ((ae <= kHuberDelta) ? 1.0 : (kHuberDelta / ae));
+                            if (pt.odd > 0.5) {
+                                h_od += hw;
+                                hr_od += hw * r;
+                            } else {
+                                h_ev += hw;
+                                hr_ev += hw * r;
+                            }
+                        }
+                        if (h_ev > 0.0 && h_od > 0.0) {
+                            a_odd = std::clamp((hr_od / h_od) - (hr_ev / h_ev), kOddLo, kOddHi);
+                            a0 = (hr_ev + hr_od - a_odd * h_od) / (h_ev + h_od);
+                        } else {
+                            a_odd = 0.0;
+                            a0 = (hr_ev + hr_od) / std::max(1.0e-12, h_ev + h_od);
+                        }
+                    }
+
+                    double loss = 0.0;
+                    for (const auto& pt : pts) {
+                        const double r = pt.y - g1 * pt.x1 + g2 * pt.x2;
+                        const double ae = std::abs(r - (a0 + a_odd * pt.odd));
+                        const double hl = (ae <= kHuberDelta)
+                            ? (0.5 * ae * ae)
+                            : (kHuberDelta * (ae - 0.5 * kHuberDelta));
+                        loss += pt.w * hl;
+                    }
+                    if (loss < best_loss) {
+                        best_loss = loss;
+                        best_g1 = g1;
+                        best_g2 = g2;
+                        best_a0 = a0;
+                        best_a_odd = a_odd;
+                    }
+                }
+            }
+            best_c0 = std::clamp(std::exp(best_a0), 0.5, 12.0);
+            best_c_odd = std::clamp(std::exp(best_a_odd), 0.85, 1.25);
+        }
+
+        double sum_w = 0.0, sum_wy = 0.0;
+        for (const auto& ec : eg_cells) {
+            sum_w += ec.weight;
+            sum_wy += ec.weight * ec.target;
+        }
+        const double wmean_t = (sum_w > 0.0) ? (sum_wy / sum_w) : 0.0;
+        double best_sse = 0.0, sst = 0.0;
+        for (const auto& ec : eg_cells) {
+            const double p_mul = ((ec.emp & 1) != 0) ? best_c_odd : 1.0;
+            const double pred = best_c0 * p_mul
+                              * std::pow(static_cast<double>(std::max(1, ec.emp - ec.ds)) / 12.0, best_g1)
+                              * std::pow(static_cast<double>(ec.ds + 2) / 4.0, -best_g2);
+            const double diff = pred - ec.target;
+            const double dt = ec.target - wmean_t;
+            best_sse += ec.weight * diff * diff;
+            sst += ec.weight * dt * dt;
+        }
+        const double param_r2 = (sst > 1.0e-9) ? (1.0 - best_sse / sst) : 1.0;
+
+        const float k_eg_clamped = std::clamp(cfg.eg_k_scale, 0.25f, 2.0f);
+        res.param_eg = search::MpcTable::ParamEg{
+            static_cast<float>(best_c0),
+            static_cast<float>(best_c_odd),
+            static_cast<float>(best_g1),
+            static_cast<float>(best_g2),
+            k_eg_clamped
+        };
+        table.set_param_eg(res.param_eg);
+
+        if (cfg.eg_use_pava) {
+            auto fit_parity_series = [&](int parity, ParityPavaLog& plog) -> double {
+                std::vector<double> ys, ws;
+                for (const auto& ec : eg_cells) {
+                    if ((ec.emp & 1) == parity) {
+                        plog.emps.push_back(ec.emp);
+                        plog.obs.push_back(ec.target);
+                        ys.push_back(ec.target);
+                        ws.push_back(ec.weight);
+                    }
+                }
+                if (ys.empty()) return 0.0;
+                plog.fitted = detail::weighted_pava_nondecreasing(ys, ws);
+
+                // Compute weighted R2 for this parity series
+                double sum_w = 0.0, sum_wy = 0.0;
+                for (size_t i = 0u; i < ys.size(); ++i) {
+                    sum_w  += ws[i];
+                    sum_wy += ws[i] * ys[i];
+                }
+                const double wmean = (sum_w > 0.0) ? (sum_wy / sum_w) : 0.0;
+                double sse = 0.0, sst_p = 0.0;
+                for (size_t i = 0u; i < ys.size(); ++i) {
+                    const double e_fit = plog.fitted[i] - ys[i];
+                    const double e_tot = ys[i] - wmean;
+                    sse   += ws[i] * e_fit * e_fit;
+                    sst_p += ws[i] * e_tot * e_tot;
+                }
+                plog.r2 = (sst_p > 1.0e-9) ? (1.0 - sse / sst_p) : 1.0;
+
+                // Populate observed cells with k_eg_clamped * 128 units
+                std::array<float, kEgMaxAll + 1> par_sig{};
+                std::array<bool,  kEgMaxAll + 1> par_set{};
+                for (size_t i = 0u; i < plog.emps.size(); ++i) {
+                    const int e = plog.emps[i];
+                    const float sig_u = std::max(128.0f, static_cast<float>(plog.fitted[i] * static_cast<double>(k_eg_clamped) * 128.0));
+                    par_sig[static_cast<size_t>(e)] = sig_u;
+                    par_set[static_cast<size_t>(e)] = true;
+                }
+
+                // Fill unobserved same-parity cells across [kEgMin..kEgMaxAll] preserving monotonicity
+                const int e_first = plog.emps.front();
+                const int e_last  = plog.emps.back();
+                const int ds_last = search::eg_mpc_shallow_depth(e_last);
+                const float sig_last = par_sig[static_cast<size_t>(e_last)];
+                float prev_sig = 0.0f;
+                for (int e = kEgMin; e <= kEgMaxAll; ++e) {
+                    if ((e & 1) != parity) continue;
+                    float sig_e = 0.0f;
+                    if (par_set[static_cast<size_t>(e)]) {
+                        sig_e = par_sig[static_cast<size_t>(e)];
+                    } else if (e < e_first) {
+                        const int ds_e = search::eg_mpc_shallow_depth(e);
+                        const int ds_f = search::eg_mpc_shallow_depth(e_first);
+                        const float ratio = std::sqrt(
+                            static_cast<float>(std::max(1, e - ds_e)) /
+                            static_cast<float>(std::max(1, e_first - ds_f)));
+                        sig_e = std::max(128.0f, std::min(par_sig[static_cast<size_t>(e_first)],
+                                                          par_sig[static_cast<size_t>(e_first)] * ratio));
+                    } else if (e > e_last) {
+                        const int ds_e = search::eg_mpc_shallow_depth(e);
+                        const float ratio = std::sqrt(
+                            static_cast<float>(std::max(1, e - ds_e)) /
+                            static_cast<float>(std::max(1, e_last - ds_last)));
+                        sig_e = std::max(128.0f, sig_last * ratio);
+                    } else {
+                        // Linear interpolation between bracketing observed same-parity cells
+                        size_t hi = 0u;
+                        while (hi < plog.emps.size() && plog.emps[hi] < e) ++hi;
+                        const size_t lo = (hi > 0u) ? (hi - 1u) : 0u;
+                        const int e0 = plog.emps[lo], e1 = plog.emps[hi];
+                        const float t = (e1 > e0)
+                            ? static_cast<float>(e - e0) / static_cast<float>(e1 - e0)
+                            : 0.0f;
+                        sig_e = par_sig[static_cast<size_t>(e0)] * (1.0f - t)
+                              + par_sig[static_cast<size_t>(e1)] * t;
+                    }
+                    if (prev_sig > 0.0f && sig_e < prev_sig) {
+                        sig_e = prev_sig;
+                    }
+                    prev_sig = sig_e;
+                    table.set_eg_entry(e, search::MpcEntry{1.0f, 0.0f, sig_e, true});
+                }
+                return sse;
+            };
+
+            const double sse_even = fit_parity_series(0, pava_even);
+            const double sse_odd  = fit_parity_series(1, pava_odd);
+            // If one parity had zero observed cells, fill via table.extrapolate_eg_entries()
+            table.extrapolate_eg_entries();
+
+            double sum_w_all = 0.0, sum_wy_all = 0.0;
+            for (const auto& ec : eg_cells) {
+                sum_w_all  += ec.weight;
+                sum_wy_all += ec.weight * ec.target;
+            }
+            const double wmean_all = (sum_w_all > 0.0) ? (sum_wy_all / sum_w_all) : 0.0;
+            double sst_all = 0.0;
+            for (const auto& ec : eg_cells) {
+                const double dt = ec.target - wmean_all;
+                sst_all += ec.weight * dt * dt;
+            }
+            res.eg_r2 = (sst_all > 1.0e-9) ? (1.0 - (sse_even + sse_odd) / sst_all) : 1.0;
+        } else {
+            res.eg_r2 = param_r2;
+            for (int e = kEgMin; e <= kEgMaxAll; ++e) {
+                const int ds = search::eg_mpc_shallow_depth(e);
+                const float sig = search::MpcTable::eval_param_eg_units(res.param_eg, e, ds);
+                table.set_eg_entry(e, search::MpcEntry{1.0f, 0.0f, sig, true});
+            }
+        }
+        res.eg_pairs_fitted = static_cast<int>(eg_cells.size());
     }
 
     if (res.pairs_fitted == 0 && res.eg_pairs_fitted == 0) {
         return res;
     }
 
+    std::printf("MPC ParamMid: w=[%.3f, %.3f, %.3f] alpha=%.3f beta=%.3f k_tail=%.2f R2=%.4f (cells=%d)\n",
+                res.param_mid.w0, res.param_mid.w1, res.param_mid.w2,
+                res.param_mid.alpha, res.param_mid.beta, res.param_mid.k_tail,
+                res.mid_r2, res.pairs_fitted);
+    for (int pb = 0; pb <= 4; ++pb) {
+        std::printf("  bk=%d (ply=%2d): d4=%.2f d8=%.2f d12=%.2f d14=%.2f d16=%.2f discs\n",
+                    pb, pb * 10 + 5,
+                    table.mid_sigma_units(pb * 10 + 5, 4, search::eg_d2_shallow_depth(4)) / 128.0f,
+                    table.mid_sigma_units(pb * 10 + 5, 8, search::eg_d2_shallow_depth(8)) / 128.0f,
+                    table.mid_sigma_units(pb * 10 + 5, 12, search::eg_d2_shallow_depth(12)) / 128.0f,
+                    table.mid_sigma_units(pb * 10 + 5, 14, search::eg_d2_shallow_depth(14)) / 128.0f,
+                    table.mid_sigma_units(pb * 10 + 5, 16, search::eg_d2_shallow_depth(16)) / 128.0f);
+    }
+    if (res.eg_pairs_fitted > 0) {
+        std::printf("MPC ParamEg(%s): c0=%.3f c_odd=%.3f gamma1=%.3f gamma2=%.3f k_eg=%.2f R2=%.4f (cells=%d)\n",
+                    cfg.eg_use_pava ? "PAVA" : "Param",
+                    res.param_eg.c0, res.param_eg.c_odd, res.param_eg.gamma1, res.param_eg.gamma2,
+                    res.param_eg.k_eg, res.eg_r2, res.eg_pairs_fitted);
+        if (cfg.eg_use_pava) {
+            if (!pava_even.emps.empty()) {
+                std::printf("  EG-PAVA Even (R2=%.4f):", pava_even.r2);
+                for (size_t i = 0u; i < pava_even.emps.size(); ++i) {
+                    std::printf(" %de=%.2f->%.2f", pava_even.emps[i], pava_even.obs[i], pava_even.fitted[i]);
+                }
+                std::printf("\n");
+            }
+            if (!pava_odd.emps.empty()) {
+                std::printf("  EG-PAVA Odd  (R2=%.4f):", pava_odd.r2);
+                for (size_t i = 0u; i < pava_odd.emps.size(); ++i) {
+                    std::printf(" %de=%.2f->%.2f", pava_odd.emps[i], pava_odd.obs[i], pava_odd.fitted[i]);
+                }
+                std::printf("\n");
+            }
+        }
+        std::printf("  eg14=%.2f eg15=%.2f eg16=%.2f eg17=%.2f eg18=%.2f eg19=%.2f eg20=%.2f eg21=%.2f eg22=%.2f eg26=%.2f eg30=%.2f discs\n",
+                    table.eg_sigma_units(14, search::eg_mpc_shallow_depth(14)) / 128.0f,
+                    table.eg_sigma_units(15, search::eg_mpc_shallow_depth(15)) / 128.0f,
+                    table.eg_sigma_units(16, search::eg_mpc_shallow_depth(16)) / 128.0f,
+                    table.eg_sigma_units(17, search::eg_mpc_shallow_depth(17)) / 128.0f,
+                    table.eg_sigma_units(18, search::eg_mpc_shallow_depth(18)) / 128.0f,
+                    table.eg_sigma_units(19, search::eg_mpc_shallow_depth(19)) / 128.0f,
+                    table.eg_sigma_units(20, search::eg_mpc_shallow_depth(20)) / 128.0f,
+                    table.eg_sigma_units(21, search::eg_mpc_shallow_depth(21)) / 128.0f,
+                    table.eg_sigma_units(22, search::eg_mpc_shallow_depth(22)) / 128.0f,
+                    table.eg_sigma_units(26, search::eg_mpc_shallow_depth(26)) / 128.0f,
+                    table.eg_sigma_units(30, search::eg_mpc_shallow_depth(30)) / 128.0f);
+    }
+
     std::ofstream ofs(out_csv_path);
     if (!ofs) return res;
-    ofs << "# P2C-Zero eg_d2 auto-calibrated MPC table (midgame d=2..16 + endgame 15..30)\n";
+    ofs << "# P2C-Zero E10-B non-circular parametric MPC table (a=1.0, b=0.0)\n";
+    if (res.pairs_fitted > 0) {
+        ofs << "# param_mid: " << std::fixed << std::setprecision(5)
+            << res.param_mid.w0 << ',' << res.param_mid.w1 << ',' << res.param_mid.w2 << ','
+            << res.param_mid.alpha << ',' << res.param_mid.beta << ',' << res.param_mid.k_tail << '\n';
+    }
+    if (res.eg_pairs_fitted > 0) {
+        ofs << "# param_eg: " << std::fixed << std::setprecision(5)
+            << res.param_eg.c0 << ',' << res.param_eg.c_odd << ','
+            << res.param_eg.gamma1 << ',' << res.param_eg.gamma2 << ','
+            << res.param_eg.k_eg << '\n';
+    }
     ofs << "# mean_leaf_sigma:";
     for (int pb = 0; pb < kBuckets; ++pb) {
         ofs << ' ' << std::fixed << std::setprecision(2) << res.mean_leaf_sigma[pb];
@@ -607,13 +977,12 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
     ofs << "ply_bucket,depth,d_shallow,a,b,sigma\n";
     for (int pb = 0; pb < kBuckets; ++pb) {
         for (int d = 2; d <= search::MpcTable::kMaxDepth; ++d) {
-            search::MpcEntry e{};
-            if (!table.get_entry(pb * 10, d, e)) continue;
             const int ds = search::eg_d2_shallow_depth(d);
+            const float sig = search::MpcTable::eval_param_mid_units(res.param_mid, pb * 10 + 5, d, ds);
             ofs << pb << ',' << d << ',' << ds << ','
-                << std::fixed << std::setprecision(5) << e.a << ','
-                << std::setprecision(3) << e.b << ','
-                << std::setprecision(3) << e.sigma << '\n';
+                << std::fixed << std::setprecision(5) << 1.0f << ','
+                << std::setprecision(3) << 0.0f << ','
+                << std::setprecision(3) << sig << '\n';
         }
     }
     if (table.has_eg_entries()) {

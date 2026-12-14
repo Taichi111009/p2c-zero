@@ -7,3 +7,4 @@ build/
 *.log
 *.tmp
 .DS_Store
+data/book.dat

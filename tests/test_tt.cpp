@@ -226,12 +226,248 @@ static void test_tt_semantics() {
         assert(got.is_exact && got.depth == 20 && got.score_lo == -4 && got.score_hi == 4);
     }
 
-    std::printf("[PASS] TranspositionTable lock-free 64B SoA bucket, ST NEON probe, cost5, gen4, Exact protection\n");
+    // 10. key == 0 edge case: empty bucket must miss (probe & probe_st), stored key=0 must hit
+    {
+        TranspositionTable ztt = TranspositionTable::with_buckets(16);
+        TTData got{};
+        assert(!ztt.probe(0ULL, got));
+        assert(!ztt.probe_st(0ULL, got));
+        ztt.store_st(0ULL, 8, false, 1, -128, 128, 27, 1, 2);
+        assert(ztt.probe(0ULL, got));
+        assert(got.depth == 8 && got.score_lo == -128 && got.score_hi == 128 && got.best_move == 27);
+        assert(ztt.probe_st(0ULL, got));
+        assert(got.depth == 8 && got.score_lo == -128 && got.score_hi == 128 && got.best_move == 27);
+    }
+
+
+    // 11. Phase E13-A: Graduated 4-bit age decay + shallow admission gate protects prev-gen deep entry
+    {
+        TranspositionTable att = TranspositionTable::with_buckets(16);
+        const uint64_t k_deep = hash_board(0x0010180000181000ULL, 0x0008040000040800ULL);
+        const size_t target_bkt = att.bucket_index(k_deep);
+        std::vector<uint64_t> same_bkt;
+        for (uint64_t x = 1; same_bkt.size() < 5; ++x) {
+            const uint64_t hk = hash_board(x * 0x20003ULL, ~x & 0x0000FFFF0000FFFFULL);
+            if (hk != k_deep && att.bucket_index(hk) == target_bkt) {
+                same_bkt.push_back(hk);
+            }
+        }
+
+        // Fill all 4 ways in previous generation (gen=5): 1 deep high-cost (d=14, cost=18) + 3 medium (d=10, cost=10)
+        att.store_st(k_deep,      14, false, 1, -300, 300, 19, 5, 18);
+        att.store_st(same_bkt[0], 10, false, 1, -200, 200, 20, 5, 10);
+        att.store_st(same_bkt[1], 10, false, 1, -200, 200, 21, 5, 10);
+        att.store_st(same_bkt[2], 10, false, 1, -200, 200, 22, 5, 10);
+
+        // Current generation (gen=6): shallow low-cost (d=2, cost=0) MUST NOT evict k_deep (and is rejected by admission gate)
+        att.store_st(same_bkt[3], 2, false, 0, -50, 50, 23, 6, 0);
+        TTData got{};
+        assert(att.probe_st(k_deep, got));
+        assert(got.depth == 14 && got.best_move == 19);
+        assert(!att.probe_st(same_bkt[3], got)); // rejected by shallow admission gate
+
+        // Current generation (gen=6): deep high-cost (d=12, cost=12) enters by evicting a d=10 entry, NOT k_deep
+        att.store_st(same_bkt[4], 12, false, 1, -250, 250, 24, 6, 12);
+        assert(att.probe_st(same_bkt[4], got));
+        assert(got.depth == 12 && got.best_move == 24);
+        assert(att.probe_st(k_deep, got));
+        assert(got.depth == 14 && got.best_move == 19);
+    }
+
+    // 12. Phase E18-A: !overwrite best_move rescue & updated age-decay / victim_age < 2 gate
+    {
+        TranspositionTable ett = TranspositionTable::with_buckets(16);
+        const uint64_t k_fl = hash_board(0x0000182424180000ULL, 0x0018000000001800ULL);
+        // Deep fail-low entry with MOVE_NONE
+        ett.store_st(k_fl, 12, false, 1, static_cast<int16_t>(-SCORE_INF), -100, MOVE_NONE, 5, 10);
+        TTData got{};
+        assert(ett.probe_st(k_fl, got));
+        assert(got.depth == 12 && got.best_move == MOVE_NONE && got.score_hi == -100);
+
+        // Shallower fail-low (not lower-proved) must NOT rescue best_move
+        ett.store_st(k_fl, 8, false, 1, static_cast<int16_t>(-SCORE_INF), -80, 12, 5, 4);
+        assert(ett.probe_st(k_fl, got));
+        assert(got.depth == 12 && got.best_move == MOVE_NONE && got.score_hi == -100);
+
+        // Shallower lower-bound (is_lower_proved) under !overwrite MUST patch ONLY best_move
+        ett.store_st(k_fl, 8, false, 1, -200, static_cast<int16_t>(SCORE_INF), 19, 5, 4);
+        assert(ett.probe_st(k_fl, got));
+        assert(got.depth == 12 && got.score_lo == -SCORE_INF && got.score_hi == -100 &&
+               got.gen == 5 && got.cost == 10 && got.best_move == 19);
+
+        // Once best_move is valid (< 64), another !overwrite lower-bound must NOT clobber it
+        ett.store_st(k_fl, 8, false, 1, -150, static_cast<int16_t>(SCORE_INF), 27, 5, 4);
+        assert(ett.probe_st(k_fl, got));
+        assert(got.depth == 12 && got.best_move == 19);
+
+        // victim_age == 2 is no longer blocked by shallow admission gate (victim_age < 2)
+        const size_t tbkt = ett.bucket_index(k_fl);
+        std::vector<uint64_t> sb;
+        for (uint64_t x = 1; sb.size() < 4; ++x) {
+            const uint64_t hk = hash_board(x * 0x30005ULL, ~x & 0x00FF00FF00FF00FFULL);
+            if (hk != k_fl && ett.bucket_index(hk) == tbkt) sb.push_back(hk);
+        }
+        ett.store_st(sb[0], 10, false, 1, -200, 200, 20, 5, 10);
+        ett.store_st(sb[1], 10, false, 1, -200, 200, 21, 5, 10);
+        ett.store_st(sb[2], 10, false, 1, -200, 200, 22, 5, 10);
+        // At gen=7 (v_age == 2), shallow d=2 entry enters by evicting a gen=5 victim
+        ett.store_st(sb[3], 2, false, 0, -50, 50, 23, 7, 0);
+        assert(ett.probe_st(sb[3], got));
+        assert(got.depth == 2 && got.best_move == 23);
+    }
+
+    std::printf("[PASS] TranspositionTable lock-free 64B SoA bucket, ST NEON probe, cost5, gen4, Exact protection, E18-A rescue\n");
+}
+
+static int gf2_rank_64(const std::vector<uint64_t>& vecs) {
+    uint64_t basis[64]{};
+    int rank = 0;
+    for (uint64_t v : vecs) {
+        for (int b = 63; b >= 0 && v != 0ULL; --b) {
+            if (((v >> b) & 1ULL) == 0ULL) continue;
+            if (basis[b] == 0ULL) {
+                basis[b] = v;
+                ++rank;
+                break;
+            }
+            v ^= basis[b];
+        }
+    }
+    return rank;
+}
+
+static void test_hash_dual_basis_rank() {
+    const uint64_t P0 = 0x0000000810000000ULL;
+    const uint64_t O0 = 0x0000001008000000ULL;
+    const uint64_t h0 = hash_board(P0, O0);
+    assert((h0 & 1ULL) == 1ULL);
+
+    auto check_axis = [&](bool vary_p) {
+        std::vector<uint64_t> hs, diffs, lo_diffs, hi_diffs;
+        hs.reserve(65);
+        diffs.reserve(64);
+        lo_diffs.reserve(64);
+        hi_diffs.reserve(64);
+        hs.push_back(h0);
+        for (int b = 0; b < 64; ++b) {
+            const uint64_t P = vary_p ? (P0 ^ (1ULL << b)) : P0;
+            const uint64_t O = vary_p ? O0 : (O0 ^ (1ULL << b));
+            const uint64_t h = hash_board(P, O);
+            assert((h & 1ULL) == 1ULL);
+            hs.push_back(h);
+            const uint64_t d = (h ^ h0) >> 1; // bits 1..63 (bit 0 is always 1)
+            diffs.push_back(d);
+            lo_diffs.push_back(d & 0x7FFFFFFFULL);       // lower 31 non-constant bits
+            hi_diffs.push_back((d >> 31) & 0xFFFFFFFFULL); // upper 32 bits
+        }
+        std::sort(hs.begin(), hs.end());
+        for (size_t i = 1; i < hs.size(); ++i) {
+            assert(hs[i] != hs[i - 1]);
+        }
+        const int r_full = gf2_rank_64(diffs);
+        const int r_lo   = gf2_rank_64(lo_diffs);
+        const int r_hi   = gf2_rank_64(hi_diffs);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+        // Dual coprime CRC32C + CRC32 yields exact full rank: 63/63 (bit 0 forced to 1), 31/31 lo, 32/32 hi
+        assert(r_full == 63);
+        assert(r_lo == 31);
+        assert(r_hi == 32);
+#else
+        assert(r_full >= 58);
+        assert(r_lo >= 28);
+        assert(r_hi >= 29);
+#endif
+    };
+
+    check_axis(true);
+    check_axis(false);
+    std::printf("[PASS] hash_board 64-basis P/O independent rank & odd-bit invariant verified\n");
+}
+
+static void test_tt_phase_e21b_3plus1_and_depth_weight() {
+    // 1. 3+1 bucket protection & 16/4 depth-dominant weight:
+    //    ways 0..2 hold 18..20e Exact (cost=0), way 3 holds 14e Exact (cost=4).
+    //    Storing 11e Exact (cost=10) must NOT evict any 18..20e entry; it routes to way 3.
+    {
+        TranspositionTable tt = TranspositionTable::with_buckets(16);
+        const uint64_t k_base = hash_board(0x0018244242241800ULL, 0x0000181818180000ULL);
+        const size_t tbkt = tt.bucket_index(k_base);
+        std::vector<uint64_t> ks;
+        ks.push_back(k_base);
+        for (uint64_t x = 1; ks.size() < 6; ++x) {
+            const uint64_t hk = hash_board(x * 0x40007ULL, ~x & 0x0F0F0F0F0F0F0F0FULL);
+            if (tt.bucket_index(hk) == tbkt && std::find(ks.begin(), ks.end(), hk) == ks.end()) {
+                ks.push_back(hk);
+            }
+        }
+
+        // Populate ways 0..2 with 18..20e Exact (cost=0), way 3 with 14e Exact (cost=4) in gen=5
+        tt.store_st(ks[0], 20, true, 0, -2, -2, 10, 5, 0);
+        tt.store_st(ks[1], 19, true, 0,  0,  0, 11, 5, 0);
+        tt.store_st(ks[2], 18, true, 0,  2,  2, 12, 5, 0);
+        tt.store_st(ks[3], 14, true, 0,  4,  4, 13, 5, 4);
+
+        // 11e Exact (cost=10): prio(11,10)=2048+128+176+40=2392 < prio(18,0)=2048+128+288=2464
+        // Must route to way 3 (d3=14 < 15), preserving all three 18..20e entries in ways 0..2!
+        tt.store_st(ks[4], 11, true, 0,  6,  6, 14, 5, 10);
+
+        TTData got{};
+        assert(tt.probe_st(ks[0], got) && got.depth == 20 && got.score_lo == -2);
+        assert(tt.probe_st(ks[1], got) && got.depth == 19 && got.score_lo ==  0);
+        assert(tt.probe_st(ks[2], got) && got.depth == 18 && got.score_lo ==  2);
+        assert(tt.probe_st(ks[4], got) && got.depth == 11 && got.score_lo ==  6);
+        assert(!tt.probe_st(ks[3], got)); // way 3 (14e) was replaced
+
+        // If way 3 holds a current-gen d3 >= 15 Exact with higher prio, weaker entry is rejected
+        tt.store_st(ks[5], 16, true, 0,  8,  8, 15, 5, 4); // replaces way 3 (ks[4], 11e)
+        assert(tt.probe_st(ks[5], got) && got.depth == 16);
+        tt.store_st(ks[3], 11, true, 0,  4,  4, 13, 5, 10); // rejected: e3 && d3>=15 && a3==0 && new_prio < p3
+        assert(tt.probe_st(ks[5], got) && got.depth == 16);
+        assert(!tt.probe_st(ks[3], got));
+    }
+
+    // 2. age >= 3 Exact decay (ex_p: 2048 -> 512): old gen=5 deep Exact entries are replaced
+    //    by a current gen=8 (age=3) Exact entry even at shallower depth.
+    {
+        TranspositionTable tt = TranspositionTable::with_buckets(16);
+        const uint64_t k_base = hash_board(0x00003C42423C0000ULL, 0x0018000000001800ULL);
+        const size_t tbkt = tt.bucket_index(k_base);
+        std::vector<uint64_t> ks;
+        ks.push_back(k_base);
+        for (uint64_t x = 1; ks.size() < 5; ++x) {
+            const uint64_t hk = hash_board(x * 0x50009ULL, ~x & 0xF0F0F0F0F0F0F0F0ULL);
+            if (tt.bucket_index(hk) == tbkt && std::find(ks.begin(), ks.end(), hk) == ks.end()) {
+                ks.push_back(hk);
+            }
+        }
+
+        // Fill all 4 ways with gen=5 deep Exact entries (depth=20..23, cost=10)
+        tt.store_st(ks[0], 23, true, 0, -4, -4, 10, 5, 10);
+        tt.store_st(ks[1], 22, true, 0, -2, -2, 11, 5, 10);
+        tt.store_st(ks[2], 21, true, 0,  0,  0, 12, 5, 10);
+        tt.store_st(ks[3], 20, true, 0,  2,  2, 13, 5, 10);
+
+        // At gen=8 (age == 3), old Exact prio decays (ex_p=512, age_p=-96):
+        // old prio(21,10) = 512 - 96 + 336 + 40 = 792 << new prio(12,0) = 2048 + 128 + 192 = 2368
+        tt.store_st(ks[4], 12, true, 0,  6,  6, 14, 8, 0);
+
+        TTData got{};
+        assert(tt.probe_st(ks[4], got) && got.depth == 12 && got.gen == 8 && got.score_lo == 6);
+        // ks[2] (lowest depth among ways 0..2) was evicted; ks[0], ks[1], ks[3] remain
+        assert(!tt.probe_st(ks[2], got));
+        assert(tt.probe_st(ks[0], got) && got.depth == 23);
+        assert(tt.probe_st(ks[1], got) && got.depth == 22);
+        assert(tt.probe_st(ks[3], got) && got.depth == 20);
+    }
+
+    std::printf("[PASS] Phase E21-B TT 3+1 Exact protection, 16/4 depth weight & age>=3 Exact decay\n");
 }
 
 int main() {
     test_hash_1m();
+    test_hash_dual_basis_rank();
     test_tt_semantics();
+    test_tt_phase_e21b_3plus1_and_depth_weight();
     std::printf("All test_tt checks PASSED!\n");
     return 0;
 }

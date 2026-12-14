@@ -101,14 +101,21 @@ public:
         const uint64x2_t d23  = vld1q_u64(&b.data[2]);
         const uint64x2_t k23  = vld1q_u64(&b.key_xor_data[2]);
         const uint64x2_t vkey = vdupq_n_u64(key);
-        const uint64x2_t eq01 = vceqq_u64(veorq_u64(k01, d01), vkey);
-        const uint64x2_t eq23 = vceqq_u64(veorq_u64(k23, d23), vkey);
-        const uint32x4_t eq4  = vuzp1q_u32(vreinterpretq_u32_u64(eq01),
-                                           vreinterpretq_u32_u64(eq23));
-        if (vmaxvq_u32(eq4) == 0u) {
+        const uint64x2_t valid_bit = vdupq_n_u64(1ULL << 63);
+        const uint64x2_t eq01 = vandq_u64(vceqq_u64(veorq_u64(k01, d01), vkey), vtstq_u64(d01, valid_bit));
+        const uint64x2_t eq23 = vandq_u64(vceqq_u64(veorq_u64(k23, d23), vkey), vtstq_u64(d23, valid_bit));
+        static const uint64x2_t kBit01 = {1ULL, 2ULL};
+        static const uint64x2_t kBit23 = {4ULL, 8ULL};
+        const uint64x2_t m4 = vorrq_u64(vandq_u64(eq01, kBit01), vandq_u64(eq23, kBit23));
+        const uint32_t eq_mask = static_cast<uint32_t>(
+            vget_lane_u64(vorr_u64(vget_low_u64(m4), vget_high_u64(m4)), 0));
+        if (eq_mask == 0u) {
             return false;
         }
-#endif
+        const int w = __builtin_ctz(eq_mask);
+        out = unpack(b.data[w]);
+        return true;
+#else
         for (int w = 0; w < 4; ++w) {
             const uint64_t d = b.data[w];
             const uint64_t k = b.key_xor_data[w];
@@ -118,6 +125,7 @@ public:
             }
         }
         return false;
+#endif
     }
 
     void store(uint64_t key, uint8_t depth, bool is_exact, uint8_t mpc_level,
@@ -182,7 +190,8 @@ private:
                 const TTData old = unpack(raw_d);
                 const bool same_cond = (old.depth == d_clamped) &&
                                        (old.is_exact == is_exact) &&
-                                       (old.mpc_level == mpc_clamped);
+                                       (old.mpc_level == mpc_clamped) &&
+                                       (is_exact || old.mpc_level == 0 || old.gen == g);
                 if (same_cond) {
                     int16_t new_lo = std::max(old.score_lo, lo);
                     int16_t new_hi = std::min(old.score_hi, hi);
@@ -220,15 +229,23 @@ private:
                     return;
                 }
 
-                // Different condition: overwrite only if higher priority or stale gen (for non-exact)
+                // Different condition: graduated age-weighted replacement (protect age==1 deep entries)
+                const int old_age   = static_cast<int>((g - old.gen) & 0x0Fu);
+                const int age_bonus = (old_age >= 2) ? 3 : 0;
                 const bool overwrite =
                     (is_exact && !old.is_exact) ||
-                    (old.gen != g) ||
                     (is_exact == old.is_exact &&
-                     (d_clamped > old.depth ||
-                      (d_clamped == old.depth && mpc_clamped <= old.mpc_level)));
+                     (static_cast<int>(d_clamped) + age_bonus > static_cast<int>(old.depth) ||
+                      (d_clamped == old.depth && (old_age >= 2 || mpc_clamped <= old.mpc_level))));
 
                 if (!overwrite) {
+                    if (old.best_move >= 64 && move < 64 && is_lower_proved) {
+                        const uint64_t packed = pack(old.score_lo, old.score_hi, old.depth,
+                                                     old.is_exact, old.mpc_level, move,
+                                                     old.second_move, old.gen, old.cost);
+                        store_u64<Atomic>(&b.data[w], packed);
+                        store_u64<Atomic>(&b.key_xor_data[w], key ^ packed);
+                    }
                     return;
                 }
 
@@ -253,28 +270,68 @@ private:
             }
         }
 
-        // 2. Find empty slot or lowest-priority victim
+        // 2. Find empty slot (ways 0..2 first, then way 3) or 3+1 depth-priority victim
         int victim = 0;
-        int min_prio = 0x7FFFFFFF;
+        bool has_empty = false;
+        uint64_t raw_ways[4]{};
         for (int w = 0; w < 4; ++w) {
             const uint64_t raw_d = load_u64<Atomic>(&b.data[w]);
+            raw_ways[w] = raw_d;
             if ((raw_d >> 63) == 0ULL) {
                 victim = w;
+                has_empty = true;
                 break;
             }
-            const bool    v_exact = ((raw_d >> 36) & 1ULL) != 0ULL;
-            const uint8_t v_gen   = static_cast<uint8_t>((raw_d >> 54) & 0xFULL);
-            const int     v_depth = static_cast<int>((raw_d >> 30) & 0x3FULL);
-            const int     v_cost  = static_cast<int>((raw_d >> 58) & 0x1FULL);
-            const int     v_mpc   = static_cast<int>((raw_d >> 37) & 0x7ULL);
-            const int prio = (v_exact ? 2048 : 0) +
-                             ((v_gen == g) ? 512 : 0) +
-                             v_depth * 8 +
-                             v_cost * 6 -
-                             v_mpc * 4;
-            if (prio < min_prio) {
-                min_prio = prio;
-                victim = w;
+        }
+
+        if (!has_empty) {
+            auto calc_prio = [g](uint64_t raw_d, int& out_age, bool& out_exact, int& out_depth) noexcept -> int {
+                const bool    v_exact = ((raw_d >> 36) & 1ULL) != 0ULL;
+                const uint8_t v_gen   = static_cast<uint8_t>((raw_d >> 54) & 0xFULL);
+                const int     v_depth = static_cast<int>((raw_d >> 30) & 0x3FULL);
+                const int     v_cost  = static_cast<int>((raw_d >> 58) & 0x1FULL);
+                const int     v_mpc   = static_cast<int>((raw_d >> 37) & 0x7ULL);
+                const int     v_age   = static_cast<int>((g - v_gen) & 0x0Fu);
+                const int     age_p   = (v_age == 0) ? 128 : ((v_age == 1) ? 88 : ((v_age == 2) ? 32 : -96));
+                const int     ex_p    = v_exact ? ((v_age >= 3) ? 512 : 2048) : 0;
+                out_age   = v_age;
+                out_exact = v_exact;
+                out_depth = v_depth;
+                return ex_p + age_p + v_depth * 16 + v_cost * 4 - v_mpc * 4;
+            };
+
+            int min_prio02 = 0x7FFFFFFF;
+            int v02 = 0;
+            int v02_age = 0;
+            for (int w = 0; w < 3; ++w) {
+                int w_age = 0, w_depth = 0;
+                bool w_exact = false;
+                const int p = calc_prio(raw_ways[w], w_age, w_exact, w_depth);
+                if (p < min_prio02) {
+                    min_prio02 = p;
+                    v02 = w;
+                    v02_age = w_age;
+                }
+            }
+
+            const int new_prio = (is_exact ? 2048 : 0) +
+                                 128 +
+                                 static_cast<int>(d_clamped) * 16 +
+                                 static_cast<int>(cost_clamped) * 4 -
+                                 static_cast<int>(mpc_clamped) * 4;
+
+            if (new_prio >= min_prio02 || v02_age >= 2) {
+                victim = v02;
+            } else if (!is_exact && d_clamped <= 4u && (new_prio + 16 < min_prio02)) {
+                return;
+            } else {
+                int a3 = 0, d3 = 0;
+                bool e3 = false;
+                const int p3 = calc_prio(raw_ways[3], a3, e3, d3);
+                if (e3 && d3 >= 15 && a3 == 0 && new_prio < p3) {
+                    return;
+                }
+                victim = 3;
             }
         }
 

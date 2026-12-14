@@ -15,22 +15,26 @@
 
 #include "arena/arena.hpp"
 #include "arena/edax_driver.hpp"
+#include "arena/spsa.hpp"
 #include "arena/sprt.hpp"
 #include "arena/xot.hpp"
 #include "core/types.hpp"
 #include "eval/endgame_mo.hpp"
 #include "eval/eval_baseline.hpp"
 #include "eval/eval_eofm.hpp"
+#include "eval/eval_p2core.hpp"
 #include "eval/eval_l2_hybrid.hpp"
 #include "eval/eval_ntuple.hpp"
 #include "search/mpc.hpp"
 #include "train/fastgate_calibrator.hpp"
 #include "train/mpc_calibrator.hpp"
 #include "train/quantize.hpp"
+#include "train/open_dag.hpp"
 #include "train/ring_buffer.hpp"
 #include "train/selfplay.hpp"
 #include "train/trainer.hpp"
 #include "train/trainer_eofm.hpp"
+#include "train/trainer_p2core.hpp"
 
 namespace fs = std::filesystem;
 
@@ -44,7 +48,15 @@ enum class ModelKind {
     CandAAuto,
     CandB8,
     CandB16,
-    EoFm50
+    EoFm50,
+    P2Core,
+    P2CoreLin,
+    P2CoreNl,
+    P2CoreSig,
+    P2CoreV2,
+    P2CoreV2Lin,
+    P2CoreV3,
+    P2CoreV3Lin
 };
 
 inline bool parse_model_kind(const std::string& s, ModelKind& out) {
@@ -56,6 +68,14 @@ inline bool parse_model_kind(const std::string& s, ModelKind& out) {
     if (s == "cand_b8")         { out = ModelKind::CandB8; return true; }
     if (s == "cand_b16")        { out = ModelKind::CandB16; return true; }
     if (s == "eofm_50" || s == "eofm") { out = ModelKind::EoFm50; return true; }
+    if (s == "p2core")                 { out = ModelKind::P2Core; return true; }
+    if (s == "p2core_lin")             { out = ModelKind::P2CoreLin; return true; }
+    if (s == "p2core_nl")              { out = ModelKind::P2CoreNl; return true; }
+    if (s == "p2core_sig")             { out = ModelKind::P2CoreSig; return true; }
+    if (s == "p2core_v2")              { out = ModelKind::P2CoreV2; return true; }
+    if (s == "p2core_v2_lin")          { out = ModelKind::P2CoreV2Lin; return true; }
+    if (s == "p2core_v3")              { out = ModelKind::P2CoreV3; return true; }
+    if (s == "p2core_v3_lin")          { out = ModelKind::P2CoreV3Lin; return true; }
     return false;
 }
 
@@ -69,6 +89,14 @@ inline const char* model_kind_name(ModelKind mk) noexcept {
         case ModelKind::CandB8:      return "cand_b8";
         case ModelKind::CandB16:     return "cand_b16";
         case ModelKind::EoFm50:      return "eofm_50";
+        case ModelKind::P2Core:      return "p2core";
+        case ModelKind::P2CoreLin:   return "p2core_lin";
+        case ModelKind::P2CoreNl:    return "p2core_nl";
+        case ModelKind::P2CoreSig:   return "p2core_sig";
+        case ModelKind::P2CoreV2:    return "p2core_v2";
+        case ModelKind::P2CoreV2Lin: return "p2core_v2_lin";
+        case ModelKind::P2CoreV3:    return "p2core_v3";
+        case ModelKind::P2CoreV3Lin: return "p2core_v3_lin";
     }
     return "unknown";
 }
@@ -196,6 +224,46 @@ inline bool dispatch_eval(ModelKind mk, const std::string& weights_path, Fn&& fn
             fn(ev);
             return true;
         }
+        case ModelKind::P2Core:
+        case ModelKind::P2CoreLin:
+        case ModelKind::P2CoreNl:
+        case ModelKind::P2CoreSig: {
+            auto w = std::make_shared<P2CoreEval::Weights>();
+            if (!weights_path.empty() && !w->load(weights_path)) {
+                std::fprintf(stderr, "Error: failed to load P2Core .p2z from '%s'\n", weights_path.c_str());
+                return false;
+            }
+            (void)pwl_csv;
+            (void)fg_csv;
+            const bool use_nl  = (mk == ModelKind::P2Core || mk == ModelKind::P2CoreNl);
+            const bool use_sig = (mk == ModelKind::P2Core || mk == ModelKind::P2CoreSig);
+            fn(P2CoreEval(w, use_nl, use_sig));
+            return true;
+        }
+        case ModelKind::P2CoreV2:
+        case ModelKind::P2CoreV2Lin: {
+            auto w = std::make_shared<P2CoreV2Eval::Weights>();
+            if (!weights_path.empty() && !w->load(weights_path)) {
+                std::fprintf(stderr, "Error: failed to load P2CoreV2 .p2z from '%s'\n", weights_path.c_str());
+                return false;
+            }
+            const bool use_nl  = (mk == ModelKind::P2CoreV2);
+            const bool use_sig = (mk == ModelKind::P2CoreV2);
+            fn(P2CoreV2Eval(w, use_nl, use_sig));
+            return true;
+        }
+        case ModelKind::P2CoreV3:
+        case ModelKind::P2CoreV3Lin: {
+            auto w = std::make_shared<P2CoreV3Eval::Weights>();
+            if (!weights_path.empty() && !w->load(weights_path)) {
+                std::fprintf(stderr, "Error: failed to load P2CoreV3 .p2z from '%s'\n", weights_path.c_str());
+                return false;
+            }
+            const bool use_nl  = (mk == ModelKind::P2CoreV3);
+            const bool use_sig = false;
+            fn(P2CoreV3Eval(w, use_nl, use_sig));
+            return true;
+        }
     }
     return false;
 }
@@ -262,6 +330,102 @@ inline int cmd_selfplay(const ArgParser& ap) {
 }
 
 inline std::shared_ptr<const p2c::eval::EndgameMoEval> load_eg_mo_file(const std::string& path, bool& ok);
+inline std::shared_ptr<const p2c::eval::MidMoEval> load_mid_mo_file(const std::string& path, bool& ok);
+
+template <typename EvalType>
+inline bool append_pool_eval_same_type(ModelKind mk, const std::string& path,
+                                       const std::string& pwl_csv,
+                                       const std::string& fg_csv,
+                                       std::vector<EvalType>& out_pool) {
+    using namespace p2c::eval;
+    (void)mk; (void)pwl_csv; (void)fg_csv;
+    if constexpr (std::is_same_v<EvalType, NullEval>) {
+        (void)path;
+        out_pool.emplace_back();
+        return true;
+    } else if constexpr (std::is_same_v<EvalType, MobilityEval>) {
+        (void)path;
+        out_pool.emplace_back();
+        return true;
+    } else if constexpr (std::is_same_v<EvalType, FusedNTupleEval>) {
+        bool file_nonlin = (mk == ModelKind::CandAFull);
+        auto w = std::make_shared<FusedNTupleEval::Weights>();
+        if (!w->load_p2z(path, &file_nonlin)) {
+            std::fprintf(stderr, "Error: failed to load pool Cand A .p2z from '%s'\n", path.c_str());
+            return false;
+        }
+        const bool nonlin = (mk == ModelKind::CandAAuto) ? file_nonlin : (mk == ModelKind::CandAFull);
+        FusedNTupleEval ev(w, nonlin);
+        if (!pwl_csv.empty() && !ev.load_pwl_csv(pwl_csv)) {
+            std::fprintf(stderr, "Error: failed to load pool PWL CSV from '%s'\n", pwl_csv.c_str());
+            return false;
+        }
+        out_pool.push_back(std::move(ev));
+        return true;
+    } else if constexpr (std::is_same_v<EvalType, L2HybridEval<8>>) {
+        auto w = std::make_shared<L2HybridEval<8>::Weights>();
+        if (!w->load_p2z(path)) {
+            std::fprintf(stderr, "Error: failed to load pool Cand B(32->8) .p2z from '%s'\n", path.c_str());
+            return false;
+        }
+        out_pool.emplace_back(w);
+        return true;
+    } else if constexpr (std::is_same_v<EvalType, L2HybridEval<16>>) {
+        auto w = std::make_shared<L2HybridEval<16>::Weights>();
+        if (!w->load_p2z(path)) {
+            std::fprintf(stderr, "Error: failed to load pool Cand B(32->16) .p2z from '%s'\n", path.c_str());
+            return false;
+        }
+        out_pool.emplace_back(w);
+        return true;
+    } else if constexpr (std::is_same_v<EvalType, EoFmEval>) {
+        auto w = std::make_shared<EoFmEval::Weights>();
+        if (!w->load_p2z(path)) {
+            std::fprintf(stderr, "Error: failed to load pool EO-FM 50 .p2z from '%s'\n", path.c_str());
+            return false;
+        }
+        EoFmEval ev(w);
+        if (!fg_csv.empty() && !ev.load_fast_gate_csv(fg_csv)) {
+            std::fprintf(stderr, "Error: failed to load pool FastGate CSV from '%s'\n", fg_csv.c_str());
+            return false;
+        }
+        out_pool.push_back(std::move(ev));
+        return true;
+    } else if constexpr (std::is_same_v<EvalType, P2CoreEval>) {
+        auto w = std::make_shared<P2CoreEval::Weights>();
+        if (!w->load(path)) {
+            std::fprintf(stderr, "Error: failed to load pool P2Core .p2z from '%s'\n", path.c_str());
+            return false;
+        }
+        const bool use_nl  = (mk == ModelKind::P2Core || mk == ModelKind::P2CoreNl);
+        const bool use_sig = (mk == ModelKind::P2Core || mk == ModelKind::P2CoreSig);
+        out_pool.emplace_back(w, use_nl, use_sig);
+        return true;
+    } else if constexpr (std::is_same_v<EvalType, P2CoreV2Eval>) {
+        auto w = std::make_shared<P2CoreV2Eval::Weights>();
+        if (!w->load(path)) {
+            std::fprintf(stderr, "Error: failed to load pool P2CoreV2 .p2z from '%s'\n", path.c_str());
+            return false;
+        }
+        const bool use_nl  = (mk == ModelKind::P2CoreV2);
+        const bool use_sig = (mk == ModelKind::P2CoreV2);
+        out_pool.emplace_back(w, use_nl, use_sig);
+        return true;
+    } else if constexpr (std::is_same_v<EvalType, P2CoreV3Eval>) {
+        auto w = std::make_shared<P2CoreV3Eval::Weights>();
+        if (!w->load(path)) {
+            std::fprintf(stderr, "Error: failed to load pool P2CoreV3 .p2z from '%s'\n", path.c_str());
+            return false;
+        }
+        const bool use_nl  = (mk == ModelKind::P2CoreV3);
+        const bool use_sig = false;
+        out_pool.emplace_back(w, use_nl, use_sig);
+        return true;
+    } else {
+        (void)path;
+        return false;
+    }
+}
 
 inline int cmd_selfplay_dcr(const ArgParser& ap) {
     ModelKind mk = ModelKind::EoFm50;
@@ -275,14 +439,17 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
     const uint64_t    ring_cap     = ap.get_u64("--ring-cap", 50000000ULL);
     const bool        truncate     = ap.has_flag("--truncate");
     const std::string weights      = ap.get_str("--weights", "");
+    const std::string pool_weights = ap.get_str("--pool-weights", "");
     const std::string mpc_csv      = ap.get_str("--mpc-csv", "");
     const std::string pwl_csv      = ap.get_str("--pwl-csv", "");
     const std::string fg_csv       = ap.get_str("--fg-csv", "");
     const std::string mo_p         = ap.get_str("--eg-mo", "");
+    const std::string mid_mo_p     = ap.get_str("--mid-mo", "");
 
-    bool mo_ok = true;
+    bool mo_ok = true, mid_mo_ok = true;
     auto mo_eval = load_eg_mo_file(mo_p, mo_ok);
-    if (!mo_ok) return 1;
+    auto mid_mo_eval = load_mid_mo_file(mid_mo_p, mid_mo_ok);
+    if (!mo_ok || !mid_mo_ok) return 1;
 
     if (fs::path(ring_v2_path).has_parent_path()) {
         fs::create_directories(fs::path(ring_v2_path).parent_path());
@@ -316,34 +483,148 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
     dcfg.p_deep            = static_cast<float>(ap.get_double("--p-deep", 0.25));
     dcfg.eg_anchor_empties = ap.get_int("--eg-anchor", 20);
     dcfg.td_lambda         = static_cast<float>(ap.get_double("--td-lambda", 0.75));
-    dcfg.fork_prob         = static_cast<float>(ap.get_double("--fork-prob", 0.25));
-    dcfg.fast_gate         = ap.has_flag("--fast-gate");
-    dcfg.disable_lmr       = ap.has_flag("--no-lmr");
-    dcfg.ood_leaves_per_game = ap.get_int("--ood-leaves", 0);
+    dcfg.clean_v3             = ap.has_flag("--clean-v3");
+    dcfg.clean_v4             = ap.has_flag("--clean-v4");
+    dcfg.clean_v5             = ap.has_flag("--clean-v5");
+    dcfg.clean_v6             = ap.has_flag("--clean-v6");
+    dcfg.fork_prob            = static_cast<float>(ap.get_double("--fork-prob", dcfg.clean_v6 ? 0.20 : 0.25));
+    dcfg.pool_prob            = static_cast<float>(ap.get_double("--pool-prob", dcfg.clean_v6 ? 0.40 : 0.20));
+    dcfg.fast_gate            = ap.has_flag("--fast-gate");
+    const bool enable_lmr     = ap.has_flag("--enable-lmr") || ap.has_flag("--mid-lmr");
+    dcfg.disable_lmr          = ap.has_flag("--no-lmr") ? true : !enable_lmr;
+    dcfg.ood_leaves_per_game  = ap.get_int("--ood-leaves", dcfg.clean_v6 ? 2 : 0);
+    dcfg.mid_ood_depth        = ap.get_int("--mid-ood-depth", 8);
+    dcfg.mid_ood_mpc_t        = static_cast<float>(ap.get_double("--mid-ood-mpc-t", 1.80));
+    dcfg.pv_leaves_per_game   = ap.get_int("--pv-leaves", 2);
+    dcfg.pv_leaf_depth        = ap.get_int("--pv-leaf-depth", 6);
+    dcfg.early_abort_diff     = ap.get_int("--early-abort-diff", (dcfg.clean_v4 || dcfg.clean_v5 || dcfg.clean_v6) ? 36 : 28);
+    dcfg.deviate_prob         = static_cast<float>(ap.get_double("--deviate-prob", dcfg.clean_v6 ? 0.30 : (dcfg.clean_v5 ? 0.35 : 0.30)));
+    dcfg.deviate_max_gap_disc = ap.get_int("--deviate-max-gap", dcfg.clean_v6 ? 2 : (dcfg.clean_v5 ? 3 : 2));
+    dcfg.pair_prob            = static_cast<float>(ap.get_double("--pair-prob", (dcfg.clean_v5 || dcfg.clean_v6) ? 0.30 : 0.25));
+    dcfg.min_record_ply       = ap.get_int("--min-record-ply", (dcfg.clean_v5 || dcfg.clean_v6) ? 9 : 0);
+    const bool no_eg_ood      = ap.has_flag("--no-eg-ood");
+    dcfg.eg_ood_probe         = (!no_eg_ood) && (dcfg.clean_v5 || dcfg.clean_v6);
+    dcfg.eg_ood_prob          = no_eg_ood ? 0.0f : static_cast<float>(ap.get_double("--eg-ood-prob", 0.35));
+    dcfg.reuse_eg_tt          = ap.has_flag("--reuse-eg-tt");
+    dcfg.raw_td_target        = ap.has_flag("--raw-td-target");
     dcfg.gen_id            = static_cast<uint16_t>(ap.get_int("--gen", 0));
     dcfg.seed              = ap.get_u64("--seed", 0xD0C20001ULL);
+    dcfg.mid_mpc_d3        = !ap.has_flag("--no-mid-mpc-d3");
+    dcfg.mo_1ply_top_k     = ap.get_int("--mo-1ply-top-k", 5);
+    dcfg.etc_min_depth     = ap.get_int("--etc-min-depth", 6);
     dcfg.mo_eval           = mo_eval;
+    dcfg.mid_mo_eval       = mid_mo_eval;
+
+    std::vector<std::string> pool_paths;
+    if (!pool_weights.empty()) {
+        size_t pos = 0;
+        while (pos <= pool_weights.size()) {
+            const size_t comma = pool_weights.find(',', pos);
+            std::string tok = (comma == std::string::npos)
+                ? pool_weights.substr(pos)
+                : pool_weights.substr(pos, comma - pos);
+            const size_t b = tok.find_first_not_of(" \t\r\n");
+            if (b != std::string::npos) {
+                const size_t e = tok.find_last_not_of(" \t\r\n");
+                pool_paths.push_back(tok.substr(b, e - b + 1));
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    }
 
     p2c::train::ForkQueue fork_q;
+    bool pool_ok = true;
     bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
         using EvalType = std::decay_t<decltype(ev)>;
-        std::vector<EvalType> empty_pool;
-        const auto st = p2c::train::run_selfplay_dcr(ev, empty_pool, mpc_ptr, ring_v2, &fork_q, dcfg);
+        std::vector<EvalType> pool_evals;
+        pool_evals.reserve(pool_paths.size());
+        for (const auto& pp : pool_paths) {
+            if (!append_pool_eval_same_type<EvalType>(mk, pp, pwl_csv, fg_csv, pool_evals)) {
+                pool_ok = false;
+                return;
+            }
+        }
+        const auto st = p2c::train::run_selfplay_dcr(ev, pool_evals, mpc_ptr, ring_v2, &fork_q, dcfg);
         ring_v2.sync();
         const double mnps = (st.elapsed_sec > 0.0)
             ? (static_cast<double>(st.total_nodes) / (st.elapsed_sec * 1.0e6)) : 0.0;
-        std::printf("SelfPlayDCR[%s]: games=%llu samples=%llu (deep_root=%llu leaf=%llu ood=%llu pairs=%llu exact=%llu fork=%llu) | ring_size=%llu | %.2f games/s, %.0f samples/s, %.2f MNPS (%.2fs)\n",
+        std::printf("SelfPlayDCR[%s]: games=%llu samples=%llu (deep_root=%llu leaf=%llu ood=%llu eg_ood=%llu pairs=%llu exact=%llu fork=%llu pool=%llu) | ring_size=%llu | %.2f games/s, %.0f samples/s, %.2f MNPS (%.2fs)\n",
                     model_kind_name(mk),
                     static_cast<unsigned long long>(st.games_completed),
                     static_cast<unsigned long long>(st.samples_written),
                     static_cast<unsigned long long>(st.deep_root_samples),
                     static_cast<unsigned long long>(st.leaf_samples),
                     static_cast<unsigned long long>(st.ood_leaf_samples),
+                    static_cast<unsigned long long>(st.eg_ood_samples),
                     static_cast<unsigned long long>(st.pair_count),
                     static_cast<unsigned long long>(st.exact_samples),
                     static_cast<unsigned long long>(st.fork_starts),
+                    static_cast<unsigned long long>(st.pool_games),
                     static_cast<unsigned long long>(ring_v2.size()),
                     st.games_per_sec(), st.samples_per_sec(), mnps, st.elapsed_sec);
+    }, pwl_csv, fg_csv);
+    ring_v2.close();
+    return (ok && pool_ok) ? 0 : 1;
+}
+
+inline int cmd_gen_open_dag(const ArgParser& ap) {
+    ModelKind mk = ModelKind::P2CoreV2;
+    const std::string model_str = ap.get_str("--model", "p2core_v2");
+    if (!parse_model_kind(model_str, mk)) {
+        std::fprintf(stderr, "Unknown --model '%s'\n", model_str.c_str());
+        return 1;
+    }
+
+    const std::string ring_v2_path = ap.get_str("--ring-v2", "open_dag.ring");
+    const uint64_t    ring_cap     = ap.get_u64("--ring-cap", 500000ULL);
+    const bool        truncate     = !ap.has_flag("--no-truncate");
+    const std::string weights      = ap.get_str("--weights", "");
+    const std::string mpc_csv      = ap.get_str("--mpc-csv", "");
+    const std::string pwl_csv      = ap.get_str("--pwl-csv", "");
+    const std::string fg_csv       = ap.get_str("--fg-csv", "");
+
+    if (fs::path(ring_v2_path).has_parent_path()) {
+        fs::create_directories(fs::path(ring_v2_path).parent_path());
+    }
+    const uint64_t open_cap = (fs::exists(ring_v2_path) && !truncate) ? 0ULL : ring_cap;
+    p2c::train::MmapRingBufferV2 ring_v2;
+    if (!ring_v2.open(ring_v2_path, open_cap, truncate, false)) {
+        std::fprintf(stderr, "Error: cannot open v2 ring buffer '%s'\n", ring_v2_path.c_str());
+        return 1;
+    }
+
+    p2c::search::MpcTable mpc;
+    const p2c::search::MpcTable* mpc_ptr = nullptr;
+    if (!mpc_csv.empty() && p2c::train::load_calibrated_mpc(mpc_csv, mpc)) {
+        mpc_ptr = &mpc;
+    }
+
+    p2c::train::OpenDagConfig dcfg{};
+    dcfg.max_ply          = ap.get_int("--max-ply", 8);
+    dcfg.leaf_depth       = ap.get_int("--depth", 12);
+    dcfg.mpc_t            = static_cast<float>(ap.get_double("--mpc-t", 2.0));
+    dcfg.disable_lmr      = !ap.has_flag("--enable-lmr");
+    dcfg.num_threads      = ap.get_int("--threads", 4);
+    dcfg.tt_mb_per_thread = static_cast<size_t>(ap.get_int("--tt-mb", 64));
+    dcfg.gen_id           = static_cast<uint16_t>(ap.get_int("--gen", 9));
+
+    bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
+        const auto st = p2c::train::generate_open_dag_ring(ev, mpc_ptr, ring_v2, dcfg);
+        ring_v2.sync();
+        const double mnps = (st.elapsed_sec > 0.0)
+            ? (static_cast<double>(st.total_nodes_searched) / (st.elapsed_sec * 1.0e6)) : 0.0;
+        std::printf("OpenDAG[%s]: max_ply=%d nodes=%llu (internal=%llu leaves=%llu) pairs=%llu | d=%d mpc_t=%.2f | %.2f MNPS (%.2fs)\n",
+                    model_kind_name(mk),
+                    st.max_ply,
+                    static_cast<unsigned long long>(st.total_nodes),
+                    static_cast<unsigned long long>(st.internal_nodes),
+                    static_cast<unsigned long long>(st.leaf_nodes),
+                    static_cast<unsigned long long>(st.pair_count),
+                    dcfg.leaf_depth,
+                    static_cast<double>(dcfg.mpc_t),
+                    mnps,
+                    st.elapsed_sec);
     }, pwl_csv, fg_csv);
     ring_v2.close();
     return ok ? 0 : 1;
@@ -739,14 +1020,16 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
     }
 
     p2c::train::MpcCalibConfig mcfg{};
-    const int def_mpc_d       = (mk == ModelKind::EoFm50) ? 16 : 8;
+    const int def_mpc_d       = (mk == ModelKind::EoFm50 || mk == ModelKind::P2Core || mk == ModelKind::P2CoreLin || mk == ModelKind::P2CoreNl || mk == ModelKind::P2CoreSig || mk == ModelKind::P2CoreV2 || mk == ModelKind::P2CoreV2Lin || mk == ModelKind::P2CoreV3 || mk == ModelKind::P2CoreV3Lin) ? 16 : 8;
     mcfg.max_depth            = ap.get_int("--max-depth", def_mpc_d);
-    mcfg.samples_per_bucket   = ap.get_int("--samples-per-bucket", 128);
-    mcfg.high_depth_samples   = ap.get_int("--high-depth-samples", 32);
+    mcfg.samples_per_bucket   = ap.get_int("--samples-per-bucket", 384);
+    mcfg.high_depth_samples   = ap.get_int("--high-depth-samples", 0);
     mcfg.num_threads          = ap.get_int("--threads", 4);
     mcfg.calibrate_endgame    = !ap.has_flag("--no-eg-calib");
     mcfg.eg_max_empties       = ap.get_int("--eg-max", 22);
     mcfg.eg_samples_per_empty = ap.get_int("--eg-samples", 192);
+    mcfg.eg_k_scale           = static_cast<float>(ap.get_double("--eg-k-scale", 0.78));
+    mcfg.eg_use_pava          = ap.has_flag("--eg-pava");
 
     bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
         const auto cr = p2c::train::calibrate_mpc(ev, pool, out_csv, mcfg);
@@ -1232,7 +1515,627 @@ inline int cmd_train_eg_mo_v1(const ArgParser& ap) {
     return 0;
 }
 
+inline int cmd_train_eg_mo_v3(const ArgParser& ap) {
+    const std::string ring_v2_p       = ap.get_str("--ring-v2", "");
+    const std::string ring_v2_extra_p = ap.get_str("--ring-v2-extra", "");
+    const uint64_t    ring_cap        = ap.get_u64("--ring-cap", 50000000ULL);
+    const std::string out_path        = ap.get_str("--out", "eg_mo_v3.egmo");
+    const int         num_stages      = (ap.get_int("--v3-stages", 1) == 2) ? 2 : 1;
+    const uint64_t    max_samples     = std::max<uint64_t>(256ULL, ap.get_u64("--max-samples", 2500000ULL));
+    const int         epochs          = std::clamp(ap.get_int("--epochs", 30), 1, 500);
+    const double      base_lr         = std::clamp(ap.get_double("--lr", 0.08), 1e-4, 2.0);
+    const double      huber_delta     = std::clamp(ap.get_double("--huber-delta", 4.0), 0.5, 32.0);
+    const int         nthreads        = std::max(1, ap.get_int("--threads", 4));
+
+    if (ring_v2_p.empty()) {
+        std::fprintf(stderr, "Error: train-eg-mo --v3 requires --ring-v2 <path>\n");
+        return 1;
+    }
+
+    const uint64_t v2_cap = ap.has_flag("--ring-cap") ? ring_cap : 0ULL;
+    std::vector<std::string> ring_paths;
+    ring_paths.push_back(ring_v2_p);
+    if (!ring_v2_extra_p.empty()) {
+        ring_paths.push_back(ring_v2_extra_p);
+    }
+
+    constexpr int kStates = p2c::eval::EndgameMoEval::kV3NumStates;
+    constexpr int kPats   = p2c::eval::EndgameMoEval::kV3NumPatterns;
+    const auto& tbl  = p2c::eval::EndgameMoEval::tables_v3();
+    const auto& cmap = tbl.canon_map;
+    const auto& po   = tbl.pat_offset;
+
+    struct alignas(32) CompactSampleV3 {
+        uint16_t local_c[kPats];
+        int8_t   y_q2;
+        uint8_t  empties;
+        uint8_t  weight_q6;
+        uint8_t  pad;
+    };
+    static_assert(sizeof(CompactSampleV3) == 32, "CompactSampleV3 must be 32 bytes");
+
+    constexpr size_t kMaxVal = 100000u;
+    std::vector<CompactSampleV3> train_samples;
+    std::vector<CompactSampleV3> val_samples;
+    train_samples.reserve(static_cast<size_t>(std::min<uint64_t>(max_samples, 2500000ULL)));
+    val_samples.reserve(std::min<size_t>(kMaxVal, 100000u));
+
+    std::unordered_set<uint64_t> seen_keys;
+    seen_keys.reserve(static_cast<size_t>(std::min<uint64_t>(max_samples + kMaxVal, 2600000ULL)));
+
+    const auto t0 = std::chrono::steady_clock::now();
+    uint64_t scanned_total = 0;
+    uint64_t outliers_skipped = 0;
+
+    for (const auto& rpath : ring_paths) {
+        if (train_samples.size() >= max_samples && val_samples.size() >= kMaxVal) break;
+
+        p2c::train::MmapRingBufferV2 ring;
+        if (!ring.open(rpath, v2_cap, false, true) || ring.size() == 0) {
+            std::fprintf(stderr, "Error: v2 ring buffer '%s' missing or empty\n", rpath.c_str());
+            return 1;
+        }
+        const uint64_t rsz = ring.size();
+        for (uint64_t idx = 0; idx < rsz; ++idx) {
+            if (train_samples.size() >= max_samples && val_samples.size() >= kMaxVal) break;
+            ++scanned_total;
+            const auto& s = ring.at(idx);
+            if (s.weight_q8 == 0u || (s.flags & p2c::S32_IS_LEAF_RESEARCH) != 0u) continue;
+            const int emp = 64 - p2c::bb::popcount(s.P | s.O);
+            if (emp < 10 || emp > 28) continue;
+
+            const uint64_t key = p2c::hash_board(s.P, s.O);
+            const bool is_val = (((key >> 1) % 20ULL) == 0ULL);
+            if (is_val) {
+                if (val_samples.size() >= kMaxVal) continue;
+            } else {
+                if (train_samples.size() >= max_samples) continue;
+            }
+
+            const bool is_exact = ((s.flags & p2c::S32_ENDGAME_EXACT) != 0u) || (s.depth_eff >= 64u);
+            double y = 0.0;
+            if (is_exact || emp <= 20) {
+                y = std::clamp(p2c::q8_to_discs(s.td_anchor_q8), -64.0, 64.0);
+            } else {
+                const double leaf_d = std::clamp(p2c::q8_to_discs(s.leaf_val_q8), -64.0, 64.0);
+                const double td_d   = std::clamp(p2c::q8_to_discs(s.td_anchor_q8), -64.0, 64.0);
+                const bool is_offpol = (s.flags & p2c::S32_OFFPOLICY_TRUNC) != 0u;
+                if (!is_offpol && std::abs(leaf_d - td_d) > 14.0) {
+                    ++outliers_skipped;
+                    continue;
+                }
+                y = is_offpol ? leaf_d : (0.7 * leaf_d + 0.3 * td_d);
+            }
+
+            if (!seen_keys.insert(key).second) continue;
+
+            uint32_t off[kPats];
+            p2c::eval::EndgameMoEval::compute_offsets_v3(s.P, s.O, off);
+            CompactSampleV3 cs{};
+            for (int p = 0; p < kPats; ++p) {
+                cs.local_c[p] = static_cast<uint16_t>(cmap[off[p]] - po[static_cast<size_t>(p)]);
+            }
+            cs.y_q2 = static_cast<int8_t>(std::clamp<long>(std::lround(y * 2.0), -127L, 127L));
+            cs.empties = static_cast<uint8_t>(emp);
+            const double w_band = (emp >= 12 && emp <= 24) ? 1.0 : 0.5;
+            const double close_w = 1.0 / (1.0 + (y / 16.0) * (y / 16.0));
+            cs.weight_q6 = static_cast<uint8_t>(std::clamp<long>(std::lround(w_band * close_w * 64.0), 1L, 255L));
+            cs.pad = 0u;
+
+            if (is_val) {
+                val_samples.push_back(cs);
+            } else {
+                train_samples.push_back(cs);
+            }
+        }
+    }
+
+    if (train_samples.size() < 64u) {
+        std::fprintf(stderr, "Error: insufficient endgame [10..28] samples (train=%zu, val=%zu)\n",
+                     train_samples.size(), val_samples.size());
+        return 1;
+    }
+
+    const double extract_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("TrainEgMo v3 (stages=%d): train=%zu val=%zu (scanned=%llu, outliers=%llu, %.2fs)\n",
+                num_stages, train_samples.size(), val_samples.size(),
+                static_cast<unsigned long long>(scanned_total),
+                static_cast<unsigned long long>(outliers_skipped),
+                extract_sec);
+
+    const size_t total_w = static_cast<size_t>(num_stages) * static_cast<size_t>(kStates);
+    std::vector<float> w_fp(total_w, 0.0f);
+    std::vector<float> g2_fp(total_w, 0.0f);
+    struct alignas(64) ParityBias {
+        float b  = 0.0f;
+        float g2 = 0.0f;
+    };
+    ParityBias pb[2]{};
+
+    const float lr_f    = static_cast<float>(base_lr);
+    const float delta_f = static_cast<float>(huber_delta);
+    constexpr float kL2 = 1e-5f;
+
+    auto eval_val_fp = [&](double& out_mae, double& out_rmse) {
+        if (val_samples.empty()) { out_mae = 0.0; out_rmse = 0.0; return; }
+        double abs_s = 0.0, sq_s = 0.0;
+        for (const auto& s : val_samples) {
+            const int par   = s.empties & 1;
+            const int stage = (num_stages == 2) ? par : 0;
+            const float* w  = w_fp.data() + static_cast<size_t>(stage) * static_cast<size_t>(kStates);
+            float pred = pb[par].b;
+            for (int p = 0; p < kPats; ++p) {
+                pred += w[po[static_cast<size_t>(p)] + s.local_c[p]];
+            }
+            const double d = static_cast<double>(pred) - static_cast<double>(s.y_q2) * 0.5;
+            abs_s += std::abs(d);
+            sq_s  += d * d;
+        }
+        const double inv = 1.0 / static_cast<double>(val_samples.size());
+        out_mae  = abs_s * inv;
+        out_rmse = std::sqrt(sq_s * inv);
+    };
+
+    const bool parallel_parity = (num_stages == 2 && nthreads >= 2);
+    std::vector<uint32_t> order;
+    std::vector<uint32_t> order_par[2];
+    if (parallel_parity) {
+        for (size_t i = 0; i < train_samples.size(); ++i) {
+            order_par[train_samples[i].empties & 1].push_back(static_cast<uint32_t>(i));
+        }
+    } else {
+        order.resize(train_samples.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<uint32_t>(i);
+    }
+
+    auto run_order = [&](const std::vector<uint32_t>& ord_vec) {
+        for (uint32_t sidx : ord_vec) {
+            const auto& s = train_samples[sidx];
+            const int par   = s.empties & 1;
+            const int stage = (num_stages == 2) ? par : 0;
+            float* w  = w_fp.data() + static_cast<size_t>(stage) * static_cast<size_t>(kStates);
+            float* g2 = g2_fp.data() + static_cast<size_t>(stage) * static_cast<size_t>(kStates);
+
+            float pred = pb[par].b;
+            for (int p = 0; p < kPats; ++p) {
+                pred += w[po[static_cast<size_t>(p)] + s.local_c[p]];
+            }
+            const float y     = static_cast<float>(s.y_q2) * 0.5f;
+            const float w_s   = static_cast<float>(s.weight_q6) * (1.0f / 64.0f);
+            const float diff  = pred - y;
+            const float adiff = std::abs(diff);
+            const float h_g   = (adiff <= delta_f) ? diff : (diff > 0.0f ? delta_f : -delta_f);
+            const float g_b   = w_s * h_g;
+
+            const float gb2 = pb[par].g2 + g_b * g_b;
+            pb[par].g2 = gb2;
+            pb[par].b -= lr_f * g_b / std::sqrt(gb2 + 1e-6f);
+
+            for (int p = 0; p < kPats; ++p) {
+                const uint32_t idx = po[static_cast<size_t>(p)] + s.local_c[p];
+                const float wi  = w[idx];
+                const float gi  = g_b + kL2 * wi;
+                const float acc = g2[idx] + gi * gi;
+                g2[idx] = acc;
+                w[idx]  = wi - lr_f * gi / std::sqrt(acc + 1e-6f);
+            }
+        }
+    };
+
+    const auto t_train0 = std::chrono::steady_clock::now();
+    for (int ep = 1; ep <= epochs; ++ep) {
+        const uint64_t seed = 0xE6300300ULL + static_cast<uint64_t>(ep) * 0x9E3779B97F4A7C15ULL;
+        if (parallel_parity) {
+            std::mt19937_64 rng0(seed);
+            std::mt19937_64 rng1(seed ^ 0xD1B54A32D192ED03ULL);
+            std::shuffle(order_par[0].begin(), order_par[0].end(), rng0);
+            std::shuffle(order_par[1].begin(), order_par[1].end(), rng1);
+            std::thread th1([&]() { run_order(order_par[1]); });
+            run_order(order_par[0]);
+            th1.join();
+        } else {
+            std::mt19937_64 rng(seed);
+            std::shuffle(order.begin(), order.end(), rng);
+            run_order(order);
+        }
+
+        if (ep == 1 || ep == epochs || (ep % 5) == 0) {
+            double mae = 0.0, rmse = 0.0;
+            eval_val_fp(mae, rmse);
+            std::printf("  [ep %2d/%2d] val_MAE=%.3f val_RMSE=%.3f bias=[%.3f, %.3f]\n",
+                        ep, epochs, mae, rmse, pb[0].b, pb[1].b);
+        }
+    }
+
+    p2c::eval::EndgameMoEval mo;
+    mo.init_v3(num_stages);
+    mo.bias_v3[0] = static_cast<int32_t>(std::lround(static_cast<double>(pb[0].b) * 8.0));
+    mo.bias_v3[1] = static_cast<int32_t>(std::lround(static_cast<double>(pb[1].b) * 8.0));
+    for (int st = 0; st < num_stages; ++st) {
+        const float* src_w = w_fp.data() + static_cast<size_t>(st) * static_cast<size_t>(kStates);
+        int8_t* dst_w = mo.weights_v3.data() + static_cast<size_t>(st) * static_cast<size_t>(kStates);
+        for (int s = 0; s < kStates; ++s) {
+            if (cmap[static_cast<size_t>(s)] == static_cast<uint32_t>(s)) {
+                const long q = std::lround(static_cast<double>(src_w[s]) * 8.0);
+                dst_w[s] = static_cast<int8_t>(std::clamp<long>(q, -127L, 127L));
+            }
+        }
+    }
+    mo.symmetrize();
+    mo.loaded = true;
+
+    double q_mae = 0.0, q_rmse = 0.0, qg_rms = 0.0;
+    if (!val_samples.empty()) {
+        double abs_s = 0.0, sq_s = 0.0, qdiff_sq = 0.0;
+        for (const auto& s : val_samples) {
+            const int par   = s.empties & 1;
+            const int stage = (num_stages == 2) ? par : 0;
+            const float* wf = w_fp.data() + static_cast<size_t>(stage) * static_cast<size_t>(kStates);
+            const int8_t* wq = mo.weights_v3.data() + static_cast<size_t>(stage) * static_cast<size_t>(kStates);
+            float pred_fp = pb[par].b;
+            int32_t sum_q = mo.bias_v3[par];
+            for (int p = 0; p < kPats; ++p) {
+                const uint32_t idx = po[static_cast<size_t>(p)] + s.local_c[p];
+                pred_fp += wf[idx];
+                sum_q   += static_cast<int32_t>(wq[idx]);
+            }
+            const double pred_q = static_cast<double>(std::clamp<int32_t>(sum_q * 16, -p2c::SCORE_MAX, p2c::SCORE_MAX))
+                                / static_cast<double>(p2c::SCORE_UNIT);
+            const double y = static_cast<double>(s.y_q2) * 0.5;
+            const double err = pred_q - y;
+            const double qd  = pred_q - static_cast<double>(pred_fp);
+            abs_s    += std::abs(err);
+            sq_s     += err * err;
+            qdiff_sq += qd * qd;
+        }
+        const double inv = 1.0 / static_cast<double>(val_samples.size());
+        q_mae  = abs_s * inv;
+        q_rmse = std::sqrt(sq_s * inv);
+        qg_rms = std::sqrt(qdiff_sq * inv);
+    }
+
+    if (!mo.save(out_path)) {
+        std::fprintf(stderr, "Error: failed to save EGMO3 to '%s'\n", out_path.c_str());
+        return 1;
+    }
+
+    const double train_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_train0).count();
+    std::printf("Saved EGMO3 (%d-stage, %.2f KiB) to '%s' | quant_val_MAE=%.3f quant_val_RMSE=%.3f QuantGate_RMS=%.4f discs (%.2fs)\n",
+                num_stages, static_cast<double>(mo.weights_v3.byte_size()) / 1024.0,
+                out_path.c_str(), q_mae, q_rmse, qg_rms, train_sec);
+    return 0;
+}
+
+
+inline int cmd_train_mid_mo(const ArgParser& ap) {
+    const std::string ring_v2_p       = ap.get_str("--ring-v2", "");
+    const std::string ring_v2_extra_p = ap.get_str("--ring-v2-extra", "");
+    const std::string ring_v2_dag_p   = ap.get_str("--ring-v2-dag", "");
+    const uint64_t    ring_cap        = ap.get_u64("--ring-cap", 50000000ULL);
+    const std::string out_path        = ap.get_str("--out", "mid_mo_v1.midmo");
+    const uint64_t    max_per_stage   = std::max<uint64_t>(64ULL, ap.get_u64("--max-per-stage", 1000000ULL));
+    const int         epochs          = std::clamp(ap.get_int("--epochs", 25), 1, 500);
+    const double      base_lr         = std::clamp(ap.get_double("--lr", 0.08), 1e-4, 2.0);
+    const double      huber_delta     = std::clamp(ap.get_double("--huber-delta", 4.0), 0.5, 32.0);
+    const int         nthreads        = std::max(1, ap.get_int("--threads", 4));
+
+    if (ring_v2_p.empty()) {
+        std::fprintf(stderr, "Error: train-mid-mo requires --ring-v2 <path>\n");
+        return 1;
+    }
+
+    const uint64_t v2_cap = ap.has_flag("--ring-cap") ? ring_cap : 0ULL;
+    struct RingSource {
+        std::string path;
+        bool        is_dag;
+    };
+    std::vector<RingSource> ring_sources;
+    if (!ring_v2_dag_p.empty()) {
+        ring_sources.push_back(RingSource{ring_v2_dag_p, true});
+    }
+    ring_sources.push_back(RingSource{ring_v2_p, false});
+    if (!ring_v2_extra_p.empty()) {
+        ring_sources.push_back(RingSource{ring_v2_extra_p, false});
+    }
+
+    constexpr int kStages = p2c::eval::MidMoEval::kNumStages;
+    constexpr int kStates = p2c::eval::MidMoEval::kNumStates;
+    constexpr int kPats   = p2c::eval::MidMoEval::kNumPatterns;
+    constexpr size_t kMaxValPerStage = 50000u;
+
+    const auto& tbl  = p2c::eval::EndgameMoEval::tables_v3();
+    const auto& cmap = tbl.canon_map;
+    const auto& po   = tbl.pat_offset;
+
+    struct alignas(32) CompactSampleMid {
+        uint16_t local_c[kPats];
+        int8_t   y_q2;
+        uint8_t  ply;
+        uint8_t  weight_q6;
+        uint8_t  pad;
+    };
+    static_assert(sizeof(CompactSampleMid) == 32, "CompactSampleMid must be 32 bytes");
+
+    std::array<std::vector<CompactSampleMid>, kStages> train_samples;
+    std::array<std::vector<CompactSampleMid>, kStages> val_samples;
+    for (int st = 0; st < kStages; ++st) {
+        train_samples[static_cast<size_t>(st)].reserve(
+            static_cast<size_t>(std::min<uint64_t>(max_per_stage, 1000000ULL)));
+        val_samples[static_cast<size_t>(st)].reserve(kMaxValPerStage);
+    }
+
+    std::unordered_set<uint64_t> seen_keys;
+    seen_keys.reserve(static_cast<size_t>(
+        std::min<uint64_t>(static_cast<uint64_t>(kStages) * (max_per_stage + kMaxValPerStage), 6300000ULL)));
+
+    auto all_stages_full = [&]() -> bool {
+        for (int st = 0; st < kStages; ++st) {
+            if (train_samples[static_cast<size_t>(st)].size() < max_per_stage ||
+                val_samples[static_cast<size_t>(st)].size() < kMaxValPerStage) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const auto t0 = std::chrono::steady_clock::now();
+    uint64_t scanned_total = 0;
+    uint64_t outliers_skipped = 0;
+
+    for (const auto& rsrc : ring_sources) {
+        if (all_stages_full()) break;
+
+        p2c::train::MmapRingBufferV2 ring;
+        if (!ring.open(rsrc.path, v2_cap, false, true) || ring.size() == 0) {
+            std::fprintf(stderr, "Error: v2 ring buffer '%s' missing or empty\n", rsrc.path.c_str());
+            return 1;
+        }
+        const uint64_t rsz = ring.size();
+        for (uint64_t idx = 0; idx < rsz; ++idx) {
+            if (all_stages_full()) break;
+            ++scanned_total;
+            const auto& s = ring.at(idx);
+            if (s.weight_q8 == 0u || (s.flags & p2c::S32_IS_LEAF_RESEARCH) != 0u) continue;
+            const int emp = 64 - p2c::bb::popcount(s.P | s.O);
+            const int ply = 60 - emp;
+            if (ply < 0 || ply > 59) continue;
+
+            const int st = p2c::eval::MidMoEval::stage_of_ply(ply);
+            const uint64_t key = p2c::hash_board(s.P, s.O);
+            const bool is_val = (!rsrc.is_dag) && (((key >> 1) % 20ULL) == 0ULL);
+            if (is_val) {
+                if (val_samples[static_cast<size_t>(st)].size() >= kMaxValPerStage) continue;
+            } else {
+                if (train_samples[static_cast<size_t>(st)].size() >= max_per_stage) continue;
+            }
+
+            const bool is_exact = ((s.flags & p2c::S32_ENDGAME_EXACT) != 0u) || (s.depth_eff >= 64u);
+            double y = 0.0;
+            if (is_exact || ply >= 40) {
+                y = std::clamp(p2c::q8_to_discs(s.td_anchor_q8), -64.0, 64.0);
+            } else {
+                const double leaf_d = std::clamp(p2c::q8_to_discs(s.leaf_val_q8), -64.0, 64.0);
+                const double td_d   = std::clamp(p2c::q8_to_discs(s.td_anchor_q8), -64.0, 64.0);
+                const bool is_offpol = (s.flags & p2c::S32_OFFPOLICY_TRUNC) != 0u;
+                if (!is_offpol && std::abs(leaf_d - td_d) > 14.0) {
+                    ++outliers_skipped;
+                    continue;
+                }
+                y = is_offpol ? leaf_d : (0.7 * leaf_d + 0.3 * td_d);
+            }
+
+            if (!seen_keys.insert(key).second) continue;
+
+            uint32_t off[kPats];
+            p2c::eval::EndgameMoEval::compute_offsets_v3(s.P, s.O, off);
+            CompactSampleMid cs{};
+            for (int p = 0; p < kPats; ++p) {
+                cs.local_c[p] = static_cast<uint16_t>(cmap[off[p]] - po[static_cast<size_t>(p)]);
+            }
+            cs.y_q2 = static_cast<int8_t>(std::clamp<long>(std::lround(y * 2.0), -127L, 127L));
+            cs.ply = static_cast<uint8_t>(ply);
+            const double close_w = 1.0 / (1.0 + (y / 16.0) * (y / 16.0));
+            cs.weight_q6 = static_cast<uint8_t>(std::clamp<long>(std::lround(close_w * 64.0), 1L, 255L));
+            cs.pad = 0u;
+
+            if (is_val) {
+                val_samples[static_cast<size_t>(st)].push_back(cs);
+            } else {
+                train_samples[static_cast<size_t>(st)].push_back(cs);
+            }
+        }
+    }
+
+    size_t total_train = 0, total_val = 0;
+    for (int st = 0; st < kStages; ++st) {
+        total_train += train_samples[static_cast<size_t>(st)].size();
+        total_val   += val_samples[static_cast<size_t>(st)].size();
+    }
+    if (total_train < 64u) {
+        std::fprintf(stderr, "Error: insufficient midgame [0..59] samples (train=%zu, val=%zu)\n",
+                     total_train, total_val);
+        return 1;
+    }
+
+    const double extract_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("TrainMidMo (6-stage): train=%zu val=%zu (scanned=%llu, outliers=%llu, %.2fs)\n",
+                total_train, total_val,
+                static_cast<unsigned long long>(scanned_total),
+                static_cast<unsigned long long>(outliers_skipped),
+                extract_sec);
+
+    p2c::eval::MidMoEval mo;
+    mo.init();
+
+    struct StageMetrics {
+        double fp_val_mae    = 0.0;
+        double quant_val_mae = 0.0;
+        double q_abs_sum     = 0.0;
+        double q_sq_sum      = 0.0;
+        double qdiff_sq_sum  = 0.0;
+        size_t val_cnt       = 0;
+        float  bias0         = 0.0f;
+        float  bias1         = 0.0f;
+    };
+    std::array<StageMetrics, kStages> stage_metrics{};
+
+    const float lr_f    = static_cast<float>(base_lr);
+    const float delta_f = static_cast<float>(huber_delta);
+    constexpr float kL2 = 1e-5f;
+
+    std::atomic<int> next_stage{0};
+    const int worker_cnt = std::min(nthreads, kStages);
+    const auto t_train0 = std::chrono::steady_clock::now();
+
+    auto train_worker = [&]() {
+        std::vector<float> w_fp(static_cast<size_t>(kStates), 0.0f);
+        std::vector<float> g2_fp(static_cast<size_t>(kStates), 0.0f);
+        std::vector<uint32_t> order;
+
+        while (true) {
+            const int st = next_stage.fetch_add(1, std::memory_order_relaxed);
+            if (st >= kStages) break;
+
+            const auto& tr = train_samples[static_cast<size_t>(st)];
+            const auto& va = val_samples[static_cast<size_t>(st)];
+            std::fill(w_fp.begin(), w_fp.end(), 0.0f);
+            std::fill(g2_fp.begin(), g2_fp.end(), 0.0f);
+
+            struct ParityBias {
+                float b  = 0.0f;
+                float g2 = 0.0f;
+            };
+            ParityBias pb[2]{};
+
+            if (!tr.empty()) {
+                order.resize(tr.size());
+                for (size_t i = 0; i < tr.size(); ++i) order[i] = static_cast<uint32_t>(i);
+
+                for (int ep = 1; ep <= epochs; ++ep) {
+                    const uint64_t seed = 0xA1D30000ULL
+                        + static_cast<uint64_t>(st) * 0x10000ULL
+                        + static_cast<uint64_t>(ep) * 0x9E3779B97F4A7C15ULL;
+                    std::mt19937_64 rng(seed);
+                    std::shuffle(order.begin(), order.end(), rng);
+
+                    for (uint32_t sidx : order) {
+                        const auto& s = tr[sidx];
+                        const int par = s.ply & 1;
+                        float pred = pb[par].b;
+                        for (int p = 0; p < kPats; ++p) {
+                            pred += w_fp[po[static_cast<size_t>(p)] + s.local_c[p]];
+                        }
+                        const float y     = static_cast<float>(s.y_q2) * 0.5f;
+                        const float w_s   = static_cast<float>(s.weight_q6) * (1.0f / 64.0f);
+                        const float diff  = pred - y;
+                        const float adiff = std::abs(diff);
+                        const float h_g   = (adiff <= delta_f) ? diff : (diff > 0.0f ? delta_f : -delta_f);
+                        const float g_b   = w_s * h_g;
+
+                        const float gb2 = pb[par].g2 + g_b * g_b;
+                        pb[par].g2 = gb2;
+                        pb[par].b -= lr_f * g_b / std::sqrt(gb2 + 1e-6f);
+
+                        for (int p = 0; p < kPats; ++p) {
+                            const uint32_t idx = po[static_cast<size_t>(p)] + s.local_c[p];
+                            const float wi  = w_fp[idx];
+                            const float gi  = g_b + kL2 * wi;
+                            const float acc = g2_fp[idx] + gi * gi;
+                            g2_fp[idx] = acc;
+                            w_fp[idx]  = wi - lr_f * gi / std::sqrt(acc + 1e-6f);
+                        }
+                    }
+                }
+            }
+
+            mo.bias[st][0] = static_cast<int32_t>(std::lround(static_cast<double>(pb[0].b) * 8.0));
+            mo.bias[st][1] = static_cast<int32_t>(std::lround(static_cast<double>(pb[1].b) * 8.0));
+            int8_t* dst_w = mo.weights.data() + static_cast<size_t>(st) * static_cast<size_t>(kStates);
+            for (int s = 0; s < kStates; ++s) {
+                if (cmap[static_cast<size_t>(s)] == static_cast<uint32_t>(s)) {
+                    const long q = std::lround(static_cast<double>(w_fp[static_cast<size_t>(s)]) * 8.0);
+                    dst_w[s] = static_cast<int8_t>(std::clamp<long>(q, -127L, 127L));
+                }
+            }
+
+            StageMetrics m{};
+            m.val_cnt = va.size();
+            m.bias0   = pb[0].b;
+            m.bias1   = pb[1].b;
+            if (!va.empty()) {
+                double fp_abs = 0.0;
+                for (const auto& s : va) {
+                    const int par = s.ply & 1;
+                    float pred_fp = pb[par].b;
+                    int32_t sum_q = mo.bias[st][par];
+                    for (int p = 0; p < kPats; ++p) {
+                        const uint32_t idx = po[static_cast<size_t>(p)] + s.local_c[p];
+                        pred_fp += w_fp[idx];
+                        sum_q   += static_cast<int32_t>(dst_w[idx]);
+                    }
+                    const double pred_q = static_cast<double>(
+                        std::clamp<int32_t>(sum_q * 16, -p2c::SCORE_MAX, p2c::SCORE_MAX))
+                        / static_cast<double>(p2c::SCORE_UNIT);
+                    const double y = static_cast<double>(s.y_q2) * 0.5;
+                    const double err_fp = static_cast<double>(pred_fp) - y;
+                    const double err_q  = pred_q - y;
+                    const double qd     = pred_q - static_cast<double>(pred_fp);
+                    fp_abs         += std::abs(err_fp);
+                    m.q_abs_sum    += std::abs(err_q);
+                    m.q_sq_sum     += err_q * err_q;
+                    m.qdiff_sq_sum += qd * qd;
+                }
+                const double inv = 1.0 / static_cast<double>(va.size());
+                m.fp_val_mae    = fp_abs * inv;
+                m.quant_val_mae = m.q_abs_sum * inv;
+            }
+            stage_metrics[static_cast<size_t>(st)] = m;
+        }
+    };
+
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(std::max(0, worker_cnt - 1)));
+    for (int t = 1; t < worker_cnt; ++t) {
+        workers.emplace_back(train_worker);
+    }
+    train_worker();
+    for (auto& th : workers) th.join();
+
+    mo.symmetrize();
+    mo.loaded = true;
+
+    if (!mo.save(out_path)) {
+        std::fprintf(stderr, "Error: failed to save MidMoEval to '%s'\n", out_path.c_str());
+        return 1;
+    }
+
+    double tot_q_abs = 0.0, tot_q_sq = 0.0, tot_qd_sq = 0.0;
+    size_t tot_vc = 0;
+    for (int st = 0; st < kStages; ++st) {
+        const auto& m = stage_metrics[static_cast<size_t>(st)];
+        std::printf("  stage %d (ply %2d..%2d): train=%7zu val=%5zu | val_MAE=%.3f quant_MAE=%.3f bias=[%.3f, %.3f]\n",
+                    st, st * 10, st * 10 + 9,
+                    train_samples[static_cast<size_t>(st)].size(), m.val_cnt,
+                    m.fp_val_mae, m.quant_val_mae, m.bias0, m.bias1);
+        tot_q_abs += m.q_abs_sum;
+        tot_q_sq  += m.q_sq_sum;
+        tot_qd_sq += m.qdiff_sq_sum;
+        tot_vc    += m.val_cnt;
+    }
+    const double q_mae  = (tot_vc > 0) ? (tot_q_abs / static_cast<double>(tot_vc)) : 0.0;
+    const double q_rmse = (tot_vc > 0) ? std::sqrt(tot_q_sq / static_cast<double>(tot_vc)) : 0.0;
+    const double qg_rms = (tot_vc > 0) ? std::sqrt(tot_qd_sq / static_cast<double>(tot_vc)) : 0.0;
+    const double train_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_train0).count();
+    std::printf("Saved MIDMO3 (6-stage, %.2f KiB) to '%s' | quant_val_MAE=%.3f quant_val_RMSE=%.3f QuantGate_RMS=%.4f discs (%.2fs)\n",
+                static_cast<double>(mo.weights.byte_size()) / 1024.0,
+                out_path.c_str(), q_mae, q_rmse, qg_rms, train_sec);
+    return 0;
+}
+
 inline int cmd_train_eg_mo(const ArgParser& ap) {
+    if (ap.has_flag("--v3")) {
+        return cmd_train_eg_mo_v3(ap);
+    }
     if (ap.has_flag("--v1")) {
         return cmd_train_eg_mo_v1(ap);
     }
@@ -1860,7 +2763,7 @@ inline int cmd_train_eofm(const ArgParser& ap) {
     cfg.phase2b_epochs  = ap.get_int("--phase2b-epochs", 4);
     cfg.sigma_epochs    = ap.get_int("--sigma-epochs", 8);
     cfg.p1_lr_start     = static_cast<float>(ap.get_double("--p1-lr", 0.030));
-    cfg.p1_lr_end       = static_cast<float>(ap.get_double("--p1-lr-end", 0.005));
+    cfg.p1_lr_end       = static_cast<float>(ap.get_double("--p1-lr-end", 0.002));
     cfg.p2_lr_start     = static_cast<float>(ap.get_double("--p2-lr", 0.015));
     cfg.p2_lr_end       = static_cast<float>(ap.get_double("--p2-lr-end", 0.001));
     cfg.p2_lin_lr_ratio = static_cast<float>(ap.get_double("--p2-lin-lr-ratio", 0.50));
@@ -1884,6 +2787,204 @@ inline int cmd_train_eofm(const ArgParser& ap) {
                 rep.saved ? 1 : 0,
                 rep.elapsed_sec);
     return rep.saved ? 0 : 1;
+}
+
+
+inline int cmd_train_p2core(const ArgParser& ap) {
+    const std::string ring_v2_p        = ap.get_str("--ring-v2", "");
+    const std::string ring_v2_extra_p  = ap.get_str("--ring-v2-extra", "");
+    const std::string ring_v2_extra2_p = ap.get_str("--ring-v2-extra2", "");
+    const std::string ring_v2_dag_p    = ap.get_str("--ring-v2-dag", "");
+    const std::string arch            = ap.get_str("--arch", "v1");
+    const std::string out_p2z         = ap.get_str("--out", "p2core_v1.p2z");
+    const uint64_t    ring_cap        = ap.get_u64("--ring-cap", 0ULL);
+    if (ring_v2_p.empty()) {
+        std::fprintf(stderr, "Error: train-p2core requires --ring-v2 <path>\n");
+        return 1;
+    }
+    if (arch != "v1" && arch != "v2" && arch != "v3") {
+        std::fprintf(stderr, "Error: train-p2core --arch must be 'v1', 'v2', or 'v3' (got '%s')\n", arch.c_str());
+        return 1;
+    }
+    p2c::train::MmapRingBufferV2 ring_v2;
+    if (!ring_v2.open(ring_v2_p, ring_cap, false, true) || ring_v2.size() == 0) {
+        std::fprintf(stderr, "Error: failed to open v2 ring buffer '%s'\n", ring_v2_p.c_str());
+        return 1;
+    }
+    p2c::train::MmapRingBufferV2 ring_v2_extra;
+    const p2c::train::MmapRingBufferV2* extra_ptr = nullptr;
+    if (!ring_v2_extra_p.empty()) {
+        if (!ring_v2_extra.open(ring_v2_extra_p, 0ULL, false, true) || ring_v2_extra.size() == 0) {
+            std::fprintf(stderr, "Error: failed to open extra v2 ring buffer '%s'\n", ring_v2_extra_p.c_str());
+            return 1;
+        }
+        extra_ptr = &ring_v2_extra;
+    }
+    p2c::train::MmapRingBufferV2 ring_v2_extra2;
+    const p2c::train::MmapRingBufferV2* extra2_ptr = nullptr;
+    if (!ring_v2_extra2_p.empty()) {
+        if (!ring_v2_extra2.open(ring_v2_extra2_p, 0ULL, false, true) || ring_v2_extra2.size() == 0) {
+            std::fprintf(stderr, "Error: failed to open extra2 v2 ring buffer '%s'\n", ring_v2_extra2_p.c_str());
+            return 1;
+        }
+        extra2_ptr = &ring_v2_extra2;
+    }
+    p2c::train::MmapRingBufferV2 ring_v2_dag;
+    const p2c::train::MmapRingBufferV2* dag_ptr = nullptr;
+    if (!ring_v2_dag_p.empty()) {
+        if (!ring_v2_dag.open(ring_v2_dag_p, 0ULL, false, true) || ring_v2_dag.size() == 0) {
+            std::fprintf(stderr, "Error: failed to open dag v2 ring buffer '%s'\n", ring_v2_dag_p.c_str());
+            return 1;
+        }
+        dag_ptr = &ring_v2_dag;
+    }
+    if (fs::path(out_p2z).has_parent_path()) {
+        fs::create_directories(fs::path(out_p2z).parent_path());
+    }
+
+    p2c::train::P2CoreTrainConfig cfg{};
+    cfg.num_threads   = ap.get_int("--threads", 4);
+    cfg.batch_size    = ap.get_int("--batch", 4096);
+    cfg.num_stages    = ap.get_int("--num-stages", 22);
+    cfg.phase1_epochs = ap.get_int("--phase1-epochs", 6);
+    cfg.phase2_epochs = ap.get_int("--phase2-epochs", 4);
+    cfg.sigma_epochs  = ap.get_int("--sigma-epochs", 6);
+    cfg.p1_lr_start   = static_cast<float>(ap.get_double("--p1-lr", 0.025));
+    cfg.p1_lr_end     = static_cast<float>(ap.get_double("--p1-lr-end", 0.001));
+    cfg.p2_lr_start   = static_cast<float>(ap.get_double("--p2-lr", 0.010));
+    cfg.p2_lr_end     = static_cast<float>(ap.get_double("--p2-lr-end", 0.001));
+    cfg.sigma_lr      = static_cast<float>(ap.get_double("--sigma-lr", 0.025));
+    cfg.l2_reg        = static_cast<float>(ap.get_double("--l2-reg", 2.5e-4));
+    cfg.parent_l2_reg = static_cast<float>(ap.get_double("--parent-l2-reg", 1.0e-4));
+    cfg.wd_mid22      = static_cast<float>(ap.get_double("--wd-mid22", 1.5e-4));
+    cfg.wd_fine60     = static_cast<float>(ap.get_double("--wd-fine60", 4.0e-4));
+    cfg.pair_weight   = static_cast<float>(ap.get_double("--pair-weight", 0.25));
+    cfg.gen_half_life = static_cast<float>(ap.get_double("--gen-half-life", 0.0));
+    cfg.gen_min_weight = static_cast<float>(ap.get_double("--gen-min-weight", 0.20));
+    cfg.use_wdl_loss   = !ap.has_flag("--no-wdl-loss");
+    cfg.recent_ratio   = static_cast<float>(ap.get_double("--recent-ratio", 0.0));
+    cfg.recent_window  = ap.get_u64("--recent-window", 0ULL);
+    cfg.train_nl_head  = !ap.has_flag("--no-nl-head");
+    cfg.train_sigma   = !ap.has_flag("--no-sigma");
+    cfg.apply_unit_slope     = ap.has_flag("--unit-slope");
+    cfg.use_pcg              = (ap.get_str("--optimizer", "adamw") == "pcg");
+    cfg.pcg_outer            = ap.get_int("--pcg-outer", 6);
+    cfg.pcg_inner            = ap.get_int("--pcg-inner", 12);
+    cfg.tail_window          = ap.get_u64("--tail-window", 0ULL);
+    cfg.old_weight           = static_cast<float>(ap.get_double("--old-weight", 0.25));
+    cfg.d4_leaf_weight       = static_cast<float>(ap.get_double("--d4-leaf-weight", 0.15));
+    cfg.skip_d4_leaves       = ap.has_flag("--skip-d4-leaves");
+    cfg.pcg_close_weight     = ap.has_flag("--pcg-close-weight");
+    cfg.pcg_wdl_alpha        = static_cast<float>(ap.get_double("--pcg-wdl-alpha", 0.15));
+    cfg.pcg_lam0             = static_cast<float>(ap.get_double("--pcg-lam0", 3.0));
+    cfg.pcg_lameven          = static_cast<float>(ap.get_double("--pcg-lameven", 16.0));
+    cfg.pcg_lamodd           = static_cast<float>(ap.get_double("--pcg-lamodd", 2.0));
+    cfg.pcg_hier             = !ap.has_flag("--no-pcg-hier");
+    cfg.pcg_multiscale       = !ap.has_flag("--no-pcg-multiscale");
+    cfg.pcg_child_thomas     = !ap.has_flag("--no-pcg-child-thomas");
+    const bool ms            = cfg.pcg_multiscale;
+    cfg.pcg_lam0_glob_p      = static_cast<float>(ap.get_double("--pcg-lam0-glob-p", 0.5));
+    cfg.pcg_lam0_glob_c      = static_cast<float>(ap.get_double("--pcg-lam0-glob-c", 3.0));
+    cfg.pcg_lam0_c6_p        = static_cast<float>(ap.get_double("--pcg-lam0-c6-p", 2.0));
+    cfg.pcg_lam0_c6_c        = static_cast<float>(ap.get_double("--pcg-lam0-c6-c", 10.0));
+    cfg.pcg_lam_c6_adj       = static_cast<float>(ap.get_double("--pcg-lam-c6-adj", 12.0));
+    cfg.pcg_lam0_parent      = static_cast<float>(ap.get_double("--pcg-lam0-parent", ms ? 6.0 : 1.0));
+    cfg.pcg_lameven_parent   = static_cast<float>(ap.get_double("--pcg-lameven-parent", 30.0));
+    cfg.pcg_lam0_child       = static_cast<float>(ap.get_double("--pcg-lam0-child", ms ? 24.0 : 6.0));
+    cfg.pcg_lameven_child    = static_cast<float>(ap.get_double("--pcg-lameven-child", 24.0));
+    cfg.pcg_lam0_small       = static_cast<float>(ap.get_double("--pcg-lam0-small", ms ? 8.0 : 2.0));
+    cfg.pcg_lam0_surplus     = static_cast<float>(ap.get_double("--pcg-lam0-surplus", 0.75));
+    cfg.pcg_pair_bounded     = !ap.has_flag("--pcg-pair-legacy");
+    cfg.pcg_pair_weight      = static_cast<float>(ap.get_double("--pcg-pair-weight", 0.25));
+    cfg.pcg_pair_delta       = static_cast<float>(ap.get_double("--pcg-pair-delta", 2.0));
+    cfg.pcg_pair_over_eps    = static_cast<float>(ap.get_double("--pcg-pair-over-eps", 0.10));
+    cfg.pcg_pair_tau         = static_cast<float>(ap.get_double("--pcg-pair-tau", 3.0));
+    cfg.continuous_w_fin     = !ap.has_flag("--legacy-w-fin");
+    cfg.extra_tail_window    = ap.get_u64("--extra-tail-window", 0ULL);
+    cfg.extra_weight         = static_cast<float>(ap.get_double("--extra-weight", 1.0));
+    cfg.extra_skip_d4_leaves = ap.has_flag("--extra-skip-d4-leaves");
+    cfg.extra2_tail_window   = ap.get_u64("--extra2-tail-window", 0ULL);
+    cfg.extra2_weight        = static_cast<float>(ap.get_double("--extra2-weight", 1.0));
+    cfg.extra2_skip_d4_leaves = ap.has_flag("--extra2-skip-d4-leaves");
+    cfg.no_d4_leaf_boost     = ap.has_flag("--no-d4-leaf-boost");
+    cfg.dag_weight           = static_cast<float>(ap.get_double("--dag-weight", 1.0));
+    cfg.dag_replace_ply      = ap.get_int("--dag-replace-ply", 9);
+    cfg.mlp_complete         = ap.has_flag("--mlp-complete");
+    cfg.mlp_hidden           = ap.get_int("--mlp-hidden", 48);
+    cfg.mlp_epochs           = ap.get_int("--mlp-epochs", 25);
+    cfg.mlp_min_obs          = ap.get_int("--mlp-min-obs", 5);
+    cfg.mlp_kappa            = static_cast<float>(ap.get_double("--mlp-kappa", -1.0));
+    cfg.mlp_map_pcg          = !ap.has_flag("--no-mlp-map-pcg");
+    cfg.mlp_map_inner        = ap.get_int("--mlp-map-inner", 10);
+    cfg.enable_qat           = !ap.has_flag("--no-qat");
+    cfg.qat_epochs           = ap.get_int("--qat-epochs", 2);
+    cfg.qat_lr_start         = static_cast<float>(ap.get_double("--qat-lr", 0.004));
+    cfg.qat_lr_end           = static_cast<float>(ap.get_double("--qat-lr-end", 0.0004));
+    cfg.qat_pair_weight      = static_cast<float>(ap.get_double("--qat-pair-weight", 0.40));
+    cfg.qat_anchor_reg       = static_cast<float>(ap.get_double("--qat-anchor-reg", 5.0e-4));
+    cfg.qat_sat_penalty      = static_cast<float>(ap.get_double("--qat-sat-penalty", 0.05));
+    cfg.qat_stage_shifts     = !ap.has_flag("--no-qat-stage-shifts");
+    cfg.seed                 = ap.get_u64("--seed", 0xC0DE6401ULL);
+
+    p2c::train::P2CorePipelineReport rep{};
+    if (arch == "v3") {
+        p2c::train::P2CoreV3Trainer trainer(cfg.seed);
+        rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr, dag_ptr, extra2_ptr);
+    } else if (arch == "v2") {
+        p2c::train::P2CoreV2Trainer trainer(cfg.seed);
+        rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr, dag_ptr, extra2_ptr);
+    } else {
+        p2c::train::P2CoreTrainer trainer(cfg.seed);
+        rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr, dag_ptr, extra2_ptr);
+    }
+    const int report_stages = (cfg.num_stages == 60) ? 60 : p2c::eval::P2CoreEval::kDefaultStages;
+    std::printf("TrainP2Core: Train=%llu Val=%llu | P1(MAE=%.3f mid20_30=%.3f) -> P2(MAE=%.3f mid20_30=%.3f PairAcc=%.4f nl_stages=%d/%d) | SigRMSE=%.3f | QuantRMS=%.4f (%s) QuantVal(MAE=%.3f mid20_30=%.3f PairAcc=%.4f)",
+                static_cast<unsigned long long>(rep.train_count),
+                static_cast<unsigned long long>(rep.val_count),
+                rep.phase1_val.overall_mae_discs,
+                rep.phase1_val.mid20_30_mae,
+                rep.phase2_val.overall_mae_discs,
+                rep.phase2_val.mid20_30_mae,
+                rep.phase2_val.pair_acc,
+                rep.nl_stages_enabled, report_stages,
+                rep.sigma_rmse_discs,
+                rep.quant_rms_discs,
+                rep.quant_passed ? "PASS" : "WARN",
+                rep.quant_val.overall_mae_discs,
+                rep.quant_val.mid20_30_mae,
+                rep.quant_val.pair_acc);
+    if (arch == "v3") {
+        std::printf(" Shifts(A=%.2f B=%.2f C=%.2f)", rep.avg_shift_a, rep.avg_shift_b, rep.avg_shift_c);
+    }
+    std::printf(" saved=%d (%.1fs)\n", rep.saved ? 1 : 0, rep.elapsed_sec);
+    return rep.saved ? 0 : 1;
+}
+
+inline int cmd_convert_eofm_to_p2core(const ArgParser& ap) {
+    const std::string in_p2z  = ap.get_str("--in", "");
+    const std::string out_p2z = ap.get_str("--out", "");
+    if (in_p2z.empty() || out_p2z.empty()) {
+        std::fprintf(stderr, "Error: convert-eofm-to-p2core requires --in <eofm.p2z> --out <p2core.p2z>\n");
+        return 1;
+    }
+    auto src = std::make_shared<p2c::eval::EoFmEval::Weights>();
+    if (!src->load_p2z(in_p2z)) {
+        std::fprintf(stderr, "Error: failed to load EoFm weights from '%s'\n", in_p2z.c_str());
+        return 1;
+    }
+    auto dst = p2c::eval::P2CoreEval::convert_from_eofm(*src);
+    if (fs::path(out_p2z).has_parent_path()) {
+        fs::create_directories(fs::path(out_p2z).parent_path());
+    }
+    if (!dst->save(out_p2z)) {
+        std::fprintf(stderr, "Error: failed to save P2Core weights to '%s'\n", out_p2z.c_str());
+        return 1;
+    }
+    std::printf("Converted EoFm '%s' (%.2f MiB) -> P2Core '%s' (%.2f MiB, %.1f KiB/stage)\n",
+                in_p2z.c_str(), static_cast<double>(src->memory_bytes()) / (1024.0 * 1024.0),
+                out_p2z.c_str(), static_cast<double>(dst->memory_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(sizeof(p2c::eval::P2CoreEval::StageTable)) / 1024.0);
+    return 0;
 }
 
 inline int cmd_calibrate_fastgate(const ArgParser& ap) {
@@ -1954,6 +3055,18 @@ inline std::shared_ptr<const p2c::eval::EndgameMoEval> load_eg_mo_file(const std
     return mo;
 }
 
+inline std::shared_ptr<const p2c::eval::MidMoEval> load_mid_mo_file(const std::string& path, bool& ok) {
+    ok = true;
+    if (path.empty()) return nullptr;
+    auto mo = std::make_shared<p2c::eval::MidMoEval>();
+    if (!mo->load(path)) {
+        std::fprintf(stderr, "Error: failed to load MidMoEval '%s'\n", path.c_str());
+        ok = false;
+        return nullptr;
+    }
+    return mo;
+}
+
 inline int cmd_arena(const ArgParser& ap) {
     ModelKind mk_cand = ModelKind::CandB8;
     ModelKind mk_base = ModelKind::Null;
@@ -1972,14 +3085,19 @@ inline int cmd_arena(const ArgParser& ap) {
     const std::string fg_shared  = ap.get_str("--fg-csv", "");
     const std::string cand_fg_p  = ap.get_str("--cand-fg-csv", fg_shared);
     const std::string base_fg_p  = ap.get_str("--base-fg-csv", fg_shared);
-    const std::string mo_shared  = ap.get_str("--eg-mo", "");
-    const std::string cand_mo_p  = ap.get_str("--cand-eg-mo", mo_shared);
-    const std::string base_mo_p  = ap.get_str("--base-eg-mo", mo_shared);
+    const std::string mo_shared      = ap.get_str("--eg-mo", "");
+    const std::string cand_mo_p      = ap.get_str("--cand-eg-mo", mo_shared);
+    const std::string base_mo_p      = ap.get_str("--base-eg-mo", mo_shared);
+    const std::string mid_mo_shared  = ap.get_str("--mid-mo", "");
+    const std::string cand_mid_mo_p  = ap.get_str("--cand-mid-mo", mid_mo_shared);
+    const std::string base_mid_mo_p  = ap.get_str("--base-mid-mo", mid_mo_shared);
 
-    bool mo_ok1 = true, mo_ok2 = true;
-    auto cand_mo = load_eg_mo_file(cand_mo_p, mo_ok1);
-    auto base_mo = load_eg_mo_file(base_mo_p, mo_ok2);
-    if (!mo_ok1 || !mo_ok2) return 1;
+    bool mo_ok1 = true, mo_ok2 = true, mid_ok1 = true, mid_ok2 = true;
+    auto cand_mo     = load_eg_mo_file(cand_mo_p, mo_ok1);
+    auto base_mo     = load_eg_mo_file(base_mo_p, mo_ok2);
+    auto cand_mid_mo = load_mid_mo_file(cand_mid_mo_p, mid_ok1);
+    auto base_mid_mo = load_mid_mo_file(base_mid_mo_p, mid_ok2);
+    if (!mo_ok1 || !mo_ok2 || !mid_ok1 || !mid_ok2) return 1;
 
     auto openings = p2c::arena::load_xot_openings(xot_p);
     if (openings.empty()) {
@@ -1989,10 +3107,16 @@ inline int cmd_arena(const ArgParser& ap) {
     p2c::search::MpcTable cand_mpc, base_mpc;
     const p2c::search::MpcTable* cand_mpc_ptr = nullptr;
     const p2c::search::MpcTable* base_mpc_ptr = nullptr;
+    const double shared_eg_c0 = ap.get_double("--eg-mpc-c0", 0.0);
+    const double cand_eg_c0   = ap.get_double("--cand-eg-mpc-c0", shared_eg_c0);
+    const double base_eg_c0   = ap.get_double("--base-eg-mpc-c0", shared_eg_c0);
     if (!cand_mpc_p.empty()) {
         if (!p2c::train::load_calibrated_mpc(cand_mpc_p, cand_mpc)) {
             std::fprintf(stderr, "Error: failed to load candidate MPC CSV '%s'\n", cand_mpc_p.c_str());
             return 1;
+        }
+        if (cand_eg_c0 > 0.0) {
+            cand_mpc.override_param_eg_c0(static_cast<float>(cand_eg_c0), 1.0f);
         }
         cand_mpc_ptr = &cand_mpc;
     }
@@ -2000,6 +3124,9 @@ inline int cmd_arena(const ArgParser& ap) {
         if (!p2c::train::load_calibrated_mpc(base_mpc_p, base_mpc)) {
             std::fprintf(stderr, "Error: failed to load baseline MPC CSV '%s'\n", base_mpc_p.c_str());
             return 1;
+        }
+        if (base_eg_c0 > 0.0) {
+            base_mpc.override_param_eg_c0(static_cast<float>(base_eg_c0), 1.0f);
         }
         base_mpc_ptr = &base_mpc;
     }
@@ -2018,7 +3145,7 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.endgame_empties          = ap.get_int("--endgame", 12);
     cfg.endgame_mpc_empties      = ap.get_int("--endgame-mpc", 0);
     cfg.endgame_mpc_t            = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
-    cfg.endgame_mpc_leaf_exact   = ap.get_int("--endgame-mpc-leaf", 16);
+    cfg.endgame_mpc_leaf_exact   = ap.get_int("--endgame-mpc-leaf", 12);
     cfg.cand_endgame_wld_empties = ap.get_int("--cand-endgame-wld", shared_wld);
     cfg.base_endgame_wld_empties = ap.get_int("--base-endgame-wld", shared_wld);
     cfg.cand_multi_stage_mpc     = shared_mmpc || ap.has_flag("--cand-multi-mpc");
@@ -2030,6 +3157,9 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.fast_gate_mult           = static_cast<float>(ap.get_double("--fast-gate-mult", 2.5));
     cfg.cand_fast_move_order     = shared_fmo || ap.has_flag("--cand-fast-mo");
     cfg.base_fast_move_order     = shared_fmo || ap.has_flag("--base-fast-mo");
+    const bool shared_en_lmr     = shared_lmr || ap.has_flag("--enable-lmr");
+    const bool cand_en_lmr       = shared_en_lmr || ap.has_flag("--cand-mid-lmr") || ap.has_flag("--cand-enable-lmr");
+    const bool base_en_lmr       = shared_en_lmr || ap.has_flag("--base-mid-lmr") || ap.has_flag("--base-enable-lmr");
     cfg.cand_midgame_lmr_v2      = shared_lmr || ap.has_flag("--cand-mid-lmr");
     cfg.base_midgame_lmr_v2      = shared_lmr || ap.has_flag("--base-mid-lmr");
     const bool shared_eg_lad     = ap.has_flag("--eg-ladder");
@@ -2037,17 +3167,45 @@ inline int cmd_arena(const ArgParser& ap) {
     const bool shared_no_rec     = ap.has_flag("--mpc-no-rec");
     cfg.cand_endgame_ladder      = shared_eg_lad || ap.has_flag("--cand-eg-ladder");
     cfg.base_endgame_ladder      = shared_eg_lad || ap.has_flag("--base-eg-ladder");
-    cfg.cand_disable_lmr         = shared_no_lmr || ap.has_flag("--cand-no-lmr");
-    cfg.base_disable_lmr         = shared_no_lmr || ap.has_flag("--base-no-lmr");
+    cfg.cand_disable_lmr         = (shared_no_lmr || ap.has_flag("--cand-no-lmr")) ? true : !cand_en_lmr;
+    cfg.base_disable_lmr         = (shared_no_lmr || ap.has_flag("--base-no-lmr")) ? true : !base_en_lmr;
     cfg.cand_mpc_no_recursive    = shared_no_rec || ap.has_flag("--cand-mpc-no-rec");
     cfg.base_mpc_no_recursive    = shared_no_rec || ap.has_flag("--base-mpc-no-rec");
+    const bool shared_mid_rec    = ap.has_flag("--mid-mpc-rec");
+    cfg.cand_mid_mpc_recursive   = shared_mid_rec || ap.has_flag("--cand-mid-mpc-rec");
+    cfg.base_mid_mpc_recursive   = shared_mid_rec || ap.has_flag("--base-mid-mpc-rec");
+    cfg.d1_skip_moves_empties    = ap.get_int("--d1-skip-moves-emp", 20);
+    cfg.d2_tt_probe              = !ap.has_flag("--no-d2-tt-probe");
+    cfg.static_mpc_d2_t_offset   = static_cast<float>(ap.get_double("--d2-mpc-offset", 0.35));
+    cfg.mid_mpc_d3               = !ap.has_flag("--no-mid-mpc-d3");
+    cfg.mo_1ply_top_k            = ap.get_int("--mo-1ply-top-k", 5);
+    cfg.etc_min_depth            = ap.get_int("--etc-min-depth", 6);
     cfg.cand_mo_eval             = cand_mo;
     cfg.base_mo_eval             = base_mo;
+    cfg.cand_mid_mo_eval         = cand_mid_mo;
+    cfg.base_mid_mo_eval         = base_mid_mo;
     cfg.num_threads              = ap.get_int("--threads", 4);
     cfg.tt_mb               = static_cast<size_t>(ap.get_int("--tt-mb", 32));
     cfg.smp                 = ap.has_flag("--smp");
     cfg.mpc_enabled         = (cand_mpc_ptr != nullptr || base_mpc_ptr != nullptr);
     cfg.mpc_t_base          = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
+    const std::string shared_params_p = ap.get_str("--params-file", "");
+    cfg.cand_params_file    = ap.get_str("--cand-params-file", shared_params_p);
+    cfg.base_params_file    = ap.get_str("--base-params-file", shared_params_p);
+    if (!cfg.cand_params_file.empty()) {
+        p2c::search::SearchConfig probe{};
+        if (!p2c::search::load_search_params_file(cfg.cand_params_file, probe)) {
+            std::fprintf(stderr, "Error: failed to load --cand-params-file '%s'\n", cfg.cand_params_file.c_str());
+            return 1;
+        }
+    }
+    if (!cfg.base_params_file.empty()) {
+        p2c::search::SearchConfig probe{};
+        if (!p2c::search::load_search_params_file(cfg.base_params_file, probe)) {
+            std::fprintf(stderr, "Error: failed to load --base-params-file '%s'\n", cfg.base_params_file.c_str());
+            return 1;
+        }
+    }
     cfg.sprt.elo0           = ap.get_double("--elo0", 0.0);
     cfg.sprt.elo1           = ap.get_double("--elo1", 15.0);
     cfg.sprt.max_games      = ap.get_int("--max-games", 600);
@@ -2087,18 +3245,24 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     const std::string mpc_p   = ap.get_str("--mpc-csv", "");
     const std::string pwl_p   = ap.get_str("--pwl-csv", "");
     const std::string fg_p    = ap.get_str("--fg-csv", "");
-    const std::string mo_p    = ap.get_str("--eg-mo", "");
+    const std::string mo_p     = ap.get_str("--eg-mo", "");
+    const std::string mid_mo_p = ap.get_str("--mid-mo", "");
 
-    bool mo_ok = true;
-    auto mo_eval = load_eg_mo_file(mo_p, mo_ok);
-    if (!mo_ok) return 1;
+    bool mo_ok = true, mid_mo_ok = true;
+    auto mo_eval     = load_eg_mo_file(mo_p, mo_ok);
+    auto mid_mo_eval = load_mid_mo_file(mid_mo_p, mid_mo_ok);
+    if (!mo_ok || !mid_mo_ok) return 1;
 
     auto openings = p2c::arena::load_xot_openings(xot_p);
     if (openings.empty()) openings = p2c::arena::generate_xot_openings(300);
 
     p2c::search::MpcTable mpc;
     const p2c::search::MpcTable* mpc_ptr = nullptr;
+    const double eg_mpc_c0 = ap.get_double("--eg-mpc-c0", 0.0);
     if (!mpc_p.empty() && p2c::train::load_calibrated_mpc(mpc_p, mpc)) {
+        if (eg_mpc_c0 > 0.0) {
+            mpc.override_param_eg_c0(static_cast<float>(eg_mpc_c0), 1.0f);
+        }
         mpc_ptr = &mpc;
     }
 
@@ -2133,7 +3297,7 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.endgame_wld_empties    = ap.get_int("--endgame-wld", 0);
     cfg.endgame_mpc_empties    = ap.get_int("--endgame-mpc", 0);
     cfg.endgame_mpc_t          = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
-    cfg.endgame_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", 16);
+    cfg.endgame_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", 12);
     cfg.num_threads            = ap.get_int("--threads", 4);
     cfg.tt_mb               = static_cast<size_t>(ap.get_int("--tt-mb", 32));
     cfg.mpc_enabled         = (mpc_ptr != nullptr);
@@ -2145,10 +3309,27 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.fast_move_order     = ap.has_flag("--fast-mo");
     cfg.midgame_lmr_v2      = ap.has_flag("--mid-lmr");
     cfg.endgame_ladder      = ap.has_flag("--eg-ladder");
-    cfg.disable_lmr           = ap.has_flag("--no-lmr");
+    const bool enable_lmr   = cfg.midgame_lmr_v2 || ap.has_flag("--enable-lmr");
+    cfg.disable_lmr         = ap.has_flag("--no-lmr") ? true : !enable_lmr;
     cfg.mpc_no_recursive      = ap.has_flag("--mpc-no-rec");
-    cfg.edax_restart_per_game = ap.has_flag("--edax-restart-per-game");
-    cfg.mo_eval               = mo_eval;
+    cfg.mid_mpc_recursive      = ap.has_flag("--mid-mpc-rec");
+    cfg.d1_skip_moves_empties  = ap.get_int("--d1-skip-moves-emp", 20);
+    cfg.d2_tt_probe            = !ap.has_flag("--no-d2-tt-probe");
+    cfg.static_mpc_d2_t_offset = static_cast<float>(ap.get_double("--d2-mpc-offset", 0.35));
+    cfg.mid_mpc_d3             = !ap.has_flag("--no-mid-mpc-d3");
+    cfg.mo_1ply_top_k          = ap.get_int("--mo-1ply-top-k", 5);
+    cfg.etc_min_depth          = ap.get_int("--etc-min-depth", 6);
+    cfg.edax_restart_per_game  = ap.has_flag("--edax-restart-per-game");
+    cfg.mo_eval                = mo_eval;
+    cfg.mid_mo_eval            = mid_mo_eval;
+    cfg.params_file         = ap.get_str("--params-file", "");
+    if (!cfg.params_file.empty()) {
+        p2c::search::SearchConfig probe{};
+        if (!p2c::search::load_search_params_file(cfg.params_file, probe)) {
+            std::fprintf(stderr, "Error: failed to load --params-file '%s'\n", cfg.params_file.c_str());
+            return 1;
+        }
+    }
     cfg.log_csv             = ap.get_str("--log", "");
     cfg.trace_csv           = ap.get_str("--trace-csv", "");
     cfg.gen_id              = static_cast<uint32_t>(ap.get_int("--gen", 0));
@@ -2157,6 +3338,12 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     if (!p2c::arena::EdaxProcess::is_available(cfg.edax_bin)) {
         std::fprintf(stderr, "Error: Edax binary not executable at '%s'\n", cfg.edax_bin.c_str());
         return 1;
+    }
+    if (cfg.edax_game_time_ms > 0 && cfg.edax_game_time_ms < 2500) {
+        std::fprintf(stderr,
+            "Warning: Edax 4.7 enforces minimal_needed_time=100ms/move (~1.5s/game floor); "
+            "equal-game-time-ms=%d will give Edax extra time. Use >=3000ms for strict 1:1 clock parity.\n",
+            cfg.edax_game_time_ms);
     }
 
     bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
@@ -2194,14 +3381,15 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     const std::string mpc_p   = ap.get_str("--mpc-csv", "");
     const std::string pwl_p   = ap.get_str("--pwl-csv", "");
     const std::string fg_p    = ap.get_str("--fg-csv", "");
-    const std::string mo_p    = ap.get_str("--eg-mo", "");
-    const int limit           = std::clamp(ap.get_int("--limit", 20), 1, 20);
+    const std::string mo_p     = ap.get_str("--eg-mo", "");
+    const std::string mid_mo_p = ap.get_str("--mid-mo", "");
+    const int limit            = std::clamp(ap.get_int("--limit", 20), 1, 20);
     const int eval_depth        = ap.get_int("--eval-depth", 10);
     const int eg_exact          = ap.get_int("--endgame", 0);
     const int eg_wld            = ap.get_int("--endgame-wld", 0);
     const int eg_mpc_empties    = ap.get_int("--endgame-mpc", 0);
     const float eg_mpc_t        = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
-    const int eg_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", 16);
+    const int eg_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", 12);
     const int threads           = std::max(1, ap.get_int("--threads", 4));
     const size_t tt_mb          = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 256)));
     const bool run_exact        = ap.has_flag("--exact");
@@ -2213,13 +3401,22 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     const bool fast_mo          = ap.has_flag("--fast-mo");
     const bool mid_lmr          = ap.has_flag("--mid-lmr");
     const bool eg_ladder        = ap.has_flag("--eg-ladder");
-    const bool no_lmr           = ap.has_flag("--no-lmr");
+    const bool enable_lmr       = mid_lmr || ap.has_flag("--enable-lmr");
+    const bool no_lmr           = ap.has_flag("--no-lmr") ? true : !enable_lmr;
     const bool mpc_no_rec       = ap.has_flag("--mpc-no-rec");
+    const bool mid_mpc_rec      = ap.has_flag("--mid-mpc-rec");
     const float mpc_t_base      = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
+    const int d1_skip_moves_emp = ap.get_int("--d1-skip-moves-emp", 20);
+    const bool d2_tt_probe      = !ap.has_flag("--no-d2-tt-probe");
+    const float d2_mpc_offset   = static_cast<float>(ap.get_double("--d2-mpc-offset", 0.35));
+    const bool mid_mpc_d3       = !ap.has_flag("--no-mid-mpc-d3");
+    const int mo_1ply_top_k     = ap.get_int("--mo-1ply-top-k", 5);
+    const int etc_min_depth     = ap.get_int("--etc-min-depth", 6);
 
-    bool mo_ok = true;
-    auto mo_eval = load_eg_mo_file(mo_p, mo_ok);
-    if (!mo_ok) return 1;
+    bool mo_ok = true, mid_mo_ok = true;
+    auto mo_eval     = load_eg_mo_file(mo_p, mo_ok);
+    auto mid_mo_eval = load_mid_mo_file(mid_mo_p, mid_mo_ok);
+    if (!mo_ok || !mid_mo_ok) return 1;
 
     struct FfoItem {
         int id;
@@ -2250,7 +3447,11 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
 
     p2c::search::MpcTable mpc;
     const p2c::search::MpcTable* mpc_ptr = nullptr;
+    const double eg_mpc_c0 = ap.get_double("--eg-mpc-c0", 0.0);
     if (!mpc_p.empty() && p2c::train::load_calibrated_mpc(mpc_p, mpc)) {
+        if (eg_mpc_c0 > 0.0) {
+            mpc.override_param_eg_c0(static_cast<float>(eg_mpc_c0), 1.0f);
+        }
         mpc_ptr = &mpc;
     }
 
@@ -2265,6 +3466,7 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
         p2c::search::TranspositionTable tt(tt_mb);
         p2c::search::SearchEngine<EvalT> engine(tt, mpc_ptr, ev);
         engine.set_endgame_mo(mo_eval);
+        engine.set_midgame_mo(mid_mo_eval);
 
         std::printf("=== Trained-Eval FFO Benchmark (%zu problems, eval_d=%d, mpc=%s, T=%d, exact=%d, eg_mo=%s, local_tt=%d) ===\n",
                     count, eval_depth, mpc_ptr ? "ON" : "OFF", threads, run_exact ? 1 : 0,
@@ -2297,7 +3499,14 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             sc.endgame_ladder        = eg_ladder;
             sc.disable_lmr           = no_lmr;
             sc.mpc_no_recursive      = mpc_no_rec;
-            sc.use_local_tt          = use_local_tt;
+            sc.mid_mpc_recursive      = mid_mpc_rec;
+            sc.d1_skip_moves_empties  = d1_skip_moves_emp;
+            sc.d2_tt_probe            = d2_tt_probe;
+            sc.static_mpc_d2_t_offset = d2_mpc_offset;
+            sc.mid_mpc_d3             = mid_mpc_d3;
+            sc.mo_1ply_top_k          = mo_1ply_top_k;
+            sc.etc_min_depth          = etc_min_depth;
+            sc.use_local_tt           = use_local_tt;
             const auto t0 = std::chrono::steady_clock::now();
             const auto er = engine.search(b.P, b.O, ply, sc);
             const auto t1 = std::chrono::steady_clock::now();
@@ -3161,6 +4370,124 @@ inline int cmd_evolve(const ArgParser& ap) {
     return 1;
 }
 
+inline int cmd_spsa_tune(const ArgParser& ap) {
+    ModelKind mk = ModelKind::P2CoreV3Lin;
+    if (!parse_model_kind(ap.get_str("--model", "p2core_v3_lin"), mk)) return 1;
+
+    const std::string weights  = ap.get_str("--weights", "");
+    const std::string xot_p    = ap.get_str("--xot", "data/xot_openings.txt");
+    const std::string mpc_p    = ap.get_str("--mpc-csv", "");
+    const std::string pwl_p    = ap.get_str("--pwl-csv", "");
+    const std::string fg_p     = ap.get_str("--fg-csv", "");
+    const std::string mo_p     = ap.get_str("--eg-mo", "");
+    const std::string mid_mo_p = ap.get_str("--mid-mo", "");
+    const std::string group    = ap.get_str("--group", "group1");
+
+    bool mo_ok = true, mid_mo_ok = true;
+    auto mo_eval     = load_eg_mo_file(mo_p, mo_ok);
+    auto mid_mo_eval = load_mid_mo_file(mid_mo_p, mid_mo_ok);
+    if (!mo_ok || !mid_mo_ok) return 1;
+
+    auto holdout_xot = p2c::arena::load_xot_openings(xot_p);
+    if (holdout_xot.empty()) {
+        holdout_xot = p2c::arena::generate_xot_openings(300);
+    }
+
+    p2c::search::MpcTable mpc;
+    const p2c::search::MpcTable* mpc_ptr = nullptr;
+    const double eg_mpc_c0 = ap.get_double("--eg-mpc-c0", 0.0);
+    if (!mpc_p.empty()) {
+        if (!p2c::train::load_calibrated_mpc(mpc_p, mpc)) {
+            std::fprintf(stderr, "Error: failed to load MPC CSV '%s'\n", mpc_p.c_str());
+            return 1;
+        }
+        if (eg_mpc_c0 > 0.0) {
+            mpc.override_param_eg_c0(static_cast<float>(eg_mpc_c0), 1.0f);
+        }
+        mpc_ptr = &mpc;
+    }
+
+    p2c::arena::SpsaConfig cfg{};
+    cfg.iters                  = ap.get_int("--iters", 100);
+    cfg.pairs_per_iter         = ap.get_int("--pairs-per-iter", ap.get_int("--pairs", 8));
+    cfg.num_threads            = ap.get_int("--threads", 4);
+    cfg.tt_mb                  = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 16)));
+    cfg.game_time_ms           = ap.get_int("--game-time-ms", 500);
+    cfg.time_limit_ms          = ap.get_int("--time-ms", 0);
+    cfg.depth                  = ap.get_int("--depth", 60);
+    cfg.endgame_empties        = ap.get_int("--endgame", 18);
+    cfg.endgame_wld_empties    = ap.get_int("--endgame-wld", 0);
+    cfg.endgame_mpc_empties    = ap.get_int("--endgame-mpc", 26);
+    cfg.endgame_mpc_t          = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
+    cfg.endgame_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", 14);
+    cfg.mpc_enabled            = (mpc_ptr != nullptr);
+    cfg.mpc_t_base             = static_cast<float>(ap.get_double("--mpc-t-base", 0.95));
+    cfg.multi_stage_mpc        = !ap.has_flag("--no-multi-mpc");
+    cfg.static_mpc             = !ap.has_flag("--no-static-mpc");
+    cfg.fast_gate              = ap.has_flag("--fast-gate");
+    cfg.fast_gate_mult         = static_cast<float>(ap.get_double("--fast-gate-mult", 2.5));
+    cfg.fast_move_order        = ap.has_flag("--fast-mo");
+    cfg.midgame_lmr_v2         = ap.has_flag("--mid-lmr");
+    cfg.endgame_ladder         = !ap.has_flag("--no-eg-ladder");
+    cfg.disable_lmr            = !cfg.midgame_lmr_v2;
+    cfg.mpc_no_recursive       = ap.has_flag("--mpc-no-rec");
+    cfg.mid_mpc_recursive      = ap.has_flag("--mid-mpc-rec");
+    cfg.d2_tt_probe            = !ap.has_flag("--no-d2-tt-probe");
+    cfg.mid_mpc_d3             = !ap.has_flag("--no-mid-mpc-d3");
+    cfg.mo_eval                = mo_eval;
+    cfg.mid_mo_eval            = mid_mo_eval;
+    cfg.w_wdl                  = ap.get_double("--w-wdl", 0.85);
+    cfg.disc_tau               = ap.get_double("--disc-tau", 6.0);
+    cfg.polyak_tail_frac       = ap.get_double("--polyak-tail", 0.25);
+    cfg.monitor_every          = ap.get_int("--monitor-every", 500);
+    cfg.monitor_pairs          = ap.get_int("--monitor-pairs", 200);
+    cfg.abort_elo_drop         = ap.get_double("--abort-elo-drop", -10.0);
+    cfg.abort_consec           = ap.get_int("--abort-consec", 2);
+    cfg.seed                   = static_cast<uint64_t>(ap.get_int("--seed", 1515855910));
+    cfg.init_params_file       = ap.get_str("--init-params-file", "");
+    cfg.out_final_params       = ap.get_str("--out-final", "");
+    cfg.out_polyak_params      = ap.get_str("--out-polyak", "");
+    cfg.trace_csv              = ap.get_str("--trace-csv", "");
+
+    p2c::search::SearchConfig init_scfg{};
+    init_scfg.mpc_t_base = cfg.mpc_t_base;
+    if (!cfg.init_params_file.empty()) {
+        if (!p2c::search::load_search_params_file(cfg.init_params_file, init_scfg)) {
+            std::fprintf(stderr, "Error: failed to load --init-params-file '%s'\n", cfg.init_params_file.c_str());
+            return 1;
+        }
+    }
+
+    std::vector<p2c::arena::SpsaParamSpec> specs;
+    if (group == "group1" || group == "1") {
+        specs = p2c::arena::make_spsa_group1_specs(init_scfg);
+    } else if (group == "group2" || group == "2") {
+        specs = p2c::arena::make_spsa_group2_specs(init_scfg);
+    } else if (group == "all") {
+        specs = p2c::arena::make_spsa_all_specs(init_scfg);
+    } else {
+        std::fprintf(stderr, "Error: unknown --group '%s' (expected 1|group1|2|group2|all)\n", group.c_str());
+        return 1;
+    }
+
+    const size_t train_n      = static_cast<size_t>(std::max(16, ap.get_int("--train-openings", 512)));
+    const double max_op_discs = ap.get_double("--max-opening-eval", 4.0);
+
+    bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
+        const auto train_ops = p2c::arena::generate_spsa_training_openings(
+            ev, holdout_xot, train_n, max_op_discs, cfg.seed ^ 0x4F50454EULL
+        );
+        std::printf("SPSA[%s]: %zu params, %zu train openings (D4-disjoint from %zu holdout), %d iters x %d pairs (%dT, %dms/g)\n",
+                    group.c_str(), specs.size(), train_ops.size(), holdout_xot.size(),
+                    cfg.iters, cfg.pairs_per_iter, cfg.num_threads, cfg.game_time_ms);
+        const auto res = p2c::arena::run_spsa_tune(ev, mpc_ptr, train_ops, holdout_xot, specs, cfg);
+        std::printf("SPSA Done: iters=%d/%d games=%d aborted=%d last_mon_elo=%+.1f (%.2fs)\n",
+                    res.completed_iters, cfg.iters, res.total_games,
+                    res.aborted_early ? 1 : 0, res.last_monitor_elo, res.elapsed_sec);
+    }, pwl_p, fg_p);
+    return ok ? 0 : 1;
+}
+
 inline void print_usage() {
     std::printf(
         "P2C-Zero (C++17 x ARM64 NEON/SDOT Othello Engine)\n"
@@ -3170,13 +4497,17 @@ inline void print_usage() {
         "  selfplay-dcr       Run DCR deep self-play & pair generation into MmapRingBufferV2 (--model eofm_50, --ring-v2, --fast-gate)\n"
         "  train              Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate (--ring-v2, --spatial-sub, --learn-alpha, --slope-reg, --eb-kf/ks, --fast-loss-weight)\n"
         "  train-eofm         3-stage tabula-rasa trainer for eofm_50 (.p2z) with OOF Faithful sigma (--ring-v2, --out, --phase1-epochs, --phase2-epochs, --recent-ratio)\n"
+        "  train-p2core       3-stage trainer for L2-resident p2core (64-pat linear + L1 NL head + split uint8 sigma) (--ring-v2, --out, --no-nl-head, --no-sigma)\n"
+        "  convert-eofm-to-p2core  Convert existing eofm_50 .p2z weights into p2core .p2z warm-start (--in, --out)\n"
         "  calibrate-mpc      Calibrate eg_d2 MPC (d=2..16) & endgame MPC (15..30) to CSV (--ring-v2, --pwl-csv, --high-depth-samples, --eg-max, --eg-samples)\n"
         "  calibrate-fastgate Collect real NWS search leaves and binary-search 2-stage FastGate thresholds (--weights, --mpc-csv, --out, --merge-mpc)\n"
         "  calibrate-pwl  Fit odd-symmetric per-ply 2-segment PWL integer scaling (--ring-v2, --samples, --out)\n"
         "  train-eg-mo    Train L2-resident 4-pattern EndgameMoEval (.egmo) from v2 ring buffer (--ring-v2, --out, --steps)\n"
+        "  train-mid-mo   Train 6-stage 2-Q NEON MidMoEval (.midmo) in parallel from v2 ring buffers (--ring-v2, --ring-v2-dag, --out, --epochs)\n"
         "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv, --game-time-ms, --pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc, --fast-gate, --fast-mo, --mid-lmr)\n"
         "  bench-edax     Play XOT benchmark against Edax 4.6/4.7 (--equal-game-time-ms, --equal-move-time-ms, --game-time-ms, --edax-game-time-ms, --edax-move-time-ms, --pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc, --fast-gate, --fast-mo, --mid-lmr)\n"
         "  bench-ffo      Evaluate trained model (and optional --exact solve) on FFO #40-59 (--pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc, --fast-gate, --fast-mo, --mid-lmr)\n"
+        "  spsa-tune      Run 4-core in-process SPSA search/TM tuner (--group group1|group2|all, --iters, --pairs, --game-time-ms, --out-final, --out-polyak, --trace-csv)\n"
         "  evolve         Run curriculum or Phase B/C DCR (--dcr, --pair-rank, --d-fast/deep, --eg-anchor, --p-deep, --pool-prob)\n"
     );
 }
@@ -3193,15 +4524,20 @@ int main(int argc, char** argv) {
     const std::string sub = argv[1];
     if (sub == "selfplay")           return cmd_selfplay(ap);
     if (sub == "selfplay-dcr")       return cmd_selfplay_dcr(ap);
+    if (sub == "gen-open-dag")       return cmd_gen_open_dag(ap);
     if (sub == "train")              return cmd_train(ap);
     if (sub == "train-eofm")         return cmd_train_eofm(ap);
+    if (sub == "train-p2core")       return cmd_train_p2core(ap);
+    if (sub == "convert-eofm-to-p2core") return cmd_convert_eofm_to_p2core(ap);
     if (sub == "calibrate-mpc")      return cmd_calibrate_mpc(ap);
     if (sub == "calibrate-fastgate") return cmd_calibrate_fastgate(ap);
     if (sub == "calibrate-pwl") return cmd_calibrate_pwl(ap);
     if (sub == "train-eg-mo")   return cmd_train_eg_mo(ap);
+    if (sub == "train-mid-mo")  return cmd_train_mid_mo(ap);
     if (sub == "arena")         return cmd_arena(ap);
     if (sub == "bench-edax")    return cmd_bench_edax(ap);
     if (sub == "bench-ffo")     return cmd_bench_ffo(ap);
+    if (sub == "spsa-tune")     return cmd_spsa_tune(ap);
     if (sub == "evolve")        return cmd_evolve(ap);
 
     std::fprintf(stderr, "Unknown subcommand '%s'\n", sub.c_str());

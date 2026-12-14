@@ -311,7 +311,7 @@ struct EdaxBenchConfig {
     int         endgame_wld_empties    = 0;
     int         endgame_mpc_empties    = 0;
     float       endgame_mpc_t          = 1.85f;
-    int         endgame_mpc_leaf_exact = 16;
+    int         endgame_mpc_leaf_exact = 12;
     int         num_threads            = 4;
     size_t      tt_mb               = 32;
     bool        mpc_enabled         = false;
@@ -323,10 +323,19 @@ struct EdaxBenchConfig {
     bool        fast_move_order     = false;
     bool        midgame_lmr_v2      = false;
     bool        endgame_ladder      = false;
-    bool        disable_lmr           = false;
+    bool        disable_lmr           = true;
     bool        mpc_no_recursive      = false;
-    bool        edax_restart_per_game = false;
+    bool        mid_mpc_recursive      = false;
+    int         d1_skip_moves_empties  = 20;
+    bool        d2_tt_probe            = true;
+    float       static_mpc_d2_t_offset = 0.35f;
+    bool        mid_mpc_d3             = true;
+    int         mo_1ply_top_k          = 5;
+    int         etc_min_depth          = 6;
+    bool        edax_restart_per_game  = false;
     std::shared_ptr<const eval::EndgameMoEval> mo_eval;
+    std::shared_ptr<const eval::MidMoEval>     mid_mo_eval;
+    std::string params_file;
     std::string log_csv;
     std::string trace_csv;
     uint32_t    gen_id              = 0;
@@ -452,6 +461,8 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
     bool stm_is_black = ((ply & 1) == 0);
     int consec_pass = 0;
     int p2c_rem_ms = engine_game_time_ms;
+    int edax_rem_ms = edax_game_time_ms;
+    const bool sync_edax_time = (edax_game_time_ms > 0 && (edax_level == 60 || edax_game_time_ms < 1000));
     int max_exact_emp = 0;
     const size_t trace_start_idx = (trace_out != nullptr) ? trace_out->size() : 0;
 
@@ -500,7 +511,7 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
             if (engine_game_time_ms > 0) {
                 mcfg.remaining_game_ms = p2c_rem_ms;
                 search::compute_move_time_budget(p2c_rem_ms, cur_emp,
-                                                 mcfg.soft_time_limit_ms, mcfg.time_limit_ms);
+                                                 mcfg.soft_time_limit_ms, mcfg.time_limit_ms, &mcfg);
             }
             const auto mt0 = std::chrono::steady_clock::now();
             const auto r = engine.search(b.P, b.O, ply, mcfg);
@@ -545,10 +556,21 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
             }
             if (!edax.play_move(stm_is_black, sq)) { ok = false; break; }
         } else {
+            if (sync_edax_time) {
+                if (!edax.set_time_left(stm_is_black, static_cast<double>(std::max(1, edax_rem_ms)) / 1000.0, 0)) {
+                    ok = false;
+                    break;
+                }
+            }
             const auto et0 = std::chrono::steady_clock::now();
             sq = edax.genmove(stm_is_black);
             const auto et1 = std::chrono::steady_clock::now();
             const double et_ms = std::chrono::duration<double, std::milli>(et1 - et0).count();
+            if (sync_edax_time) {
+                const int spent_ms = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(et1 - et0).count());
+                edax_rem_ms = std::max(0, edax_rem_ms - spent_ms);
+            }
             if (stats != nullptr) {
                 stats->edax_sec   += std::chrono::duration<double>(et1 - et0).count();
                 stats->edax_moves += 1ULL;
@@ -649,6 +671,7 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
             search::TranspositionTable tt(cfg.tt_mb);
             search::SearchEngine<Eval> engine(tt, mpc, base_eval);
             engine.set_endgame_mo(cfg.mo_eval);
+            engine.set_midgame_mo(cfg.mid_mo_eval);
             search::SearchConfig scfg{};
             scfg.max_depth             = cfg.engine_depth;
             scfg.time_limit_ms         = cfg.engine_time_ms;
@@ -669,6 +692,16 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
             scfg.endgame_ladder        = cfg.endgame_ladder;
             scfg.disable_lmr           = cfg.disable_lmr;
             scfg.mpc_no_recursive      = cfg.mpc_no_recursive;
+            scfg.mid_mpc_recursive      = cfg.mid_mpc_recursive;
+            scfg.d1_skip_moves_empties  = cfg.d1_skip_moves_empties;
+            scfg.d2_tt_probe            = cfg.d2_tt_probe;
+            scfg.static_mpc_d2_t_offset = cfg.static_mpc_d2_t_offset;
+            scfg.mid_mpc_d3             = cfg.mid_mpc_d3;
+            scfg.mo_1ply_top_k          = cfg.mo_1ply_top_k;
+            scfg.etc_min_depth          = cfg.etc_min_depth;
+            if (!cfg.params_file.empty()) {
+                (void)search::load_search_params_file(cfg.params_file, scfg);
+            }
 
             auto& tstats = thread_stats[static_cast<size_t>(tid)];
             while (true) {
@@ -687,6 +720,7 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
                     start_ok.store(false, std::memory_order_relaxed);
                 } else {
                     tt.clear();
+                    engine.clear_aux_tt();
                     d_black = play_single_edax_game(
                         engine, edax, op, true, scfg, ok1, p1,
                         cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &tstats,
@@ -700,6 +734,7 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
                     start_ok.store(false, std::memory_order_relaxed);
                 } else {
                     tt.clear();
+                    engine.clear_aux_tt();
                     d_white = play_single_edax_game(
                         engine, edax, op, false, scfg, ok2, p2,
                         cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &tstats,

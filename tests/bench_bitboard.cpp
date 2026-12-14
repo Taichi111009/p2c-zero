@@ -83,11 +83,22 @@ int main() {
         return acc;
     });
 #if defined(__ARM_NEON) || defined(__aarch64__)
-    run_bench_ns("neon::get_moves", kRounds, kSamples, [&](int) {
+    run_bench_ns("neon::get_moves_neon_ks", kRounds, kSamples, [&](int) {
         uint64_t acc = 0;
-        for (const auto& s : samples) acc += bb::neon::get_moves(s.P, s.O);
+        for (const auto& s : samples) acc += bb::neon::get_moves_neon_ks(s.P, s.O);
         return acc;
     });
+    run_bench_ns("neon::get_moves_okuhara", kRounds, kSamples, [&](int) {
+        uint64_t acc = 0;
+        for (const auto& s : samples) acc += bb::neon::get_moves_okuhara(s.P, s.O);
+        return acc;
+    });
+    for (const auto& s : samples) {
+        if (bb::neon::get_moves_neon_ks(s.P, s.O) != bb::neon::get_moves_okuhara(s.P, s.O)) {
+            std::fprintf(stderr, "MISMATCH get_moves_okuhara!\n");
+            return 1;
+        }
+    }
 #elif defined(__AVX2__)
     run_bench_ns("avx2::get_moves", kRounds, kSamples, [&](int) {
         uint64_t acc = 0;
