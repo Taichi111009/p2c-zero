@@ -211,18 +211,25 @@ constexpr std::array<std::array<uint8_t, 256>, 8> make_count_flip() noexcept {
 }
 inline constexpr std::array<std::array<uint8_t, 256>, 8> COUNT_FLIP = make_count_flip();
 
+// 32B single-cacheline metadata for 1-empty leaf evaluation (2 KiB total).
+// Layout: 3 x uint64_t (24B) + 6 x uint8_t + 2B pad = exact 32B.
 struct alignas(32) LastFlipMaskNeon {
     uint64_t mask_d9;
     uint64_t mask_d7;
+    uint64_t neighbor_mask;
     uint8_t  valid_d9;
     uint8_t  valid_d7;
     uint8_t  row;
     uint8_t  col;
-    uint8_t  pad[12];
+    uint8_t  max_flip2; // 2 * sum_{d in 8 dirs, len>=2} (len - 1) in [30..38]
+    uint8_t  row_shift; // row << 3 (0, 8, ..., 56)
+    uint8_t  pad[2];
 };
 static_assert(sizeof(LastFlipMaskNeon) == 32, "LastFlipMaskNeon must be 32 bytes");
 
 constexpr std::array<LastFlipMaskNeon, 64> make_last_flip_masks() noexcept {
+    constexpr int all_dr[8] = { 0,  0,  1, -1,  1, -1,  1, -1};
+    constexpr int all_dc[8] = { 1, -1,  0,  0,  1, -1, -1,  1};
     std::array<LastFlipMaskNeon, 64> arr{};
     for (int sq = 0; sq < 64; ++sq) {
         const int row = sq >> 3;
@@ -241,9 +248,24 @@ constexpr std::array<LastFlipMaskNeon, 64> make_last_flip_masks() noexcept {
                 v_d7 |= static_cast<uint8_t>(1u << c7);
             }
         }
+        int max_flips = 0;
+        for (int d = 0; d < 8; ++d) {
+            int len = 0;
+            for (int r = row + all_dr[d], c = col + all_dc[d];
+                 r >= 0 && r < 8 && c >= 0 && c < 8;
+                 r += all_dr[d], c += all_dc[d]) {
+                ++len;
+            }
+            if (len >= 2) max_flips += (len - 1);
+        }
         arr[sq] = LastFlipMaskNeon{
-            m_d9, m_d7, v_d9, v_d7,
-            static_cast<uint8_t>(row), static_cast<uint8_t>(col), {}
+            m_d9, m_d7, FLIP_NEIGHBOR_MASK[sq],
+            v_d9, v_d7,
+            static_cast<uint8_t>(row),
+            static_cast<uint8_t>(col),
+            static_cast<uint8_t>(max_flips * 2),
+            static_cast<uint8_t>(row << 3),
+            {}
         };
     }
     return arr;
@@ -263,9 +285,35 @@ constexpr std::array<std::array<uint8_t, 4>, 16> make_parity4_perm() noexcept {
 }
 inline constexpr std::array<std::array<uint8_t, 4>, 16> PARITY4_PERM = make_parity4_perm();
 
+// A/B switch: true = zero-multiply shift-OR pack (favors ARM64 Neoverse N1 I-pipes),
+// false = 64-bit multiply pack (favors x86-64 low instruction count).
+#if defined(__aarch64__)
+inline constexpr bool kUseShiftPackLastFlip = true;
+#else
+inline constexpr bool kUseShiftPackLastFlip = false;
+#endif
+
 inline uint8_t pack_col0_u8(uint64_t x) noexcept {
-    const uint64_t c0 = x & 0x0101010101010101ULL;
-    return static_cast<uint8_t>((c0 * 0x0102040810204080ULL) >> 56);
+    uint64_t c0 = x & 0x0101010101010101ULL;
+    if constexpr (kUseShiftPackLastFlip) {
+        c0 |= (c0 >> 7);
+        c0 |= (c0 >> 14);
+        c0 |= (c0 >> 28);
+        return static_cast<uint8_t>(c0);
+    } else {
+        return static_cast<uint8_t>((c0 * 0x0102040810204080ULL) >> 56);
+    }
+}
+
+inline uint8_t pack_diag_u8(uint64_t masked_diag) noexcept {
+    if constexpr (kUseShiftPackLastFlip) {
+        masked_diag |= (masked_diag >> 32);
+        masked_diag |= (masked_diag >> 16);
+        masked_diag |= (masked_diag >> 8);
+        return static_cast<uint8_t>(masked_diag);
+    } else {
+        return static_cast<uint8_t>((masked_diag * 0x0101010101010101ULL) >> 56);
+    }
 }
 
 // Phase E21-A: A/B switch between pure-GPR Row-CLZ (true) and Kindergarten LUT (false) for last-1-empty.
@@ -380,16 +428,15 @@ inline int count_last_flip_rowclz_pair(uint64_t P, const RowClzLastFlipMasks& rm
 }
 
 template <bool CheckPassCutoff>
-inline int count_last_flip_lut_pair(uint64_t P, int pos,
+inline int count_last_flip_lut_pair(uint64_t P, const LastFlipMaskNeon& m,
                                     uint8_t p_row, int h_flips2,
                                     int score, int pass_sc, int alpha) noexcept {
-    const LastFlipMaskNeon& m = LAST_FLIP_MASK[pos];
     const int row = static_cast<int>(m.row);
     const int col = static_cast<int>(m.col);
 
     const uint8_t p_col = pack_col0_u8(P >> col);
-    const uint8_t p_d9  = static_cast<uint8_t>(((P & m.mask_d9) * 0x0101010101010101ULL) >> 56);
-    const uint8_t p_d7  = static_cast<uint8_t>(((P & m.mask_d7) * 0x0101010101010101ULL) >> 56);
+    const uint8_t p_d9  = pack_diag_u8(P & m.mask_d9);
+    const uint8_t p_d7  = pack_diag_u8(P & m.mask_d7);
 
     const int n_flips2 = h_flips2
                        + static_cast<int>(COUNT_FLIP[row][p_col])
@@ -423,13 +470,16 @@ inline int solve_1_exact(uint64_t P, int pos, uint64_t& nodes) noexcept {
     ++nodes;
     const int score   = 2 * bb::popcount(P) - 62;
     const int pass_sc = score - ((score <= 0) ? 2 : 0);
-    const RowClzLastFlipMasks& rm = ROW_CLZ_LAST_FLIP_MASK[pos];
-    const uint8_t p_row = static_cast<uint8_t>(P >> (static_cast<int>(rm.row) << 3));
-    const int h_flips2  = static_cast<int>(COUNT_FLIP[rm.col][p_row]);
     if constexpr (kUseRowClzLastFlip) {
+        const RowClzLastFlipMasks& rm = ROW_CLZ_LAST_FLIP_MASK[pos];
+        const uint8_t p_row = static_cast<uint8_t>(P >> (static_cast<int>(rm.row) << 3));
+        const int h_flips2  = static_cast<int>(COUNT_FLIP[rm.col][p_row]);
         return count_last_flip_rowclz_pair<false>(P, rm, p_row, h_flips2, score, pass_sc, -65);
     } else {
-        return count_last_flip_lut_pair<false>(P, pos, p_row, h_flips2, score, pass_sc, -65);
+        const LastFlipMaskNeon& m = LAST_FLIP_MASK[pos];
+        const uint8_t p_row = static_cast<uint8_t>(P >> m.row_shift);
+        const int h_flips2  = static_cast<int>(COUNT_FLIP[m.col][p_row]);
+        return count_last_flip_lut_pair<false>(P, m, p_row, h_flips2, score, pass_sc, -65);
     }
 }
 
@@ -437,31 +487,51 @@ inline int solve_1_exact(uint64_t P, int pos, uint64_t& nodes) noexcept {
 inline int solve_1_nws(uint64_t P, int alpha, int pos, uint64_t& nodes) noexcept {
     ++nodes;
     const int score = 2 * bb::popcount(P) - 62;
-    const RowClzLastFlipMasks& rm = ROW_CLZ_LAST_FLIP_MASK[pos];
-
-    // Stage 1: max-flip upper bound fail-low
-    const int ub = score + static_cast<int>(rm.max_flip2);
-    if (ub <= alpha) return ub;
-
-    // Stage 2: max-flip lower bound fail-high
-    const int lb = score - 2 - static_cast<int>(rm.max_flip2);
-    if (lb > alpha) return lb;
-
-    // Stage 3: neighbor-mask pass/no-flip pre-cutoff
-    const int pass_sc = score - ((score <= 0) ? 2 : 0);
-    const uint64_t nbr = FLIP_NEIGHBOR_MASK[pos];
-    if (score <= alpha && ((~P) & nbr) == 0ULL) return pass_sc;
-    if (pass_sc > alpha && (P & nbr) == 0ULL)   return pass_sc;
-
-    // Stage 4: horizontal 1-row quick fail-high
-    const uint8_t p_row = static_cast<uint8_t>(P >> (static_cast<int>(rm.row) << 3));
-    const int h_flips2  = static_cast<int>(COUNT_FLIP[rm.col][p_row]);
-    if (score > alpha && h_flips2 != 0) return score + h_flips2;
 
     if constexpr (kUseRowClzLastFlip) {
+        const RowClzLastFlipMasks& rm = ROW_CLZ_LAST_FLIP_MASK[pos];
+        const int ub = score + static_cast<int>(rm.max_flip2);
+        if (ub <= alpha) return ub;
+        const int lb = score - 2 - static_cast<int>(rm.max_flip2);
+        if (lb > alpha) return lb;
+
+        const int pass_sc = score - ((score <= 0) ? 2 : 0);
+        const uint64_t nbr = FLIP_NEIGHBOR_MASK[pos];
+        if (pass_sc <= alpha) {
+            if (((~P) & nbr) == 0ULL) return pass_sc;
+        } else {
+            if ((P & nbr) == 0ULL) return pass_sc;
+        }
+
+        const uint8_t p_row = static_cast<uint8_t>(P >> (static_cast<int>(rm.row) << 3));
+        const int h_flips2  = static_cast<int>(COUNT_FLIP[rm.col][p_row]);
+        if (score > alpha && h_flips2 != 0) return score + h_flips2;
         return count_last_flip_rowclz_pair<true>(P, rm, p_row, h_flips2, score, pass_sc, alpha);
     } else {
-        return count_last_flip_lut_pair<true>(P, pos, p_row, h_flips2, score, pass_sc, alpha);
+        const LastFlipMaskNeon& m = LAST_FLIP_MASK[pos];
+
+        // Stage 1: max-flip upper bound fail-low
+        const int ub = score + static_cast<int>(m.max_flip2);
+        if (ub <= alpha) return ub;
+
+        // Stage 2: max-flip lower bound fail-high
+        const int lb = score - 2 - static_cast<int>(m.max_flip2);
+        if (lb > alpha) return lb;
+
+        // Stage 3: exclusive neighbor-mask pass/no-flip pre-cutoff (covers score==0, alpha==-1)
+        const int pass_sc = score - ((score <= 0) ? 2 : 0);
+        if (pass_sc <= alpha) {
+            if (((~P) & m.neighbor_mask) == 0ULL) return pass_sc;
+        } else {
+            if ((P & m.neighbor_mask) == 0ULL) return pass_sc;
+        }
+
+        // Stage 4: horizontal 1-row quick fail-high
+        const uint8_t p_row = static_cast<uint8_t>(P >> m.row_shift);
+        const int h_flips2  = static_cast<int>(COUNT_FLIP[m.col][p_row]);
+        if (score > alpha && h_flips2 != 0) return score + h_flips2;
+
+        return count_last_flip_lut_pair<true>(P, m, p_row, h_flips2, score, pass_sc, alpha);
     }
 }
 
