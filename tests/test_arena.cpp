@@ -3029,6 +3029,52 @@ static void test_p0_pre_e23a_regressions(const std::vector<XotOpening>& openings
     std::printf("[PASS] P0 pre-E23-A regressions (33-move board & selective-EG TT non-pollution)\n");
 }
 
+static void test_phase_e23a_clock_and_borrow() {
+    // 1. Opening cold-TT first-move boost (52e/51e) & Black/White symmetry
+    int s52 = 0, h52 = 0, s51 = 0, h51 = 0, s48 = 0, h48 = 0;
+    compute_move_time_budget(3000, 52, s52, h52);
+    compute_move_time_budget(3000, 51, s51, h51);
+    compute_move_time_budget(3000, 48, s48, h48);
+    CHECK(s52 >= 225 && s52 <= 270);
+    CHECK(s52 > s48 * 1.5);
+    CHECK(s51 >= s52 && (s51 - s52) <= 25);
+
+    SearchConfig hi_open{};
+    hi_open.tm_w_open = 1.20f;
+    int s52_hi = 0, h52_hi = 0, s51_hi = 0, h51_hi = 0;
+    compute_move_time_budget(3000, 52, s52_hi, h52_hi, &hi_open);
+    compute_move_time_budget(3000, 51, s51_hi, h51_hi, &hi_open);
+    CHECK(s52_hi > s52);
+    CHECK(s51_hi >= s52_hi && s51_hi * 100 <= s52_hi * 120);
+
+    // 2. 19..22e hard_frac relaxation
+    int s21 = 0, h21 = 0, s19 = 0, h19 = 0;
+    compute_move_time_budget(371, 21, s21, h21);
+    compute_move_time_budget(147, 19, s19, h19);
+    CHECK(h21 >= 200 && h21 <= 371);
+    CHECK(h19 >= 110 && h19 <= 147);
+
+    // 3. exact_borrow_budget_ms() boundary checks & zero overrun across 18..22e
+    CHECK(std::abs(exact_borrow_budget_ms(19, 147, 114.0) - 122.0) < 1e-6);
+    CHECK(std::abs(exact_borrow_budget_ms(21, 371, 223.0) - 259.7) < 1e-6);
+    CHECK(std::abs(exact_borrow_budget_ms(22, 500, 300.0) - 325.0) < 1e-6);
+
+    const int emp_list[] = {18, 19, 20, 21, 22};
+    const int rem_list[] = {80, 120, 147, 200, 371, 500, 1000};
+    for (int e : emp_list) {
+        for (int rem : rem_list) {
+            int s = 0, h = 0;
+            compute_move_time_budget(rem, e, s, h);
+            const double b = exact_borrow_budget_ms(e, rem, static_cast<double>(h));
+            CHECK(b >= static_cast<double>(h));
+            CHECK(b < static_cast<double>(rem));
+        }
+    }
+
+    std::printf("[PASS] Phase E23-A clock & borrow (52e=%dms 51e=%dms 48e=%dms, h21=%dms h19=%dms)\n",
+                s52, s51, s48, h21, h19);
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -3065,6 +3111,7 @@ int main() {
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);
     test_p0_pre_e23a_regressions(openings);
+    test_phase_e23a_clock_and_borrow();
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;
 }

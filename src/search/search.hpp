@@ -164,6 +164,19 @@ inline bool can_borrow_exact(int empties, int rem_ms, float borrow_scale = 1.0f)
     return false;
 }
 
+// E23-A: Empties-aware exact-solve borrowing budget (reclaims unused 17..18e clock without overrun).
+inline double exact_borrow_budget_ms(int empties, int rem_ms, double hard_cap) noexcept {
+    const double r = static_cast<double>(std::max(1, rem_ms));
+    double frac = 0.65;
+    double keep = 60.0;
+    if (empties <= 18)      { frac = 0.88; keep = 20.0; }
+    else if (empties == 19) { frac = 0.85; keep = 25.0; }
+    else if (empties == 20) { frac = 0.80; keep = 35.0; }
+    else if (empties == 21) { frac = 0.70; keep = 45.0; }
+    const double cap = std::min(r * frac, std::max(1.0, r - keep));
+    return std::max(hard_cap, cap);
+}
+
 // E18-A: White-symmetric endgame selectivity ladder (<=17 Exact, 18..19 {5,Exact}, 20..22 WLD/Exact,
 //        23..24 {5,4,3,2,WLD}, >=25 {5,4,3}).
 inline std::vector<uint8_t> build_eg_ladder_stages(int empties, bool has_eg_mpc, int rem_ms = 1000) {
@@ -197,8 +210,8 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
         return;
     }
 
-    const double w_open     = (tm_cfg != nullptr && tm_cfg->tm_w_open != 0.90f)
-        ? static_cast<double>(tm_cfg->tm_w_open) : 0.90;
+    const double open_scale = (tm_cfg != nullptr && tm_cfg->tm_w_open != 0.90f)
+        ? (static_cast<double>(tm_cfg->tm_w_open) / 0.90) : 1.0;
     const double w_mid_late = (tm_cfg != nullptr && tm_cfg->tm_w_mid_late != 1.55f)
         ? static_cast<double>(tm_cfg->tm_w_mid_late) : 1.55;
     const double eg_scale   = (tm_cfg != nullptr && tm_cfg->tm_w_eg_21_24 != 2.00f)
@@ -208,7 +221,8 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
 
     auto weight_for = [&](int e) noexcept -> double {
         const bool odd = ((e & 1) != 0);
-        if (e >= 45) return w_open;                       // (52,51)..(46,45)
+        if (e >= 51) return 1.95 * open_scale;            // (52,51) XOT cold-TT first move boost
+        if (e >= 45) return 1.00 * open_scale;            // (50,49)..(46,45)
         if (e >= 31) return 1.25;                         // (44,43)..(32,31)
         if (e >= 27) return w_mid_late;                   // (30,29),(28,27)
         if (e >= 25) return odd ? 1.25 : 1.80;            // 25e fast ladder vs 26e midgame
@@ -231,8 +245,8 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
     const double hard_frac = (emp_c == 24 || emp_c == 23)
         ? 0.50
         : ((emp_c == 22 || emp_c == 21)
-               ? 0.48
-               : ((emp_c == 20 || emp_c == 19) ? 0.65 : 0.72));
+               ? 0.62
+               : ((emp_c == 20 || emp_c == 19) ? 0.80 : 0.72));
     const int hard_cap     = std::max(soft, static_cast<int>(static_cast<double>(usable) * hard_frac));
     const int hard         = std::clamp(static_cast<int>(std::lround(static_cast<double>(soft) * hard_mult)), soft, hard_cap);
 
@@ -668,9 +682,9 @@ public:
     SearchEngine& operator=(const SearchEngine&) = delete;
 
     void set_mpc(const MpcTable* mpc) noexcept {
+        std::lock_guard<std::mutex> lk(pool_mtx_);
         mpc_ = mpc;
         detail::apply_mpc_fg_overrides(base_eval_, mpc_);
-        std::lock_guard<std::mutex> lk(pool_mtx_);
         ++eval_epoch_;
     }
     void set_endgame_mo(std::shared_ptr<const eval::EndgameMoEval> mo) noexcept { mo_eval_ = std::move(mo); }
@@ -1575,11 +1589,7 @@ public:
                     if (has_deadline && !exact_borrowed &&
                         cfg.remaining_game_ms > cfg.time_limit_ms &&
                         can_borrow_exact(empties, rem_for_sd, cfg.eg_borrow_scale)) {
-                        const double borrow_ms = std::max(
-                            hard_cap,
-                            std::min(static_cast<double>(rem_for_sd) * 0.50,
-                                     static_cast<double>(rem_for_sd) - 60.0)
-                        );
+                        const double borrow_ms = exact_borrow_budget_ms(empties, rem_for_sd, hard_cap);
                         deadline = start_tp + std::chrono::milliseconds(
                             std::max(1, static_cast<int>(std::lround(borrow_ms)))
                         );
@@ -1715,7 +1725,9 @@ public:
                     const bool borrow_ok = can_borrow_exact(empties, rem_for_sd, cfg.eg_borrow_scale);
                     if (nxt_lvl == 0) {
                         // Direct jump to 100% Exact: disable 0.72 shrinkage and permit entry when borrow-solvable
-                        if (borrow_ok && rem_after >= 150.0) {
+                        const double min_rem_direct = (empties <= 18) ? 40.0
+                            : ((empties == 19) ? 60.0 : ((empties == 20) ? 90.0 : 140.0));
+                        if (borrow_ok && rem_after >= min_rem_direct) {
                             continue;
                         }
                         const double t_soft_eg = borrow_ok
@@ -4491,33 +4503,31 @@ private:
         if (!cutoff && moves != 0ULL) {
             const bool do_etc = (!is_pv && depth >= cfg.etc_min_depth && empties > eg_handoff);
 
-            if (!cutoff && moves != 0ULL) {
-                if ((moves & (moves - 1ULL)) == 0ULL) {
-                    int sq = bb::ctz(moves);
-                    uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
-                    uint64_t cP = O ^ fl;
-                    if (cP == 0ULL) {
-                        tt_store_fast(key, static_cast<uint8_t>(std::min(depth, 63)), false, mpc_lvl,
-                                      static_cast<int16_t>(SCORE_MAX), static_cast<int16_t>(SCORE_INF),
-                                      static_cast<uint8_t>(sq), gen_, st);
-                        return SCORE_MAX;
-                    }
-                    run_child_move(sq, fl, cP, P ^ fl ^ (1ULL << sq));
-                    if (aborted) return SCORE_ABORT;
-                } else {
-                    int imm_score = 0;
-                    PvsRestCtx rctx{
-                        P, O, key, nodes_before, moves,
-                        &cfg, &eval, &ts,
-                        &alpha, &best, &move_index, &imm_score,
-                        &best_sq, &aborted,
-                        depth, beta, ply, empties,
-                        mpc_lvl, prev_sq, mpc_probe_depth,
-                        is_pv, st, do_etc
-                    };
-                    if (pvs_search_rest(rctx, get_inv_mo3, run_child_move)) {
-                        return imm_score;
-                    }
+            if ((moves & (moves - 1ULL)) == 0ULL) {
+                int sq = bb::ctz(moves);
+                uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
+                uint64_t cP = O ^ fl;
+                if (cP == 0ULL) {
+                    tt_store_fast(key, static_cast<uint8_t>(std::min(depth, 63)), false, mpc_lvl,
+                                  static_cast<int16_t>(SCORE_MAX), static_cast<int16_t>(SCORE_INF),
+                                  static_cast<uint8_t>(sq), gen_, st);
+                    return SCORE_MAX;
+                }
+                run_child_move(sq, fl, cP, P ^ fl ^ (1ULL << sq));
+                if (aborted) return SCORE_ABORT;
+            } else {
+                int imm_score = 0;
+                PvsRestCtx rctx{
+                    P, O, key, nodes_before, moves,
+                    &cfg, &eval, &ts,
+                    &alpha, &best, &move_index, &imm_score,
+                    &best_sq, &aborted,
+                    depth, beta, ply, empties,
+                    mpc_lvl, prev_sq, mpc_probe_depth,
+                    is_pv, st, do_etc
+                };
+                if (pvs_search_rest(rctx, get_inv_mo3, run_child_move)) {
+                    return imm_score;
                 }
             }
         }
