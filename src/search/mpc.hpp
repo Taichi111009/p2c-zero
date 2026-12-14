@@ -519,7 +519,7 @@ public:
     float effective_t(float t_base, int empties, bool dyn_t,
                       float dyn_t_slope = 0.05f) const noexcept {
         if (!dyn_t || empties > 24) return t_base;
-        return std::min(2.20f, t_base + dyn_t_slope * static_cast<float>(24 - empties));
+        return std::min(std::max(t_base, 2.20f), t_base + dyn_t_slope * static_cast<float>(24 - empties));
     }
 
     float neural_scale(uint16_t leaf_sigma, int ply) const noexcept {

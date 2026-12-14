@@ -40,6 +40,11 @@ namespace fs = std::filesystem;
 
 namespace {
 
+inline bool is_existing_nonempty_file(const std::string& p) {
+    std::error_code ec;
+    return fs::exists(p, ec) && !ec && fs::file_size(p, ec) > 0 && !ec;
+}
+
 enum class ModelKind {
     Null,
     Mobility,
@@ -281,8 +286,10 @@ inline int cmd_selfplay(const ArgParser& ap) {
     const std::string weights     = ap.get_str("--weights", "");
     const std::string mpc_csv     = ap.get_str("--mpc-csv", "");
 
+    const bool        trunc       = ap.has_flag("--truncate");
+    const uint64_t    open_cap    = (!trunc && is_existing_nonempty_file(ring_path)) ? 0ULL : ring_cap;
     p2c::train::MmapRingBuffer ring;
-    if (!ring.open(ring_path, ring_cap, ap.has_flag("--truncate"))) {
+    if (!ring.open(ring_path, open_cap, trunc)) {
         std::fprintf(stderr, "Error: cannot open ring buffer '%s'\n", ring_path.c_str());
         return 1;
     }
@@ -454,7 +461,7 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
     if (fs::path(ring_v2_path).has_parent_path()) {
         fs::create_directories(fs::path(ring_v2_path).parent_path());
     }
-    const uint64_t open_cap = (fs::exists(ring_v2_path) && !truncate) ? 0ULL : ring_cap;
+    const uint64_t open_cap = (is_existing_nonempty_file(ring_v2_path) && !truncate) ? 0ULL : ring_cap;
     p2c::train::MmapRingBufferV2 ring_v2;
     if (!ring_v2.open(ring_v2_path, open_cap, truncate, false)) {
         std::fprintf(stderr, "Error: cannot open v2 ring buffer '%s'\n", ring_v2_path.c_str());
@@ -587,7 +594,7 @@ inline int cmd_gen_open_dag(const ArgParser& ap) {
     if (fs::path(ring_v2_path).has_parent_path()) {
         fs::create_directories(fs::path(ring_v2_path).parent_path());
     }
-    const uint64_t open_cap = (fs::exists(ring_v2_path) && !truncate) ? 0ULL : ring_cap;
+    const uint64_t open_cap = (is_existing_nonempty_file(ring_v2_path) && !truncate) ? 0ULL : ring_cap;
     p2c::train::MmapRingBufferV2 ring_v2;
     if (!ring_v2.open(ring_v2_path, open_cap, truncate, false)) {
         std::fprintf(stderr, "Error: cannot open v2 ring buffer '%s'\n", ring_v2_path.c_str());
@@ -654,7 +661,8 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
             return 1;
         }
     } else {
-        if (!ring.open(ring_path, ring_cap, false) || ring.size() == 0) {
+        const uint64_t v1_cap = ap.has_flag("--ring-cap") ? ring_cap : 0ULL;
+        if (!ring.open(ring_path, v1_cap, false) || ring.size() == 0) {
             std::fprintf(stderr, "Error: ring buffer '%s' missing or empty\n", ring_path.c_str());
             return 1;
         }
@@ -853,27 +861,28 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
 
     const double rep_rmse = (last_m.root_count > 0) ? last_m.root_rmse_discs : last_m.rmse_discs;
     if (use_v2) {
-        char pair_disp[192] = "";
-        int pos = 0;
+        std::string pair_disp;
+        auto append_fmt = [&](const char* fmt, auto... vals) {
+            char tmp[96];
+            const int n = std::snprintf(tmp, sizeof(tmp), fmt, vals...);
+            if (n > 0) {
+                pair_disp.append(tmp, std::min<size_t>(static_cast<size_t>(n), sizeof(tmp) - 1u));
+            }
+        };
         if (tcfg.pair_rank_enabled) {
-            pos += std::snprintf(pair_disp + pos, sizeof(pair_disp) - static_cast<size_t>(pos),
-                                 " PairLoss=%.3f PairAcc=%.1f%%",
-                                 last_m.pair_loss, last_m.pair_rank_acc * 100.0);
+            append_fmt(" PairLoss=%.3f PairAcc=%.1f%%", last_m.pair_loss, last_m.pair_rank_acc * 100.0);
         }
         if (tcfg.fast_loss_weight > 0.0f) {
-            pos += std::snprintf(pair_disp + pos, sizeof(pair_disp) - static_cast<size_t>(pos),
-                                 " FastLoss=%.3f", last_m.fast_loss);
+            append_fmt(" FastLoss=%.3f", last_m.fast_loss);
         }
         if (tcfg.slope_reg_lambda > 0.0f) {
-            pos += std::snprintf(pair_disp + pos, sizeof(pair_disp) - static_cast<size_t>(pos),
-                                 " SlopeLoss=%.4f", last_m.slope_loss);
+            append_fmt(" SlopeLoss=%.4f", last_m.slope_loss);
         }
         if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
             if (tcfg.learn_rank_alpha) {
                 double amin = 1.0, amean = 1.0, amax = 1.0;
                 tr.alpha_rank_stats(amin, amean, amax);
-                pos += std::snprintf(pair_disp + pos, sizeof(pair_disp) - static_cast<size_t>(pos),
-                                     " AlphaRank=[%.3f/%.3f/%.3f]", amin, amean, amax);
+                append_fmt(" AlphaRank=[%.3f/%.3f/%.3f]", amin, amean, amax);
             }
         }
         std::printf("Train[V2]: steps=%d (%d samples/s) | RootRMSE=%.3f LeafRMSE=%.3f MAE=%.3f Loss=%.3f ValMAE=%.2f MPC_Slope=%.3f%s | "
@@ -881,7 +890,7 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
                     steps,
                     static_cast<int>((static_cast<double>(steps) * tcfg.batch_size) / std::max(sec, 1e-6)),
                     rep_rmse, last_m.leaf_rmse_discs, last_m.mae_discs, last_m.total_loss, val_mae, mpc_slope,
-                    pair_disp,
+                    pair_disp.c_str(),
                     rep.passed ? "PASS" : "FAIL",
                     rep.rms_err_discs, rep.max_err_discs, rep.qat_rms_discs, rep.qat_max_discs);
     } else {
@@ -994,9 +1003,13 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
             return 1;
         }
         pool = p2c::train::collect_calib_pool_v2(ring_v2, 120000);
-    } else if (ring.open(ring_path, ring_cap, false) && ring.size() > 0) {
-        pool = p2c::train::collect_calib_pool(ring, 100000);
     } else {
+        const uint64_t v1_cap = ap.has_flag("--ring-cap") ? ring_cap : 0ULL;
+        if (ring.open(ring_path, v1_cap, false) && ring.size() > 0) {
+            pool = p2c::train::collect_calib_pool(ring, 100000);
+        }
+    }
+    if (pool.empty()) {
         // Fallback: generate XOT midgame rollouts for calibration
         auto ops = p2c::arena::generate_xot_openings(256, 0xC411B00ULL);
         for (const auto& op : ops) {
@@ -1531,6 +1544,9 @@ inline int cmd_train_eg_mo_v3(const ArgParser& ap) {
         std::fprintf(stderr, "Error: train-eg-mo --v3 requires --ring-v2 <path>\n");
         return 1;
     }
+    if (fs::path(out_path).has_parent_path()) {
+        fs::create_directories(fs::path(out_path).parent_path());
+    }
 
     const uint64_t v2_cap = ap.has_flag("--ring-cap") ? ring_cap : 0ULL;
     std::vector<std::string> ring_paths;
@@ -1576,10 +1592,10 @@ inline int cmd_train_eg_mo_v3(const ArgParser& ap) {
             return 1;
         }
         const uint64_t rsz = ring.size();
-        for (uint64_t idx = 0; idx < rsz; ++idx) {
+        for (uint64_t k = rsz; k > 0ULL; --k) {
             if (train_samples.size() >= max_samples && val_samples.size() >= kMaxVal) break;
             ++scanned_total;
-            const auto& s = ring.at(idx);
+            const auto& s = ring.at_logical(k - 1ULL);
             if (s.weight_q8 == 0u || (s.flags & p2c::S32_IS_LEAF_RESEARCH) != 0u) continue;
             const int emp = 64 - p2c::bb::popcount(s.P | s.O);
             if (emp < 10 || emp > 28) continue;
@@ -1794,6 +1810,9 @@ inline int cmd_train_eg_mo_v3(const ArgParser& ap) {
         qg_rms = std::sqrt(qdiff_sq * inv);
     }
 
+    if (fs::path(out_path).has_parent_path()) {
+        fs::create_directories(fs::path(out_path).parent_path());
+    }
     if (!mo.save(out_path)) {
         std::fprintf(stderr, "Error: failed to save EGMO3 to '%s'\n", out_path.c_str());
         return 1;
@@ -1822,6 +1841,9 @@ inline int cmd_train_mid_mo(const ArgParser& ap) {
     if (ring_v2_p.empty()) {
         std::fprintf(stderr, "Error: train-mid-mo requires --ring-v2 <path>\n");
         return 1;
+    }
+    if (fs::path(out_path).has_parent_path()) {
+        fs::create_directories(fs::path(out_path).parent_path());
     }
 
     const uint64_t v2_cap = ap.has_flag("--ring-cap") ? ring_cap : 0ULL;
@@ -1891,10 +1913,10 @@ inline int cmd_train_mid_mo(const ArgParser& ap) {
             return 1;
         }
         const uint64_t rsz = ring.size();
-        for (uint64_t idx = 0; idx < rsz; ++idx) {
+        for (uint64_t k = rsz; k > 0ULL; --k) {
             if (all_stages_full()) break;
             ++scanned_total;
-            const auto& s = ring.at(idx);
+            const auto& s = ring.at_logical(k - 1ULL);
             if (s.weight_q8 == 0u || (s.flags & p2c::S32_IS_LEAF_RESEARCH) != 0u) continue;
             const int emp = 64 - p2c::bb::popcount(s.P | s.O);
             const int ply = 60 - emp;
@@ -2104,6 +2126,9 @@ inline int cmd_train_mid_mo(const ArgParser& ap) {
     mo.symmetrize();
     mo.loaded = true;
 
+    if (fs::path(out_path).has_parent_path()) {
+        fs::create_directories(fs::path(out_path).parent_path());
+    }
     if (!mo.save(out_path)) {
         std::fprintf(stderr, "Error: failed to save MidMoEval to '%s'\n", out_path.c_str());
         return 1;
@@ -2217,7 +2242,7 @@ inline int cmd_train_eg_mo(const ArgParser& ap) {
         }
         for (uint64_t idx = pass; idx < rsz; idx += step_sz) {
             ++scanned;
-            const auto& s = ring_v2.at(idx);
+            const auto& s = ring_v2.at_logical(rsz - 1ULL - idx);
             if ((s.flags & p2c::S32_IS_LEAF_RESEARCH) != 0u || s.weight_q8 == 0u) continue;
             const int emp = 64 - p2c::bb::popcount(s.P | s.O);
             // Strictly restrict to empties in [14..26] (never empties < 14)
@@ -3480,6 +3505,7 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             const int ply = 60 - emp;
 
             tt.clear();
+            engine.clear_aux_tt();
             p2c::search::SearchConfig sc{};
             sc.max_depth             = eval_depth;
             sc.endgame_exact_empties  = eg_exact;
@@ -3746,12 +3772,14 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
     p2c::train::MmapRingBuffer ring;
     p2c::train::MmapRingBufferV2 ring_v2;
     if (dcr_mode) {
-        if (!ring_v2.open(ring_v2_p, ring_cap, false)) {
+        const uint64_t open_cap = is_existing_nonempty_file(ring_v2_p) ? 0ULL : ring_cap;
+        if (!ring_v2.open(ring_v2_p, open_cap, false)) {
             std::fprintf(stderr, "Error: cannot open v2 ring '%s'\n", ring_v2_p.c_str());
             return 1;
         }
     } else {
-        if (!ring.open(ring_path, ring_cap, false)) {
+        const uint64_t open_cap = is_existing_nonempty_file(ring_path) ? 0ULL : ring_cap;
+        if (!ring.open(ring_path, open_cap, false)) {
             std::fprintf(stderr, "Error: cannot open ring '%s'\n", ring_path.c_str());
             return 1;
         }

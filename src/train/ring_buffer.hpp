@@ -57,14 +57,22 @@ public:
     // resumes write_pos / total_written / current_gen from disk (requires matching capacity).
     bool open(const std::string& path, uint64_t requested_capacity, bool truncate_existing = false) {
         close();
-        if (requested_capacity == 0) return false;
+        uint64_t cap = requested_capacity;
+        if (cap == 0ULL && !truncate_existing) {
+            struct stat pre_st{};
+            if (::stat(path.c_str(), &pre_st) != 0 ||
+                static_cast<uint64_t>(pre_st.st_size) < sizeof(RingBufferHeader) + sizeof(TrainingSample)) {
+                return false;
+            }
+            cap = (static_cast<uint64_t>(pre_st.st_size) - sizeof(RingBufferHeader)) / sizeof(TrainingSample);
+        }
+        if (cap == 0ULL) return false;
 
         int flags = O_RDWR | O_CREAT;
         fd_ = ::open(path.c_str(), flags, 0644);
         if (fd_ < 0) return false;
 
-        const uint64_t expected_bytes = sizeof(RingBufferHeader)
-                                      + requested_capacity * sizeof(TrainingSample);
+        const uint64_t expected_bytes = sizeof(RingBufferHeader) + cap * sizeof(TrainingSample);
 
         struct stat st{};
         if (::fstat(fd_, &st) != 0) {
@@ -72,9 +80,10 @@ public:
             return false;
         }
 
-        bool init_new = truncate_existing || (st.st_size == 0);
+        const bool init_new = truncate_existing || (st.st_size == 0);
         if (!init_new && static_cast<uint64_t>(st.st_size) != expected_bytes) {
-            init_new = true;
+            close();
+            return false;
         }
 
         if (init_new) {
@@ -98,20 +107,22 @@ public:
             reinterpret_cast<uint8_t*>(ptr) + sizeof(RingBufferHeader)
         );
 
-        if (init_new ||
-            std::memcmp(hdr_->magic, "P2CRING\0", 8) != 0 ||
-            hdr_->version != 1u ||
-            hdr_->capacity != requested_capacity ||
-            hdr_->write_pos >= requested_capacity) {
+        if (init_new) {
             RingBufferHeader fresh{};
             std::memcpy(fresh.magic, "P2CRING\0", 8);
             fresh.version       = 1u;
             fresh.current_gen   = 0u;
-            fresh.capacity      = requested_capacity;
+            fresh.capacity      = cap;
             fresh.write_pos     = 0ULL;
             fresh.total_written = 0ULL;
             *hdr_ = fresh;
             sync();
+        } else if (std::memcmp(hdr_->magic, "P2CRING\0", 8) != 0 ||
+                   hdr_->version != 1u ||
+                   hdr_->capacity != cap ||
+                   hdr_->write_pos >= cap) {
+            close();
+            return false;
         }
         return true;
     }
@@ -337,9 +348,10 @@ public:
             return true;
         }
 
-        bool init_new = truncate_existing || (st.st_size == 0);
+        const bool init_new = truncate_existing || (st.st_size == 0);
         if (!init_new && static_cast<uint64_t>(st.st_size) != expected_bytes) {
-            init_new = true;
+            close();
+            return false;
         }
 
         if (init_new) {
@@ -364,11 +376,7 @@ public:
             reinterpret_cast<uint8_t*>(ptr) + sizeof(RingBufferHeaderV2)
         );
 
-        if (init_new ||
-            std::memcmp(hdr_->magic, "P2CRNG2\0", 8) != 0 ||
-            hdr_->version != 2u ||
-            hdr_->capacity != cap ||
-            hdr_->write_pos >= cap) {
+        if (init_new) {
             RingBufferHeaderV2 fresh{};
             std::memcpy(fresh.magic, "P2CRNG2\0", 8);
             fresh.version        = 2u;
@@ -379,6 +387,12 @@ public:
             fresh.next_pair_salt = 1u;
             *hdr_ = fresh;
             sync();
+        } else if (std::memcmp(hdr_->magic, "P2CRNG2\0", 8) != 0 ||
+                   hdr_->version != 2u ||
+                   hdr_->capacity != cap ||
+                   hdr_->write_pos >= cap) {
+            close();
+            return false;
         }
         return true;
     }
@@ -493,6 +507,22 @@ public:
 
     const Sample32& at(uint64_t idx) const noexcept {
         return data_[idx % hdr_->capacity];
+    }
+
+    bool is_wrapped() const noexcept {
+        return hdr_ != nullptr && hdr_->capacity > 0ULL && hdr_->total_written >= hdr_->capacity;
+    }
+
+    uint64_t logical_to_physical(uint64_t logical_idx) const noexcept {
+        const uint64_t cap = hdr_->capacity;
+        if (hdr_->total_written < cap) return logical_idx;
+        const uint64_t wp = hdr_->write_pos;
+        const uint64_t pos = wp + logical_idx;
+        return (pos >= cap) ? (pos - cap) : pos;
+    }
+
+    const Sample32& at_logical(uint64_t logical_idx) const noexcept {
+        return data_[logical_to_physical(logical_idx)];
     }
 
     // Sample valid (non-padding) Sample32 entries, retrying when weight_q8 == 0 padding is drawn.

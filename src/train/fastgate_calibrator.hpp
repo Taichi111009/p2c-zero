@@ -95,6 +95,7 @@ inline FastGateCalibResult calibrate_fastgate(const eval::EoFmEval& base_eval,
                                               const FastGateCalibConfig& cfg) {
     const auto t0 = std::chrono::steady_clock::now();
     FastGateCalibResult res{};
+    if (openings.empty()) return res;
 
     // 1. Build diverse search roots spanning ply 8..40 (all stages 0..17, empties > 18)
     struct RootPos { Board b; int ply; int depth; };
@@ -141,6 +142,7 @@ inline FastGateCalibResult calibrate_fastgate(const eval::EoFmEval& base_eval,
     const int nth = std::max(1, cfg.num_threads);
     const size_t per_thread_cap = static_cast<size_t>((cfg.target_samples + nth - 1) / nth) + 1024u;
     std::vector<std::vector<search::FastGateLeafSample>> thread_samples(static_cast<size_t>(nth));
+    const size_t max_root_evals = std::max<size_t>(roots.size() * 8u, 4096u);
     std::atomic<size_t> next_root{0};
     std::atomic<size_t> total_collected{0};
 
@@ -166,6 +168,7 @@ inline FastGateCalibResult calibrate_fastgate(const eval::EoFmEval& base_eval,
         while (col.samples.size() < per_thread_cap &&
                total_collected.load(std::memory_order_relaxed) < static_cast<size_t>(cfg.target_samples)) {
             const size_t ridx = next_root.fetch_add(1, std::memory_order_relaxed);
+            if (ridx >= max_root_evals) break;
             const RootPos& rp = roots[ridx % roots.size()];
             scfg.max_depth = rp.depth;
             const size_t before = col.samples.size();

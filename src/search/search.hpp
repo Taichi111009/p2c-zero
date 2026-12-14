@@ -4200,7 +4200,7 @@ private:
                     uint8_t probe_mpc_lvl = 0;
                     if (allow_rec) {
                         child_t = is_eg_mpc
-                            ? std::min(2.30f, cur_eg_t + cfg.eg_child_t_offset)
+                            ? std::min(std::max(cur_eg_t, 2.30f), cur_eg_t + cfg.eg_child_t_offset)
                             : std::max(cur_mid_t + 0.55f, 1.65f);
                         probe_mpc_lvl = std::min<uint8_t>(mpc_lvl, MpcTable::midgame_mpc_level_for_t(child_t));
                         if (probe_mpc_lvl > 0) {

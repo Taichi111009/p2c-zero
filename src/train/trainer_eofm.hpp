@@ -2047,29 +2047,29 @@ public:
         }
 
         // 4. Phase 2a & Phase 2b: 3-stage curriculum (preserving linear v_* moments!)
-        const int p2_tot_ep = (cfg.phase2a_epochs + cfg.phase2b_epochs > 0 && cfg.phase2_epochs >= 2)
-            ? cfg.phase2_epochs
-            : cfg.phase2_epochs;
-        int p2a_ep = std::min(cfg.phase2a_epochs, std::max(0, p2_tot_ep - 1));
-        int p2b_ep = std::max(0, p2_tot_ep - p2a_ep);
-        if (p2_tot_ep == 1) { p2a_ep = 0; p2b_ep = 1; }
+        const int p2_tot_ep = std::max(0, cfg.phase2_epochs);
+        const int p2a_ep = (p2_tot_ep <= 1) ? 0 : std::min(cfg.phase2a_epochs, std::max(0, p2_tot_ep - 1));
+        const int p2b_ep = std::max(0, p2_tot_ep - p2a_ep);
+        const bool use_fm = (p2_tot_ep > 0);
 
-        init_fm_factors(seed_ ^ 0xE0F52222ULL, cfg.min_fm_count, 0.02, false);
-        adam_step_fm_ = 0;
+        if (use_fm) {
+            init_fm_factors(seed_ ^ 0xE0F52222ULL, cfg.min_fm_count, 0.02, false);
+            adam_step_fm_ = 0;
 
-        // Preserve linear Adam 2nd moments (m *= 0.5, v *= 0.8) to prevent Phase 2a linear explosion
-        auto soften_lin_moments = [](std::vector<float>& mv, std::vector<float>& vv) {
-            for (float& x : mv) x *= 0.5f;
-            for (float& x : vv) x *= 0.8f;
-        };
-        soften_lin_moments(m_w_glob_, v_w_glob_); soften_lin_moments(m_w_c6_, v_w_c6_);
-        soften_lin_moments(m_w_fine_, v_w_fine_); soften_lin_moments(m_w_sub_glob_, v_w_sub_glob_);
-        soften_lin_moments(m_w_sub_c6_, v_w_sub_c6_);
-        soften_lin_moments(m_s2_glob_, v_s2_glob_); soften_lin_moments(m_s2_c6_, v_s2_c6_);
-        soften_lin_moments(m_s2_fine_, v_s2_fine_); soften_lin_moments(m_s2_sub_glob_, v_s2_sub_glob_);
-        soften_lin_moments(m_s2_sub_c6_, v_s2_sub_c6_);
-        soften_lin_moments(m_vm_mob_, v_vm_mob_); soften_lin_moments(m_vm_pot_, v_vm_pot_);
-        soften_lin_moments(m_bias_, v_bias_);
+            // Preserve linear Adam 2nd moments (m *= 0.5, v *= 0.8) to prevent Phase 2a linear explosion
+            auto soften_lin_moments = [](std::vector<float>& mv, std::vector<float>& vv) {
+                for (float& x : mv) x *= 0.5f;
+                for (float& x : vv) x *= 0.8f;
+            };
+            soften_lin_moments(m_w_glob_, v_w_glob_); soften_lin_moments(m_w_c6_, v_w_c6_);
+            soften_lin_moments(m_w_fine_, v_w_fine_); soften_lin_moments(m_w_sub_glob_, v_w_sub_glob_);
+            soften_lin_moments(m_w_sub_c6_, v_w_sub_c6_);
+            soften_lin_moments(m_s2_glob_, v_s2_glob_); soften_lin_moments(m_s2_c6_, v_s2_c6_);
+            soften_lin_moments(m_s2_fine_, v_s2_fine_); soften_lin_moments(m_s2_sub_glob_, v_s2_sub_glob_);
+            soften_lin_moments(m_s2_sub_c6_, v_s2_sub_c6_);
+            soften_lin_moments(m_vm_mob_, v_vm_mob_); soften_lin_moments(m_vm_pot_, v_vm_pot_);
+            soften_lin_moments(m_bias_, v_bias_);
+        }
 
         FullSnapshot best_snap{};
         double best_comp = 1e18;
@@ -2102,8 +2102,8 @@ public:
 
         // Phase 2b: Unlock fine 22-stage FM + Hybrid EMA/SWA
         EoFmTrainConfig p2b_cfg = cfg;
-        p2b_cfg.fm_enabled      = true;
-        p2b_cfg.fm_fine_enabled = true;
+        p2b_cfg.fm_enabled      = use_fm;
+        p2b_cfg.fm_fine_enabled = (p2b_ep > 0);
         p2b_cfg.apply_dropout   = true;
         p2b_cfg.lin_lr_mult     = cfg.p2_lin_lr_ratio;
 
@@ -2212,13 +2212,13 @@ public:
         std::printf("[Phase3 Frozen-Trunk OOF Sigma] Val Gaussian NLL: %.4f -> %.4f\n", nll0, nll1);
         std::fflush(stdout);
 
-        auto qw = export_quantized_weights(cfg.min_fm_count, true, true);
+        auto qw = export_quantized_weights(cfg.min_fm_count, use_fm, true);
         std::vector<Sample32> qgate_samples;
         const size_t qstride = std::max<size_t>(1, val_indices.size() / 5000u);
         for (size_t k = 0; k < val_indices.size() && qgate_samples.size() < 5000u; k += qstride) {
             qgate_samples.push_back(ring.at(val_indices[k]));
         }
-        const auto [q_rms, q_max] = verify_quantization_gate(qgate_samples, *qw, cfg.min_fm_count, true);
+        const auto [q_rms, q_max] = verify_quantization_gate(qgate_samples, *qw, cfg.min_fm_count, use_fm);
         rep.quant_rms_discs = q_rms;
         rep.quant_max_discs = q_max;
         rep.quant_passed    = (q_rms < 0.15);

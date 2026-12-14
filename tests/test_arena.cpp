@@ -1663,6 +1663,12 @@ static void test_phase_e6b_calibrate_fastgate_smoke(const std::vector<XotOpening
     fcfg.depth          = 5;
     fcfg.target_samples = 4000;
     fcfg.num_threads    = 4;
+    // P1-4: empty openings must return safely without crashing
+    {
+        const auto empty_res = calibrate_fastgate(ev, &mpc, std::vector<XotOpening>{}, fg_path, mpc_path, fcfg);
+        CHECK(empty_res.total_collected == 0u);
+        CHECK(!empty_res.saved);
+    }
     const auto res = calibrate_fastgate(ev, &mpc, openings, fg_path, mpc_path, fcfg);
     CHECK(res.saved);
     CHECK(res.merged);

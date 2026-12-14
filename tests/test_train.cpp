@@ -5323,6 +5323,169 @@ static void test_phase_e22a_p2core_v3_qat_and_stage_shifts() {
     std::remove(out_q4.c_str());
 }
 
+static void test_p1_ring_wrap_and_eofm_p2zero() {
+    // P1-2: v1 & v2 capacity mismatch + truncate=false must fail without destroying existing data,
+    // and v1 requested_capacity==0 auto-inference must succeed.
+    {
+        const std::string v1_p = "/tmp/test_p1_v1_ring.bin";
+        std::remove(v1_p.c_str());
+        {
+            MmapRingBuffer r1;
+            assert(r1.open(v1_p, 32ULL, true));
+            std::vector<TrainingSample> gs(3);
+            for (size_t i = 0; i < gs.size(); ++i) {
+                gs[i].P = 0x100ULL + i;
+                gs[i].O = 0x200ULL + i;
+                gs[i].ply = static_cast<uint8_t>(10 + i);
+            }
+            r1.append_game(gs);
+            r1.close();
+        }
+        {
+            MmapRingBuffer r_bad;
+            assert(!r_bad.open(v1_p, 64ULL, false)); // mismatch must fail cleanly
+        }
+        {
+            MmapRingBuffer r_auto;
+            assert(r_auto.open(v1_p, 0ULL, false)); // capacity auto-inference
+            assert(r_auto.capacity() == 32ULL);
+            assert(r_auto.size() == 3ULL);
+            assert(r_auto.at(0).P == 0x100ULL && r_auto.at(2).P == 0x102ULL);
+            r_auto.close();
+        }
+        std::remove(v1_p.c_str());
+    }
+    {
+        const std::string v2_p = "/tmp/test_p1_v2_ring.bin";
+        std::remove(v2_p.c_str());
+        {
+            MmapRingBufferV2 r2;
+            assert(r2.open(v2_p, 32ULL, true, false));
+            std::vector<Sample32> ss(4);
+            for (size_t i = 0; i < ss.size(); ++i) {
+                ss[i].P = 0x300ULL + i;
+                ss[i].O = 0x400ULL + i;
+                ss[i].ply = 20;
+                ss[i].weight_q8 = 256u;
+            }
+            std::vector<std::pair<Sample32, Sample32>> empty_p;
+            r2.append_samples(ss, empty_p);
+            r2.close();
+        }
+        {
+            MmapRingBufferV2 r_bad;
+            assert(!r_bad.open(v2_p, 64ULL, false, false)); // mismatch must fail cleanly
+        }
+        {
+            MmapRingBufferV2 r_ok;
+            assert(r_ok.open(v2_p, 0ULL, false, false));
+            assert(r_ok.capacity() == 32ULL);
+            assert(r_ok.size() == 4ULL);
+            assert(r_ok.at(0).P == 0x300ULL && r_ok.at(3).P == 0x303ULL);
+            r_ok.close();
+        }
+        std::remove(v2_p.c_str());
+    }
+
+    // P1-3: Wrapped MmapRingBufferV2 with odd write_pos + P2CoreTrainer safety
+    {
+        const std::string wrap_p = "/tmp/test_p1_v2_wrap.bin";
+        const std::string out_p  = "/tmp/test_p1_v2_wrap.p2z";
+        std::remove(wrap_p.c_str());
+        std::remove(out_p.c_str());
+        {
+            MmapRingBufferV2 rw;
+            assert(rw.open(wrap_p, 16ULL, true, false));
+            Board b = Board::initial();
+            auto mk_s = [&](int tag) {
+                Sample32 s{};
+                s.P = b.P; s.O = b.O;
+                s.ply = 12; s.depth_eff = 8; s.weight_q8 = 256;
+                s.root_q_q8 = static_cast<int16_t>(tag * 256);
+                s.leaf_val_q8 = s.root_q_q8;
+                s.td_anchor_q8 = s.root_q_q8;
+                return s;
+            };
+            // Write 2 pairs + 13 singles -> total 17 slots on cap=16 -> wrapped with write_pos = 1 (odd!)
+            std::vector<Sample32> s1(1, mk_s(1));
+            std::vector<std::pair<Sample32, Sample32>> p1(2, std::make_pair(mk_s(2), mk_s(-2)));
+            rw.append_samples(s1, p1);
+            std::vector<Sample32> s2;
+            for (int k = 0; k < 12; ++k) s2.push_back(mk_s((k % 5) - 2));
+            std::vector<std::pair<Sample32, Sample32>> empty_p;
+            rw.append_samples(s2, empty_p);
+            assert(rw.is_wrapped());
+            assert((rw.write_pos() & 1ULL) == 1ULL);
+            assert(rw.at_logical(15).root_q_q8 == s2.back().root_q_q8);
+
+            P2CoreTrainConfig tcfg{};
+            tcfg.num_stages = 22;
+            tcfg.phase1_epochs = 1;
+            tcfg.phase2_epochs = 0;
+            tcfg.batch_size = 4;
+            tcfg.num_threads = 1;
+            tcfg.train_nl_head = false;
+            P2CoreTrainer tr(0x1111ULL);
+            auto rep = tr.train_from_ring_v2(rw, out_p, tcfg);
+            assert(rep.saved);
+            rw.close();
+        }
+        std::remove(wrap_p.c_str());
+        std::remove(out_p.c_str());
+    }
+
+    // P1-5: EoFmTrainer phase2_epochs == 0 must export strictly zero FM factors
+    {
+        const std::string eo_ring = "/tmp/test_p1_eofm_p2zero.bin";
+        const std::string eo_p2z  = "/tmp/test_p1_eofm_p2zero.p2z";
+        std::remove(eo_ring.c_str());
+        std::remove(eo_p2z.c_str());
+        {
+            MmapRingBufferV2 rw;
+            assert(rw.open(eo_ring, 1024ULL, true, false));
+            Board b = Board::initial();
+            std::vector<Sample32> ss;
+            ss.reserve(1024);
+            for (int k = 0; k < 1024; ++k) {
+                Sample32 s{};
+                s.P = b.P; s.O = b.O;
+                s.ply = static_cast<uint8_t>(4 + (k % 10));
+                s.depth_eff = 6; s.weight_q8 = 256;
+                s.root_q_q8 = static_cast<int16_t>(((k % 3) - 1) * 256);
+                s.leaf_val_q8 = s.root_q_q8;
+                s.td_anchor_q8 = s.root_q_q8;
+                ss.push_back(s);
+            }
+            std::vector<std::pair<Sample32, Sample32>> empty_p;
+            rw.append_samples(ss, empty_p);
+
+            EoFmTrainConfig ecfg{};
+            ecfg.phase1_epochs = 1;
+            ecfg.phase2_epochs = 0;
+            ecfg.batch_size    = 32;
+            ecfg.num_threads   = 1;
+            EoFmTrainer tr(0x2222ULL);
+            auto rep = tr.train_from_ring_v2(rw, eo_p2z, ecfg);
+            assert(rep.saved);
+            rw.close();
+        }
+        eval::EoFmEval::Weights w;
+        assert(w.load_p2z(eo_p2z));
+        for (int st = 0; st < eval::EoFmEval::kNumStages; ++st) {
+            const auto& tab = w.stages[static_cast<size_t>(st)];
+            for (int i = 0; i < eval::EoFmEval::kS1States; ++i) {
+                for (int d = 0; d < 6; ++d) {
+                    assert(tab.s1[i].e[d] == 0);
+                    assert(tab.s1[i].o[d] == 0);
+                }
+            }
+        }
+        std::remove(eo_ring.c_str());
+        std::remove(eo_p2z.c_str());
+    }
+    std::printf("[PASS] P1 regressions (ring capacity guard, wrapped V2 odd write_pos, EoFm phase2_epochs==0)\n");
+}
+
 } // namespace
 
 int main() {
@@ -5364,6 +5527,7 @@ int main() {
     test_phase_e19c_adamw_4t_determinism();
     test_phase_e20_p2core_v3_trainers();
     test_phase_e22a_p2core_v3_qat_and_stage_shifts();
+    test_p1_ring_wrap_and_eofm_p2zero();
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }

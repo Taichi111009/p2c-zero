@@ -94,6 +94,8 @@ static void test_mpc_eg_d2_and_csv() {
     assert(t24 == 1.28f);
     assert(t16 > t24);
     assert(mpc.effective_t(1.28f, 10, false) == 1.28f);
+    assert(mpc.effective_t(3.30f, 16, true) == 3.30f);
+    assert(mpc.effective_t(2.60f, 16, true) == 2.60f);
 
     // Neural-MPC scale clamp [0.85, 1.60] and fallback 1.0 when sigma == 0
     assert(mpc.neural_scale(0, 20) == 1.0f);

@@ -1236,6 +1236,71 @@ int main() {
         assert(small.size() == 512 && small[0] == 42 && small[511] == 42);
         small.resize(2048);
         assert(small.size() == 2048 && small[0] == 42 && small[1024] == 0);
+        // P1-6: self-reference assign() safety & strong exception safety
+        small.assign(8, small[0]);
+        assert(small.size() == 8);
+        for (size_t i = 0; i < 8; ++i) assert(small[i] == 42);
+
+        static int g_live_cnt = 0;
+        static int g_countdown = -1;
+        struct ThrowOnNth {
+            int val = 0;
+            ThrowOnNth() : val(7) {
+                if (g_countdown == 0) throw std::runtime_error("ctor");
+                if (g_countdown > 0) --g_countdown;
+                ++g_live_cnt;
+            }
+            explicit ThrowOnNth(int v) : val(v) {
+                if (g_countdown == 0) throw std::runtime_error("val_ctor");
+                if (g_countdown > 0) --g_countdown;
+                ++g_live_cnt;
+            }
+            ThrowOnNth(const ThrowOnNth& o) : val(o.val) {
+                if (g_countdown == 0) throw std::runtime_error("copy");
+                if (g_countdown > 0) --g_countdown;
+                ++g_live_cnt;
+            }
+            ThrowOnNth(ThrowOnNth&& o) noexcept : val(o.val) { ++g_live_cnt; }
+            ThrowOnNth& operator=(const ThrowOnNth&) = default;
+            ThrowOnNth& operator=(ThrowOnNth&&) noexcept = default;
+            ~ThrowOnNth() { --g_live_cnt; }
+        };
+        const int live_before = g_live_cnt;
+        {
+            HugePageBuffer<ThrowOnNth> hb(4);
+            assert(hb.size() == 4 && g_live_cnt == live_before + 4);
+            g_countdown = 2;
+            bool threw = false;
+            try {
+                HugePageBuffer<ThrowOnNth> hb_copy(hb);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            assert(threw && g_live_cnt == live_before + 4);
+            g_countdown = -1;
+
+            ThrowOnNth seed(99);
+            g_countdown = 3;
+            threw = false;
+            try {
+                hb.assign(6, seed);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            assert(threw && hb.size() == 4 && hb[0].val == 7 && hb[3].val == 7);
+            g_countdown = -1;
+
+            g_countdown = 2;
+            threw = false;
+            try {
+                hb.resize(8);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            assert(threw && hb.size() == 4 && hb[0].val == 7 && hb[3].val == 7);
+            g_countdown = -1;
+        }
+        assert(g_live_cnt == live_before);
 
         auto w_hp = std::make_shared<FusedNTupleEval::Weights>();
         assert(w_hp->fused.byte_size() >= (2u << 20));

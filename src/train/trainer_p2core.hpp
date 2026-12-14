@@ -1175,13 +1175,13 @@ public:
         const uint64_t N1 = ring.size();
         const uint64_t N2 = (extra_ring != nullptr) ? extra_ring->size() : 0ULL;
         const uint64_t start2 = (N2 > 0ULL && cfg.extra_tail_window > 0ULL && N2 > cfg.extra_tail_window)
-            ? ((N2 - cfg.extra_tail_window) & ~1ULL) : 0ULL;
+            ? (N2 - cfg.extra_tail_window) : 0ULL;
         const uint64_t N2_eff = (N2 > start2) ? (N2 - start2) : 0ULL;
         const uint64_t N12 = N1 + N2_eff;
 
         const uint64_t N2b = (extra_ring2 != nullptr) ? extra_ring2->size() : 0ULL;
         const uint64_t start2b = (N2b > 0ULL && cfg.extra2_tail_window > 0ULL && N2b > cfg.extra2_tail_window)
-            ? ((N2b - cfg.extra2_tail_window) & ~1ULL) : 0ULL;
+            ? (N2b - cfg.extra2_tail_window) : 0ULL;
         const uint64_t N2b_eff = (N2b > start2b) ? (N2b - start2b) : 0ULL;
         const uint64_t N123 = N12 + N2b_eff;
 
@@ -1190,10 +1190,10 @@ public:
         if (total_n < 16ULL) return rep;
 
         auto at_merged = [&](uint64_t gidx) -> const Sample32& {
-            if (gidx < N1)   return ring.at(gidx);
-            if (gidx < N12)  return extra_ring->at(start2 + (gidx - N1));
-            if (gidx < N123) return extra_ring2->at(start2b + (gidx - N12));
-            return dag_ring->at(gidx - N123);
+            if (gidx < N1)   return ring.at_logical(gidx);
+            if (gidx < N12)  return extra_ring->at_logical(start2 + (gidx - N1));
+            if (gidx < N123) return extra_ring2->at_logical(start2b + (gidx - N12));
+            return dag_ring->at_logical(gidx - N123);
         };
         auto is_extra_idx = [&](uint64_t gidx) noexcept -> bool {
             return gidx >= N1 && gidx < N12;
@@ -1324,17 +1324,27 @@ public:
         const uint64_t recent_start = (cfg.recent_window > 0 && total_n > cfg.recent_window)
             ? (total_n - cfg.recent_window) : 0ULL;
 
+        const uint64_t off1 = (N1 + 1ULL) >> 1;
+        const uint64_t off2 = off1 + ((N2 + 1ULL) >> 1);
+        const uint64_t off3 = off2 + ((N2b + 1ULL) >> 1);
         for (uint64_t i = 0; i < total_n; ++i) {
             const Sample32& s = at_merged(i);
             if (s.weight_q8 == 0u || (s.P == 0ULL && s.O == 0ULL)) continue;
             const bool from_extra  = is_extra_idx(i);
             const bool from_extra2 = is_extra2_idx(i);
             const bool from_dag    = is_dag_idx(i);
-            const uint64_t pair_id = from_extra2
-                ? (((N1 + 1ULL) >> 1) + ((N2 + 1ULL) >> 1) + ((start2b + (i - N12)) >> 1))
-                : (from_extra
-                    ? (((N1 + 1ULL) >> 1) + ((start2 + (i - N1)) >> 1))
-                    : (i >> 1));
+            const uint64_t phys = from_dag
+                ? dag_ring->logical_to_physical(i - N123)
+                : (from_extra2
+                    ? extra_ring2->logical_to_physical(start2b + (i - N12))
+                    : (from_extra
+                        ? extra_ring->logical_to_physical(start2 + (i - N1))
+                        : ring.logical_to_physical(i)));
+            const uint64_t pair_id = from_dag
+                ? (off3 + (phys >> 1))
+                : (from_extra2
+                    ? (off2 + (phys >> 1))
+                    : (from_extra ? (off1 + (phys >> 1)) : (phys >> 1)));
             const uint64_t h = splitmix64(pair_id ^ 0x9E3779B97F4A7C15ULL);
             const bool is_val = from_dag ? false : ((h % 20ULL) == 0ULL);
             const bool replace_by_dag = (!from_dag && N3 > 0ULL && cfg.dag_replace_ply > 0 &&
@@ -1351,20 +1361,18 @@ public:
                     else                   old_idx.push_back(i);
                 }
             }
-            // Detect valid Sample32Pair at even index within its own ring (never cross ring boundary)
-            const bool is_even_in_ring = from_dag
-                ? (((i - N123) & 1ULL) == 0ULL)
-                : (from_extra2
-                    ? (((start2b + (i - N12)) & 1ULL) == 0ULL)
-                    : (from_extra ? (((start2 + (i - N1)) & 1ULL) == 0ULL) : ((i & 1ULL) == 0ULL)));
+            // Detect valid Sample32Pair at even physical index within its own logical ring (never cross write_pos or ring boundary)
             const bool has_next_in_ring = from_dag
                 ? (i + 1ULL < total_n)
                 : (from_extra2
                     ? (i + 1ULL < N123)
                     : (from_extra ? (i + 1ULL < N12) : (i + 1ULL < N1)));
-            if (is_even_in_ring && has_next_in_ring && s.pair_salt != 0u) {
+            const bool is_pair_head = ((phys & 1ULL) == 0ULL) && has_next_in_ring &&
+                                      ((s.flags & S32_PAIR_FIRST) != 0u) && s.pair_salt != 0u;
+            if (is_pair_head) {
                 const Sample32& s2 = at_merged(i + 1ULL);
-                if (s2.weight_q8 > 0u && s2.pair_salt == s.pair_salt &&
+                if (((s2.flags & S32_PAIR_SECOND) != 0u) &&
+                    s2.weight_q8 > 0u && s2.pair_salt == s.pair_salt &&
                     s.ply == s2.ply && std::abs(static_cast<int>(s.root_q_q8) - static_cast<int>(s2.root_q_q8)) >= 256) {
                     if (is_val) val_pairs.push_back(i);
                     else if (!replace_by_dag) train_pairs.push_back(i);

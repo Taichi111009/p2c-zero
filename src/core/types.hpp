@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -178,14 +179,29 @@ public:
     HugePageBuffer(const HugePageBuffer& other) {
         static_assert(std::is_copy_constructible_v<T>, "HugePageBuffer<T> copy requires copyable T");
         if (other.size_ > 0) {
-            allocate_raw(other.size_);
+            size_t new_bytes = 0;
+            bool new_hp = false;
+            T* new_ptr = alloc_storage(other.size_, new_bytes, new_hp);
             if constexpr (std::is_trivially_copyable_v<T>) {
-                std::memcpy(static_cast<void*>(data_), static_cast<const void*>(other.data_), other.size_ * sizeof(T));
+                std::memcpy(static_cast<void*>(new_ptr), static_cast<const void*>(other.data_), other.size_ * sizeof(T));
             } else {
-                for (size_t i = 0; i < other.size_; ++i) {
-                    ::new (static_cast<void*>(data_ + i)) T(other.data_[i]);
+                size_t built = 0;
+                try {
+                    for (; built < other.size_; ++built) {
+                        ::new (static_cast<void*>(new_ptr + built)) T(other.data_[built]);
+                    }
+                } catch (...) {
+                    if constexpr (!std::is_trivially_destructible_v<T>) {
+                        for (size_t k = built; k > 0; --k) new_ptr[k - 1].~T();
+                    }
+                    std::free(new_ptr);
+                    throw;
                 }
             }
+            data_        = new_ptr;
+            size_        = other.size_;
+            alloc_bytes_ = new_bytes;
+            hugepage_    = new_hp;
         }
     }
 
@@ -255,21 +271,36 @@ public:
         size_t new_bytes = 0;
         bool new_hp = false;
         T* new_ptr = alloc_storage(n, new_bytes, new_hp);
-        default_init(new_ptr, n);
-
         const size_t keep = std::min(size_, n);
-        if (keep > 0) {
-            if constexpr (std::is_trivially_copyable_v<T>) {
-                std::memcpy(static_cast<void*>(new_ptr), static_cast<const void*>(data_), keep * sizeof(T));
-            } else if constexpr (std::is_move_assignable_v<T>) {
-                for (size_t i = 0; i < keep; ++i) {
-                    new_ptr[i] = std::move(data_[i]);
+        size_t built = 0;
+        try {
+            if constexpr (std::is_trivially_constructible_v<T> && std::is_trivially_destructible_v<T>) {
+                if (n > keep) {
+                    std::memset(static_cast<void*>(new_ptr + keep), 0, (n - keep) * sizeof(T));
                 }
-            } else if constexpr (std::is_copy_assignable_v<T>) {
-                for (size_t i = 0; i < keep; ++i) {
-                    new_ptr[i] = data_[i];
+                if (keep > 0) {
+                    std::memcpy(static_cast<void*>(new_ptr), static_cast<const void*>(data_), keep * sizeof(T));
+                }
+                built = n;
+            } else {
+                for (; built < n; ++built) {
+                    if (built < keep) {
+                        if constexpr (std::is_nothrow_move_constructible_v<T> || !std::is_copy_constructible_v<T>) {
+                            ::new (static_cast<void*>(new_ptr + built)) T(std::move(data_[built]));
+                        } else {
+                            ::new (static_cast<void*>(new_ptr + built)) T(data_[built]);
+                        }
+                    } else {
+                        ::new (static_cast<void*>(new_ptr + built)) T();
+                    }
                 }
             }
+        } catch (...) {
+            if constexpr (!std::is_trivially_destructible_v<T>) {
+                for (size_t k = built; k > 0; --k) new_ptr[k - 1].~T();
+            }
+            std::free(new_ptr);
+            throw;
         }
 
         clear();
@@ -280,18 +311,31 @@ public:
     }
 
     void assign(size_t n, const T& val) {
-        clear();
-        if (n == 0) return;
-        allocate_raw(n);
-        if constexpr (std::is_trivially_copy_constructible_v<T>) {
-            for (size_t i = 0; i < n; ++i) {
-                data_[i] = val;
-            }
-        } else {
-            for (size_t i = 0; i < n; ++i) {
-                ::new (static_cast<void*>(data_ + i)) T(val);
-            }
+        if (n == 0) {
+            clear();
+            return;
         }
+        HugePageBuffer tmp;
+        size_t new_bytes = 0;
+        bool new_hp = false;
+        T* new_ptr = alloc_storage(n, new_bytes, new_hp);
+        size_t built = 0;
+        try {
+            for (; built < n; ++built) {
+                ::new (static_cast<void*>(new_ptr + built)) T(val);
+            }
+        } catch (...) {
+            if constexpr (!std::is_trivially_destructible_v<T>) {
+                for (size_t k = built; k > 0; --k) new_ptr[k - 1].~T();
+            }
+            std::free(new_ptr);
+            throw;
+        }
+        tmp.data_        = new_ptr;
+        tmp.size_        = n;
+        tmp.alloc_bytes_ = new_bytes;
+        tmp.hugepage_    = new_hp;
+        swap(tmp);
     }
 
     size_t   size()        const noexcept { return size_; }
@@ -315,11 +359,18 @@ public:
 
 private:
     static T* alloc_storage(size_t n, size_t& out_bytes, bool& out_hp) {
+        static_assert(alignof(T) <= kCacheAlign, "HugePageBuffer<T> requires alignof(T) <= 64");
+        if (n > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw std::bad_alloc();
+        }
         const size_t raw_bytes = n * sizeof(T);
         void* ptr = nullptr;
         out_hp = false;
         out_bytes = 0;
         if (raw_bytes >= kHugeAlign) {
+            if (raw_bytes > std::numeric_limits<size_t>::max() - (kHugeAlign - 1u)) {
+                throw std::bad_alloc();
+            }
             const size_t rounded = ((raw_bytes + kHugeAlign - 1u) / kHugeAlign) * kHugeAlign;
             if (::posix_memalign(&ptr, kHugeAlign, rounded) == 0 && ptr != nullptr) {
 #ifdef __linux__
@@ -338,25 +389,6 @@ private:
         out_hp = false;
         out_bytes = fallback_bytes;
         return static_cast<T*>(ptr);
-    }
-
-    static void default_init(T* ptr, size_t n) {
-        if constexpr (std::is_trivially_constructible_v<T> && std::is_trivially_destructible_v<T>) {
-            std::memset(static_cast<void*>(ptr), 0, n * sizeof(T));
-        } else {
-            for (size_t i = 0; i < n; ++i) {
-                ::new (static_cast<void*>(ptr + i)) T();
-            }
-        }
-    }
-
-    void allocate_raw(size_t n) {
-        size_t bytes = 0;
-        bool hp = false;
-        data_ = alloc_storage(n, bytes, hp);
-        size_ = n;
-        alloc_bytes_ = bytes;
-        hugepage_ = hp;
     }
 
     T*     data_        = nullptr;
