@@ -3207,7 +3207,7 @@ inline int solve_endgame_root_window_abort(uint64_t P, uint64_t O, int alpha, in
     if (use_local) {
         int l_lo = -65, l_hi = 65;
         (void)local_tt->probe(key, empties, l_lo, l_hi, tt_m1);
-    } else if (empties >= kGlobalTTMinEmpties) {
+    } else if (empties >= kMinGlobal) {
         TTData td{};
         const bool tt_hit = SingleThread ? tt.probe_st(key, td) : tt.probe(key, td);
         if (tt_hit) {
@@ -3351,7 +3351,7 @@ inline int solve_endgame_root_window_abort(uint64_t P, uint64_t O, int alpha, in
                 list[n++] = EndgameMoveEntry{cP, cO, ~0ULL, c_key, 0, 0, static_cast<uint8_t>(sq)};
             }
 
-            if (empties >= kEtcMinEmpties && child_emp >= kGlobalTTMinEmpties) {
+            if (empties >= kEtcMinEmpties && child_emp >= kMinGlobal) {
                 for (int i = 0; i < n; ++i) {
                     TTData c_td{};
                     const bool c_hit = SingleThread ? tt.probe_st(list[i].key, c_td) : tt.probe(list[i].key, c_td);

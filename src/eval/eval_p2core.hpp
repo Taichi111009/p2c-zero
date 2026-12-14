@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -507,23 +508,31 @@ public:
                 hdr.reserved[0] |= kV3FlagStageShifts;
             }
 
-            FILE* fp = std::fopen(path.c_str(), "wb");
+            struct FileCloser {
+                void operator()(FILE* f) const noexcept {
+                    if (f) std::fclose(f);
+                }
+            };
+            std::unique_ptr<FILE, FileCloser> fp(std::fopen(path.c_str(), "wb"));
             if (!fp) return false;
-            bool ok = (std::fwrite(&hdr, sizeof(hdr), 1, fp) == 1) &&
-                      (std::fwrite(stages.data(), sizeof(StageTable), static_cast<size_t>(n_stages), fp) == static_cast<size_t>(n_stages));
+            bool ok = (std::fwrite(&hdr, sizeof(hdr), 1, fp.get()) == 1) &&
+                      (std::fwrite(stages.data(), sizeof(StageTable), static_cast<size_t>(n_stages), fp.get()) == static_cast<size_t>(n_stages));
             if constexpr (PatternVer >= 2) {
-                ok = ok && (std::fwrite(var_stages.data(), sizeof(VarStageTable), static_cast<size_t>(n_stages), fp) == static_cast<size_t>(n_stages));
+                ok = ok && (std::fwrite(var_stages.data(), sizeof(VarStageTable), static_cast<size_t>(n_stages), fp.get()) == static_cast<size_t>(n_stages));
             }
-            std::fclose(fp);
             return ok;
         }
 
         bool load(const std::string& path) {
-            FILE* fp = std::fopen(path.c_str(), "rb");
+            struct FileCloser {
+                void operator()(FILE* f) const noexcept {
+                    if (f) std::fclose(f);
+                }
+            };
+            std::unique_ptr<FILE, FileCloser> fp(std::fopen(path.c_str(), "rb"));
             if (!fp) return false;
             P2CoreHeader hdr{};
-            if (std::fread(&hdr, sizeof(hdr), 1, fp) != 1) {
-                std::fclose(fp);
+            if (std::fread(&hdr, sizeof(hdr), 1, fp.get()) != 1) {
                 return false;
             }
             if (std::memcmp(hdr.magic, "P2CORE64", 8) != 0 ||
@@ -532,7 +541,6 @@ public:
                  hdr.num_stages != static_cast<uint32_t>(kMaxStages)) ||
                 hdr.total_states != static_cast<uint32_t>(kTotalStates) ||
                 hdr.var_states != static_cast<uint32_t>(kVarStates)) {
-                std::fclose(fp);
                 return false;
             }
             const uint64_t stages_bytes = static_cast<uint64_t>(hdr.num_stages) * sizeof(StageTable);
@@ -541,23 +549,20 @@ public:
                 expected_payload += static_cast<uint64_t>(hdr.num_stages) * sizeof(VarStageTable);
             }
             if (hdr.payload_bytes != expected_payload) {
-                std::fclose(fp);
                 return false;
             }
             HugePageBuffer<StageTable> tmp(static_cast<size_t>(hdr.num_stages));
-            if (std::fread(tmp.data(), sizeof(StageTable), static_cast<size_t>(hdr.num_stages), fp) != static_cast<size_t>(hdr.num_stages)) {
-                std::fclose(fp);
+            if (std::fread(tmp.data(), sizeof(StageTable), static_cast<size_t>(hdr.num_stages), fp.get()) != static_cast<size_t>(hdr.num_stages)) {
                 return false;
             }
             uint64_t csum = 0xCBF29CE484222325ULL;
             csum = p2core_fnv1a64_update(csum, tmp.data(), static_cast<size_t>(stages_bytes));
             if constexpr (PatternVer >= 2) {
                 HugePageBuffer<VarStageTable> tmp_v(static_cast<size_t>(hdr.num_stages));
-                if (std::fread(tmp_v.data(), sizeof(VarStageTable), static_cast<size_t>(hdr.num_stages), fp) != static_cast<size_t>(hdr.num_stages)) {
-                    std::fclose(fp);
+                if (std::fread(tmp_v.data(), sizeof(VarStageTable), static_cast<size_t>(hdr.num_stages), fp.get()) != static_cast<size_t>(hdr.num_stages)) {
                     return false;
                 }
-                std::fclose(fp);
+                fp.reset();
                 const uint64_t var_bytes = static_cast<uint64_t>(hdr.num_stages) * sizeof(VarStageTable);
                 csum = p2core_fnv1a64_update(csum, tmp_v.data(), static_cast<size_t>(var_bytes));
                 if (csum != hdr.checksum_fnv1a64) return false;
@@ -582,7 +587,7 @@ public:
                 stages     = std::move(tmp);
                 var_stages = std::move(tmp_v);
             } else {
-                std::fclose(fp);
+                fp.reset();
                 if (csum != hdr.checksum_fnv1a64) return false;
                 stages = std::move(tmp);
             }
@@ -980,6 +985,7 @@ public:
 
     void reset(uint64_t P, uint64_t O) noexcept {
         sp_ = 0;
+        overflow_depth_ = 0;
         EvalFrame& cur = stack_[0];
         cur.stm = 0u;
         if constexpr (kHasSurplus) {
@@ -1021,6 +1027,11 @@ public:
     }
 
     void make_move(uint64_t /*P*/, uint64_t /*O*/, int sq, uint64_t flipped) noexcept {
+        assert(sp_ + 1 < kMaxStackDepth);
+        if (__builtin_expect(sp_ + 1 >= kMaxStackDepth, 0)) {
+            ++overflow_depth_;
+            return;
+        }
         const EvalFrame& src = stack_[sp_];
         EvalFrame& dst = stack_[sp_ + 1];
         uint8_t nf = 0u;
@@ -1039,10 +1050,19 @@ public:
     }
 
     void unmake_move(uint64_t /*P*/, uint64_t /*O*/, int /*sq*/, uint64_t /*flipped*/) noexcept {
+        if (__builtin_expect(overflow_depth_ > 0, 0)) {
+            --overflow_depth_;
+            return;
+        }
         if (sp_ > 0) --sp_;
     }
 
     void make_pass() noexcept {
+        assert(sp_ + 1 < kMaxStackDepth);
+        if (__builtin_expect(sp_ + 1 >= kMaxStackDepth, 0)) {
+            ++overflow_depth_;
+            return;
+        }
         const EvalFrame& src = stack_[sp_];
         EvalFrame& dst = stack_[sp_ + 1];
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -1066,6 +1086,10 @@ public:
     }
 
     void unmake_pass() noexcept {
+        if (__builtin_expect(overflow_depth_ > 0, 0)) {
+            --overflow_depth_;
+            return;
+        }
         if (sp_ > 0) --sp_;
     }
 
@@ -2199,6 +2223,7 @@ private:
     bool use_sigma_   = true;
     EvalFrame stack_[kMaxStackDepth]{};
     int sp_ = 0;
+    int overflow_depth_ = 0;
 };
 
 using P2CoreEval   = P2CoreEvalBase<1>;

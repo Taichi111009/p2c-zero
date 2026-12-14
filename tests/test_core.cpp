@@ -478,6 +478,13 @@ int main() {
     test_last_flip_and_flip_context_exact();
     test_pass_and_terminal_signs();
     test_stability_soundness();
+    {
+        // P2-6: out-of-range empties must safely return false (not trigger thr=-64)
+        int out_sc = 0;
+        const Board b = Board::initial();
+        assert(!search::stability_cutoff(b.P, b.O, 0, 1, -1, out_sc));
+        assert(!search::stability_cutoff(b.P, b.O, 0, 1, 65, out_sc));
+    }
     test_mpc_safety();
     std::printf("All test_core checks PASSED!\n");
     return 0;

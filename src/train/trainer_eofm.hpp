@@ -2048,7 +2048,7 @@ public:
 
         // 4. Phase 2a & Phase 2b: 3-stage curriculum (preserving linear v_* moments!)
         const int p2_tot_ep = std::max(0, cfg.phase2_epochs);
-        const int p2a_ep = (p2_tot_ep <= 1) ? 0 : std::min(cfg.phase2a_epochs, std::max(0, p2_tot_ep - 1));
+        const int p2a_ep = (p2_tot_ep <= 1) ? 0 : std::clamp(cfg.phase2a_epochs, 0, std::max(0, p2_tot_ep - 1));
         const int p2b_ep = std::max(0, p2_tot_ep - p2a_ep);
         const bool use_fm = (p2_tot_ep > 0);
 

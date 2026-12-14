@@ -1,5 +1,8 @@
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -126,17 +129,52 @@ struct ArgParser {
 
     int get_int(const std::string& key, int def) const {
         const std::string v = get_str(key);
-        return v.empty() ? def : std::atoi(v.c_str());
+        if (v.empty()) return def;
+        errno = 0;
+        char* endp = nullptr;
+        const long long parsed = std::strtoll(v.c_str(), &endp, 10);
+        if (errno == ERANGE || endp == v.c_str() || *endp != '\0' ||
+            parsed < static_cast<long long>(INT_MIN) || parsed > static_cast<long long>(INT_MAX)) {
+            std::fprintf(stderr, "Warning: invalid integer '%s' for '%s'; using default %d\n",
+                         v.c_str(), key.c_str(), def);
+            return def;
+        }
+        return static_cast<int>(parsed);
     }
 
     double get_double(const std::string& key, double def) const {
         const std::string v = get_str(key);
-        return v.empty() ? def : std::atof(v.c_str());
+        if (v.empty()) return def;
+        errno = 0;
+        char* endp = nullptr;
+        const double parsed = std::strtod(v.c_str(), &endp);
+        if (errno == ERANGE || endp == v.c_str() || *endp != '\0' || !std::isfinite(parsed)) {
+            std::fprintf(stderr, "Warning: invalid float '%s' for '%s'; using default %g\n",
+                         v.c_str(), key.c_str(), def);
+            return def;
+        }
+        return parsed;
     }
 
     uint64_t get_u64(const std::string& key, uint64_t def) const {
         const std::string v = get_str(key);
-        return v.empty() ? def : std::strtoull(v.c_str(), nullptr, 10);
+        if (v.empty()) return def;
+        size_t pos = 0;
+        while (pos < v.size() && (v[pos] == ' ' || v[pos] == '\t')) ++pos;
+        if (pos >= v.size() || v[pos] == '-') {
+            std::fprintf(stderr, "Warning: invalid uint64 '%s' for '%s'; using default %llu\n",
+                         v.c_str(), key.c_str(), static_cast<unsigned long long>(def));
+            return def;
+        }
+        errno = 0;
+        char* endp = nullptr;
+        const unsigned long long parsed = std::strtoull(v.c_str(), &endp, 10);
+        if (errno == ERANGE || endp == v.c_str() || *endp != '\0') {
+            std::fprintf(stderr, "Warning: invalid uint64 '%s' for '%s'; using default %llu\n",
+                         v.c_str(), key.c_str(), static_cast<unsigned long long>(def));
+            return def;
+        }
+        return static_cast<uint64_t>(parsed);
     }
 };
 
@@ -296,14 +334,18 @@ inline int cmd_selfplay(const ArgParser& ap) {
 
     p2c::search::MpcTable mpc;
     const p2c::search::MpcTable* mpc_ptr = nullptr;
-    if (!mpc_csv.empty() && p2c::train::load_calibrated_mpc(mpc_csv, mpc)) {
+    if (!mpc_csv.empty()) {
+        if (!p2c::train::load_calibrated_mpc(mpc_csv, mpc)) {
+            std::fprintf(stderr, "Error: failed to load --mpc-csv '%s'\n", mpc_csv.c_str());
+            return 1;
+        }
         mpc_ptr = &mpc;
     }
 
     p2c::train::SelfPlayConfig cfg{};
-    cfg.num_threads         = ap.get_int("--threads", 4);
+    cfg.num_threads         = std::max(1, ap.get_int("--threads", 4));
     cfg.num_games           = ap.get_int("--games", 1000);
-    cfg.tt_mb_per_thread    = static_cast<size_t>(ap.get_int("--tt-mb", 64));
+    cfg.tt_mb_per_thread    = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 64)));
     cfg.gen0_bootstrap      = ap.has_flag("--gen0");
     cfg.search_depth        = ap.get_int("--depth", 4);
     cfg.endgame_empties     = ap.get_int("--endgame", 12);
@@ -470,14 +512,18 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
 
     p2c::search::MpcTable mpc;
     const p2c::search::MpcTable* mpc_ptr = nullptr;
-    if (!mpc_csv.empty() && p2c::train::load_calibrated_mpc(mpc_csv, mpc)) {
+    if (!mpc_csv.empty()) {
+        if (!p2c::train::load_calibrated_mpc(mpc_csv, mpc)) {
+            std::fprintf(stderr, "Error: failed to load --mpc-csv '%s'\n", mpc_csv.c_str());
+            return 1;
+        }
         mpc_ptr = &mpc;
     }
 
     p2c::train::DcrSelfPlayConfig dcfg{};
-    dcfg.num_threads       = ap.get_int("--threads", 4);
+    dcfg.num_threads       = std::max(1, ap.get_int("--threads", 4));
     dcfg.num_games         = ap.get_int("--games", 1000);
-    dcfg.tt_mb_per_thread  = static_cast<size_t>(ap.get_int("--tt-mb", 64));
+    dcfg.tt_mb_per_thread  = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 64)));
     dcfg.d_fast            = ap.get_int("--d-fast", 5);
     dcfg.d_mid             = ap.get_int("--d-mid", 10);
     dcfg.p_mid             = static_cast<float>(ap.get_double("--p-mid", 0.0));
@@ -603,7 +649,11 @@ inline int cmd_gen_open_dag(const ArgParser& ap) {
 
     p2c::search::MpcTable mpc;
     const p2c::search::MpcTable* mpc_ptr = nullptr;
-    if (!mpc_csv.empty() && p2c::train::load_calibrated_mpc(mpc_csv, mpc)) {
+    if (!mpc_csv.empty()) {
+        if (!p2c::train::load_calibrated_mpc(mpc_csv, mpc)) {
+            std::fprintf(stderr, "Error: failed to load --mpc-csv '%s'\n", mpc_csv.c_str());
+            return 1;
+        }
         mpc_ptr = &mpc;
     }
 
@@ -612,8 +662,8 @@ inline int cmd_gen_open_dag(const ArgParser& ap) {
     dcfg.leaf_depth       = ap.get_int("--depth", 12);
     dcfg.mpc_t            = static_cast<float>(ap.get_double("--mpc-t", 2.0));
     dcfg.disable_lmr      = !ap.has_flag("--enable-lmr");
-    dcfg.num_threads      = ap.get_int("--threads", 4);
-    dcfg.tt_mb_per_thread = static_cast<size_t>(ap.get_int("--tt-mb", 64));
+    dcfg.num_threads      = std::max(1, ap.get_int("--threads", 4));
+    dcfg.tt_mb_per_thread = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 64)));
     dcfg.gen_id           = static_cast<uint16_t>(ap.get_int("--gen", 9));
 
     bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
@@ -674,8 +724,8 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
     }
 
     p2c::train::TrainConfig tcfg{};
-    tcfg.batch_size           = ap.get_int("--batch", 1024);
-    tcfg.num_threads          = ap.get_int("--threads", 4);
+    tcfg.batch_size           = std::max(1, ap.get_int("--batch", 1024));
+    tcfg.num_threads          = std::max(1, ap.get_int("--threads", 4));
     tcfg.lr                   = static_cast<float>(ap.get_double("--lr", 0.5));
     tcfg.lambda               = static_cast<float>(ap.get_double("--lambda", 0.5));
     tcfg.bellman_weight       = static_cast<float>(ap.get_double("--bellman", 0.05));
@@ -712,7 +762,7 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
     const int steps        = ap.get_int("--steps", 200);
     const double qat_frac  = ap.get_double("--qat-frac", 0.25);
     const uint64_t seed    = ap.get_u64("--seed", 0x7A411123ULL);
-    const int val_n        = ap.get_int("--val-samples", 10000);
+    const int val_n        = std::max(1, ap.get_int("--val-samples", 10000));
     const uint64_t win_sz  = ap.get_u64("--train-window", 0ULL);
     const double recent_ratio = std::clamp(ap.get_double("--recent-ratio", 0.50), 0.0, 1.0);
 
@@ -1044,8 +1094,10 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
     mcfg.eg_k_scale           = static_cast<float>(ap.get_double("--eg-k-scale", 0.78));
     mcfg.eg_use_pava          = ap.has_flag("--eg-pava");
 
+    bool saved_ok = false;
     bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
         const auto cr = p2c::train::calibrate_mpc(ev, pool, out_csv, mcfg);
+        saved_ok = cr.saved;
         std::printf("CalibrateMPC[%s]: saved=%d pairs_fitted=%d eg_pairs_fitted=%d nodes=%llu (%.2fs) -> %s\n",
                     model_kind_name(mk), cr.saved ? 1 : 0, cr.pairs_fitted, cr.eg_pairs_fitted,
                     static_cast<unsigned long long>(cr.nodes), cr.elapsed_sec, out_csv.c_str());
@@ -1056,7 +1108,7 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
                         cr.fast_gate_sigma[4] / 128.0f, cr.fast_gate_sigma[5] / 128.0f);
         }
     }, pwl_csv);
-    return ok ? 0 : 1;
+    return (ok && saved_ok) ? 0 : 1;
 }
 
 inline int cmd_calibrate_pwl(const ArgParser& ap) {
@@ -1093,6 +1145,7 @@ inline int cmd_calibrate_pwl(const ArgParser& ap) {
         bool    is_mpc_subset = false;
     };
 
+    bool saved_ok = false;
     bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
         using EvalT = std::decay_t<decltype(ev)>;
         if constexpr (!std::is_same_v<EvalT, p2c::eval::FusedNTupleEval>) {
@@ -1209,6 +1262,7 @@ inline int cmd_calibrate_pwl(const ArgParser& ap) {
                 std::fprintf(stderr, "Error: failed to write PWL CSV '%s'\n", out_csv.c_str());
                 return;
             }
+            saved_ok = true;
 
             auto compute_slope = [&](bool mpc_only, bool apply_cal) -> double {
                 double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
@@ -1244,7 +1298,7 @@ inline int cmd_calibrate_pwl(const ArgParser& ap) {
                         out_csv.c_str());
         }
     });
-    return ok ? 0 : 1;
+    return (ok && saved_ok) ? 0 : 1;
 }
 
 inline int cmd_train_eg_mo_v1(const ArgParser& ap) {
@@ -1583,11 +1637,13 @@ inline int cmd_train_eg_mo_v3(const ArgParser& ap) {
     uint64_t scanned_total = 0;
     uint64_t outliers_skipped = 0;
 
-    for (const auto& rpath : ring_paths) {
+    for (size_t ri = 0; ri < ring_paths.size(); ++ri) {
+        const auto& rpath = ring_paths[ri];
         if (train_samples.size() >= max_samples && val_samples.size() >= kMaxVal) break;
 
+        const uint64_t rcap = (ri == 0) ? v2_cap : 0ULL;
         p2c::train::MmapRingBufferV2 ring;
-        if (!ring.open(rpath, v2_cap, false, true) || ring.size() == 0) {
+        if (!ring.open(rpath, rcap, false, true) || ring.size() == 0) {
             std::fprintf(stderr, "Error: v2 ring buffer '%s' missing or empty\n", rpath.c_str());
             return 1;
         }
@@ -1904,11 +1960,13 @@ inline int cmd_train_mid_mo(const ArgParser& ap) {
     uint64_t scanned_total = 0;
     uint64_t outliers_skipped = 0;
 
-    for (const auto& rsrc : ring_sources) {
+    for (size_t ri = 0; ri < ring_sources.size(); ++ri) {
+        const auto& rsrc = ring_sources[ri];
         if (all_stages_full()) break;
 
+        const uint64_t rcap = (ri == 0 && !rsrc.is_dag) ? v2_cap : 0ULL;
         p2c::train::MmapRingBufferV2 ring;
-        if (!ring.open(rsrc.path, v2_cap, false, true) || ring.size() == 0) {
+        if (!ring.open(rsrc.path, rcap, false, true) || ring.size() == 0) {
             std::fprintf(stderr, "Error: v2 ring buffer '%s' missing or empty\n", rsrc.path.c_str());
             return 1;
         }
@@ -3028,7 +3086,11 @@ inline int cmd_calibrate_fastgate(const ArgParser& ap) {
 
     p2c::search::MpcTable mpc;
     const p2c::search::MpcTable* mpc_ptr = nullptr;
-    if (!mpc_p.empty() && p2c::train::load_calibrated_mpc(mpc_p, mpc)) {
+    if (!mpc_p.empty()) {
+        if (!p2c::train::load_calibrated_mpc(mpc_p, mpc)) {
+            std::fprintf(stderr, "Error: failed to load --mpc-csv '%s'\n", mpc_p.c_str());
+            return 1;
+        }
         mpc_ptr = &mpc;
     }
 
@@ -3209,8 +3271,8 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.base_mo_eval             = base_mo;
     cfg.cand_mid_mo_eval         = cand_mid_mo;
     cfg.base_mid_mo_eval         = base_mid_mo;
-    cfg.num_threads              = ap.get_int("--threads", 4);
-    cfg.tt_mb               = static_cast<size_t>(ap.get_int("--tt-mb", 32));
+    cfg.num_threads              = std::max(1, ap.get_int("--threads", 4));
+    cfg.tt_mb               = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 32)));
     cfg.smp                 = ap.has_flag("--smp");
     cfg.mpc_enabled         = (cand_mpc_ptr != nullptr || base_mpc_ptr != nullptr);
     cfg.mpc_t_base          = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
@@ -3284,7 +3346,11 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     p2c::search::MpcTable mpc;
     const p2c::search::MpcTable* mpc_ptr = nullptr;
     const double eg_mpc_c0 = ap.get_double("--eg-mpc-c0", 0.0);
-    if (!mpc_p.empty() && p2c::train::load_calibrated_mpc(mpc_p, mpc)) {
+    if (!mpc_p.empty()) {
+        if (!p2c::train::load_calibrated_mpc(mpc_p, mpc)) {
+            std::fprintf(stderr, "Error: failed to load --mpc-csv '%s'\n", mpc_p.c_str());
+            return 1;
+        }
         if (eg_mpc_c0 > 0.0) {
             mpc.override_param_eg_c0(static_cast<float>(eg_mpc_c0), 1.0f);
         }
@@ -3323,8 +3389,8 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.endgame_mpc_empties    = ap.get_int("--endgame-mpc", 0);
     cfg.endgame_mpc_t          = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
     cfg.endgame_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", 12);
-    cfg.num_threads            = ap.get_int("--threads", 4);
-    cfg.tt_mb               = static_cast<size_t>(ap.get_int("--tt-mb", 32));
+    cfg.num_threads            = std::max(1, ap.get_int("--threads", 4));
+    cfg.tt_mb               = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 32)));
     cfg.mpc_enabled         = (mpc_ptr != nullptr);
     cfg.mpc_t_base          = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
     cfg.multi_stage_mpc     = ap.has_flag("--multi-mpc");
@@ -3371,8 +3437,10 @@ inline int cmd_bench_edax(const ArgParser& ap) {
             cfg.edax_game_time_ms);
     }
 
+    bool bench_ok = false;
     bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
         const auto res = p2c::arena::run_edax_benchmark(ev, mpc_ptr, openings, cfg);
+        bench_ok = res.available;
         std::printf("EdaxBench[-l %d, book=off]: Games=%d W=%d D=%d L=%d | WR=%.2f%% AvgDiff=%+.2f Elo=%.1f +/-%.1f (%.2fs)\n",
                     cfg.edax_level, res.games, res.wins, res.draws, res.losses,
                     res.win_rate * 100.0, res.avg_disc_diff, res.elo, res.elo_ci95, res.elapsed_sec);
@@ -3395,7 +3463,7 @@ inline int cmd_bench_edax(const ArgParser& ap) {
             std::fprintf(stderr, "Warning: EdaxBench protocol_errors=%d\n", res.protocol_errors);
         }
     }, pwl_p, fg_p);
-    return ok ? 0 : 1;
+    return (ok && bench_ok) ? 0 : 1;
 }
 
 inline int cmd_bench_ffo(const ArgParser& ap) {
@@ -3473,7 +3541,11 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     p2c::search::MpcTable mpc;
     const p2c::search::MpcTable* mpc_ptr = nullptr;
     const double eg_mpc_c0 = ap.get_double("--eg-mpc-c0", 0.0);
-    if (!mpc_p.empty() && p2c::train::load_calibrated_mpc(mpc_p, mpc)) {
+    if (!mpc_p.empty()) {
+        if (!p2c::train::load_calibrated_mpc(mpc_p, mpc)) {
+            std::fprintf(stderr, "Error: failed to load --mpc-csv '%s'\n", mpc_p.c_str());
+            return 1;
+        }
         if (eg_mpc_c0 > 0.0) {
             mpc.override_param_eg_c0(static_cast<float>(eg_mpc_c0), 1.0f);
         }
@@ -3651,9 +3723,9 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
     const double      max_seconds    = ap.get_double("--max-seconds", 0.0);
     const int         games_gen      = ap.get_int("--games-per-gen", 1000);
     const int         train_st       = ap.get_int("--train-steps", 400);
-    const int         batch_sz       = ap.get_int("--batch", 1024);
+    const int         batch_sz       = std::max(1, ap.get_int("--batch", 1024));
     const int         sprt_games     = ap.get_int("--sprt-games", 600);
-    const int         nthreads       = ap.get_int("--threads", 4);
+    const int         nthreads       = std::max(1, ap.get_int("--threads", 4));
     const uint64_t    ring_cap       = ap.get_u64("--ring-cap", 2000000ULL);
     const uint64_t    train_window   = ap.get_u64("--train-window", 0ULL);
     const double      recent_ratio   = std::clamp(ap.get_double("--recent-ratio", 0.50), 0.0, 1.0);
@@ -3805,7 +3877,10 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
                 best_edax_wr  = bwr;
             }
             if (fs::exists(champ_fp)) {
-                (void)load_fp(tr, champ_fp);
+                if (!load_fp(tr, champ_fp)) {
+                    std::fprintf(stderr, "Error: failed to load champion checkpoint '%s'\n", champ_fp.c_str());
+                    return 1;
+                }
             }
             if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
                 cur_nonlin = tr.use_nonlinear();
@@ -4056,7 +4131,10 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
             if (ema_decay > 0.0f) tr.sync_ema_all(ema_decay);
         }
-        (void)save_fp(tr, cand_fp);
+        if (!save_fp(tr, cand_fp)) {
+            std::fprintf(stderr, "Error: failed to save candidate checkpoint '%s'\n", cand_fp.c_str());
+            return 1;
+        }
         std::vector<p2c::train::TrainingSample> vals;
         if (dcr_mode) {
             const auto val_v2 = ring_v2.sample_batch_v2(5000, 0x9999ULL + gen, train_window, recent_ratio);
@@ -4090,7 +4168,7 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
                 for (const auto& s : hold_v2) {
                     if ((s.flags & p2c::S32_IS_LEAF_RESEARCH) != 0u) continue;
                     const double pred = std::clamp(
-                        tr.forward_fp32(s.P, s.O, s.ply, true, use_ema).pred_discs, -64.0, 64.0
+                        tr.forward_fp32(s.P, s.O, s.ply, true, use_ema, eb_kf_val, eb_ks_val).pred_discs, -64.0, 64.0
                     );
                     if (root_cnt < 2000u) {
                         mae_sum += std::abs(pred - p2c::q8_to_discs(s.td_anchor_q8));
@@ -4187,7 +4265,10 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
             champ_gen = gen + 1;
             if (merged_phase2_this_gen) force_mpc_next = true;
         } else if (fs::exists(champ_fp)) {
-            (void)load_fp(tr, champ_fp);
+            if (!load_fp(tr, champ_fp)) {
+                std::fprintf(stderr, "Error: failed to reload champion checkpoint '%s'\n", champ_fp.c_str());
+                return 1;
+            }
         }
         if (dcr_mode && (((gen + 1) % pool_interval) == 0) && fs::exists(champ_p2z)) {
             char pbuf[128];
@@ -4471,7 +4552,7 @@ inline int cmd_spsa_tune(const ArgParser& ap) {
     cfg.monitor_pairs          = ap.get_int("--monitor-pairs", 200);
     cfg.abort_elo_drop         = ap.get_double("--abort-elo-drop", -10.0);
     cfg.abort_consec           = ap.get_int("--abort-consec", 2);
-    cfg.seed                   = static_cast<uint64_t>(ap.get_int("--seed", 1515855910));
+    cfg.seed                   = ap.get_u64("--seed", 0x5A5A2026ULL);
     cfg.init_params_file       = ap.get_str("--init-params-file", "");
     cfg.out_final_params       = ap.get_str("--out-final", "");
     cfg.out_polyak_params      = ap.get_str("--out-polyak", "");

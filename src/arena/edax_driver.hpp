@@ -6,10 +6,13 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <csignal>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <iomanip>
 #include <mutex>
+#include <poll.h>
 #include <sstream>
 #include <string>
 #include <sys/types.h>
@@ -74,6 +77,9 @@ public:
                int move_time_ms = 0, int game_time_ms = 0) {
         close();
         if (!is_available(bin_path)) return false;
+
+        static std::once_flag sigpipe_once;
+        std::call_once(sigpipe_once, []() { ::signal(SIGPIPE, SIG_IGN); });
 
         auto make_cloexec_pipe = [](int fds[2]) noexcept -> bool {
 #ifdef __linux__
@@ -174,6 +180,7 @@ public:
                 }
             }
 
+            ::signal(SIGPIPE, SIG_DFL);
             ::execvp(exec_path, exec_argv);
             ::_exit(127);
         }
@@ -186,30 +193,61 @@ public:
         cmd_id_ = 1;
 
         std::string resp;
-        if (!send_command("name", resp)) {
+        if (!send_command("name", resp, 10000)) {
             close();
             return false;
         }
         return true;
     }
 
+    bool is_running() const noexcept { return pid_ > 0 && fd_in_ >= 0 && fd_out_ >= 0; }
+
     void close() noexcept {
-        if (fd_in_ >= 0) {
-            std::string dummy;
-            (void)send_command("quit", dummy);
-            ::close(fd_in_);
-            fd_in_ = -1;
-        }
-        if (fd_out_ >= 0) {
-            ::close(fd_out_);
-            fd_out_ = -1;
-        }
-        if (pid_ > 0) {
-            int status = 0;
-            ::waitpid(pid_, &status, 0);
+        try {
+            if (fd_in_ >= 0) {
+                std::string dummy;
+                (void)send_command("quit", dummy, 500);
+                ::close(fd_in_);
+                fd_in_ = -1;
+            }
+            if (fd_out_ >= 0) {
+                ::close(fd_out_);
+                fd_out_ = -1;
+            }
+            if (pid_ > 0) {
+                int status = 0;
+                bool reaped = false;
+                for (int i = 0; i < 30; ++i) {
+                    const pid_t w = ::waitpid(pid_, &status, WNOHANG);
+                    if (w == pid_ || (w < 0 && errno != EINTR)) {
+                        reaped = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                if (!reaped) {
+                    ::kill(pid_, SIGTERM);
+                    for (int i = 0; i < 20; ++i) {
+                        const pid_t w = ::waitpid(pid_, &status, WNOHANG);
+                        if (w == pid_ || (w < 0 && errno != EINTR)) {
+                            reaped = true;
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                }
+                if (!reaped) {
+                    ::kill(pid_, SIGKILL);
+                    while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {}
+                }
+                pid_ = -1;
+            }
+            rx_buf_.clear();
+        } catch (...) {
+            if (fd_in_ >= 0) { ::close(fd_in_); fd_in_ = -1; }
+            if (fd_out_ >= 0) { ::close(fd_out_); fd_out_ = -1; }
             pid_ = -1;
         }
-        rx_buf_.clear();
     }
 
     bool clear_board() {
@@ -241,10 +279,10 @@ public:
     }
 
     // Returns legal square [0..63] or MOVE_PASS on pass, -1 on protocol error.
-    int genmove(bool is_black) {
+    int genmove(bool is_black, int timeout_ms = 120000) {
         const std::string cmd = std::string("genmove ") + (is_black ? "black" : "white");
         std::string resp;
-        if (!send_command(cmd, resp)) return -1;
+        if (!send_command(cmd, resp, timeout_ms)) return -1;
 
         // Trim whitespace
         while (!resp.empty() && (resp.back() == ' ' || resp.back() == '\r' || resp.back() == '\n' || resp.back() == '\t')) {
@@ -264,13 +302,39 @@ public:
     }
 
 private:
-    bool send_command(const std::string& cmd, std::string& out_payload) {
+    bool send_command(const std::string& cmd, std::string& out_payload, int timeout_ms = 60000) {
         if (fd_in_ < 0 || fd_out_ < 0) return false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+        auto remaining_ms = [&]() -> int {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            return (ms <= 0) ? 0 : static_cast<int>(std::min<long long>(ms, 2147483647LL));
+        };
+        auto wait_fd = [&](int fd, short events) -> bool {
+            while (true) {
+                const int rem = remaining_ms();
+                if (rem <= 0) return false;
+                struct pollfd pfd{};
+                pfd.fd = fd;
+                pfd.events = events;
+                const int pr = ::poll(&pfd, 1, rem);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (pr == 0) return false;
+                if ((events & POLLOUT) && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
+                if ((events & POLLIN) && !(pfd.revents & POLLIN) && (pfd.revents & (POLLERR | POLLNVAL))) return false;
+                return true;
+            }
+        };
+
         const int id = cmd_id_++;
         const std::string line = std::to_string(id) + " " + cmd + "\n";
 
         size_t written = 0;
         while (written < line.size()) {
+            if (!wait_fd(fd_in_, POLLOUT)) return false;
             const ssize_t n = ::write(fd_in_, line.data() + written, line.size() - written);
             if (n < 0) {
                 if (errno == EINTR) continue;
@@ -314,6 +378,7 @@ private:
                 std::getline(iss, out_payload);
                 return true;
             }
+            if (!wait_fd(fd_out_, POLLIN)) return false;
             char tmp[512];
             const ssize_t r = ::read(fd_out_, tmp, sizeof(tmp));
             if (r < 0) {
@@ -477,9 +542,10 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
     ok = true;
     pass_count = 0;
     if (!edax.clear_board()) { ok = false; return 0; }
-    if (edax_game_time_ms > 0 && (edax_level == 60 || edax_game_time_ms < 1000)) {
+    const bool sync_edax_time = (edax_game_time_ms > 0);
+    if (sync_edax_time) {
         const double g_sec = static_cast<double>(edax_game_time_ms) / 1000.0;
-        if (!edax.set_time_settings(std::max(1, edax_game_time_ms / 1000), 0, 0) ||
+        if (!edax.set_time_settings(std::max(1, (edax_game_time_ms + 999) / 1000), 0, 0) ||
             !edax.set_time_left(true, g_sec, 0) ||
             !edax.set_time_left(false, g_sec, 0)) {
             ok = false;
@@ -497,7 +563,8 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
     int consec_pass = 0;
     int p2c_rem_ms = engine_game_time_ms;
     int edax_rem_ms = edax_game_time_ms;
-    const bool sync_edax_time = (edax_game_time_ms > 0 && (edax_level == 60 || edax_game_time_ms < 1000));
+    const int genmove_timeout_ms = std::max(60000, edax_game_time_ms * 4 + 30000);
+    (void)edax_level;
     int max_exact_emp = 0;
     const size_t trace_start_idx = (trace_out != nullptr) ? trace_out->size() : 0;
 
@@ -510,7 +577,7 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
                 if (!edax.play_move(stm_is_black, MOVE_PASS)) { ok = false; break; }
             } else {
                 const auto pt0 = std::chrono::steady_clock::now();
-                const int emv = edax.genmove(stm_is_black);
+                const int emv = edax.genmove(stm_is_black, genmove_timeout_ms);
                 const auto pt1 = std::chrono::steady_clock::now();
                 pass_ms = std::chrono::duration<double, std::milli>(pt1 - pt0).count();
                 if (emv != MOVE_PASS) { ok = false; break; }
@@ -598,7 +665,7 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
                 }
             }
             const auto et0 = std::chrono::steady_clock::now();
-            sq = edax.genmove(stm_is_black);
+            sq = edax.genmove(stm_is_black, genmove_timeout_ms);
             const auto et1 = std::chrono::steady_clock::now();
             const double et_ms = std::chrono::duration<double, std::milli>(et1 - et0).count();
             if (sync_edax_time) {
@@ -612,7 +679,7 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
             }
             if (sq < 0 || sq >= 64 || !((m >> sq) & 1ULL)) {
                 ok = false;
-                sq = bb::ctz(m);
+                break;
             }
             if (trace_out != nullptr) {
                 EdaxTraceRow tr{};
@@ -748,7 +815,7 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
                 int d_black = 0, d_white = 0;
                 std::vector<EdaxTraceRow> trace_rows;
                 std::vector<EdaxTraceRow>* trace_ptr = write_trace ? &trace_rows : nullptr;
-                if (cfg.edax_restart_per_game &&
+                if ((cfg.edax_restart_per_game || !edax.is_running()) &&
                     !edax.start(cfg.edax_bin, cfg.edax_level, 1, cfg.eval_file,
                                 cfg.edax_move_time_ms, cfg.edax_game_time_ms)) {
                     ok1 = false;
@@ -761,8 +828,9 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
                         cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &tstats,
                         trace_ptr, pid, 0
                     );
+                    if (!ok1) edax.close();
                 }
-                if (cfg.edax_restart_per_game &&
+                if ((cfg.edax_restart_per_game || !edax.is_running()) &&
                     !edax.start(cfg.edax_bin, cfg.edax_level, 1, cfg.eval_file,
                                 cfg.edax_move_time_ms, cfg.edax_game_time_ms)) {
                     ok2 = false;
@@ -775,6 +843,7 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
                         cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &tstats,
                         trace_ptr, pid, 1
                     );
+                    if (!ok2) edax.close();
                 }
                 if (!ok1) proto_errs.fetch_add(1, std::memory_order_relaxed);
                 if (!ok2) proto_errs.fetch_add(1, std::memory_order_relaxed);

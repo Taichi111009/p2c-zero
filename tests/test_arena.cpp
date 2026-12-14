@@ -2905,6 +2905,58 @@ void test_phase_e22c_spsa_and_params(const std::vector<XotOpening>& openings) {
     run_smoke("g2", make_spsa_group2_specs(def_cfg), g1_seed_file, 0.95f);
     (void)std::remove(g1_seed_file.c_str());
 
+    // P2-2: 0-byte init_params_file monitor must not hit failbit, and init_params_file overrides theta initial values
+    {
+        const std::string empty_seed = "/tmp/p2c_p22_empty.txt";
+        {
+            std::ofstream ofs(empty_seed, std::ios::trunc);
+            CHECK(static_cast<bool>(ofs));
+        }
+        SpsaConfig scfg{};
+        scfg.iters               = 1;
+        scfg.pairs_per_iter      = 1;
+        scfg.depth               = 2;
+        scfg.endgame_empties     = 8;
+        scfg.endgame_wld_empties = 0;
+        scfg.endgame_mpc_empties = 0;
+        scfg.mpc_enabled         = false;
+        scfg.num_threads         = 2;
+        scfg.tt_mb               = 4;
+        scfg.monitor_every       = 1;
+        scfg.monitor_pairs       = 1;
+        scfg.abort_elo_drop      = -1000.0;
+        scfg.init_params_file    = empty_seed;
+        scfg.out_final_params    = "/tmp/p2c_p22_fin.txt";
+        scfg.out_polyak_params   = "/tmp/p2c_p22_pol.txt";
+        scfg.verbose             = false;
+        const auto res0 = run_spsa_tune(mob_ev, nullptr, train_ops, openings, make_spsa_group1_specs(def_cfg), scfg);
+        CHECK(res0.completed_iters == 1);
+        SearchConfig r_fin{};
+        CHECK(load_search_params_file(scfg.out_final_params, r_fin));
+        (void)std::remove(empty_seed.c_str());
+        (void)std::remove(scfg.out_final_params.c_str());
+        (void)std::remove(scfg.out_polyak_params.c_str());
+
+        const std::string ov_seed = "/tmp/p2c_p22_override.txt";
+        CHECK(save_search_params_file(ov_seed, {{"mpc_t_base", 1.12}}, "p2-2 override test"));
+        SpsaConfig ocfg = scfg;
+        ocfg.monitor_every    = 0;
+        ocfg.init_params_file = ov_seed;
+        ocfg.out_final_params = "/tmp/p2c_p22_ov_fin.txt";
+        ocfg.out_polyak_params = "/tmp/p2c_p22_ov_pol.txt";
+        ocfg.trace_csv        = "/tmp/p2c_p22_ov_trace.csv";
+        auto g1_specs = make_spsa_group1_specs(def_cfg);
+        g1_specs[0].c_end = 0.0; // zero perturbation so final theta[0] equals initial theta[0]
+        g1_specs[0].r_end = 0.0;
+        const auto res1 = run_spsa_tune(mob_ev, nullptr, train_ops, openings, g1_specs, ocfg);
+        CHECK(res1.completed_iters == 1);
+        CHECK(std::abs(res1.final_params[0].second - 1.12) < 1e-6);
+        (void)std::remove(ov_seed.c_str());
+        (void)std::remove(ocfg.out_final_params.c_str());
+        (void)std::remove(ocfg.out_polyak_params.c_str());
+        (void)std::remove(ocfg.trace_csv.c_str());
+    }
+
     std::printf("[PASS] Phase E22-C SPSA (4T in-process G1/G2, D4 openings, 20-var params & TM zero-diff)\n");
 }
 

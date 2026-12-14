@@ -277,14 +277,21 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
     base_scfg.mid_mpc_recursive      = cfg.mid_mpc_recursive;
     base_scfg.d2_tt_probe            = cfg.d2_tt_probe;
     base_scfg.mid_mpc_d3             = cfg.mid_mpc_d3;
+    std::vector<std::string> loaded_keys;
     if (!cfg.init_params_file.empty()) {
-        (void)search::load_search_params_file(cfg.init_params_file, base_scfg);
+        (void)search::load_search_params_file(cfg.init_params_file, base_scfg, &loaded_keys);
     }
 
     const size_t D = specs.size();
     std::vector<double> theta(D, 0.0);
     for (size_t i = 0; i < D; ++i) {
-        theta[i] = std::clamp(specs[i].init, specs[i].lo, specs[i].hi);
+        double init_v = specs[i].init;
+        double loaded_v = 0.0;
+        if (std::find(loaded_keys.begin(), loaded_keys.end(), specs[i].name) != loaded_keys.end() &&
+            search::get_search_param_kv(base_scfg, specs[i].name, loaded_v)) {
+            init_v = loaded_v;
+        }
+        theta[i] = std::clamp(init_v, specs[i].lo, specs[i].hi);
     }
 
     // Deterministic RNG for Rademacher perturbations, stochastic int rounding, and opening selection
@@ -505,12 +512,15 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
                 const double v = specs[i].is_int ? std::round(theta[i]) : theta[i];
                 cur_kvs.emplace_back(specs[i].name, std::clamp(v, specs[i].lo, specs[i].hi));
             }
+            bool mon_file_ok = false;
             {
                 std::ofstream mofs(tmp_p, std::ios::trunc);
                 if (mofs) {
                     if (!cfg.init_params_file.empty()) {
                         std::ifstream mifs(cfg.init_params_file);
-                        if (mifs) mofs << mifs.rdbuf() << '\n';
+                        if (mifs && mifs.peek() != std::ifstream::traits_type::eof()) {
+                            mofs << mifs.rdbuf() << '\n';
+                        }
                     }
                     mofs << "# SPSA monitor candidate\n";
                     char mbuf[64];
@@ -518,8 +528,16 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
                         std::snprintf(mbuf, sizeof(mbuf), "%.6f", kv.second);
                         mofs << kv.first << "=" << mbuf << '\n';
                     }
+                    mofs.flush();
+                    mon_file_ok = static_cast<bool>(mofs);
                 }
             }
+            if (!mon_file_ok) {
+                std::fprintf(stderr, "Warning: failed to write SPSA monitor params '%s'; skipping monitor\n",
+                             tmp_p.c_str());
+                (void)std::remove(tmp_p.c_str());
+                did_mon = false;
+            } else {
             ArenaConfig acfg{};
             acfg.depth                  = cfg.depth;
             acfg.time_limit_ms          = cfg.time_limit_ms;
@@ -586,6 +604,7 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
                 }
             } else {
                 consec_bad_mon = 0;
+            }
             }
         } else if (cfg.verbose) {
             std::printf("[SPSA iter %d/%d] mean_u=%+.4f games=%d\n",

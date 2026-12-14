@@ -300,7 +300,7 @@ inline uint64_t get_stable_discs(uint64_t C, uint64_t occ) noexcept {
 // Returns true and sets out_score when stable discs prove score <= alpha or score >= beta.
 inline bool stability_cutoff(uint64_t P, uint64_t O, int alpha, int beta,
                              int empties, int& out_score) noexcept {
-    const int thr = (empties >= 0 && empties <= 64) ? STABILITY_THRESHOLD[empties] : -64;
+    const int thr = (empties >= 0 && empties <= 64) ? STABILITY_THRESHOLD[empties] : 99;
     if (alpha < thr && -beta < thr) {
         return false;
     }

@@ -274,7 +274,7 @@ public:
         const size_t keep = std::min(size_, n);
         size_t built = 0;
         try {
-            if constexpr (std::is_trivially_constructible_v<T> && std::is_trivially_destructible_v<T>) {
+            if constexpr (std::is_trivially_constructible_v<T> && std::is_trivially_destructible_v<T> && std::is_trivially_copyable_v<T>) {
                 if (n > keep) {
                     std::memset(static_cast<void*>(new_ptr + keep), 0, (n - keep) * sizeof(T));
                 }

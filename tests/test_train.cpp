@@ -543,7 +543,7 @@ static void test_checkpoints_and_quant_gate() {
         assert(save_checkpoint_cand_a(tr, ck_path));
         FusedNTupleTrainer tr2(false);
         assert(load_checkpoint_cand_a(tr2, ck_path));
-        assert(tr2.step_count() == 0 && tr2.use_nonlinear() == true);
+        assert(tr2.step_count() == tr.step_count() && tr2.use_nonlinear() == true);
         assert(tr2.dense() == tr.dense());
 
         auto rep = verify_quantization_gate_cand_a(tr2, val_samples, p2z_path, 0.25, 1.50);
@@ -565,7 +565,7 @@ static void test_checkpoints_and_quant_gate() {
         assert(save_checkpoint_cand_b(tr, ck_path));
         L2HybridTrainer<D> tr2(1);
         assert(load_checkpoint_cand_b(tr2, ck_path));
-        assert(tr2.step_count() == 0 && tr2.params() == tr.params());
+        assert(tr2.step_count() == tr.step_count() && tr2.params() == tr.params());
 
         auto rep = verify_quantization_gate_cand_b(tr2, val_samples, p2z_path, 0.75, 2.50);
         std::remove(ck_path.c_str());
@@ -903,7 +903,7 @@ static void test_adamw_rollback_step_bound() {
         FusedNTupleTrainer tr2(false);
         assert(load_checkpoint_cand_a(tr2, ck));
         std::remove(ck.c_str());
-        assert(tr2.step_count() == 0);
+        assert(tr2.step_count() == 10000);
 
         const auto fw_before = tr2.fused_w();
         const auto fh_before = tr2.fused_h();
@@ -958,7 +958,7 @@ static void test_adamw_rollback_step_bound() {
         L2HybridTrainer<8> tr2(1);
         assert(load_checkpoint_cand_b(tr2, ck));
         std::remove(ck.c_str());
-        assert(tr2.step_count() == 0);
+        assert(tr2.step_count() == 10000);
 
         const auto p_before = tr2.params();
         tr2.train_step(b2, cfg);
@@ -5486,6 +5486,85 @@ static void test_p1_ring_wrap_and_eofm_p2zero() {
     std::printf("[PASS] P1 regressions (ring capacity guard, wrapped V2 odd write_pos, EoFm phase2_epochs==0)\n");
 }
 
+static void test_p2_quantize_and_pool_regressions() {
+    // P2-7: Corrupted v3 checkpoint must not mutate tr.p2_hpf_enabled() / tr.spatial_sub_enabled(),
+    // and valid checkpoint load must restore step_count().
+    {
+        const std::string ck_p = "/tmp/test_p2_canda_v3.fp";
+        std::remove(ck_p.c_str());
+        FusedNTupleTrainer tr_src(0x7027ULL);
+        tr_src.set_p2_hpf_enabled(true);
+        tr_src.set_spatial_sub_enabled(true);
+        tr_src.set_step_count(1234ULL);
+        assert(save_checkpoint_cand_a(tr_src, ck_p));
+
+        // Corrupt last payload byte
+        {
+            std::fstream fs(ck_p, std::ios::in | std::ios::out | std::ios::binary);
+            assert(static_cast<bool>(fs));
+            fs.seekg(0, std::ios::end);
+            const std::streamoff sz = fs.tellg();
+            assert(sz > 64);
+            fs.seekg(sz - 1);
+            char b = 0;
+            fs.read(&b, 1);
+            b ^= 0x5A;
+            fs.seekp(sz - 1);
+            fs.write(&b, 1);
+            fs.flush();
+        }
+        {
+            FusedNTupleTrainer tr_bad(0x7028ULL);
+            assert(!tr_bad.p2_hpf_enabled());
+            assert(!tr_bad.spatial_sub_enabled());
+            assert(!load_checkpoint_cand_a(tr_bad, ck_p));
+            assert(!tr_bad.p2_hpf_enabled());
+            assert(!tr_bad.spatial_sub_enabled());
+        }
+        // Re-save intact and verify step_count restoration
+        assert(save_checkpoint_cand_a(tr_src, ck_p));
+        {
+            FusedNTupleTrainer tr_ok(0x7029ULL);
+            assert(load_checkpoint_cand_a(tr_ok, ck_p));
+            assert(tr_ok.step_count() == 1234ULL);
+            assert(tr_ok.p2_hpf_enabled());
+            assert(tr_ok.spatial_sub_enabled());
+        }
+        std::remove(ck_p.c_str());
+    }
+
+    // P2-9: LocalTrainerPool exception safety (tid==0 and tid==2 throws) + pool reuse
+    {
+        detail::LocalTrainerPool pool(4);
+        bool caught0 = false;
+        try {
+            pool.run([](int tid) {
+                if (tid == 0) throw std::runtime_error("tid0_err");
+            });
+        } catch (const std::runtime_error& e) {
+            caught0 = (std::string(e.what()) == "tid0_err");
+        }
+        assert(caught0);
+
+        bool caught2 = false;
+        try {
+            pool.run([](int tid) {
+                if (tid == 2) throw std::runtime_error("tid2_err");
+            });
+        } catch (const std::runtime_error& e) {
+            caught2 = (std::string(e.what()) == "tid2_err");
+        }
+        assert(caught2);
+
+        std::atomic<int> sum{0};
+        pool.run([&](int tid) {
+            sum.fetch_add(tid + 1, std::memory_order_relaxed);
+        });
+        assert(sum.load() == 10);
+    }
+    std::printf("[PASS] P2 regressions (CandA v3 atomic load + step_count, LocalTrainerPool exception safety)\n");
+}
+
 } // namespace
 
 int main() {
@@ -5528,6 +5607,7 @@ int main() {
     test_phase_e20_p2core_v3_trainers();
     test_phase_e22a_p2core_v3_qat_and_stage_shifts();
     test_p1_ring_wrap_and_eofm_p2zero();
+    test_p2_quantize_and_pool_regressions();
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }

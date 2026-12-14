@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -69,18 +70,30 @@ public:
         };
         {
             std::lock_guard<std::mutex> lk(mu_);
-            task_fn_  = trampoline;
-            task_ctx_ = static_cast<void*>(&fn);
-            active_   = n_threads_ - 1;
+            task_fn_   = trampoline;
+            task_ctx_  = static_cast<void*>(&fn);
+            active_    = n_threads_ - 1;
+            first_exc_ = nullptr;
             ++epoch_;
         }
         cv_start_.notify_all();
-        fn(0);
+        try {
+            fn(0);
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!first_exc_) first_exc_ = std::current_exception();
+        }
+        std::exception_ptr exc = nullptr;
         {
             std::unique_lock<std::mutex> lk(mu_);
             cv_done_.wait(lk, [this]() { return active_ == 0; });
-            task_fn_  = nullptr;
-            task_ctx_ = nullptr;
+            task_fn_   = nullptr;
+            task_ctx_  = nullptr;
+            exc        = first_exc_;
+            first_exc_ = nullptr;
+        }
+        if (exc) {
+            std::rethrow_exception(exc);
         }
     }
 
@@ -100,7 +113,12 @@ private:
                 fn  = task_fn_;
                 ctx = task_ctx_;
             }
-            fn(ctx, tid);
+            try {
+                fn(ctx, tid);
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!first_exc_) first_exc_ = std::current_exception();
+            }
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (--active_ == 0) {
@@ -120,6 +138,7 @@ private:
     bool stop_ = false;
     void (*task_fn_)(void*, int) = nullptr;
     void* task_ctx_ = nullptr;
+    std::exception_ptr first_exc_ = nullptr;
 };
 
 } // namespace detail

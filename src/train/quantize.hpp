@@ -232,15 +232,15 @@ inline bool load_checkpoint_cand_a(FusedNTupleTrainer& tr, const std::string& pa
         } else {
             tr.reset_optimizer();
         }
+        tr.set_step_count(hdr.step_count);
         return true;
     }
 
     if (hdr.version == 2u) {
-        tr.set_p2_hpf_enabled(true);
-        const uint64_t fwg_bytes = tr.fw_glob().size()  * sizeof(float);
-        const uint64_t fws_bytes = tr.fw_stage().size() * sizeof(float);
-        const uint64_t rwg_bytes = tr.rw_glob().size()  * sizeof(float);
-        const uint64_t rws_bytes = tr.rw_stage().size() * sizeof(float);
+        const uint64_t fwg_bytes = 2ULL * FusedNTupleTrainer::kFusedStates * sizeof(float);
+        const uint64_t fws_bytes = static_cast<uint64_t>(FusedNTupleTrainer::kNumEo16Blocks) * FusedNTupleTrainer::kFusedStates * sizeof(float);
+        const uint64_t rwg_bytes = 2ULL * FusedNTupleTrainer::kRest40States * sizeof(float);
+        const uint64_t rws_bytes = static_cast<uint64_t>(FusedNTupleTrainer::kNumEo16Blocks) * FusedNTupleTrainer::kRest40States * sizeof(float);
         if (hdr.payload_bytes != fw_bytes + fh_bytes + rw_bytes + d_bytes + fwg_bytes + fws_bytes + rwg_bytes + rws_bytes) {
             return false;
         }
@@ -249,10 +249,10 @@ inline bool load_checkpoint_cand_a(FusedNTupleTrainer& tr, const std::string& pa
         std::vector<float> fh(tr.fused_h().size());
         std::vector<float> rw(tr.rest_w().size());
         std::vector<float> dn(tr.dense().size());
-        std::vector<float> fwg(tr.fw_glob().size());
-        std::vector<float> fws(tr.fw_stage().size());
-        std::vector<float> rwg(tr.rw_glob().size());
-        std::vector<float> rws(tr.rw_stage().size());
+        std::vector<float> fwg(2u * FusedNTupleTrainer::kFusedStates);
+        std::vector<float> fws(static_cast<size_t>(FusedNTupleTrainer::kNumEo16Blocks) * FusedNTupleTrainer::kFusedStates);
+        std::vector<float> rwg(2u * FusedNTupleTrainer::kRest40States);
+        std::vector<float> rws(static_cast<size_t>(FusedNTupleTrainer::kNumEo16Blocks) * FusedNTupleTrainer::kRest40States);
         ifs.read(reinterpret_cast<char*>(fw.data()),  static_cast<std::streamsize>(fw_bytes));
         ifs.read(reinterpret_cast<char*>(fh.data()),  static_cast<std::streamsize>(fh_bytes));
         ifs.read(reinterpret_cast<char*>(rw.data()),  static_cast<std::streamsize>(rw_bytes));
@@ -274,6 +274,7 @@ inline bool load_checkpoint_cand_a(FusedNTupleTrainer& tr, const std::string& pa
         ck = detail::fnv_mix(ck, rws.data(), rws_bytes);
         if (ck != hdr.checksum_fnv1a64) return false;
 
+        tr.set_p2_hpf_enabled(true);
         tr.set_use_nonlinear(hdr.sub_config != 0u);
         tr.mut_fused_w()  = std::move(fw);
         tr.mut_fused_h()  = std::move(fh);
@@ -290,14 +291,13 @@ inline bool load_checkpoint_cand_a(FusedNTupleTrainer& tr, const std::string& pa
             std::fill(tr.mut_sub_w().begin(), tr.mut_sub_w().end(), 0.0f);
         }
         tr.reset_optimizer();
+        tr.set_step_count(hdr.step_count);
         return true;
     }
 
     // hdr.version == 3u
     const bool file_hpf = ((hdr.reserved0 & 1u) != 0u);
     const bool file_sub = ((hdr.reserved0 & 2u) != 0u);
-    if (file_hpf) tr.set_p2_hpf_enabled(true);
-    if (file_sub || want_sub) tr.set_spatial_sub_enabled(true);
 
     const uint64_t fwg_bytes  = file_hpf ? (2ULL * FusedNTupleTrainer::kFusedStates * sizeof(float)) : 0ULL;
     const uint64_t fws_bytes  = file_hpf ? (static_cast<uint64_t>(FusedNTupleTrainer::kNumEo16Blocks) * FusedNTupleTrainer::kFusedStates * sizeof(float)) : 0ULL;
@@ -377,6 +377,8 @@ inline bool load_checkpoint_cand_a(FusedNTupleTrainer& tr, const std::string& pa
     }
     if (ck != hdr.checksum_fnv1a64) return false;
 
+    if (file_hpf) tr.set_p2_hpf_enabled(true);
+    if (file_sub || want_sub) tr.set_spatial_sub_enabled(true);
     tr.set_use_nonlinear(hdr.sub_config != 0u);
     tr.mut_fused_w()    = std::move(fw);
     tr.mut_fused_h()    = std::move(fh);
@@ -399,6 +401,7 @@ inline bool load_checkpoint_cand_a(FusedNTupleTrainer& tr, const std::string& pa
         tr.decompose_to_p2hpf();
     }
     tr.set_eb_base_counts(std::move(tfw), std::move(trw), std::move(tfws), std::move(trws));
+    tr.set_step_count(hdr.step_count);
     return true;
 }
 
@@ -623,6 +626,7 @@ inline bool load_checkpoint_cand_b(L2HybridTrainer<PatchProjDim>& tr, const std:
 
     tr.mut_params() = std::move(tmp);
     tr.reset_optimizer();
+    tr.set_step_count(hdr.step_count);
     return true;
 }
 

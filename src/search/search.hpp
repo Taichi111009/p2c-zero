@@ -269,7 +269,35 @@ inline bool apply_search_param_kv(SearchConfig& cfg, const std::string& key, dou
     return false;
 }
 
-inline bool load_search_params_file(const std::string& path, SearchConfig& cfg) {
+inline bool get_search_param_kv(const SearchConfig& cfg, const std::string& key, double& out_val) noexcept {
+    if (key == "mpc_t_base")             { out_val = static_cast<double>(cfg.mpc_t_base); return true; }
+    if (key == "eg_k_scale")             { out_val = static_cast<double>(cfg.eg_k_scale); return true; }
+    if (key == "mpc_dyn_t_slope")        { out_val = static_cast<double>(cfg.mpc_dyn_t_slope); return true; }
+    if (key == "static_mpc_d2_t_offset") { out_val = static_cast<double>(cfg.static_mpc_d2_t_offset); return true; }
+    if (key == "mid_mpc_d3_t_offset")    { out_val = static_cast<double>(cfg.mid_mpc_d3_t_offset); return true; }
+    if (key == "static_mpc_d8_t_offset") { out_val = static_cast<double>(cfg.static_mpc_d8_t_offset); return true; }
+    if (key == "mid_mpc_gate_k")         { out_val = static_cast<double>(cfg.mid_mpc_gate_k); return true; }
+    if (key == "eg_mpc_gate_k")          { out_val = static_cast<double>(cfg.eg_mpc_gate_k); return true; }
+    if (key == "rec_var_w_eg")           { out_val = static_cast<double>(cfg.rec_var_w_eg); return true; }
+    if (key == "eg_child_t_offset")      { out_val = static_cast<double>(cfg.eg_child_t_offset); return true; }
+    if (key == "mo_1ply_top_k")          { out_val = static_cast<double>(cfg.mo_1ply_top_k); return true; }
+    if (key == "etc_min_depth")          { out_val = static_cast<double>(cfg.etc_min_depth); return true; }
+    if (key == "d1_skip_moves_empties")  { out_val = static_cast<double>(cfg.d1_skip_moves_empties); return true; }
+    if (key == "tm_w_open")              { out_val = static_cast<double>(cfg.tm_w_open); return true; }
+    if (key == "tm_w_mid_late")          { out_val = static_cast<double>(cfg.tm_w_mid_late); return true; }
+    if (key == "tm_w_eg_21_24")          { out_val = static_cast<double>(cfg.tm_w_eg_21_24); return true; }
+    if (key == "tm_hard_mult")           { out_val = static_cast<double>(cfg.tm_hard_mult); return true; }
+    if (key == "tm_pred_2ply_coef")      { out_val = static_cast<double>(cfg.tm_pred_2ply_coef); return true; }
+    if (key == "eg_borrow_scale")        { out_val = static_cast<double>(cfg.eg_borrow_scale); return true; }
+    if (key == "eg_ladder_kappa_scale")  { out_val = static_cast<double>(cfg.eg_ladder_kappa_scale); return true; }
+    if (key == "endgame_mpc_leaf_exact") { out_val = static_cast<double>(cfg.endgame_mpc_leaf_exact); return true; }
+    if (key == "eg_1ply_min_empties")    { out_val = static_cast<double>(cfg.eg_1ply_min_empties); return true; }
+    if (key == "eg_1ply_top_k")          { out_val = static_cast<double>(cfg.eg_1ply_top_k); return true; }
+    return false;
+}
+
+inline bool load_search_params_file(const std::string& path, SearchConfig& cfg,
+                                    std::vector<std::string>* out_keys = nullptr) {
     if (path.empty()) return false;
     std::ifstream ifs(path);
     if (!ifs) return false;
@@ -312,6 +340,7 @@ inline bool load_search_params_file(const std::string& path, SearchConfig& cfg) 
                          key.c_str(), path.c_str());
             return false;
         }
+        if (out_keys != nullptr) out_keys->push_back(key);
     }
     return true;
 }
@@ -3096,14 +3125,19 @@ private:
                     if (back_moves == 0ULL) {
                         child_sc = final_disc_diff(cP, cO) * SCORE_UNIT;
                     } else {
-                        if constexpr (Eval::kIncremental) {
-                            eval.make_move(P, O, sq, fl);
-                            eval.make_pass();
-                        }
-                        const eval::EvalOutput eo = eval.evaluate_with_moves(cO, cP, ply + 1, back_moves);
-                        if constexpr (Eval::kIncremental) {
-                            eval.unmake_pass();
-                            eval.unmake_move(P, O, sq, fl);
+                        eval::EvalOutput eo;
+                        if (pre_d1_st != nullptr) {
+                            eo = eval.evaluate_stateless(cO, cP, ply + 1);
+                        } else {
+                            if constexpr (Eval::kIncremental) {
+                                eval.make_move(P, O, sq, fl);
+                                eval.make_pass();
+                            }
+                            eo = eval.evaluate_with_moves(cO, cP, ply + 1, back_moves);
+                            if constexpr (Eval::kIncremental) {
+                                eval.unmake_pass();
+                                eval.unmake_move(P, O, sq, fl);
+                            }
                         }
                         child_sc = -std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
                     }
