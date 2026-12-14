@@ -421,7 +421,7 @@ inline int play_search_game(search::SearchEngine<Eval>& engine,
                 out_last_offpolicy_idx = static_cast<int>(samples.size()) - 1;
             }
         } else if (num_moves > 1 && cfg.midgame_tie_margin > 0 && !res.exact_endgame) {
-            int candidates[32];
+            int candidates[MAX_MOVES];
             int ncand = 0;
             candidates[ncand++] = chosen_sq;
 
@@ -850,7 +850,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
                 const uint64_t fmoves = bb::get_moves(b.P, b.O);
                 if (b.empties() > cfg.eg_anchor_empties && bb::popcount(fmoves) >= 2) {
                     struct Cand { int sq; int sc; };
-                    Cand cands[32];
+                    Cand cands[MAX_MOVES];
                     int nc = 0;
                     uint64_t m = fmoves;
                     while (m) {
@@ -1918,7 +1918,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
         }
         const int num_moves = bb::popcount(moves);
         if (num_moves > 1 && cfg.fast_tie_margin > 0 && !fres.exact_endgame) {
-            int candidates[32];
+            int candidates[MAX_MOVES];
             int ncand = 0;
             candidates[ncand++] = chosen_sq;
             const int threshold = fres.score - cfg.fast_tie_margin;

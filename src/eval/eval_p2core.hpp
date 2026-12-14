@@ -1655,9 +1655,9 @@ private:
             + sum4_same_type(w16 + kV3I16Off[13], vgetq_lane_u64(q6, 1));
 
         return tab.linear_bias + sum_i16
-             + (sum_i8_a << tab.stage_shift_a)
-             + (sum_i8_b << tab.stage_shift_b)
-             + (sum_i8_c << tab.stage_shift_c)
+             + static_cast<int32_t>(static_cast<uint32_t>(sum_i8_a) << tab.stage_shift_a)
+             + static_cast<int32_t>(static_cast<uint32_t>(sum_i8_b) << tab.stage_shift_b)
+             + static_cast<int32_t>(static_cast<uint32_t>(sum_i8_c) << tab.stage_shift_c)
              + static_cast<int32_t>(tab.surplus[disc_p]);
     }
 
@@ -1860,9 +1860,9 @@ private:
         for (int p = 56; p < 60; ++p) sum_i8_a += w8[kV3I8Off[14] + eff[p]];
         for (int p = 60; p < 64; ++p) sum_i8_c += w8[kV3I8Off[15] + eff[p]];
         return tab.linear_bias + sum_i16
-             + (sum_i8_a << tab.stage_shift_a)
-             + (sum_i8_b << tab.stage_shift_b)
-             + (sum_i8_c << tab.stage_shift_c)
+             + static_cast<int32_t>(static_cast<uint32_t>(sum_i8_a) << tab.stage_shift_a)
+             + static_cast<int32_t>(static_cast<uint32_t>(sum_i8_b) << tab.stage_shift_b)
+             + static_cast<int32_t>(static_cast<uint32_t>(sum_i8_c) << tab.stage_shift_c)
              + static_cast<int32_t>(tab.surplus[disc_p]);
     }
 

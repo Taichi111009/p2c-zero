@@ -27,6 +27,7 @@ constexpr int SCORE_ABORT = 30000;
 
 constexpr uint8_t MOVE_NONE = 64;
 constexpr uint8_t MOVE_PASS = 65;
+constexpr int MAX_MOVES = 40; // Takizawa (2023): max legal moves is 33 reachable / 34 arbitrary 8x8; 40 stays L1D-friendly
 
 // TrainingSample::flags bit definitions
 constexpr uint8_t FLAG_ENDGAME_EXACT     = 1u << 0;

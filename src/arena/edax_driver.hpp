@@ -75,9 +75,25 @@ public:
         close();
         if (!is_available(bin_path)) return false;
 
+        auto make_cloexec_pipe = [](int fds[2]) noexcept -> bool {
+#ifdef __linux__
+            return ::pipe2(fds, O_CLOEXEC) == 0;
+#else
+            if (::pipe(fds) != 0) return false;
+            if (::fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 ||
+                ::fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+                ::close(fds[0]);
+                ::close(fds[1]);
+                fds[0] = fds[1] = -1;
+                return false;
+            }
+            return true;
+#endif
+        };
+
         int p_in[2]{-1, -1};
         int p_out[2]{-1, -1};
-        if (::pipe(p_in) != 0 || ::pipe(p_out) != 0) {
+        if (!make_cloexec_pipe(p_in) || !make_cloexec_pipe(p_out)) {
             if (p_in[0] >= 0) { ::close(p_in[0]); ::close(p_in[1]); }
             if (p_out[0] >= 0) { ::close(p_out[0]); ::close(p_out[1]); }
             return false;
@@ -88,6 +104,42 @@ public:
                                           : eval_file_override;
         const std::string book_file = resolve_book_file(bin_path);
 
+        // Build argv completely before fork() so child only calls async-signal-safe syscalls.
+        std::vector<std::string> args;
+        args.push_back(bin_path);
+        args.push_back("-gtp");
+        if (!eval_file.empty()) {
+            args.push_back("-eval-file");
+            args.push_back(eval_file);
+        }
+        if (!book_file.empty()) {
+            args.push_back("-book-file");
+            args.push_back(book_file);
+        }
+        args.push_back("-book-usage");
+        args.push_back("off");
+        args.push_back("-ponder");
+        args.push_back("off");
+        args.push_back("-n");
+        args.push_back(std::to_string(std::max(1, threads_per_proc)));
+        // Pass -l before -move-time / -t because -l resets Edax play_type to fixed-level.
+        args.push_back("-l");
+        args.push_back(std::to_string(std::clamp(level, 1, 60)));
+        if (move_time_ms > 0) {
+            args.push_back("-move-time");
+            args.push_back(ms_to_sec_str(std::max(1000, move_time_ms)));
+        } else if (game_time_ms > 0) {
+            args.push_back("-t");
+            args.push_back(ms_to_sec_str(std::max(1000, game_time_ms)));
+        }
+
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1u);
+        for (auto& s : args) argv.push_back(s.data());
+        argv.push_back(nullptr);
+        const char* exec_path = bin_path.c_str();
+        char* const* exec_argv = argv.data();
+
         const pid_t pid = ::fork();
         if (pid < 0) {
             ::close(p_in[0]); ::close(p_in[1]);
@@ -96,50 +148,33 @@ public:
         }
 
         if (pid == 0) {
-            ::dup2(p_in[0], STDIN_FILENO);
-            ::dup2(p_out[1], STDOUT_FILENO);
-            int dn = ::open("/dev/null", O_WRONLY);
+            if (p_in[0] == STDIN_FILENO) {
+                ::fcntl(STDIN_FILENO, F_SETFD, 0);
+            } else {
+                ::dup2(p_in[0], STDIN_FILENO);
+                ::close(p_in[0]);
+            }
+            if (p_in[1] != STDIN_FILENO) ::close(p_in[1]);
+
+            if (p_out[1] == STDOUT_FILENO) {
+                ::fcntl(STDOUT_FILENO, F_SETFD, 0);
+            } else {
+                ::dup2(p_out[1], STDOUT_FILENO);
+                ::close(p_out[1]);
+            }
+            if (p_out[0] != STDOUT_FILENO) ::close(p_out[0]);
+
+            int dn = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
             if (dn >= 0) {
-                ::dup2(dn, STDERR_FILENO);
-                ::close(dn);
-            }
-            ::close(p_in[0]); ::close(p_in[1]);
-            ::close(p_out[0]); ::close(p_out[1]);
-
-            std::vector<std::string> args;
-            args.push_back(bin_path);
-            args.push_back("-gtp");
-            if (!eval_file.empty()) {
-                args.push_back("-eval-file");
-                args.push_back(eval_file);
-            }
-            if (!book_file.empty()) {
-                args.push_back("-book-file");
-                args.push_back(book_file);
-            }
-            args.push_back("-book-usage");
-            args.push_back("off");
-            args.push_back("-ponder");
-            args.push_back("off");
-            args.push_back("-n");
-            args.push_back(std::to_string(std::max(1, threads_per_proc)));
-            // Pass -l before -move-time / -t because -l resets Edax play_type to fixed-level.
-            args.push_back("-l");
-            args.push_back(std::to_string(std::clamp(level, 1, 60)));
-            if (move_time_ms > 0) {
-                args.push_back("-move-time");
-                args.push_back(ms_to_sec_str(std::max(1000, move_time_ms)));
-            } else if (game_time_ms > 0) {
-                args.push_back("-t");
-                args.push_back(ms_to_sec_str(std::max(1000, game_time_ms)));
+                if (dn == STDERR_FILENO) {
+                    ::fcntl(STDERR_FILENO, F_SETFD, 0);
+                } else {
+                    ::dup2(dn, STDERR_FILENO);
+                    ::close(dn);
+                }
             }
 
-            std::vector<char*> argv;
-            argv.reserve(args.size() + 1u);
-            for (auto& s : args) argv.push_back(s.data());
-            argv.push_back(nullptr);
-
-            ::execvp(bin_path.c_str(), argv.data());
+            ::execvp(exec_path, exec_argv);
             ::_exit(127);
         }
 

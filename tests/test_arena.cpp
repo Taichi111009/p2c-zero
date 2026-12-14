@@ -2902,6 +2902,75 @@ void test_phase_e22c_spsa_and_params(const std::vector<XotOpening>& openings) {
     std::printf("[PASS] Phase E22-C SPSA (4T in-process G1/G2, D4 openings, 20-var params & TM zero-diff)\n");
 }
 
+static void test_p0_pre_e23a_regressions(const std::vector<XotOpening>& openings) {
+    // 1. Takizawa (2023) 33-legal-move reachable position
+    const char* seq = "F5F6E6F4G7C6G3E7D6F3E3D3B7D7C2G2G1C3B2B3B4F7G5C4C7C8E2";
+    Board b = Board::initial();
+    int ply = 0;
+    for (int i = 0; seq[i] != '\0'; i += 2) {
+        if (bb::get_moves(b.P, b.O) == 0ULL) {
+            b = apply_pass(b);
+        }
+        const int col = std::tolower(static_cast<unsigned char>(seq[i])) - 'a';
+        const int row = seq[i + 1] - '1';
+        CHECK(col >= 0 && col < 8 && row >= 0 && row < 8);
+        const int sq = row * 8 + col;
+        const uint64_t leg = bb::get_moves(b.P, b.O);
+        CHECK(((leg >> sq) & 1ULL) != 0ULL);
+        b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+        ++ply;
+    }
+    const uint64_t moves33 = bb::get_moves(b.P, b.O);
+    CHECK(bb::popcount(moves33) == 33);
+
+    {
+        TranspositionTable tt33(4);
+        SearchEngine<eval::MobilityEval> eng33(tt33, nullptr, eval::MobilityEval{});
+        SearchConfig sc33{};
+        sc33.max_depth   = 4;
+        sc33.num_threads = 1;
+        sc33.mpc_enabled = false;
+        const auto res33 = eng33.search(b.P, b.O, ply, sc33);
+        CHECK(res33.best_move >= 0 && res33.best_move < 64 && ((moves33 >> res33.best_move) & 1ULL));
+    }
+
+    // 2. do_eg_safety / run_sel_eg_nws must NOT pollute TT with is_exact=true when mpc_lvl > 0
+    {
+        MpcTable mpc;
+        CHECK(mpc.load_csv("data/mpc_default.csv"));
+        int eg_ply = 0;
+        const Board eg_b = find_rollout_board(openings, 0, 19, eg_ply);
+        CHECK(eg_b.empties() == 19);
+        const uint64_t eg_leg = bb::get_moves(eg_b.P, eg_b.O);
+        CHECK(eg_leg != 0ULL);
+
+        TranspositionTable tt_eg(8);
+        SearchEngine<eval::MobilityEval> eng_eg(tt_eg, &mpc, eval::MobilityEval{});
+        SearchConfig sc_eg{};
+        sc_eg.max_depth              = 60;
+        sc_eg.endgame_exact_empties  = 19;
+        sc_eg.endgame_mpc_empties    = 24;
+        sc_eg.endgame_mpc_leaf_exact = 12;
+        sc_eg.endgame_ladder         = false;
+        sc_eg.mpc_enabled            = true;
+        sc_eg.multi_stage_mpc        = true;
+        sc_eg.num_threads            = 1;
+        sc_eg.soft_time_limit_ms     = 1;
+        sc_eg.time_limit_ms          = 2000;
+
+        const auto res_eg = eng_eg.search(eg_b.P, eg_b.O, eg_ply, sc_eg);
+        CHECK(res_eg.best_move >= 0 && res_eg.best_move < 64 && ((eg_leg >> res_eg.best_move) & 1ULL));
+        CHECK(!res_eg.exact_endgame);
+
+        TTData td{};
+        if (tt_eg.probe(hash_board(eg_b.P, eg_b.O), td)) {
+            CHECK(!td.is_exact);
+        }
+    }
+
+    std::printf("[PASS] P0 pre-E23-A regressions (33-move board & selective-EG TT non-pollution)\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -2937,6 +3006,7 @@ int main() {
     test_e2e_gen0_to_gen1_vs_null(openings);
     test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);
+    test_p0_pre_e23a_regressions(openings);
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;
 }

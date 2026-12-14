@@ -777,7 +777,7 @@ public:
             int ord;
             uint8_t sq;
         };
-        AltMove list[32];
+        AltMove list[MAX_MOVES];
         int n = 0;
         uint64_t m = moves;
         while (m) {
@@ -1728,6 +1728,7 @@ public:
             } else {
                 SearchConfig safety_cfg = cfg;
                 safety_cfg.endgame_mpc_empties = std::max(cfg.endgame_mpc_empties, empties);
+                safety_cfg.endgame_exact_empties = std::min(cfg.endgame_exact_empties, cfg.endgame_mpc_leaf_exact);
                 safety_cfg.multi_stage_mpc     = true;
                 const bool s_ok = run_sel_eg_nws(
                     P, O, empties, ply, 4, safety_cfg, main_eval, main_ts,
@@ -2422,6 +2423,7 @@ private:
             if (do_eg_safety && !stop_flag_.load(std::memory_order_relaxed)) {
                 SearchConfig safety_cfg = cfg;
                 safety_cfg.endgame_mpc_empties = std::max(cfg.endgame_mpc_empties, empties);
+                safety_cfg.endgame_exact_empties = std::min(cfg.endgame_exact_empties, cfg.endgame_mpc_leaf_exact);
                 safety_cfg.multi_stage_mpc     = true;
                 int dummy_move = MOVE_NONE;
                 int dummy_cd   = 0;
@@ -2553,9 +2555,28 @@ private:
                            double* out_pv_node_share = nullptr) noexcept {
         const int empties = 64 - bb::popcount(P | O);
         const bool st = (cfg.num_threads <= 1);
-        if (empties <= cfg.endgame_exact_empties && depth >= empties) {
+        if (mpc_lvl == 0 && empties <= cfg.endgame_exact_empties && depth >= empties) {
             const uint8_t parity = compute_parity(P, O);
             const uint64_t root_moves = bb::get_moves(P, O);
+            if (alpha_in > -SCORE_MAX || beta_in < SCORE_MAX) {
+                int a_eg = std::clamp(floor_div128(alpha_in), -64, 64);
+                int b_eg = std::clamp(ceil_div128(beta_in), -64, 64);
+                if (a_eg >= b_eg) b_eg = a_eg + 1;
+                int win_move = out_best_move;
+                const int sc = (cfg.num_threads <= 1)
+                    ? detail::solve_endgame_root_window_abort<true>(
+                          P, O, a_eg, b_eg, parity, empties, tt_, gen_, win_move,
+                          ts.nodes, ts.abort, ts.tid, ts.local_tt, mo_eval_.get())
+                    : detail::solve_endgame_root_window_abort<false>(
+                          P, O, a_eg, b_eg, parity, empties, tt_, gen_, win_move,
+                          ts.nodes, ts.abort, ts.tid, ts.local_tt, mo_eval_.get());
+                if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
+                if ((sc > a_eg || out_best_move == MOVE_NONE) &&
+                    win_move >= 0 && win_move < 64 && ((root_moves >> win_move) & 1ULL)) {
+                    out_best_move = win_move;
+                }
+                return std::clamp(sc * SCORE_UNIT, -SCORE_MAX, SCORE_MAX);
+            }
             int lo = -64;
             int hi = 64;
             int best_m = out_best_move;
@@ -2696,7 +2717,7 @@ private:
             int order_score;
             uint8_t sq;
         };
-        OrderedMove list[32];
+        OrderedMove list[MAX_MOVES];
         int n = 0;
         uint64_t m = moves;
         while (m) {
@@ -3411,7 +3432,7 @@ private:
                         int      ord;
                         uint8_t  sq;
                     };
-                    D2Move d2_list[32];
+                    D2Move d2_list[MAX_MOVES];
                     int d2_n = 0;
                     uint64_t m = rem;
                     while (m) {
@@ -3522,9 +3543,9 @@ private:
             int order_score;
             uint8_t sq;
         };
-        OrderedMove list[32];
+        OrderedMove list[MAX_MOVES];
         int n = 0;
-        int etc_bonus[32];
+        int etc_bonus[MAX_MOVES];
 
         uint64_t m = moves;
         while (m) {
@@ -3644,7 +3665,7 @@ private:
         if (use_eg_mo_v2) {
             eval::EndgameMoEval::prepare_d1_state(P, O, eg_mo_st);
         }
-        eval::EndgameMoEval::MoState3 child_mo3[32];
+        eval::EndgameMoEval::MoState3 child_mo3[MAX_MOVES];
         [[maybe_unused]] detail::pre_inv_state_t<Eval> mo_st{};
         [[maybe_unused]] detail::pre_inv_state_t<Eval> mo_d2_st{};
         if (!use_mid_mo) {
@@ -3663,7 +3684,7 @@ private:
         }
         const int sort_alpha = std::max(-SCORE_MAX, alpha - 384);
         const int child_beta_cut = -sort_alpha;
-        int base_arr[32];
+        int base_arr[MAX_MOVES];
 
         for (int i = 0; i < n; ++i) {
             const uint8_t sq = list[i].sq;
@@ -3725,7 +3746,7 @@ private:
             const int top_k = (cfg.mo_1ply_top_k > 0)
                 ? std::min(n, cfg.mo_1ply_top_k + (is_pv ? 1 : 0))
                 : n;
-            int idx_arr[32];
+            int idx_arr[MAX_MOVES];
             for (int i = 0; i < n; ++i) idx_arr[i] = i;
             for (int k = 0; k < top_k; ++k) {
                 int best_j = k;
@@ -3775,7 +3796,7 @@ private:
         // Phase E21-C / E22-B: Gated Top-K 1-ply EGMO3 refinement in selective endgame
         if (use_eg_1ply_mo) {
             const int top_k = std::min(n, std::max(1, cfg.eg_1ply_top_k));
-            int idx_arr[32];
+            int idx_arr[MAX_MOVES];
             for (int i = 0; i < n; ++i) idx_arr[i] = i;
             for (int k = 0; k < top_k; ++k) {
                 int best_j = k;

@@ -1130,7 +1130,7 @@ inline int solve_endgame_no_tt(uint64_t P, uint64_t O, int alpha, int beta,
             int key_score;
             uint8_t sq;
         };
-        Entry79 list[32];
+        Entry79 list[MAX_MOVES];
         int n = 0;
         uint64_t m = moves;
         while (m) {
@@ -1309,7 +1309,7 @@ inline int solve_endgame_tt(uint64_t P, uint64_t O, int alpha, int beta,
                 int etc_bonus;
                 uint8_t sq;
             };
-            MoveEntry list[32];
+            MoveEntry list[MAX_MOVES];
             int n = 0;
 
             // Pass 1: generate children, check wipeout, prefetch TT (empties >= 12)
@@ -1510,7 +1510,7 @@ inline int solve_endgame_root_window(uint64_t P, uint64_t O, int alpha, int beta
                 int etc_bonus;
                 uint8_t sq;
             };
-            MoveEntry list[32];
+            MoveEntry list[MAX_MOVES];
             int n = 0;
 
             uint64_t m = moves;
@@ -2617,7 +2617,7 @@ inline int32_t shallow_mo_2ply_ab(uint64_t cP, uint64_t cO, uint64_t opp_moves, 
     return best;
 }
 
-inline void score_endgame_moves_abort(EndgameMoveEntry list[32], int n,
+inline void score_endgame_moves_abort(EndgameMoveEntry list[MAX_MOVES], int n,
                                       uint64_t P, uint64_t O, int alpha, int tt_upper,
                                       uint8_t parity, int empties, uint64_t& nodes, int tid,
                                       const eval::EndgameMoEval* mo_eval,
@@ -2628,7 +2628,7 @@ inline void score_endgame_moves_abort(EndgameMoveEntry list[32], int n,
     const bool use_v2_delta = (!use_v3_delta && mo_eval != nullptr && mo_eval->is_v2() && empties >= kMoEvalMinEmpties);
 
     eval::EndgameMoEval::MoState3 inv_st3_local{};
-    eval::EndgameMoEval::MoState3 child_mo_buf[32];
+    eval::EndgameMoEval::MoState3 child_mo_buf[MAX_MOVES];
     eval::EndgameMoEval::MoState3* cmo_ptr = (out_child_mo != nullptr) ? out_child_mo : child_mo_buf;
     if (use_v3_delta) {
         inv_st3_local = (inv_st3 != nullptr)
@@ -2650,7 +2650,7 @@ inline void score_endgame_moves_abort(EndgameMoveEntry list[32], int n,
     const uint8_t k0 = (local_tt != nullptr) ? local_tt->killer0(empties) : MOVE_NONE;
     const uint8_t k1 = (local_tt != nullptr) ? local_tt->killer1(empties) : MOVE_NONE;
 
-    int eval_terms[32]{};
+    int eval_terms[MAX_MOVES]{};
     for (int i = 0; i < n; ++i) {
         const uint64_t cP = list[i].cP;
         const uint64_t cO = list[i].cO;
@@ -2721,7 +2721,7 @@ inline void score_endgame_moves_abort(EndgameMoveEntry list[32], int n,
 
     if (want_1ply && n > 0) {
         const int top_k = std::min(n, (empties <= 20) ? 4 : 6);
-        uint8_t top_idx[32];
+        uint8_t top_idx[MAX_MOVES];
         for (int i = 0; i < n; ++i) top_idx[i] = static_cast<uint8_t>(i);
         for (int k = 0; k < top_k; ++k) {
             int bi = k;
@@ -2986,7 +2986,7 @@ inline int solve_endgame_tt_abort_impl(uint64_t P, uint64_t O, int alpha, int be
             try_move(bb::ctz(moves));
             if (aborted) return SCORE_ABORT;
         } else {
-            EndgameMoveEntry list[32];
+            EndgameMoveEntry list[MAX_MOVES];
             int n = 0;
 
             uint64_t m = moves;
@@ -3114,7 +3114,7 @@ inline int solve_endgame_tt_abort_impl(uint64_t P, uint64_t O, int alpha, int be
 
             if (!cutoff && n > 0) {
                 auto search_ordered = [&](const eval::EndgameMoEval::MoState3* cmo_arr) noexcept -> bool {
-                    uint8_t ord[32];
+                    uint8_t ord[MAX_MOVES];
                     for (int i = 0; i < n; ++i) ord[i] = static_cast<uint8_t>(i);
                     for (int i = 0; i < n; ++i) {
                         int best_idx = i;
@@ -3139,7 +3139,7 @@ inline int solve_endgame_tt_abort_impl(uint64_t P, uint64_t O, int alpha, int be
                     return false;
                 };
                 if constexpr (HasMo3) {
-                    eval::EndgameMoEval::MoState3 child_mo[32];
+                    eval::EndgameMoEval::MoState3 child_mo[MAX_MOVES];
                     score_endgame_moves_abort(list, n, P, O, alpha, tt_upper, parity, empties, nodes, tid, mo_eval,
                                               &get_inv(), child_mo, local_tt);
                     if (search_ordered(child_mo)) return SCORE_ABORT;
@@ -3323,7 +3323,7 @@ inline int solve_endgame_root_window_abort(uint64_t P, uint64_t O, int alpha, in
             try_move(bb::ctz(moves));
             if (aborted) return SCORE_ABORT;
         } else {
-            EndgameMoveEntry list[32];
+            EndgameMoveEntry list[MAX_MOVES];
             int n = 0;
 
             uint64_t m = moves;
@@ -3391,12 +3391,12 @@ inline int solve_endgame_root_window_abort(uint64_t P, uint64_t O, int alpha, in
                 }
             }
 
-            eval::EndgameMoEval::MoState3 child_mo[32];
+            eval::EndgameMoEval::MoState3 child_mo[MAX_MOVES];
             score_endgame_moves_abort(list, n, P, O, alpha, tt_upper, parity, empties, nodes, tid, mo_eval,
                                       root_has_mo3 ? &root_inv_st : nullptr,
                                       root_has_mo3 ? child_mo : nullptr);
 
-            uint8_t ord[32];
+            uint8_t ord[MAX_MOVES];
             for (int i = 0; i < n; ++i) ord[i] = static_cast<uint8_t>(i);
             for (int i = 0; i < n; ++i) {
                 int best_idx = i;
@@ -3601,7 +3601,7 @@ inline int warmup_endgame_tt(uint64_t P, uint64_t O, int depth, int alpha, int b
                 int ord;
                 uint8_t sq;
             };
-            WMove wlist[32];
+            WMove wlist[MAX_MOVES];
             int wn = 0;
             eval::EndgameMoEval::MoState3 w_inv3{};
             const bool w_v3 = (mo_eval != nullptr && depth >= 2 && mo_eval->is_v3());
