@@ -1978,11 +1978,11 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
     int best = -65;
     uint8_t best_sq = MOVE_NONE;
     int legal_cnt = 0;
-    auto eval_idx = [&](int idx) -> bool {
+    auto eval_idx = [&](int idx, auto&& flip_fn) -> bool {
         const int sq = static_cast<int>((el64 >> (idx << 3)) & 0xFFULL);
         if (!lazy && !((pre_moves >> sq) & 1ULL)) return false;
         if (lazy && (O & FLIP_NEIGHBOR_MASK[sq]) == 0ULL) return false;
-        const uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
+        const uint64_t fl = flip_fn(sq);
         if (lazy && fl == 0ULL) return false;
         ++legal_cnt;
         const uint64_t cP = O ^ fl;
@@ -2049,7 +2049,7 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
         const int cand = find_empty_idx_64(el64, tt_m1);
         if (cand < Empties) {
             idx_tt = cand;
-            cutoff = eval_idx(idx_tt);
+            cutoff = eval_idx(idx_tt, [P, O](int s) noexcept { return bb::calc_flip_unchecked(P, O, s); });
         }
     }
 
@@ -2071,6 +2071,7 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
             }
         }
 
+        const bb::FlipContextHybrid fctx(P, O);
         const uint32_t tiers[3] = {lone_m, odd_m, even_m};
         for (int t = 0; t < 3 && !cutoff; ++t) {
             uint32_t tm = tiers[t];
@@ -2078,7 +2079,7 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
                 const int idx = bb::ctz(static_cast<uint64_t>(tm));
                 tm &= (tm - 1u);
                 if (idx == idx_tt) continue;
-                if (eval_idx(idx)) {
+                if (eval_idx(idx, [&fctx](int s) noexcept { return fctx.calc_flip_unchecked(s); })) {
                     cutoff = true;
                     break;
                 }
@@ -2353,11 +2354,12 @@ inline int solve_local_endgame_7_10_impl(uint64_t P, uint64_t O, int alpha, int 
 
             Entry710 list[12];
             int n = 0;
+            const bb::FlipContextHybrid fctx(P, O);
             uint64_t m = moves;
             while (m) {
                 const int sq = bb::ctz(m);
                 m &= (m - 1);
-                const uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
+                const uint64_t fl = fctx.calc_flip_unchecked(sq);
                 const uint64_t cP = O ^ fl;
                 if (cP == 0ULL) {
                     if (64 >= beta) {
@@ -2556,12 +2558,15 @@ inline int32_t shallow_mo_1ply_ab_v3(uint64_t cP, uint64_t cO, uint64_t opp_move
         opp_moves & bad_x
     };
     int32_t best = -SCORE_INF;
+    const bb::FlipContextHybrid fctx(cP, cO);
+    const int8_t* mo_w = mo_eval->stage_weights_v3(c_emp - 1);
+    const int32_t mo_b = mo_eval->stage_bias_v3(c_emp - 1);
     for (int ph = 0; ph < 3; ++ph) {
         uint64_t om = phases[ph];
         while (om) {
             const int osq = bb::ctz(om);
             om &= (om - 1);
-            const uint64_t ofl = bb::calc_flip_unchecked(cP, cO, osq);
+            const uint64_t ofl = fctx.calc_flip_unchecked(osq);
             const uint64_t gcP = cO ^ ofl;
             int32_t sc_o;
             ++nodes;
@@ -2569,7 +2574,7 @@ inline int32_t shallow_mo_1ply_ab_v3(uint64_t cP, uint64_t cO, uint64_t opp_move
                 sc_o = SCORE_MAX;
             } else {
                 const auto gc_st = eval::EndgameMoEval::step_from_inv_v3(inv_c, osq, ofl);
-                sc_o = -mo_eval->evaluate_state_v3(gc_st, c_emp - 1);
+                sc_o = -mo_eval->evaluate_state_v3_with_ptr(gc_st, mo_w, mo_b);
             }
             if (sc_o > best) {
                 best = sc_o;
@@ -2669,6 +2674,8 @@ inline void score_endgame_moves_abort(EndgameMoveEntry list[MAX_MOVES], int n,
     const uint8_t k1 = (local_tt != nullptr) ? local_tt->killer1(empties) : MOVE_NONE;
 
     int eval_terms[MAX_MOVES]{};
+    const int8_t* mo_v3_w = use_v3_delta ? mo_eval->stage_weights_v3(empties - 1) : nullptr;
+    const int32_t mo_v3_b = use_v3_delta ? mo_eval->stage_bias_v3(empties - 1) : 0;
     for (int i = 0; i < n; ++i) {
         const uint64_t cP = list[i].cP;
         const uint64_t cO = list[i].cO;
@@ -2697,7 +2704,7 @@ inline void score_endgame_moves_abort(EndgameMoveEntry list[MAX_MOVES], int n,
                     const auto cst = eval::EndgameMoEval::step_from_inv_v3(inv_st3_local, sq, fl);
                     if (out_child_mo != nullptr) out_child_mo[i] = cst;
                     ++nodes;
-                    opp_eval = mo_eval->evaluate_state_v3(cst, empties - 1);
+                    opp_eval = mo_eval->evaluate_state_v3_with_ptr(cst, mo_v3_w, mo_v3_b);
                 } else {
                     ++nodes;
                     opp_eval = use_v2_delta
@@ -3046,11 +3053,12 @@ inline int solve_endgame_tt_abort_impl(uint64_t P, uint64_t O, int alpha, int be
             EndgameMoveEntry list[MAX_MOVES];
             int n = 0;
 
+            const bb::FlipContextHybrid fctx(P, O);
             uint64_t m = moves;
             while (m) {
                 int sq = bb::ctz(m);
                 m &= (m - 1);
-                uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
+                uint64_t fl = fctx.calc_flip_unchecked(sq);
                 uint64_t cP = O ^ fl;
                 if (cP == 0ULL) {
                     searched_any = true;
@@ -3432,11 +3440,12 @@ inline int solve_endgame_root_window_abort(uint64_t P, uint64_t O, int alpha, in
             EndgameMoveEntry list[MAX_MOVES];
             int n = 0;
 
+            const bb::FlipContextHybrid fctx(P, O);
             uint64_t m = moves;
             while (m) {
                 int sq = bb::ctz(m);
                 m &= (m - 1);
-                uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
+                uint64_t fl = fctx.calc_flip_unchecked(sq);
                 uint64_t cP = O ^ fl;
                 if (cP == 0ULL) {
                     searched_any = true;

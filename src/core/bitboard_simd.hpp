@@ -698,7 +698,8 @@ struct FlipContextHybrid {
         const uint64_t P = P_;
         const uint64_t notO = notO_;
         auto lo_step = [P, notO](uint64_t m) noexcept -> uint64_t {
-            const uint64_t out = (0x8000000000000000ULL >> __builtin_clzll((notO & m) | 1ULL)) & m & P;
+            const uint64_t mp  = m & P;
+            const uint64_t out = (0x8000000000000000ULL >> __builtin_clzll((notO & m) | 1ULL)) & mp;
             return m & (0ULL - (out << 1));
         };
         const uint64_t lo_bits = lo_step(rm.lo[0]) | lo_step(rm.lo[1]) | lo_step(rm.lo[2]) | lo_step(rm.lo[3]);

@@ -91,6 +91,7 @@ public:
         std::array<PatSpec, kV3NumPatterns>                              pats{};
         std::array<uint32_t, kV3NumStates>                               canon_map{};
         alignas(64) std::array<std::array<uint16_t, kV3PaddedLanes>, 64> delta_pow3{};
+        alignas(64) std::array<std::array<uint16_t, kV3PaddedLanes>, 64> delta_pow3_x2{};
         alignas(32) std::array<uint16_t, kV3PaddedLanes>                 max_idx_pad{};
         alignas(32) std::array<uint32_t, kV3PaddedLanes>                 pat_offset{};
     };
@@ -437,19 +438,46 @@ public:
     static MoState3 step_from_inv_v3(const MoState3& inv_st, int sq, uint64_t flipped) noexcept {
         const auto& tbl = tables_v3();
 #if defined(__ARM_NEON) || defined(__aarch64__)
+        const uint16_t* sp = tbl.delta_pow3[static_cast<size_t>(sq)].data();
+        const uint64_t f_rest = flipped & (flipped - 1ULL);
+        if (f_rest == 0ULL) {
+            if (flipped != 0ULL) {
+                const int f0 = bb::ctz(flipped);
+                const uint16_t* fp2 = tbl.delta_pow3_x2[static_cast<size_t>(f0)].data();
+                return MoState3{
+                    vaddq_u16(inv_st.lo, vaddq_u16(vld1q_u16(sp + 0), vld1q_u16(fp2 + 0))),
+                    vaddq_u16(inv_st.hi, vaddq_u16(vld1q_u16(sp + 8), vld1q_u16(fp2 + 8)))
+                };
+            }
+            return MoState3{
+                vaddq_u16(inv_st.lo, vld1q_u16(sp + 0)),
+                vaddq_u16(inv_st.hi, vld1q_u16(sp + 8))
+            };
+        }
+        if ((f_rest & (f_rest - 1ULL)) == 0ULL) {
+            const int f0 = bb::ctz(flipped);
+            const int f1 = 63 - __builtin_clzll(flipped);
+            const uint16_t* fp2_0 = tbl.delta_pow3_x2[static_cast<size_t>(f0)].data();
+            const uint16_t* fp2_1 = tbl.delta_pow3_x2[static_cast<size_t>(f1)].data();
+            const uint16x8_t sum_f0 = vaddq_u16(vld1q_u16(fp2_0 + 0), vld1q_u16(fp2_1 + 0));
+            const uint16x8_t sum_f1 = vaddq_u16(vld1q_u16(fp2_0 + 8), vld1q_u16(fp2_1 + 8));
+            return MoState3{
+                vaddq_u16(inv_st.lo, vaddq_u16(vld1q_u16(sp + 0), sum_f0)),
+                vaddq_u16(inv_st.hi, vaddq_u16(vld1q_u16(sp + 8), sum_f1))
+            };
+        }
         uint16x8_t f0 = vdupq_n_u16(0), f1 = vdupq_n_u16(0);
         uint64_t f = flipped;
         while (f) {
             const int fsq = bb::ctz(f);
             f &= (f - 1);
-            const uint16_t* fp = tbl.delta_pow3[static_cast<size_t>(fsq)].data();
-            f0 = vaddq_u16(f0, vld1q_u16(fp + 0));
-            f1 = vaddq_u16(f1, vld1q_u16(fp + 8));
+            const uint16_t* fp2 = tbl.delta_pow3_x2[static_cast<size_t>(fsq)].data();
+            f0 = vaddq_u16(f0, vld1q_u16(fp2 + 0));
+            f1 = vaddq_u16(f1, vld1q_u16(fp2 + 8));
         }
-        const uint16_t* sp = tbl.delta_pow3[static_cast<size_t>(sq)].data();
         return MoState3{
-            vaddq_u16(inv_st.lo, vaddq_u16(vld1q_u16(sp + 0), vshlq_n_u16(f0, 1))),
-            vaddq_u16(inv_st.hi, vaddq_u16(vld1q_u16(sp + 8), vshlq_n_u16(f1, 1)))
+            vaddq_u16(inv_st.lo, vaddq_u16(vld1q_u16(sp + 0), f0)),
+            vaddq_u16(inv_st.hi, vaddq_u16(vld1q_u16(sp + 8), f1))
         };
 #else
         MoState3 out{};
@@ -470,18 +498,22 @@ public:
 #endif
     }
 
-    int32_t evaluate_state_v3(const MoState3& st, int empties) const noexcept {
-        if (!is_v3()) {
-            return 0;
-        }
-        const auto& tbl = tables_v3();
+    const int8_t* stage_weights_v3(int empties) const noexcept {
         const int par   = empties & 1;
         const int stage = (num_stages_v3 == 2) ? par : 0;
-        const int8_t* w = weights_v3.data() + static_cast<size_t>(stage) * static_cast<size_t>(kV3NumStates);
+        return weights_v3.data() + static_cast<size_t>(stage) * static_cast<size_t>(kV3NumStates);
+    }
+
+    int32_t stage_bias_v3(int empties) const noexcept {
+        return bias_v3[empties & 1];
+    }
+
+    static int32_t evaluate_state_v3_with_ptr(const MoState3& st, const int8_t* w, int32_t b) noexcept {
+        const auto& tbl = tables_v3();
         const uint32_t* po = tbl.pat_offset.data();
 
         static_assert(kV3NumPatterns == 14, "Unrolled accumulator expects 14 patterns");
-        int32_t s0 = bias_v3[par], s1 = 0, s2 = 0, s3 = 0;
+        int32_t s0 = b, s1 = 0, s2 = 0, s3 = 0;
 #if defined(__ARM_NEON) || defined(__aarch64__)
         const uint64x2_t q0 = vreinterpretq_u64_u16(st.lo);
         const uint64x2_t q1 = vreinterpretq_u64_u16(st.hi);
@@ -525,6 +557,13 @@ public:
         s1 += static_cast<int32_t>(w[po[13] + idx[13]]);
 #endif
         return std::clamp<int32_t>((s0 + s1 + s2 + s3) * 16, -SCORE_MAX, SCORE_MAX);
+    }
+
+    int32_t evaluate_state_v3(const MoState3& st, int empties) const noexcept {
+        if (!is_v3()) {
+            return 0;
+        }
+        return evaluate_state_v3_with_ptr(st, stage_weights_v3(empties), stage_bias_v3(empties));
     }
 
     // Fast L2-resident STM score in SCORE_UNIT (128 = 1 disc)
@@ -1190,6 +1229,11 @@ private:
                 tbl.canon_map[off + s] = off + canon;
             }
             off += sc;
+        }
+        for (size_t sq = 0; sq < 64; ++sq) {
+            for (size_t p = 0; p < kV3PaddedLanes; ++p) {
+                tbl.delta_pow3_x2[sq][p] = static_cast<uint16_t>(tbl.delta_pow3[sq][p] << 1);
+            }
         }
         return tbl;
     }

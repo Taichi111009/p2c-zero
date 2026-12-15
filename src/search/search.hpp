@@ -822,11 +822,12 @@ public:
         };
         AltMove list[MAX_MOVES];
         int n = 0;
+        const bb::FlipContextHybrid fctx(P, O);
         uint64_t m = moves;
         while (m) {
             const int sq = bb::ctz(m);
             m &= (m - 1);
-            const uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
+            const uint64_t fl = fctx.calc_flip_unchecked(sq);
             const uint64_t cP = O ^ fl;
             const uint64_t cO = P ^ fl ^ (1ULL << sq);
             int ord;
@@ -2552,11 +2553,12 @@ private:
         if (moves == 0ULL) return true;
         const int ver_d = std::max(6, d - 4);
         const int thr = std::clamp(best_score - gap_units, -SCORE_MAX + 1, SCORE_MAX);
+        const bb::FlipContextHybrid fctx(P, O);
         uint64_t m = moves;
         while (m) {
             const int sq = bb::ctz(m);
             m &= (m - 1);
-            const uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
+            const uint64_t fl = fctx.calc_flip_unchecked(sq);
             const uint64_t cP = O ^ fl;
             if (cP == 0ULL) return false;
             const uint64_t cO = P ^ fl ^ (1ULL << sq);
@@ -2931,12 +2933,13 @@ private:
             c_moves & bad_x
         };
         int best = -SCORE_INF;
+        const bb::FlipContextHybrid fctx(cP, cO);
         for (int t = 0; t < 3; ++t) {
             uint64_t rem = tiers[t];
             while (rem) {
                 const int r = bb::ctz(rem);
                 rem &= (rem - 1);
-                const uint64_t fl2 = bb::calc_flip_unchecked(cP, cO, r);
+                const uint64_t fl2 = fctx.calc_flip_unchecked(r);
                 if ((cO ^ fl2) == 0ULL) {
                     return SCORE_MAX;
                 }
@@ -2982,18 +2985,21 @@ private:
             c_moves & bad_x
         };
         int best = -SCORE_INF;
+        const bb::FlipContextHybrid fctx(cP, cO);
+        const int8_t* mid_w = mid_mo.stage_weights(child_ply + 1);
+        const int32_t mid_b = mid_mo.stage_bias(child_ply + 1);
         for (int t = 0; t < 3; ++t) {
             uint64_t rem = tiers[t];
             while (rem) {
                 const int r = bb::ctz(rem);
                 rem &= (rem - 1);
-                const uint64_t fl2 = bb::calc_flip_unchecked(cP, cO, r);
+                const uint64_t fl2 = fctx.calc_flip_unchecked(r);
                 if ((cO ^ fl2) == 0ULL) {
                     return SCORE_MAX;
                 }
                 ++ts.nodes;
                 const auto gc_st = eval::EndgameMoEval::step_from_inv_v3(inv_c, r, fl2);
-                const int gc_sc = -static_cast<int>(mid_mo.evaluate_state(gc_st, child_ply + 1));
+                const int gc_sc = -static_cast<int>(mid_mo.evaluate_state_with_ptr(gc_st, mid_w, mid_b));
                 if (gc_sc > best) {
                     best = gc_sc;
                     if (best >= child_beta_cut) {
@@ -3079,9 +3085,10 @@ private:
 
         int best = -SCORE_INF;
         uint8_t best_sq = MOVE_NONE;
+        const bb::FlipContextHybrid fctx(P, O);
 
         auto eval_one_move = [&](int sq) -> bool {
-            const uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
+            const uint64_t fl = fctx.calc_flip_unchecked(sq);
             const uint64_t cP = O ^ fl;
             if (cP == 0ULL) {
                 best = SCORE_MAX;
@@ -3480,11 +3487,12 @@ private:
                     };
                     D2Move d2_list[MAX_MOVES];
                     int d2_n = 0;
+                    const bb::FlipContextHybrid fctx(P, O);
                     uint64_t m = rem;
                     while (m) {
                         const int sq = bb::ctz(m);
                         m &= (m - 1ULL);
-                        const uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
+                        const uint64_t fl = fctx.calc_flip_unchecked(sq);
                         const uint64_t cP = O ^ fl;
                         if (cP == 0ULL) {
                             best = SCORE_MAX;
@@ -3503,14 +3511,16 @@ private:
                         d2_list[d2_n++] = D2Move{fl, cP, cO, c_moves, ord, static_cast<uint8_t>(sq)};
                     }
                     if (!cut) {
+                        uint8_t d2_ord[MAX_MOVES];
+                        for (int i = 0; i < d2_n; ++i) d2_ord[i] = static_cast<uint8_t>(i);
                         for (int i = 0; i < d2_n; ++i) {
                             int bi = i;
                             for (int j = i + 1; j < d2_n; ++j) {
-                                if (d2_list[j].ord > d2_list[bi].ord) bi = j;
+                                if (d2_list[d2_ord[j]].ord > d2_list[d2_ord[bi]].ord) bi = j;
                             }
-                            if (bi != i) std::swap(d2_list[i], d2_list[bi]);
-                            if (search_child_d1(d2_list[i].sq, d2_list[i].fl, d2_list[i].cP,
-                                                d2_list[i].cO, d2_list[i].c_moves)) {
+                            if (bi != i) std::swap(d2_ord[i], d2_ord[bi]);
+                            const auto& dm = d2_list[d2_ord[i]];
+                            if (search_child_d1(dm.sq, dm.fl, dm.cP, dm.cO, dm.c_moves)) {
                                 cut = true;
                                 break;
                             }
@@ -3593,11 +3603,12 @@ private:
         int n = 0;
         int etc_bonus[MAX_MOVES];
 
+        const bb::FlipContextHybrid fctx(P, O);
         uint64_t m = moves;
         while (m) {
             const int sq = bb::ctz(m);
             m &= (m - 1);
-            const uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
+            const uint64_t fl = fctx.calc_flip_unchecked(sq);
             const uint64_t cP = O ^ fl;
             if (cP == 0ULL) {
                 tt_store_fast(key, static_cast<uint8_t>(std::min(depth, 63)), false, mpc_lvl,
@@ -3731,6 +3742,10 @@ private:
         const int sort_alpha = std::max(-SCORE_MAX, alpha - 384);
         const int child_beta_cut = -sort_alpha;
         int base_arr[MAX_MOVES];
+        const int8_t* eg_v3_w = use_eg_mo_v3 ? mo_eval_->stage_weights_v3(empties - 1) : nullptr;
+        const int32_t eg_v3_b = use_eg_mo_v3 ? mo_eval_->stage_bias_v3(empties - 1) : 0;
+        const int8_t* mid_v3_w = use_mid_mo ? mid_mo_eval_->stage_weights(ply + 1) : nullptr;
+        const int32_t mid_v3_b = use_mid_mo ? mid_mo_eval_->stage_bias(ply + 1) : 0;
 
         for (int i = 0; i < n; ++i) {
             const uint8_t sq = list[i].sq;
@@ -3758,7 +3773,7 @@ private:
                     if (use_eg_mo_v3) {
                         const auto c_st = eval::EndgameMoEval::step_from_inv_v3(*shared_inv_mo3, sq, list[i].fl);
                         child_mo3[i] = c_st;
-                        child_eval = mo_eval_->evaluate_state_v3(c_st, empties - 1);
+                        child_eval = mo_eval_->evaluate_state_v3_with_ptr(c_st, eg_v3_w, eg_v3_b);
                     } else {
                         child_eval = use_eg_mo_v2
                             ? mo_eval_->evaluate_d1_child(eg_mo_st, sq, list[i].fl, empties - 1)
@@ -3767,7 +3782,7 @@ private:
                     ord = -child_eval + (base >> 2);
                 } else if (use_mid_mo) {
                     child_mo3[i] = eval::EndgameMoEval::step_from_inv_v3(*shared_inv_mo3, sq, list[i].fl);
-                    const int child_eval = mid_mo_eval_->evaluate_state(child_mo3[i], ply + 1);
+                    const int child_eval = mid_mo_eval_->evaluate_state_with_ptr(child_mo3[i], mid_v3_w, mid_v3_b);
                     ord = -child_eval + (base >> 2);
                 } else if constexpr (detail::has_mo_delta_v<Eval>) {
                     const int child_eval = eval.eval_mo_delta_neon(mo_st, sq, list[i].fl, ply + 1);
@@ -3874,20 +3889,22 @@ private:
             }
         }
 
+        uint8_t ord[MAX_MOVES];
+        for (int i = 0; i < n; ++i) ord[i] = static_cast<uint8_t>(i);
         for (int i = 0; i < n; ++i) {
             int best_idx = i;
             for (int j = i + 1; j < n; ++j) {
-                if (list[j].order_score > list[best_idx].order_score) {
+                if (list[ord[j]].order_score > list[ord[best_idx]].order_score) {
                     best_idx = j;
                 }
             }
             if (best_idx != i) {
-                std::swap(list[i], list[best_idx]);
-                if (has_child_mo3) std::swap(child_mo3[i], child_mo3[best_idx]);
+                std::swap(ord[i], ord[best_idx]);
             }
-            if (run_child_move(list[i].sq, list[i].fl, list[i].cP, list[i].cO,
-                               list[i].c_moves, do_etc, list[i].key,
-                               has_child_mo3 ? &child_mo3[i] : nullptr)) {
+            const int idx = ord[i];
+            if (run_child_move(list[idx].sq, list[idx].fl, list[idx].cP, list[idx].cO,
+                               list[idx].c_moves, do_etc, list[idx].key,
+                               has_child_mo3 ? &child_mo3[idx] : nullptr)) {
                 if (aborted) {
                     out_imm_score = SCORE_ABORT;
                     return true;

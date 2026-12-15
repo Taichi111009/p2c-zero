@@ -83,18 +83,21 @@ public:
     }
 
     // STLF-free 2-Q NEON register-direct evaluation in SCORE_UNIT (128 = 1 disc)
-    int32_t evaluate_state(const EndgameMoEval::MoState3& st, int ply) const noexcept {
-        if (!is_valid()) {
-            return 0;
-        }
-        const int st_id = stage_of_ply(ply);
-        const int par   = ply & 1;
+    const int8_t* stage_weights(int ply) const noexcept {
+        return weights.data() + static_cast<size_t>(stage_of_ply(ply)) * static_cast<size_t>(kNumStates);
+    }
+
+    int32_t stage_bias(int ply) const noexcept {
+        return bias[stage_of_ply(ply)][ply & 1];
+    }
+
+    static int32_t evaluate_state_with_ptr(const EndgameMoEval::MoState3& st,
+                                           const int8_t* w, int32_t b) noexcept {
         const auto& tbl = EndgameMoEval::tables_v3();
-        const int8_t* w = weights.data() + static_cast<size_t>(st_id) * static_cast<size_t>(kNumStates);
         const uint32_t* po = tbl.pat_offset.data();
 
         static_assert(kNumPatterns == 14, "Unrolled accumulator expects 14 patterns");
-        int32_t s0 = bias[st_id][par], s1 = 0, s2 = 0, s3 = 0;
+        int32_t s0 = b, s1 = 0, s2 = 0, s3 = 0;
 #if defined(__ARM_NEON) || defined(__aarch64__)
         const uint64x2_t q0 = vreinterpretq_u64_u16(st.lo);
         const uint64x2_t q1 = vreinterpretq_u64_u16(st.hi);
@@ -138,6 +141,13 @@ public:
         s1 += static_cast<int32_t>(w[po[13] + idx[13]]);
 #endif
         return std::clamp<int32_t>((s0 + s1 + s2 + s3) * 16, -SCORE_MAX, SCORE_MAX);
+    }
+
+    int32_t evaluate_state(const EndgameMoEval::MoState3& st, int ply) const noexcept {
+        if (!is_valid()) {
+            return 0;
+        }
+        return evaluate_state_with_ptr(st, stage_weights(ply), stage_bias(ply));
     }
 
     int32_t evaluate(uint64_t P, uint64_t O, int ply) const noexcept {

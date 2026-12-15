@@ -105,14 +105,15 @@ public:
                                           vcltzq_s64(vreinterpretq_s64_u64(d01)));
         const uint64x2_t eq23 = vandq_u64(vceqq_u64(veorq_u64(k23, d23), vkey),
                                           vcltzq_s64(vreinterpretq_s64_u64(d23)));
-        const uint64x2_t sel_pair = vbslq_u64(eq01, d01, d23);
         const uint64x2_t hit_pair = vorrq_u64(eq01, eq23);
-        const uint64_t h0 = vgetq_lane_u64(hit_pair, 0);
-        const uint64_t h1 = vgetq_lane_u64(hit_pair, 1);
-        if ((h0 | h1) == 0ULL) {
+        const uint64_t any_hit = vget_lane_u64(vorr_u64(vget_low_u64(hit_pair), vget_high_u64(hit_pair)), 0);
+        if (any_hit == 0ULL) {
             return false;
         }
-        const uint64_t d = (h0 != 0ULL) ? vgetq_lane_u64(sel_pair, 0) : vgetq_lane_u64(sel_pair, 1);
+        const uint64x2_t sel_pair = vbslq_u64(eq01, d01, d23);
+        const uint64_t d = (vgetq_lane_u64(hit_pair, 0) != 0ULL)
+            ? vgetq_lane_u64(sel_pair, 0)
+            : vgetq_lane_u64(sel_pair, 1);
         out = unpack(d);
         return true;
 #else
