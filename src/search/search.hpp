@@ -3282,25 +3282,11 @@ private:
         ++ts.nodes;
         if (ts.abort.check(ts.nodes)) return SCORE_ABORT;
 
-        const uint64_t moves = (pre_moves != ~0ULL) ? pre_moves : bb::get_moves(P, O);
-        if (moves == 0ULL) {
-            const uint64_t opp_moves = bb::get_moves(O, P);
-            if (opp_moves == 0ULL) {
-                return final_disc_diff(P, O) * SCORE_UNIT;
-            }
-            if constexpr (Eval::kIncremental) eval.make_pass();
-            const int sc = pvs_depth2_nws(O, P, -alpha - 1, ply, empties, mpc_lvl, cfg, eval, ts,
-                                          MOVE_NONE, opp_moves, mpc_probe_depth);
-            if constexpr (Eval::kIncremental) eval.unmake_pass();
-            if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
-            return -sc;
-        }
-
         const bool st = (cfg.num_threads <= 1);
         const int beta = alpha + 1;
         uint8_t tt_m1 = MOVE_NONE;
         uint8_t tt_m2 = MOVE_NONE;
-        if (cfg.d2_tt_probe) {
+        if (pre_moves != 0ULL && cfg.d2_tt_probe) {
             const uint64_t key = (pre_key != 0ULL) ? pre_key : hash_board(P, O);
             TTData td{};
             if (tt_probe_fast(key, td, st)) {
@@ -3318,6 +3304,20 @@ private:
                     if (td.mpc_level == mpc_lvl && td.score_lo == td.score_hi) return td.score_lo;
                 }
             }
+        }
+
+        const uint64_t moves = (pre_moves != ~0ULL) ? pre_moves : bb::get_moves(P, O);
+        if (moves == 0ULL) {
+            const uint64_t opp_moves = bb::get_moves(O, P);
+            if (opp_moves == 0ULL) {
+                return final_disc_diff(P, O) * SCORE_UNIT;
+            }
+            if constexpr (Eval::kIncremental) eval.make_pass();
+            const int sc = pvs_depth2_nws(O, P, -alpha - 1, ply, empties, mpc_lvl, cfg, eval, ts,
+                                          MOVE_NONE, opp_moves, mpc_probe_depth);
+            if constexpr (Eval::kIncremental) eval.unmake_pass();
+            if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
+            return -sc;
         }
 
         [[maybe_unused]] detail::pre_inv_state_t<Eval> d2_st{};
@@ -3978,31 +3978,30 @@ private:
                                   prev_sq, pre_moves, mpc_probe_depth, pre_key);
         }
 
-        uint64_t moves = (pre_moves != ~0ULL) ? pre_moves : bb::get_moves(P, O);
-        if (moves == 0ULL) {
-            const uint64_t opp_moves = bb::get_moves(O, P);
-            if (opp_moves == 0ULL) {
-                return final_disc_diff(P, O) * SCORE_UNIT;
-            }
-            if constexpr (Eval::kIncremental) {
-                eval.make_pass();
-            }
-            eval::EndgameMoEval::MoState3 pass_mo3{};
-            const eval::EndgameMoEval::MoState3* pass_mo3_ptr = nullptr;
-            if (pre_mo3 != nullptr) {
-                pass_mo3 = eval::EndgameMoEval::invert_v3(*pre_mo3);
-                pass_mo3_ptr = &pass_mo3;
-            }
-            int sc = pvs(O, P, depth, -beta, -alpha, ply, is_pv, mpc_lvl, cfg, eval, ts,
-                         MOVE_NONE, opp_moves, mpc_probe_depth, mpc_t_override, 0ULL, pass_mo3_ptr);
-            if constexpr (Eval::kIncremental) {
-                eval.unmake_pass();
-            }
-            if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
-            return -sc;
-        }
-
         if (depth <= 0) {
+            const uint64_t moves = (pre_moves != ~0ULL) ? pre_moves : bb::get_moves(P, O);
+            if (moves == 0ULL) {
+                const uint64_t opp_moves = bb::get_moves(O, P);
+                if (opp_moves == 0ULL) {
+                    return final_disc_diff(P, O) * SCORE_UNIT;
+                }
+                if constexpr (Eval::kIncremental) {
+                    eval.make_pass();
+                }
+                eval::EndgameMoEval::MoState3 pass_mo3{};
+                const eval::EndgameMoEval::MoState3* pass_mo3_ptr = nullptr;
+                if (pre_mo3 != nullptr) {
+                    pass_mo3 = eval::EndgameMoEval::invert_v3(*pre_mo3);
+                    pass_mo3_ptr = &pass_mo3;
+                }
+                int sc = pvs(O, P, depth, -beta, -alpha, ply, is_pv, mpc_lvl, cfg, eval, ts,
+                             MOVE_NONE, opp_moves, mpc_probe_depth, mpc_t_override, 0ULL, pass_mo3_ptr);
+                if constexpr (Eval::kIncremental) {
+                    eval.unmake_pass();
+                }
+                if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
+                return -sc;
+            }
             if constexpr (detail::has_cascade_fg_v<Eval>) {
                 if (__builtin_expect(ts.fg_collector != nullptr, 0) &&
                     !is_pv && beta == alpha + 1 && empties > 20 && std::abs(alpha) < SCORE_MAX) {
@@ -4054,52 +4053,78 @@ private:
         uint8_t tt_m2 = MOVE_NONE;
         uint8_t tt_m1_depth = 0;
 
-        if (is_pv && depth >= 2) {
-            TTData pv_td{};
-            if (pv_tt_probe_fast(key, pv_td, st)) {
-                tt_m1 = pv_td.best_move;
-                tt_m2 = pv_td.second_move;
-                if (tt_m1 < 64) {
-                    tt_m1_depth = pv_td.is_exact ? 63u : pv_td.depth;
+        if (pre_moves != 0ULL) {
+            if (is_pv && depth >= 2) {
+                TTData pv_td{};
+                if (pv_tt_probe_fast(key, pv_td, st)) {
+                    tt_m1 = pv_td.best_move;
+                    tt_m2 = pv_td.second_move;
+                    if (tt_m1 < 64) {
+                        tt_m1_depth = pv_td.is_exact ? 63u : pv_td.depth;
+                    }
+                }
+            }
+
+            if (tt_probe_fast(key, td, st)) {
+                if (tt_m1 == MOVE_NONE) {
+                    tt_m1 = td.best_move;
+                    tt_m2 = td.second_move;
+                    if (tt_m1 < 64) {
+                        tt_m1_depth = td.is_exact ? 63u : td.depth;
+                    }
+                } else if (tt_m2 == MOVE_NONE) {
+                    if (td.best_move < 64 && td.best_move != tt_m1) {
+                        tt_m2 = td.best_move;
+                    } else if (td.second_move < 64 && td.second_move != tt_m1) {
+                        tt_m2 = td.second_move;
+                    }
+                }
+                if (!is_pv) {
+                    if (td.is_exact && td.mpc_level == 0 && td.depth >= empties) {
+                        int lo = (td.score_lo <= -SCORE_INF) ? -SCORE_INF : static_cast<int>(td.score_lo) * SCORE_UNIT;
+                        int hi = (td.score_hi >=  SCORE_INF) ?  SCORE_INF : static_cast<int>(td.score_hi) * SCORE_UNIT;
+                        if (lo >= beta) return lo;
+                        if (hi <= alpha) return hi;
+                        if (lo == hi) return lo;
+                        if (lo > alpha) alpha = lo;
+                        if (hi < beta) beta = hi;
+                        if (alpha >= beta) return lo;
+                    } else if (!td.is_exact && td.depth >= depth && td.mpc_level <= mpc_lvl) {
+                        if (td.score_lo >= beta) return td.score_lo;
+                        if (td.score_hi <= alpha) return td.score_hi;
+                        if (td.mpc_level == mpc_lvl) {
+                            if (td.score_lo == td.score_hi) return td.score_lo;
+                            if (td.score_lo > alpha) alpha = td.score_lo;
+                            if (td.score_hi < beta) beta = td.score_hi;
+                            if (alpha >= beta) return td.score_lo;
+                        }
+                    }
                 }
             }
         }
 
-        if (tt_probe_fast(key, td, st)) {
-            if (tt_m1 == MOVE_NONE) {
-                tt_m1 = td.best_move;
-                tt_m2 = td.second_move;
-                if (tt_m1 < 64) {
-                    tt_m1_depth = td.is_exact ? 63u : td.depth;
-                }
-            } else if (tt_m2 == MOVE_NONE) {
-                if (td.best_move < 64 && td.best_move != tt_m1) {
-                    tt_m2 = td.best_move;
-                } else if (td.second_move < 64 && td.second_move != tt_m1) {
-                    tt_m2 = td.second_move;
-                }
+        uint64_t moves = (pre_moves != ~0ULL) ? pre_moves : bb::get_moves(P, O);
+        if (moves == 0ULL) {
+            const uint64_t opp_moves = bb::get_moves(O, P);
+            if (opp_moves == 0ULL) {
+                return final_disc_diff(P, O) * SCORE_UNIT;
             }
-            if (!is_pv) {
-                if (td.is_exact && td.mpc_level == 0 && td.depth >= empties) {
-                    int lo = (td.score_lo <= -SCORE_INF) ? -SCORE_INF : static_cast<int>(td.score_lo) * SCORE_UNIT;
-                    int hi = (td.score_hi >=  SCORE_INF) ?  SCORE_INF : static_cast<int>(td.score_hi) * SCORE_UNIT;
-                    if (lo >= beta) return lo;
-                    if (hi <= alpha) return hi;
-                    if (lo == hi) return lo;
-                    if (lo > alpha) alpha = lo;
-                    if (hi < beta) beta = hi;
-                    if (alpha >= beta) return lo;
-                } else if (!td.is_exact && td.depth >= depth && td.mpc_level <= mpc_lvl) {
-                    if (td.score_lo >= beta) return td.score_lo;
-                    if (td.score_hi <= alpha) return td.score_hi;
-                    if (td.mpc_level == mpc_lvl) {
-                        if (td.score_lo == td.score_hi) return td.score_lo;
-                        if (td.score_lo > alpha) alpha = td.score_lo;
-                        if (td.score_hi < beta) beta = td.score_hi;
-                        if (alpha >= beta) return td.score_lo;
-                    }
-                }
+            if constexpr (Eval::kIncremental) {
+                eval.make_pass();
             }
+            eval::EndgameMoEval::MoState3 pass_mo3{};
+            const eval::EndgameMoEval::MoState3* pass_mo3_ptr = nullptr;
+            if (pre_mo3 != nullptr) {
+                pass_mo3 = eval::EndgameMoEval::invert_v3(*pre_mo3);
+                pass_mo3_ptr = &pass_mo3;
+            }
+            int sc = pvs(O, P, depth, -beta, -alpha, ply, is_pv, mpc_lvl, cfg, eval, ts,
+                         MOVE_NONE, opp_moves, mpc_probe_depth, mpc_t_override, 0ULL, pass_mo3_ptr);
+            if constexpr (Eval::kIncremental) {
+                eval.unmake_pass();
+            }
+            if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
+            return -sc;
         }
 
         // Lazy static eval: before MPC only when Eval::kHasSigma, else lazily at move_index == 3 for LMR
