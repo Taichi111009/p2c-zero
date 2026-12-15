@@ -1978,11 +1978,11 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
     int best = -65;
     uint8_t best_sq = MOVE_NONE;
     int legal_cnt = 0;
-    auto eval_idx = [&](int idx, auto&& flip_fn) -> bool {
+    auto eval_idx = [&](int idx) -> bool {
         const int sq = static_cast<int>((el64 >> (idx << 3)) & 0xFFULL);
         if (!lazy && !((pre_moves >> sq) & 1ULL)) return false;
         if (lazy && (O & FLIP_NEIGHBOR_MASK[sq]) == 0ULL) return false;
-        const uint64_t fl = flip_fn(sq);
+        const uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
         if (lazy && fl == 0ULL) return false;
         ++legal_cnt;
         const uint64_t cP = O ^ fl;
@@ -2049,7 +2049,7 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
         const int cand = find_empty_idx_64(el64, tt_m1);
         if (cand < Empties) {
             idx_tt = cand;
-            cutoff = eval_idx(idx_tt, [P, O](int s) noexcept { return bb::calc_flip_unchecked(P, O, s); });
+            cutoff = eval_idx(idx_tt);
         }
     }
 
@@ -2071,7 +2071,6 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
             }
         }
 
-        const bb::FlipContextHybrid fctx(P, O);
         const uint32_t tiers[3] = {lone_m, odd_m, even_m};
         for (int t = 0; t < 3 && !cutoff; ++t) {
             uint32_t tm = tiers[t];
@@ -2079,7 +2078,7 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
                 const int idx = bb::ctz(static_cast<uint64_t>(tm));
                 tm &= (tm - 1u);
                 if (idx == idx_tt) continue;
-                if (eval_idx(idx, [&fctx](int s) noexcept { return fctx.calc_flip_unchecked(s); })) {
+                if (eval_idx(idx)) {
                     cutoff = true;
                     break;
                 }

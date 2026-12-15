@@ -3085,10 +3085,9 @@ private:
 
         int best = -SCORE_INF;
         uint8_t best_sq = MOVE_NONE;
-        const bb::FlipContextHybrid fctx(P, O);
 
         auto eval_one_move = [&](int sq) -> bool {
-            const uint64_t fl = fctx.calc_flip_unchecked(sq);
+            const uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
             const uint64_t cP = O ^ fl;
             if (cP == 0ULL) {
                 best = SCORE_MAX;

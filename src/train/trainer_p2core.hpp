@@ -2318,6 +2318,7 @@ public:
                 out_h    = pw * std::max(pr * (1.0f - pr), 1.0e-4f);
             };
 
+            static_assert(kNumPatterns % 8 == 0, "kNumPatterns must be a multiple of 8");
             auto predict_from_local = [&](const float* ws, const uint16_t local_c[kNumPatterns],
                                           uint8_t dp, uint8_t par = 0u, uint8_t pot = 32u, uint8_t est = 16u) noexcept -> float {
                 float pred = ws[bias_off];
@@ -2328,13 +2329,24 @@ public:
                     (void)par; (void)pot; (void)est;
                 }
                 const float* wc = ws + C_p;
-                for (int p = 0; p < kNumPatterns; ++p) {
-                    pred += wc[hmap.pat_canon_off[static_cast<size_t>(p)] + local_c[p]];
+                const uint32_t* pco = hmap.pat_canon_off.data();
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+                for (int p = 0; p < kNumPatterns; p += 8) {
+                    s0 += wc[pco[p + 0] + local_c[p + 0]];
+                    s1 += wc[pco[p + 1] + local_c[p + 1]];
+                    s2 += wc[pco[p + 2] + local_c[p + 2]];
+                    s3 += wc[pco[p + 3] + local_c[p + 3]];
+                    s4 += wc[pco[p + 4] + local_c[p + 4]];
+                    s5 += wc[pco[p + 5] + local_c[p + 5]];
+                    s6 += wc[pco[p + 6] + local_c[p + 6]];
+                    s7 += wc[pco[p + 7] + local_c[p + 7]];
                 }
+                pred += ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
                 if (use_hier) {
                     for (size_t ap = 0u; ap < n_apats; ++ap) {
                         const uint8_t sp = hmap.active_parent_pats[ap].src_pat_idx;
-                        const uint32_t cid = hmap.pat_canon_off[sp] + local_c[sp];
+                        const uint32_t cid = pco[sp] + local_c[sp];
                         pred += ws[hmap.child_to_parent[cid]];
                     }
                 }
@@ -2678,11 +2690,24 @@ public:
                                 pred += wes[par_off + cs.parity_idx] + wes[pot_off + cs.potmob_idx] + wes[est_off + cs.estab_idx];
                             }
                             const float* wc = wes + C_p;
-                            for (int p = 0; p < kNumPatterns; ++p) {
-                                const uint32_t cid = hmap.pat_canon_off[static_cast<size_t>(p)] + cs.local_canon[p];
-                                c_ids[p] = cid;
-                                pred += wc[cid];
+                            const uint32_t* pco = hmap.pat_canon_off.data();
+                            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                            float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+                            for (int p = 0; p < kNumPatterns; p += 8) {
+                                const uint32_t id0 = pco[p + 0] + cs.local_canon[p + 0];
+                                const uint32_t id1 = pco[p + 1] + cs.local_canon[p + 1];
+                                const uint32_t id2 = pco[p + 2] + cs.local_canon[p + 2];
+                                const uint32_t id3 = pco[p + 3] + cs.local_canon[p + 3];
+                                const uint32_t id4 = pco[p + 4] + cs.local_canon[p + 4];
+                                const uint32_t id5 = pco[p + 5] + cs.local_canon[p + 5];
+                                const uint32_t id6 = pco[p + 6] + cs.local_canon[p + 6];
+                                const uint32_t id7 = pco[p + 7] + cs.local_canon[p + 7];
+                                c_ids[p + 0] = id0; c_ids[p + 1] = id1; c_ids[p + 2] = id2; c_ids[p + 3] = id3;
+                                c_ids[p + 4] = id4; c_ids[p + 5] = id5; c_ids[p + 6] = id6; c_ids[p + 7] = id7;
+                                s0 += wc[id0]; s1 += wc[id1]; s2 += wc[id2]; s3 += wc[id3];
+                                s4 += wc[id4]; s5 += wc[id5]; s6 += wc[id6]; s7 += wc[id7];
                             }
+                            pred += ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
                             if (use_hier) {
                                 for (size_t ap = 0u; ap < n_apats; ++ap) {
                                     const uint8_t sp = hmap.active_parent_pats[ap].src_pat_idx;
@@ -3060,6 +3085,11 @@ public:
                             std::fill(tc6_a, tc6_a + static_cast<size_t>(kNumCoarse) * active_len, 0.0f);
                             std::fill(tglb_a, tglb_a + active_len, 0.0f);
                         }
+                        uint32_t c_ids[kNumPatterns];
+                        uint16_t p_ids[kNumPatterns];
+                        uint32_t c_ids0[kNumPatterns], c_ids1[kNumPatterns];
+                        uint16_t p_ids0[kNumPatterns], p_ids1[kNumPatterns];
+                        const uint32_t* pco = hmap.pat_canon_off.data();
                         for (int st = s0; st < s1; ++st) {
                             const float* ps  = p_vec.data() + static_cast<size_t>(st) * stride;
                             const float* pes = build_eff_stage(p_vec, st, eff_p);
@@ -3067,19 +3097,48 @@ public:
                             std::fill(aps, aps + stride, 0.0f);
 
                             float* apsc = aps + C_p;
+                            const float* pec = pes + C_p;
                             const size_t b0 = stage_off[static_cast<size_t>(st)];
                             const size_t b1 = stage_off[static_cast<size_t>(st + 1)];
                             for (size_t i = b0; i < b1; ++i) {
                                 const auto& cs = samples[i];
-                                const float xp = predict_from_local(pes, cs.local_canon, cs.disc_p, cs.parity_idx, cs.potmob_idx, cs.estab_idx);
-                                const float hxp = h_arr[i] * xp;
-                                for (int p = 0; p < kNumPatterns; ++p) {
-                                    apsc[hmap.pat_canon_off[static_cast<size_t>(p)] + cs.local_canon[p]] += hxp;
+                                float xp = pes[bias_off];
+                                if constexpr (kHasSurplus) xp += pes[bias_off + 1u + cs.disc_p];
+                                if constexpr (kHasGlobalFeats) {
+                                    xp += pes[par_off + cs.parity_idx] + pes[pot_off + cs.potmob_idx] + pes[est_off + cs.estab_idx];
                                 }
+                                float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+                                float t4 = 0.0f, t5 = 0.0f, t6 = 0.0f, t7 = 0.0f;
+                                for (int p = 0; p < kNumPatterns; p += 8) {
+                                    const uint32_t id0 = pco[p + 0] + cs.local_canon[p + 0];
+                                    const uint32_t id1 = pco[p + 1] + cs.local_canon[p + 1];
+                                    const uint32_t id2 = pco[p + 2] + cs.local_canon[p + 2];
+                                    const uint32_t id3 = pco[p + 3] + cs.local_canon[p + 3];
+                                    const uint32_t id4 = pco[p + 4] + cs.local_canon[p + 4];
+                                    const uint32_t id5 = pco[p + 5] + cs.local_canon[p + 5];
+                                    const uint32_t id6 = pco[p + 6] + cs.local_canon[p + 6];
+                                    const uint32_t id7 = pco[p + 7] + cs.local_canon[p + 7];
+                                    c_ids[p + 0] = id0; c_ids[p + 1] = id1; c_ids[p + 2] = id2; c_ids[p + 3] = id3;
+                                    c_ids[p + 4] = id4; c_ids[p + 5] = id5; c_ids[p + 6] = id6; c_ids[p + 7] = id7;
+                                    t0 += pec[id0]; t1 += pec[id1]; t2 += pec[id2]; t3 += pec[id3];
+                                    t4 += pec[id4]; t5 += pec[id5]; t6 += pec[id6]; t7 += pec[id7];
+                                }
+                                xp += ((t0 + t1) + (t2 + t3)) + ((t4 + t5) + (t6 + t7));
                                 if (use_hier) {
                                     for (size_t ap = 0u; ap < n_apats; ++ap) {
                                         const uint8_t sp = hmap.active_parent_pats[ap].src_pat_idx;
-                                        aps[hmap.child_to_parent[hmap.pat_canon_off[sp] + cs.local_canon[sp]]] += hxp;
+                                        const uint16_t pid = hmap.child_to_parent[c_ids[sp]];
+                                        p_ids[ap] = pid;
+                                        xp += pes[pid];
+                                    }
+                                }
+                                const float hxp = h_arr[i] * xp;
+                                for (int p = 0; p < kNumPatterns; ++p) {
+                                    apsc[c_ids[p]] += hxp;
+                                }
+                                if (use_hier) {
+                                    for (size_t ap = 0u; ap < n_apats; ++ap) {
+                                        aps[p_ids[ap]] += hxp;
                                     }
                                 }
                                 aps[bias_off] += hxp;
@@ -3096,21 +3155,72 @@ public:
                                 const size_t pb1 = pair_stage_off[static_cast<size_t>(st + 1)];
                                 for (size_t k = pb0; k < pb1; ++k) {
                                     const auto& cp = pairs_pcg[k];
-                                    const float dp0 = predict_from_local(pes, cp.local_canon[0], cp.dp[0], cp.par[0], cp.pot[0], cp.est[0]);
-                                    const float dp1 = predict_from_local(pes, cp.local_canon[1], cp.dp[1], cp.par[1], cp.pot[1], cp.est[1]);
+                                    float dp0 = pes[bias_off];
+                                    float dp1 = pes[bias_off];
+                                    if constexpr (kHasSurplus) {
+                                        dp0 += pes[bias_off + 1u + cp.dp[0]];
+                                        dp1 += pes[bias_off + 1u + cp.dp[1]];
+                                    }
+                                    if constexpr (kHasGlobalFeats) {
+                                        dp0 += pes[par_off + cp.par[0]] + pes[pot_off + cp.pot[0]] + pes[est_off + cp.est[0]];
+                                        dp1 += pes[par_off + cp.par[1]] + pes[pot_off + cp.pot[1]] + pes[est_off + cp.est[1]];
+                                    }
+                                    float a0_0 = 0.0f, a0_1 = 0.0f, a0_2 = 0.0f, a0_3 = 0.0f;
+                                    float a0_4 = 0.0f, a0_5 = 0.0f, a0_6 = 0.0f, a0_7 = 0.0f;
+                                    float a1_0 = 0.0f, a1_1 = 0.0f, a1_2 = 0.0f, a1_3 = 0.0f;
+                                    float a1_4 = 0.0f, a1_5 = 0.0f, a1_6 = 0.0f, a1_7 = 0.0f;
+                                    for (int p = 0; p < kNumPatterns; p += 8) {
+                                        const uint32_t x0 = pco[p + 0] + cp.local_canon[0][p + 0];
+                                        const uint32_t x1 = pco[p + 1] + cp.local_canon[0][p + 1];
+                                        const uint32_t x2 = pco[p + 2] + cp.local_canon[0][p + 2];
+                                        const uint32_t x3 = pco[p + 3] + cp.local_canon[0][p + 3];
+                                        const uint32_t x4 = pco[p + 4] + cp.local_canon[0][p + 4];
+                                        const uint32_t x5 = pco[p + 5] + cp.local_canon[0][p + 5];
+                                        const uint32_t x6 = pco[p + 6] + cp.local_canon[0][p + 6];
+                                        const uint32_t x7 = pco[p + 7] + cp.local_canon[0][p + 7];
+                                        c_ids0[p + 0] = x0; c_ids0[p + 1] = x1; c_ids0[p + 2] = x2; c_ids0[p + 3] = x3;
+                                        c_ids0[p + 4] = x4; c_ids0[p + 5] = x5; c_ids0[p + 6] = x6; c_ids0[p + 7] = x7;
+                                        a0_0 += pec[x0]; a0_1 += pec[x1]; a0_2 += pec[x2]; a0_3 += pec[x3];
+                                        a0_4 += pec[x4]; a0_5 += pec[x5]; a0_6 += pec[x6]; a0_7 += pec[x7];
+
+                                        const uint32_t y0 = pco[p + 0] + cp.local_canon[1][p + 0];
+                                        const uint32_t y1 = pco[p + 1] + cp.local_canon[1][p + 1];
+                                        const uint32_t y2 = pco[p + 2] + cp.local_canon[1][p + 2];
+                                        const uint32_t y3 = pco[p + 3] + cp.local_canon[1][p + 3];
+                                        const uint32_t y4 = pco[p + 4] + cp.local_canon[1][p + 4];
+                                        const uint32_t y5 = pco[p + 5] + cp.local_canon[1][p + 5];
+                                        const uint32_t y6 = pco[p + 6] + cp.local_canon[1][p + 6];
+                                        const uint32_t y7 = pco[p + 7] + cp.local_canon[1][p + 7];
+                                        c_ids1[p + 0] = y0; c_ids1[p + 1] = y1; c_ids1[p + 2] = y2; c_ids1[p + 3] = y3;
+                                        c_ids1[p + 4] = y4; c_ids1[p + 5] = y5; c_ids1[p + 6] = y6; c_ids1[p + 7] = y7;
+                                        a1_0 += pec[y0]; a1_1 += pec[y1]; a1_2 += pec[y2]; a1_3 += pec[y3];
+                                        a1_4 += pec[y4]; a1_5 += pec[y5]; a1_6 += pec[y6]; a1_7 += pec[y7];
+                                    }
+                                    dp0 += ((a0_0 + a0_1) + (a0_2 + a0_3)) + ((a0_4 + a0_5) + (a0_6 + a0_7));
+                                    dp1 += ((a1_0 + a1_1) + (a1_2 + a1_3)) + ((a1_4 + a1_5) + (a1_6 + a1_7));
+                                    if (use_hier) {
+                                        for (size_t ap = 0u; ap < n_apats; ++ap) {
+                                            const uint8_t sp = hmap.active_parent_pats[ap].src_pat_idx;
+                                            const uint16_t q0 = hmap.child_to_parent[c_ids0[sp]];
+                                            const uint16_t q1 = hmap.child_to_parent[c_ids1[sp]];
+                                            p_ids0[ap] = q0;
+                                            p_ids1[ap] = q1;
+                                            dp0 += pes[q0];
+                                            dp1 += pes[q1];
+                                        }
+                                    }
                                     const float dm  = static_cast<float>(cp.sgn[0]) * dp0 - static_cast<float>(cp.sgn[1]) * dp1;
                                     const float hdm = h_pair_arr[k] * dm;
                                     const float a0  = hdm * static_cast<float>(cp.sgn[0]);
                                     const float a1  = -hdm * static_cast<float>(cp.sgn[1]);
                                     for (int p = 0; p < kNumPatterns; ++p) {
-                                        apsc[hmap.pat_canon_off[static_cast<size_t>(p)] + cp.local_canon[0][p]] += a0;
-                                        apsc[hmap.pat_canon_off[static_cast<size_t>(p)] + cp.local_canon[1][p]] += a1;
+                                        apsc[c_ids0[p]] += a0;
+                                        apsc[c_ids1[p]] += a1;
                                     }
                                     if (use_hier) {
                                         for (size_t ap = 0u; ap < n_apats; ++ap) {
-                                            const uint8_t sp = hmap.active_parent_pats[ap].src_pat_idx;
-                                            aps[hmap.child_to_parent[hmap.pat_canon_off[sp] + cp.local_canon[0][sp]]] += a0;
-                                            aps[hmap.child_to_parent[hmap.pat_canon_off[sp] + cp.local_canon[1][sp]]] += a1;
+                                            aps[p_ids0[ap]] += a0;
+                                            aps[p_ids1[ap]] += a1;
                                         }
                                     }
                                     if (cp.sgn[0] != cp.sgn[1]) aps[bias_off] += (a0 + a1);
