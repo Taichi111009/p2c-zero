@@ -178,6 +178,16 @@ static void test_tt_semantics() {
             assert(got.score_lo == vals[i] && got.score_hi == vals[i]);
             assert(got.cost == c && got.gen == g && got.is_exact && got.depth == 20);
         }
+        // Out-of-range clamp check: +/- (SCORE_INF + 100) must clamp to +/- SCORE_INF
+        {
+            const uint64_t hk_lo = hash_board(0x300000001ULL, 0x400000001ULL);
+            const uint64_t hk_hi = hash_board(0x300000002ULL, 0x400000002ULL);
+            btt.store_st(hk_lo, 10, false, 1, static_cast<int16_t>(-SCORE_INF - 100), -100, 19, 1, 1);
+            btt.store_st(hk_hi, 10, false, 1, 100, static_cast<int16_t>(SCORE_INF + 100), 19, 1, 1);
+            TTData got{};
+            assert(btt.probe_st(hk_lo, got) && got.score_lo == -SCORE_INF && got.score_hi == -100);
+            assert(btt.probe_st(hk_hi, got) && got.score_lo == 100 && got.score_hi == SCORE_INF);
+        }
         // Exhaustive cost 0..31 & encode_tt_cost check
         for (uint8_t c = 0; c <= 31; ++c) {
             const uint64_t hk = hash_board(0xAA0000ULL + c, 0xBB0000ULL + c);

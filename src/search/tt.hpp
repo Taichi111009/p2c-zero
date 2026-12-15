@@ -101,19 +101,19 @@ public:
         const uint64x2_t d23  = vld1q_u64(&b.data[2]);
         const uint64x2_t k23  = vld1q_u64(&b.key_xor_data[2]);
         const uint64x2_t vkey = vdupq_n_u64(key);
-        const uint64x2_t valid_bit = vdupq_n_u64(1ULL << 63);
-        const uint64x2_t eq01 = vandq_u64(vceqq_u64(veorq_u64(k01, d01), vkey), vtstq_u64(d01, valid_bit));
-        const uint64x2_t eq23 = vandq_u64(vceqq_u64(veorq_u64(k23, d23), vkey), vtstq_u64(d23, valid_bit));
-        static const uint64x2_t kBit01 = {1ULL, 2ULL};
-        static const uint64x2_t kBit23 = {4ULL, 8ULL};
-        const uint64x2_t m4 = vorrq_u64(vandq_u64(eq01, kBit01), vandq_u64(eq23, kBit23));
-        const uint32_t eq_mask = static_cast<uint32_t>(
-            vget_lane_u64(vorr_u64(vget_low_u64(m4), vget_high_u64(m4)), 0));
-        if (eq_mask == 0u) {
+        const uint64x2_t eq01 = vandq_u64(vceqq_u64(veorq_u64(k01, d01), vkey),
+                                          vcltzq_s64(vreinterpretq_s64_u64(d01)));
+        const uint64x2_t eq23 = vandq_u64(vceqq_u64(veorq_u64(k23, d23), vkey),
+                                          vcltzq_s64(vreinterpretq_s64_u64(d23)));
+        const uint64x2_t sel_pair = vbslq_u64(eq01, d01, d23);
+        const uint64x2_t hit_pair = vorrq_u64(eq01, eq23);
+        const uint64_t h0 = vgetq_lane_u64(hit_pair, 0);
+        const uint64_t h1 = vgetq_lane_u64(hit_pair, 1);
+        if ((h0 | h1) == 0ULL) {
             return false;
         }
-        const int w = __builtin_ctz(eq_mask);
-        out = unpack(b.data[w]);
+        const uint64_t d = (h0 != 0ULL) ? vgetq_lane_u64(sel_pair, 0) : vgetq_lane_u64(sel_pair, 1);
+        out = unpack(d);
         return true;
 #else
         for (int w = 0; w < 4; ++w) {
@@ -182,11 +182,22 @@ private:
         const uint8_t cost_clamped = static_cast<uint8_t>(std::min<uint8_t>(cost, 31u));
         const bool is_lower_proved = (lo > -SCORE_INF);
 
-        // 1. Check for existing slot with matching key
+        // 1. Check for existing slot with matching key (and record raw_ways / first empty slot)
+        uint64_t raw_ways[4]{};
+        int victim = 0;
+        bool has_empty = false;
         for (int w = 0; w < 4; ++w) {
             const uint64_t raw_d = load_u64<Atomic>(&b.data[w]);
+            raw_ways[w] = raw_d;
+            if ((raw_d >> 63) == 0ULL) {
+                if (!has_empty) {
+                    victim = w;
+                    has_empty = true;
+                }
+                continue;
+            }
             const uint64_t raw_k = load_u64<Atomic>(&b.key_xor_data[w]);
-            if (((raw_k ^ raw_d) == key) && ((raw_d >> 63) != 0ULL)) {
+            if ((raw_k ^ raw_d) == key) {
                 const TTData old = unpack(raw_d);
                 const bool same_cond = (old.depth == d_clamped) &&
                                        (old.is_exact == is_exact) &&
@@ -270,20 +281,7 @@ private:
             }
         }
 
-        // 2. Find empty slot (ways 0..2 first, then way 3) or 3+1 depth-priority victim
-        int victim = 0;
-        bool has_empty = false;
-        uint64_t raw_ways[4]{};
-        for (int w = 0; w < 4; ++w) {
-            const uint64_t raw_d = load_u64<Atomic>(&b.data[w]);
-            raw_ways[w] = raw_d;
-            if ((raw_d >> 63) == 0ULL) {
-                victim = w;
-                has_empty = true;
-                break;
-            }
-        }
-
+        // 2. Use first empty slot (found in pass 1) or 3+1 depth-priority victim
         if (!has_empty) {
             auto calc_prio = [g](uint64_t raw_d, int& out_age, bool& out_exact, int& out_depth) noexcept -> int {
                 const bool    v_exact = ((raw_d >> 36) & 1ULL) != 0ULL;
@@ -342,21 +340,17 @@ private:
         store_u64<Atomic>(&b.key_xor_data[victim], key ^ packed);
     }
 
+    static_assert(SCORE_INF <= 16383, "SCORE_INF must fit in 15-bit signed");
+
     static uint64_t encode_score15(int16_t s) noexcept {
-        int32_t v;
-        if (s <= -SCORE_INF)      v = -16383;
-        else if (s >= SCORE_INF)  v = 16383;
-        else                      v = std::clamp<int32_t>(s, -16382, 16382);
+        const int32_t v = std::clamp<int32_t>(s, -SCORE_INF, SCORE_INF);
         return static_cast<uint64_t>(static_cast<uint32_t>(v) & 0x7FFFu);
     }
 
     static int16_t decode_score15(uint32_t u15) noexcept {
-        const int16_t v = (u15 & 0x4000u)
+        return (u15 & 0x4000u)
             ? static_cast<int16_t>(static_cast<uint16_t>(u15 | 0x8000u))
             : static_cast<int16_t>(u15);
-        if (v <= -16383) return static_cast<int16_t>(-SCORE_INF);
-        if (v >= 16383)  return static_cast<int16_t>(SCORE_INF);
-        return v;
     }
 
     static uint64_t pack(int16_t lo, int16_t hi, uint8_t depth, bool is_exact,
