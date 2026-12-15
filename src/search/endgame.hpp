@@ -3004,7 +3004,9 @@ inline int solve_endgame_tt_abort_impl(uint64_t P, uint64_t O, int alpha, int be
         if constexpr (IsNWS) {
             sc = call_child(-alpha - 1, -alpha, true, cmo_ptr);
         } else {
-            if (!searched_any || alpha + 1 >= beta) {
+            if (alpha + 1 >= beta) {
+                sc = call_child(-alpha - 1, -alpha, true, cmo_ptr);
+            } else if (!searched_any) {
                 sc = call_child(-beta, -alpha, false, cmo_ptr);
             } else {
                 sc = call_child(-alpha - 1, -alpha, true, cmo_ptr);
@@ -3135,7 +3137,7 @@ inline int solve_endgame_tt_abort_impl(uint64_t P, uint64_t O, int alpha, int be
                             }
                             const uint64_t occ_c = list[i].cP | list[i].cO;
                             const uint64_t s_full = get_stable_discs_seeded(
-                                list[i].cO, compute_full_lines(occ_c), s_edge, list[i].cP, true);
+                                list[i].cO, compute_full_lines(occ_c), s_edge, list[i].cP, kUseEdgeStabilityLut10Plus);
                             if (s_full == s_edge) continue;
                             const int lower = 2 * bb::popcount(s_full) - 64;
                             if (lower >= beta) {
