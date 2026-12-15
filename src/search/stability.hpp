@@ -360,6 +360,7 @@ inline bool stability_cutoff_nws(uint64_t P, uint64_t O, int alpha,
         }
         const bool use_elut = (kUseEdgeStabilityLut10Plus && empties >= 10);
         const uint64_t sO = get_stable_discs_seeded(O, compute_full_lines(P | O), sO_edge, P, use_elut);
+        if (sO == sO_edge) return false;
         const int upper = 64 - 2 * bb::popcount(sO);
         if (upper <= alpha) {
             out_score = upper;
@@ -381,6 +382,7 @@ inline bool stability_cutoff_nws(uint64_t P, uint64_t O, int alpha,
         }
         const bool use_elut = (kUseEdgeStabilityLut10Plus && empties >= 10);
         const uint64_t sP = get_stable_discs_seeded(P, compute_full_lines(P | O), sP_edge, O, use_elut);
+        if (sP == sP_edge) return false;
         const int lower = 2 * bb::popcount(sP) - 64;
         if (lower > alpha) {
             out_score = lower;
