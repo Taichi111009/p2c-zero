@@ -3076,6 +3076,136 @@ static void test_phase_e23a_clock_and_borrow() {
                 s52, s51, s48, h21, h19);
 }
 
+static void test_phase_e24_correction_history(const std::vector<arena::XotOpening>& openings) {
+    // 1. Unit test: 4-table CorrectionHistory probe, convergence, clamping, clear, and independence
+    {
+        search::detail::CorrectionHistory ch;
+        const Board b0 = openings.front().board;
+        const uint64_t P = b0.P;
+        const uint64_t O = b0.O;
+        const int ply = openings.front().ply;
+        const int emp = b0.empties();
+        CHECK(ch.probe(P, O, ply, emp, 19) == 0);
+
+        // Repeatedly update with +2.5 discs (+320 units) at depth=6 -> positive convergence & <= kMaxCorr
+        for (int i = 0; i < 20; ++i) {
+            ch.update(P, O, ply, emp, 19, 6, 320);
+        }
+        const int c1 = ch.probe(P, O, ply, emp, 19);
+        CHECK(c1 > 100 && c1 <= search::detail::CorrectionHistory::kMaxCorr);
+
+        // prev_sq independence (cont_ table)
+        const int c_diff_prev = ch.probe(P, O, ply, emp, 20);
+        CHECK(c_diff_prev > 0 && c_diff_prev < c1);
+
+        // Center-only perturbation (d4=27, e4=28, d5=35, e5=36) -> center_ table independence
+        const int c_diff_center = ch.probe(P ^ (1ULL << 27), O ^ (1ULL << 28), ply, emp, 19);
+        CHECK(c_diff_center != c1);
+
+        // Edge-only perturbation (c1=2) -> edge_ table independence
+        const int c_diff_edge = ch.probe(P ^ (1ULL << 2), O ^ (1ULL << 3), ply, emp, 19);
+        CHECK(c_diff_edge != c1);
+
+        // Corner2x2 perturbation (a1=0) -> corner_cx_ table independence
+        const int c_diff_corner = ch.probe(P ^ 1ULL, O ^ (1ULL << 7), ply, emp, 19);
+        CHECK(c_diff_corner != c1);
+
+        ch.clear();
+        CHECK(ch.probe(P, O, ply, emp, 19) == 0);
+    }
+
+    // 2. Parameter KV roundtrip & [0.0, 2.0] clamping for corr_hist_scale
+    {
+        search::SearchConfig sc{};
+        double v = -1.0;
+        CHECK(search::get_search_param_kv(sc, "corr_hist_scale", v));
+        CHECK(std::abs(v - 1.0) < 1e-9);
+        CHECK(search::apply_search_param_kv(sc, "corr_hist_scale", 1.45));
+        CHECK(search::get_search_param_kv(sc, "corr_hist_scale", v));
+        CHECK(std::abs(v - 1.45) < 1e-6);
+        CHECK(search::apply_search_param_kv(sc, "corr_hist_scale", -5.0));
+        CHECK(std::abs(sc.corr_hist_scale - 0.0f) < 1e-6f);
+        CHECK(search::apply_search_param_kv(sc, "corr_hist_scale", 5.0));
+        CHECK(std::abs(sc.corr_hist_scale - 2.0f) < 1e-6f);
+    }
+
+    // 3. Search 0-diff when OFF, 1T/4T Lazy SMP midgame + clear_aux_tt, and exact endgame invariance
+    {
+        eval::NullEval nev;
+        search::TranspositionTable tt_off(4);
+        search::TranspositionTable tt_on(4);
+        search::SearchEngine<eval::NullEval> eng_off(tt_off, nullptr, nev);
+        search::SearchEngine<eval::NullEval> eng_on(tt_on, nullptr, nev);
+
+        const auto& op = openings.front();
+        search::SearchConfig cfg_off{};
+        cfg_off.max_depth = 6;
+        cfg_off.num_threads = 1;
+        cfg_off.use_corr_hist = false;
+
+        const auto r_off = eng_off.search(op.board.P, op.board.O, op.ply, cfg_off);
+        CHECK(eng_off.main_corr_hist() == nullptr);
+        CHECK(r_off.best_move != MOVE_NONE);
+
+        // 1T & 4T Lazy SMP with use_corr_hist = true
+        search::SearchConfig cfg_on = cfg_off;
+        cfg_on.use_corr_hist = true;
+        cfg_on.corr_hist_scale = 1.0f;
+        const auto r_on_1t = eng_on.search(op.board.P, op.board.O, op.ply, cfg_on);
+        CHECK(eng_on.main_corr_hist() != nullptr);
+        CHECK(r_on_1t.best_move != MOVE_NONE);
+        CHECK(std::abs(r_on_1t.score) <= SCORE_MAX);
+
+        cfg_on.num_threads = 4;
+        const auto r_on_4t = eng_on.search(op.board.P, op.board.O, op.ply, cfg_on);
+        CHECK(r_on_4t.best_move != MOVE_NONE);
+        CHECK(std::abs(r_on_4t.score) <= SCORE_MAX);
+
+        eng_on.clear_aux_tt();
+        CHECK(eng_on.main_corr_hist()->probe(op.board.P, op.board.O, op.ply, op.board.empties(), MOVE_NONE) == 0);
+
+        // Exact endgame (empties <= 12) must match bit-for-bit regardless of use_corr_hist
+        Board eg = op.board;
+        int eg_ply = op.ply;
+        uint64_t rng = 242424ULL;
+        while (eg.empties() > 11) {
+            const uint64_t m = bb::get_moves(eg.P, eg.O);
+            if (m == 0ULL) {
+                if (bb::get_moves(eg.O, eg.P) == 0ULL) break;
+                eg = apply_pass(eg);
+                continue;
+            }
+            std::vector<int> mvs;
+            uint64_t mm = m;
+            while (mm) {
+                mvs.push_back(bb::ctz(mm));
+                mm &= (mm - 1ULL);
+            }
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            const int pick = mvs[static_cast<size_t>((rng >> 32) % mvs.size())];
+            eg = apply_move(eg, pick, bb::calc_flip(eg.P, eg.O, pick));
+            ++eg_ply;
+        }
+        if (eg.empties() > 0 && eg.empties() <= 12) {
+            tt_off.clear();
+            tt_on.clear();
+            eng_off.clear_aux_tt();
+            eng_on.clear_aux_tt();
+            search::SearchConfig ecfg{};
+            ecfg.max_depth = 12;
+            ecfg.endgame_exact_empties = 12;
+            ecfg.num_threads = 1;
+            ecfg.use_corr_hist = false;
+            const auto eg_off = eng_off.search(eg.P, eg.O, eg_ply, ecfg);
+            ecfg.use_corr_hist = true;
+            const auto eg_on  = eng_on.search(eg.P, eg.O, eg_ply, ecfg);
+            CHECK(eg_off.score == eg_on.score);
+        }
+    }
+
+    std::printf("[PASS] Phase E24 4-table Multi-Correction History (unit, KV, 1T/4T SMP & exact invariance)\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -3113,6 +3243,7 @@ int main() {
     test_edax_protocol_smoke(openings);
     test_p0_pre_e23a_regressions(openings);
     test_phase_e23a_clock_and_borrow();
+    test_phase_e24_correction_history(openings);
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;
 }

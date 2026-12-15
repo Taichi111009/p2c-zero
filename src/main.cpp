@@ -3267,6 +3267,10 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.mid_mpc_d3               = !ap.has_flag("--no-mid-mpc-d3");
     cfg.mo_1ply_top_k            = ap.get_int("--mo-1ply-top-k", 5);
     cfg.etc_min_depth            = ap.get_int("--etc-min-depth", 6);
+    const bool shared_corr_hist  = ap.has_flag("--corr-hist");
+    cfg.cand_use_corr_hist       = shared_corr_hist || ap.has_flag("--cand-corr-hist");
+    cfg.base_use_corr_hist       = shared_corr_hist || ap.has_flag("--base-corr-hist");
+    cfg.corr_hist_scale          = static_cast<float>(ap.get_double("--corr-hist-scale", 1.0));
     cfg.cand_mo_eval             = cand_mo;
     cfg.base_mo_eval             = base_mo;
     cfg.cand_mid_mo_eval         = cand_mid_mo;
@@ -3410,6 +3414,8 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.mid_mpc_d3             = !ap.has_flag("--no-mid-mpc-d3");
     cfg.mo_1ply_top_k          = ap.get_int("--mo-1ply-top-k", 5);
     cfg.etc_min_depth          = ap.get_int("--etc-min-depth", 6);
+    cfg.use_corr_hist          = ap.has_flag("--corr-hist");
+    cfg.corr_hist_scale        = static_cast<float>(ap.get_double("--corr-hist-scale", 1.0));
     cfg.edax_restart_per_game  = ap.has_flag("--edax-restart-per-game");
     cfg.mo_eval                = mo_eval;
     cfg.mid_mo_eval            = mid_mo_eval;
@@ -3505,6 +3511,8 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     const bool mid_mpc_d3       = !ap.has_flag("--no-mid-mpc-d3");
     const int mo_1ply_top_k     = ap.get_int("--mo-1ply-top-k", 5);
     const int etc_min_depth     = ap.get_int("--etc-min-depth", 6);
+    const bool use_corr_hist    = ap.has_flag("--corr-hist");
+    const float corr_hist_scale = static_cast<float>(ap.get_double("--corr-hist-scale", 1.0));
 
     bool mo_ok = true, mid_mo_ok = true;
     auto mo_eval     = load_eg_mo_file(mo_p, mo_ok);
@@ -3605,6 +3613,8 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             sc.mo_1ply_top_k          = mo_1ply_top_k;
             sc.etc_min_depth          = etc_min_depth;
             sc.use_local_tt           = use_local_tt;
+            sc.use_corr_hist          = use_corr_hist;
+            sc.corr_hist_scale        = corr_hist_scale;
             const auto t0 = std::chrono::steady_clock::now();
             const auto er = engine.search(b.P, b.O, ply, sc);
             const auto t1 = std::chrono::steady_clock::now();

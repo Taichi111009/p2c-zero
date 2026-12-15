@@ -432,6 +432,8 @@ struct EdaxBenchConfig {
     bool        mid_mpc_d3             = true;
     int         mo_1ply_top_k          = 5;
     int         etc_min_depth          = 6;
+    bool        use_corr_hist          = false;
+    float       corr_hist_scale        = 1.00f;
     bool        edax_restart_per_game  = false;
     std::shared_ptr<const eval::EndgameMoEval> mo_eval;
     std::shared_ptr<const eval::MidMoEval>     mid_mo_eval;
@@ -801,6 +803,8 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
             scfg.mid_mpc_d3             = cfg.mid_mpc_d3;
             scfg.mo_1ply_top_k          = cfg.mo_1ply_top_k;
             scfg.etc_min_depth          = cfg.etc_min_depth;
+            scfg.use_corr_hist          = cfg.use_corr_hist;
+            scfg.corr_hist_scale        = cfg.corr_hist_scale;
             if (!cfg.params_file.empty()) {
                 (void)search::load_search_params_file(cfg.params_file, scfg);
             }

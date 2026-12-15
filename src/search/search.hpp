@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -80,6 +81,8 @@ struct SearchConfig {
     float   tm_pred_2ply_coef      = 0.85f; // Predictive 2-ply soft-stop coefficient
     float   eg_borrow_scale        = 1.00f; // Exact-borrow remaining-ms threshold scale
     float   eg_ladder_kappa_scale  = 1.00f; // Endgame ladder next-stage kappa scale
+    bool    use_corr_hist          = false; // E24: 4-table Multi-Correction History
+    float   corr_hist_scale        = 1.00f; // E24: Correction History amplitude scale [0.0, 2.0]
 };
 
 struct SearchResult {
@@ -280,6 +283,7 @@ inline bool apply_search_param_kv(SearchConfig& cfg, const std::string& key, dou
     if (key == "endgame_mpc_leaf_exact") { cfg.endgame_mpc_leaf_exact = std::clamp(static_cast<int>(std::lround(val)), 10, 18); return true; }
     if (key == "eg_1ply_min_empties")    { cfg.eg_1ply_min_empties    = std::clamp(static_cast<int>(std::lround(val)), 16, 30); return true; }
     if (key == "eg_1ply_top_k")          { cfg.eg_1ply_top_k          = std::clamp(static_cast<int>(std::lround(val)), 0, 16); return true; }
+    if (key == "corr_hist_scale")        { cfg.corr_hist_scale        = static_cast<float>(std::clamp(val, 0.00, 2.00)); return true; }
     return false;
 }
 
@@ -307,6 +311,7 @@ inline bool get_search_param_kv(const SearchConfig& cfg, const std::string& key,
     if (key == "endgame_mpc_leaf_exact") { out_val = static_cast<double>(cfg.endgame_mpc_leaf_exact); return true; }
     if (key == "eg_1ply_min_empties")    { out_val = static_cast<double>(cfg.eg_1ply_min_empties); return true; }
     if (key == "eg_1ply_top_k")          { out_val = static_cast<double>(cfg.eg_1ply_top_k); return true; }
+    if (key == "corr_hist_scale")        { out_val = static_cast<double>(cfg.corr_hist_scale); return true; }
     return false;
 }
 
@@ -520,6 +525,84 @@ constexpr std::array<int, 64> STATIC_SQ_BONUS = {
     120, -24,  24,   8,   8,  24, -24, 120
 };
 
+struct alignas(64) CorrectionHistory {
+    static constexpr int      kTableSize     = 2048;
+    static constexpr int      kTableMask     = kTableSize - 1;
+    static constexpr int      kLimit         = 1024; // 256 = 1.0 disc -> max +/-4.0 discs per entry
+    static constexpr int      kMaxCorr       = 384;  // clamp total correction to +/-3.0 discs (+/-384 units)
+    static constexpr uint64_t kCorner2x2Mask = 0xC3C300000000C3C3ULL;
+    static constexpr uint64_t kEdgeMask      = 0xFF818181818181FFULL;
+    static constexpr uint64_t kCenter4x4Mask = 0x00003C3C3C3C0000ULL;
+
+    int16_t corner_cx_[2][kTableSize]{};
+    int16_t edge_[2][kTableSize]{};
+    int16_t center_[2][kTableSize]{};
+    int16_t cont_[2][8][65]{};
+
+    void clear() noexcept {
+        std::memset(corner_cx_, 0, sizeof(corner_cx_));
+        std::memset(edge_,      0, sizeof(edge_));
+        std::memset(center_,    0, sizeof(center_));
+        std::memset(cont_,      0, sizeof(cont_));
+    }
+
+    static inline int hash_region(uint64_t P, uint64_t O, uint64_t mask,
+                                  uint64_t st_mix, uint64_t k1, uint64_t k2) noexcept {
+        uint64_t h = ((P & mask) * k1) ^ ((O & mask) * k2) ^ (st_mix * 0x9E3779B97F4A7C15ULL);
+        h ^= (h >> 33);
+        h *= 0xFF51AFD7ED558CCDULL;
+        return static_cast<int>((h >> 53) & static_cast<uint64_t>(kTableMask));
+    }
+
+    inline int probe(uint64_t P, uint64_t O, int ply, int empties,
+                     uint8_t prev_sq, float scale = 1.0f) const noexcept {
+        const int par = empties & 1;
+        const int st8 = std::clamp(ply >> 3, 0, 7);
+        const int psq = (prev_sq < 64) ? static_cast<int>(prev_sq) : 64;
+        const int ic  = hash_region(P, O, kCorner2x2Mask, static_cast<uint64_t>(st8),
+                                    0x9E3779B97F4A7C15ULL, 0xBF58476D1CE4E5B9ULL);
+        const int ie  = hash_region(P, O, kEdgeMask,      static_cast<uint64_t>(st8),
+                                    0x94D049BB133111EBULL, 0xD1B54A32D192ED03ULL);
+        const int im  = hash_region(P, O, kCenter4x4Mask, 0ULL,
+                                    0xC2B2AE3D27D4EB4FULL, 0x165667B19E3779F9ULL);
+        // Weight sum = 36 + 40 + 28 + 24 = 128; / 256 converts grain-256 -> SCORE_UNIT (128 = 1 disc)
+        const int32_t raw = 36 * static_cast<int32_t>(corner_cx_[par][ic])
+                          + 40 * static_cast<int32_t>(edge_[par][ie])
+                          + 28 * static_cast<int32_t>(center_[par][im])
+                          + 24 * static_cast<int32_t>(cont_[par][st8][psq]);
+        const int corr = (scale == 1.0f)
+            ? (raw / 256)
+            : static_cast<int>(std::lround(static_cast<double>(raw) * static_cast<double>(scale) / 256.0));
+        return std::clamp(corr, -kMaxCorr, kMaxCorr);
+    }
+
+    static inline void apply_gravity(int16_t& entry, int bonus) noexcept {
+        const int cur  = static_cast<int>(entry);
+        const int next = cur + bonus - (cur * std::abs(bonus)) / kLimit;
+        entry = static_cast<int16_t>(std::clamp(next, -kLimit, kLimit));
+    }
+
+    inline void update(uint64_t P, uint64_t O, int ply, int empties,
+                       uint8_t prev_sq, int depth, int diff_units) noexcept {
+        const int d_clamped = std::clamp(depth, 1, 10);
+        const int bonus = std::clamp((diff_units * d_clamped) / 64, -kLimit / 4, kLimit / 4);
+        if (bonus == 0) return;
+        const int par = empties & 1;
+        const int st8 = std::clamp(ply >> 3, 0, 7);
+        const int psq = (prev_sq < 64) ? static_cast<int>(prev_sq) : 64;
+        const int ic  = hash_region(P, O, kCorner2x2Mask, static_cast<uint64_t>(st8),
+                                    0x9E3779B97F4A7C15ULL, 0xBF58476D1CE4E5B9ULL);
+        const int ie  = hash_region(P, O, kEdgeMask,      static_cast<uint64_t>(st8),
+                                    0x94D049BB133111EBULL, 0xD1B54A32D192ED03ULL);
+        const int im  = hash_region(P, O, kCenter4x4Mask, 0ULL,
+                                    0xC2B2AE3D27D4EB4FULL, 0x165667B19E3779F9ULL);
+        apply_gravity(corner_cx_[par][ic], bonus);
+        apply_gravity(edge_[par][ie],      bonus);
+        apply_gravity(center_[par][im],    bonus);
+        apply_gravity(cont_[par][st8][psq], bonus);
+    }
+};
+
 struct ThreadState {
     int tid = 0;
     uint64_t nodes = 0;
@@ -527,6 +610,7 @@ struct ThreadState {
     TreeStrapCollector* ts_collector = nullptr;
     FastGateTraceCollector* fg_collector = nullptr;
     LocalEndgameTT* local_tt = nullptr;
+    CorrectionHistory* corr_hist = nullptr;
     std::array<std::array<uint8_t, 2>, 64> killers{};
     std::array<std::array<int, 64>, 2> history{};
     std::array<std::array<uint8_t, 64>, 2> countermoves{};
@@ -692,9 +776,15 @@ public:
     void set_midgame_mo(std::shared_ptr<const eval::MidMoEval> mo) noexcept { mid_mo_eval_ = std::move(mo); }
     const eval::MidMoEval* midgame_mo() const noexcept { return mid_mo_eval_.get(); }
     const LocalEndgameTT* main_local_tt() const noexcept { return main_local_tt_.get(); }
+    const detail::CorrectionHistory* main_corr_hist() const noexcept { return main_corr_hist_.get(); }
     void clear_aux_tt() noexcept {
         pv_tt_.clear();
         if (main_local_tt_) main_local_tt_->clear();
+        if (main_corr_hist_) main_corr_hist_->clear();
+        {
+            std::lock_guard<std::mutex> lk(pool_mtx_);
+            ++aux_epoch_;
+        }
         last_real_mid_d_   = 0;
         last_real_mid_ms_  = 0.0;
         last_real_mid_ply_ = -1;
@@ -1266,6 +1356,10 @@ public:
         if (cfg.use_local_tt && (exact_eg || wld_eg || sel_eg || ladder_stages || empties <= MpcTable::kEgMpcMaxEmpties)) {
             if (!main_local_tt_) main_local_tt_ = std::make_unique<LocalEndgameTT>();
             main_ts.local_tt = main_local_tt_.get();
+        }
+        if (cfg.use_corr_hist) {
+            if (!main_corr_hist_) main_corr_hist_ = std::make_unique<detail::CorrectionHistory>();
+            main_ts.corr_hist = main_corr_hist_.get();
         }
 
         const uint8_t mpc_lvl = resolve_midgame_mpc_level(cfg);
@@ -2291,14 +2385,17 @@ private:
     void worker_loop(int tid) {
         uint64_t seen_epoch = 0;
         uint64_t seen_eval_epoch = 0;
+        uint64_t seen_aux_epoch = 0;
         detail::ThreadState ts{};
         ts.tid = tid;
         Eval local_eval = [&]() {
             std::lock_guard<std::mutex> lk(pool_mtx_);
             seen_eval_epoch = eval_epoch_;
+            seen_aux_epoch = aux_epoch_;
             return base_eval_;
         }();
         std::unique_ptr<LocalEndgameTT> local_tt;
+        std::unique_ptr<detail::CorrectionHistory> local_corr_hist;
 
         while (true) {
             uint64_t P = 0, O = 0;
@@ -2317,6 +2414,10 @@ private:
                     local_eval = base_eval_;
                     seen_eval_epoch = eval_epoch_;
                 }
+                if (seen_aux_epoch != aux_epoch_) {
+                    if (local_corr_hist) local_corr_hist->clear();
+                    seen_aux_epoch = aux_epoch_;
+                }
                 P = job_P_;
                 O = job_O_;
                 ply = job_ply_;
@@ -2330,6 +2431,12 @@ private:
             ts.nodes = 0;
             ts.abort = AbortGuard{&stop_flag_, has_deadline, deadline, false};
             ts.clear_heuristics();
+            if (cfg.use_corr_hist) {
+                if (!local_corr_hist) local_corr_hist = std::make_unique<detail::CorrectionHistory>();
+                ts.corr_hist = local_corr_hist.get();
+            } else {
+                ts.corr_hist = nullptr;
+            }
 
             const uint8_t mpc_lvl = resolve_midgame_mpc_level(cfg);
             const int empties = 64 - bb::popcount(P | O);
@@ -2896,6 +3003,18 @@ private:
         if (best_sq != MOVE_NONE && (best > a0 || out_best_move == MOVE_NONE)) {
             out_best_move = static_cast<int>(best_sq);
         }
+        if (ts.corr_hist != nullptr && depth >= 4 && std::abs(best) < SCORE_MAX - 128) {
+            const int corr_static = apply_corr(
+                eval_static_score_only(eval, P, O, ply, moves),
+                P, O, ply, empties, MOVE_NONE, cfg, ts
+            );
+            const bool bound_ok = (best > a0 && best < b0) ||
+                                  (best >= b0 && best > corr_static) ||
+                                  (best <= a0 && best < corr_static);
+            if (bound_ok) {
+                ts.corr_hist->update(P, O, ply, empties, MOVE_NONE, depth, best - corr_static);
+            }
+        }
         const int16_t clamped  = static_cast<int16_t>(std::clamp(best, -SCORE_MAX, SCORE_MAX));
         const int16_t store_lo = (best > a0) ? clamped : static_cast<int16_t>(-SCORE_INF);
         const int16_t store_hi = (best < b0) ? clamped : static_cast<int16_t>( SCORE_INF);
@@ -2907,6 +3026,26 @@ private:
                              store_lo, store_hi, best_sq, gen_, st, root_cost);
         }
         return best;
+    }
+
+    int eval_static_score_only(const Eval& eval, uint64_t P, uint64_t O,
+                               int ply, uint64_t moves) const noexcept {
+        if constexpr (detail::has_eval_score_only_v<Eval>) {
+            (void)P; (void)O; (void)moves;
+            return static_cast<int>(eval.evaluate_score_only(ply));
+        } else {
+            return static_cast<int>(eval.evaluate_with_moves(P, O, ply, moves).score);
+        }
+    }
+
+    int apply_corr(int raw_sc, uint64_t P, uint64_t O, int ply, int empties,
+                   uint8_t prev_sq, const SearchConfig& cfg,
+                   const detail::ThreadState& ts) const noexcept {
+        if (ts.corr_hist == nullptr) {
+            return std::clamp(raw_sc, -SCORE_MAX, SCORE_MAX);
+        }
+        const int corr = ts.corr_hist->probe(P, O, ply, empties, prev_sq, cfg.corr_hist_scale);
+        return std::clamp(raw_sc + corr, -SCORE_MAX, SCORE_MAX);
     }
 
     // E13-B: Zero make/unmake 1-ply shallow lookahead MO (NO_SELECTIVITY, no TT writes, fair node count)
@@ -3097,6 +3236,7 @@ private:
             const uint64_t cO = P ^ fl ^ (1ULL << sq);
 
             ++ts.nodes;
+            const uint8_t sq8 = static_cast<uint8_t>(sq);
             int child_sc;
             if constexpr (!detail::needs_leaf_moves_v<Eval> && detail::has_reg_diff_v<Eval> && !detail::has_cascade_fg_v<Eval>) {
                 if (empties - 1 >= cfg.d1_skip_moves_empties) {
@@ -3104,7 +3244,7 @@ private:
                         d1_st, sq, fl, cP, cO, ply + 1,
                         -alpha - 1, -alpha, fg_margin, use_fg, ~0ULL
                     );
-                    child_sc = std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
+                    child_sc = apply_corr(eo.score, cP, cO, ply + 1, empties - 1, sq8, cfg, ts);
                 } else {
                     const uint64_t c_moves = bb::get_moves(cP, cO);
                     if (c_moves == 0ULL) {
@@ -3126,14 +3266,14 @@ private:
                                     eval.unmake_move(P, O, sq, fl);
                                 }
                             }
-                            child_sc = -std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
+                            child_sc = -apply_corr(eo.score, cO, cP, ply + 1, empties - 1, MOVE_NONE, cfg, ts);
                         }
                     } else {
                         const eval::EvalOutput eo = eval.evaluate_d1_child(
                             d1_st, sq, fl, cP, cO, ply + 1,
                             -alpha - 1, -alpha, fg_margin, use_fg, c_moves
                         );
-                        child_sc = std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
+                        child_sc = apply_corr(eo.score, cP, cO, ply + 1, empties - 1, sq8, cfg, ts);
                     }
                 }
             } else {
@@ -3157,7 +3297,7 @@ private:
                                 eval.unmake_move(P, O, sq, fl);
                             }
                         }
-                        child_sc = -std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
+                        child_sc = -apply_corr(eo.score, cO, cP, ply + 1, empties - 1, MOVE_NONE, cfg, ts);
                     }
                 } else {
                     if constexpr (detail::has_cascade_fg_v<Eval>) {
@@ -3173,26 +3313,26 @@ private:
                                 static_cast<uint8_t>(empties - 1),
                                 -alpha - 1, ys1, yg2, yfull, sig
                             );
-                            child_sc = use_fg
-                                ? std::clamp<int>(eval.evaluate_d1_child(d1_st, sq, fl, cP, cO, ply + 1,
-                                                                         -alpha - 1, -alpha, fg_mode, true, c_moves,
-                                                                         nullptr, nullptr, empties - 1).score,
-                                                  -SCORE_MAX, SCORE_MAX)
-                                : std::clamp<int>(yfull, -SCORE_MAX, SCORE_MAX);
+                            const int raw_sc = use_fg
+                                ? static_cast<int>(eval.evaluate_d1_child(d1_st, sq, fl, cP, cO, ply + 1,
+                                                                          -alpha - 1, -alpha, fg_mode, true, c_moves,
+                                                                          nullptr, nullptr, empties - 1).score)
+                                : static_cast<int>(yfull);
+                            child_sc = apply_corr(raw_sc, cP, cO, ply + 1, empties - 1, sq8, cfg, ts);
                         } else {
                             const eval::EvalOutput eo = eval.evaluate_d1_child(
                                 d1_st, sq, fl, cP, cO, ply + 1,
                                 -alpha - 1, -alpha, fg_mode, use_fg, c_moves,
                                 nullptr, nullptr, empties - 1
                             );
-                            child_sc = std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
+                            child_sc = apply_corr(eo.score, cP, cO, ply + 1, empties - 1, sq8, cfg, ts);
                         }
                     } else if constexpr (detail::has_reg_diff_v<Eval>) {
                         const eval::EvalOutput eo = eval.evaluate_d1_child(
                             d1_st, sq, fl, cP, cO, ply + 1,
                             -alpha - 1, -alpha, fg_margin, use_fg, c_moves
                         );
-                        child_sc = std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
+                        child_sc = apply_corr(eo.score, cP, cO, ply + 1, empties - 1, sq8, cfg, ts);
                     } else {
                         if constexpr (Eval::kIncremental) eval.make_move(P, O, sq, fl);
                         eval::EvalOutput eo;
@@ -3203,7 +3343,7 @@ private:
                             eo = eval.evaluate_with_moves(cP, cO, ply + 1, c_moves);
                         }
                         if constexpr (Eval::kIncremental) eval.unmake_move(P, O, sq, fl);
-                        child_sc = std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
+                        child_sc = apply_corr(eo.score, cP, cO, ply + 1, empties - 1, sq8, cfg, ts);
                     }
                 }
             }
@@ -3346,6 +3486,7 @@ private:
                     static_sc = static_cast<int>(seo.score);
                     leaf_sig = Eval::kHasSigma ? seo.sigma : 0u;
                 }
+                static_sc = apply_corr(static_sc, P, O, ply, empties, prev_sq, cfg, ts);
                 const float t_d2 = std::max(cfg.mpc_t_base + cfg.static_mpc_d2_t_offset, 1.30f);
                 const int s_margin = mpc_->calc_margin(me, t_d2, ply, empties, leaf_sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
                 const int pred = MpcTable::predict_score(me, static_sc);
@@ -4031,7 +4172,7 @@ private:
                         alpha, ys1, yg2, yfull, sig
                     );
                     if (!cfg.fast_gate || mpc_lvl == 0) {
-                        return std::clamp<int>(yfull, -SCORE_MAX, SCORE_MAX);
+                        return apply_corr(yfull, P, O, ply, empties, prev_sq, cfg, ts);
                     }
                 }
                 if (!is_pv && beta == alpha + 1 && cfg.fast_gate && (mpc_lvl > 0) &&
@@ -4041,7 +4182,7 @@ private:
                     const eval::EvalOutput eo = eval.evaluate_cascade_lazy(
                         P, O, ply, moves, alpha, beta, fg_mode, lazy_hit, nullptr, empties
                     );
-                    return std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
+                    return apply_corr(eo.score, P, O, ply, empties, prev_sq, cfg, ts);
                 }
             } else if constexpr (Eval::kHasFastGate) {
                 if (!is_pv && cfg.fast_gate &&
@@ -4055,11 +4196,11 @@ private:
                     } else {
                         eo = eval.evaluate_lazy(P, O, ply, alpha, beta, fg_margin, lazy_hit);
                     }
-                    return std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
+                    return apply_corr(eo.score, P, O, ply, empties, prev_sq, cfg, ts);
                 }
             }
             eval::EvalOutput eo = eval.evaluate_with_moves(P, O, ply, moves);
-            return std::clamp<int>(eo.score, -SCORE_MAX, SCORE_MAX);
+            return apply_corr(eo.score, P, O, ply, empties, prev_sq, cfg, ts);
         }
 
         const bool st = (cfg.num_threads <= 1);
@@ -4193,6 +4334,8 @@ private:
                 if (mpc_->get_entry(ply, 2, me)) {
                     if (!has_static_eval) {
                         static_eo = eval.evaluate_with_moves(P, O, ply, moves);
+                        static_eo.score = static_cast<int16_t>(
+                            apply_corr(static_eo.score, P, O, ply, empties, prev_sq, cfg, ts));
                         has_static_eval = true;
                     }
                     const uint16_t leaf_sig = Eval::kHasSigma ? static_eo.sigma : 0;
@@ -4214,7 +4357,8 @@ private:
                 bool pass_stage1 = true;
 
                 if constexpr (Eval::kHasSigma && detail::has_eval_score_only_v<Eval> && detail::has_eval_sigma_only_v<Eval>) {
-                    const int16_t sc_only = eval.evaluate_score_only(ply);
+                    const int16_t sc_only = static_cast<int16_t>(
+                        apply_corr(eval.evaluate_score_only(ply), P, O, ply, empties, prev_sq, cfg, ts));
                     static_eo = eval::EvalOutput{sc_only, 0u};
                     has_static_eval = true;
                     if (!eval.use_sigma()) {
@@ -4252,6 +4396,8 @@ private:
                 } else {
                     if (!has_static_eval) {
                         static_eo = eval.evaluate_with_moves(P, O, ply, moves);
+                        static_eo.score = static_cast<int16_t>(
+                            apply_corr(static_eo.score, P, O, ply, empties, prev_sq, cfg, ts));
                         has_static_eval = true;
                     }
                     leaf_sig_used = Eval::kHasSigma ? static_eo.sigma : 0u;
@@ -4410,6 +4556,8 @@ private:
                                   const eval::EndgameMoEval::MoState3* pre_child_mo3 = nullptr) -> bool {
             if (!cfg.disable_lmr && mpc_lvl > 0 && mpc_probe_depth == 0 && !is_pv && depth < empties && move_index >= 3 && depth >= 3 && !has_static_eval) {
                 static_eo = eval.evaluate_with_moves(P, O, ply, moves);
+                static_eo.score = static_cast<int16_t>(
+                    apply_corr(static_eo.score, P, O, ply, empties, prev_sq, cfg, ts));
                 has_static_eval = true;
             }
             const bool need_child_tt = (depth > 1 && (empties - 1 > eg_handoff || depth - 1 < empties - 1));
@@ -4575,6 +4723,20 @@ private:
 
         if (aborted) return SCORE_ABORT;
 
+        if (ts.corr_hist != nullptr && mpc_probe_depth == 0 && depth >= 3 &&
+            std::abs(best) < SCORE_MAX - 128) {
+            const int corr_static = has_static_eval
+                ? static_cast<int>(static_eo.score)
+                : apply_corr(eval_static_score_only(eval, P, O, ply, moves),
+                             P, O, ply, empties, prev_sq, cfg, ts);
+            const bool bound_ok = (best > a0 && best < b0) ||
+                                  (best >= b0 && best > corr_static) ||
+                                  (best <= a0 && best < corr_static);
+            if (bound_ok) {
+                ts.corr_hist->update(P, O, ply, empties, prev_sq, depth, best - corr_static);
+            }
+        }
+
         if (ts.ts_collector != nullptr && depth >= ts.ts_collector->min_depth &&
             std::abs(best) < SCORE_MAX) {
             ts.ts_collector->record(key, P, O, best, a0, b0, ply, depth);
@@ -4605,6 +4767,7 @@ private:
     Eval                base_eval_;
     uint8_t             gen_ = 1;
     std::unique_ptr<LocalEndgameTT>              main_local_tt_;
+    std::unique_ptr<detail::CorrectionHistory>   main_corr_hist_;
     std::shared_ptr<const eval::EndgameMoEval>   mo_eval_;
     std::shared_ptr<const eval::MidMoEval>       mid_mo_eval_;
 
@@ -4617,6 +4780,7 @@ private:
     bool shutdown_ = false;
     uint64_t job_epoch_ = 0;
     uint64_t eval_epoch_ = 0;
+    uint64_t aux_epoch_ = 0;
     int active_workers_ = 0;
 
     uint64_t job_P_ = 0;
