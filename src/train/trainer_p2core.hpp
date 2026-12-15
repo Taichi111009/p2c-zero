@@ -4382,6 +4382,7 @@ public:
                         const Sample32& s = at_merged(gidx);
                         double target_d = 0.0;
                         const float wt = static_cast<float>(sample_weight_and_target(gidx, s, target_d));
+                        if (wt <= 0.0f) continue;
                         const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
                         const int st_id = stage_of(ply);
                         const int dp = bb::popcount(s.P);
@@ -4473,37 +4474,55 @@ public:
                                 gp1 = -0.5f * pw * y_sign * sg1 * prob_err;
                                 gp2 =  0.5f * pw * y_sign * sg2 * prob_err;
                             }
+                            const bool same_cancels = (!cfg.use_rcr_pair && sg1 == sg2);
+                            if (!same_cancels) {
+                                bg[static_cast<size_t>(st_id)] += static_cast<double>(gp1 + gp2);
+                                bc[static_cast<size_t>(st_id)] += 1u;
+                            }
                             if constexpr (kHasSurplus) {
-                                if (dp1 != dp2 || sg1 != sg2) {
+                                if (dp1 != dp2) {
                                     pout.push_back(GradRec{static_cast<uint8_t>(st_id), 2u, static_cast<uint32_t>(dp1), gp1});
                                     pout.push_back(GradRec{static_cast<uint8_t>(st_id), 2u, static_cast<uint32_t>(dp2), gp2});
+                                } else if (!same_cancels) {
+                                    pout.push_back(GradRec{static_cast<uint8_t>(st_id), 2u, static_cast<uint32_t>(dp1), gp1 + gp2});
                                 }
                             }
                             if constexpr (kHasGlobalFeats) {
-                                if (pa1 != pa2 || sg1 != sg2) {
+                                if (pa1 != pa2) {
                                     pout.push_back(GradRec{static_cast<uint8_t>(st_id), 3u, static_cast<uint32_t>(pa1), gp1});
                                     pout.push_back(GradRec{static_cast<uint8_t>(st_id), 3u, static_cast<uint32_t>(pa2), gp2});
+                                } else if (!same_cancels) {
+                                    pout.push_back(GradRec{static_cast<uint8_t>(st_id), 3u, static_cast<uint32_t>(pa1), gp1 + gp2});
                                 }
-                                if (po1 != po2 || sg1 != sg2) {
+                                if (po1 != po2) {
                                     pout.push_back(GradRec{static_cast<uint8_t>(st_id), 4u, static_cast<uint32_t>(po1), gp1});
                                     pout.push_back(GradRec{static_cast<uint8_t>(st_id), 4u, static_cast<uint32_t>(po2), gp2});
+                                } else if (!same_cancels) {
+                                    pout.push_back(GradRec{static_cast<uint8_t>(st_id), 4u, static_cast<uint32_t>(po1), gp1 + gp2});
                                 }
-                                if (es1 != es2 || sg1 != sg2) {
+                                if (es1 != es2) {
                                     pout.push_back(GradRec{static_cast<uint8_t>(st_id), 5u, static_cast<uint32_t>(es1), gp1});
                                     pout.push_back(GradRec{static_cast<uint8_t>(st_id), 5u, static_cast<uint32_t>(es2), gp2});
+                                } else if (!same_cancels) {
+                                    pout.push_back(GradRec{static_cast<uint8_t>(st_id), 5u, static_cast<uint32_t>(es1), gp1 + gp2});
                                 }
                             }
                             for (int p = 0; p < kNumPatterns; ++p) {
-                                if (e1[p] == e2[p] && sg1 == sg2) continue;
-                                pout.push_back(GradRec{static_cast<uint8_t>(st_id), 0u, tbl.w_off[static_cast<size_t>(p)] + e1[p], gp1});
-                                pout.push_back(GradRec{static_cast<uint8_t>(st_id), 0u, tbl.w_off[static_cast<size_t>(p)] + e2[p], gp2});
+                                if (e1[p] != e2[p]) {
+                                    pout.push_back(GradRec{static_cast<uint8_t>(st_id), 0u, tbl.w_off[static_cast<size_t>(p)] + e1[p], gp1});
+                                    pout.push_back(GradRec{static_cast<uint8_t>(st_id), 0u, tbl.w_off[static_cast<size_t>(p)] + e2[p], gp2});
+                                } else if (!same_cancels) {
+                                    pout.push_back(GradRec{static_cast<uint8_t>(st_id), 0u, tbl.w_off[static_cast<size_t>(p)] + e1[p], gp1 + gp2});
+                                }
                                 if (pmap.pat_has_p[static_cast<size_t>(p)]) {
                                     const uint8_t ptid = pmap.pat_tid[static_cast<size_t>(p)];
                                     const uint32_t po1 = pmap.pat_p_off[static_cast<size_t>(p)] + pmap.proj[ptid][e1[p]];
                                     const uint32_t po2 = pmap.pat_p_off[static_cast<size_t>(p)] + pmap.proj[ptid][e2[p]];
-                                    if (po1 != po2 || sg1 != sg2) {
+                                    if (po1 != po2) {
                                         pout.push_back(GradRec{static_cast<uint8_t>(st_id), 1u, po1, gp1});
                                         pout.push_back(GradRec{static_cast<uint8_t>(st_id), 1u, po2, gp2});
+                                    } else if (!same_cancels) {
+                                        pout.push_back(GradRec{static_cast<uint8_t>(st_id), 1u, po1, gp1 + gp2});
                                     }
                                 }
                             }
@@ -5556,31 +5575,43 @@ public:
                                             }
                                             auto& pout = pby_st[static_cast<size_t>(st_id)];
                                             const uint8_t st8 = static_cast<uint8_t>(st_id);
-                                            if (sg1 != sg2) {
+                                            const bool same_cancels = (!cfg.use_rcr_pair && sg1 == sg2);
+                                            if (!same_cancels) {
                                                 pout.push_back(QatGradRec{st8, 5u, 0u, gp1 + gp2});
                                             }
-                                            if (dp1 != dp2 || sg1 != sg2) {
+                                            if (dp1 != dp2) {
                                                 pout.push_back(QatGradRec{st8, 1u, static_cast<uint32_t>(dp1), gp1});
                                                 pout.push_back(QatGradRec{st8, 1u, static_cast<uint32_t>(dp2), gp2});
+                                            } else if (!same_cancels) {
+                                                pout.push_back(QatGradRec{st8, 1u, static_cast<uint32_t>(dp1), gp1 + gp2});
                                             }
-                                            if (pa1 != pa2 || sg1 != sg2) {
+                                            if (pa1 != pa2) {
                                                 pout.push_back(QatGradRec{st8, 2u, static_cast<uint32_t>(pa1), gp1});
                                                 pout.push_back(QatGradRec{st8, 2u, static_cast<uint32_t>(pa2), gp2});
+                                            } else if (!same_cancels) {
+                                                pout.push_back(QatGradRec{st8, 2u, static_cast<uint32_t>(pa1), gp1 + gp2});
                                             }
-                                            if (po1 != po2 || sg1 != sg2) {
+                                            if (po1 != po2) {
                                                 pout.push_back(QatGradRec{st8, 3u, static_cast<uint32_t>(po1), gp1});
                                                 pout.push_back(QatGradRec{st8, 3u, static_cast<uint32_t>(po2), gp2});
+                                            } else if (!same_cancels) {
+                                                pout.push_back(QatGradRec{st8, 3u, static_cast<uint32_t>(po1), gp1 + gp2});
                                             }
-                                            if (es1 != es2 || sg1 != sg2) {
+                                            if (es1 != es2) {
                                                 pout.push_back(QatGradRec{st8, 4u, static_cast<uint32_t>(es1), gp1});
                                                 pout.push_back(QatGradRec{st8, 4u, static_cast<uint32_t>(es2), gp2});
+                                            } else if (!same_cancels) {
+                                                pout.push_back(QatGradRec{st8, 4u, static_cast<uint32_t>(es1), gp1 + gp2});
                                             }
                                             for (int p = 0; p < kNumPatterns; ++p) {
                                                 const uint32_t c1 = hmap.raw_to_canon[tbl.w_off[static_cast<size_t>(p)] + e1[p]];
                                                 const uint32_t c2 = hmap.raw_to_canon[tbl.w_off[static_cast<size_t>(p)] + e2[p]];
-                                                if (c1 == c2 && sg1 == sg2) continue;
-                                                pout.push_back(QatGradRec{st8, 0u, c1, gp1});
-                                                pout.push_back(QatGradRec{st8, 0u, c2, gp2});
+                                                if (c1 != c2) {
+                                                    pout.push_back(QatGradRec{st8, 0u, c1, gp1});
+                                                    pout.push_back(QatGradRec{st8, 0u, c2, gp2});
+                                                } else if (!same_cancels) {
+                                                    pout.push_back(QatGradRec{st8, 0u, c1, gp1 + gp2});
+                                                }
                                             }
                                         }
                                     }

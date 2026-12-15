@@ -5661,6 +5661,13 @@ static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
             eval_rcr_pair_grad(y1, y2, y1, y2, tau, pw, o1, o2);
             assert(std::abs(o1) < 1.0e-6f && std::abs(o2) < 1.0e-6f);
         }
+        // Same-sign (sg1 == sg2 == -1) with u1 != u2 produces non-zero gp1 + gp2 for shared features/bias
+        {
+            float gu1 = 0.0f, gu2 = 0.0f;
+            eval_rcr_pair_grad(3.0f, -1.0f, 4.0f, -2.0f, 4.0f, 0.5f, gu1, gu2);
+            const float sg1 = -1.0f, sg2 = -1.0f;
+            assert(std::abs(gu1 * sg1 + gu2 * sg2) > 1.0e-4f);
+        }
     }
 
     // 4. TreeStrap one-sided bound, RGSC/PFSP selfplay, RCR + Zipf E2E
@@ -5792,7 +5799,7 @@ static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
             }
             for (int i = 0; i < 8; ++i) {
                 Sample32 p1 = mk_sample(bP, bO, 22, 512, static_cast<uint8_t>(S32_PAIR_FIRST | S32_ROOT_SIGN_NEG), 255u, 1u);
-                Sample32 p2 = mk_sample(bP, bO, 22, -256, static_cast<uint8_t>(S32_PAIR_SECOND | S32_ROOT_SIGN_NEG), 255u, 1u);
+                Sample32 p2 = mk_sample(bP ^ (1ULL << 19), bO ^ (1ULL << 20), 22, -256, static_cast<uint8_t>(S32_PAIR_SECOND | S32_ROOT_SIGN_NEG), 255u, 1u);
                 pairs.emplace_back(p1, p2);
             }
             r_mix.append_samples(singles, pairs);
@@ -5815,6 +5822,8 @@ static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
             const auto rep = tr.train_from_ring_v2(r_mix, out_p2z, tcfg);
             assert(rep.saved);
             assert(rep.train_count > 0ULL);
+            auto w_chk = std::make_shared<eval::P2CoreV3Eval::Weights>();
+            assert(w_chk->load(out_p2z) && w_chk->num_stages() == 60);
             r_mix.close();
         }
 
