@@ -156,7 +156,8 @@ inline bool can_borrow_exact(int empties, int rem_ms, float borrow_scale = 1.0f)
             ? base_ms
             : std::max(1, static_cast<int>(std::lround(static_cast<double>(base_ms) * sc)));
     };
-    if (empties <= 18) return rem_ms >= thr(80);
+    if (empties <= 17) return true;
+    if (empties == 18) return rem_ms >= thr(25);
     if (empties == 19) return rem_ms >= thr(120);
     if (empties == 20) return rem_ms >= thr(150);
     if (empties == 21) return rem_ms >= thr(260);

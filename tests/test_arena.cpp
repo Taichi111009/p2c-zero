@@ -1858,8 +1858,9 @@ static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOp
     CHECK(s51 >= s52 && (s51 - s52) <= 25); // E18-B: White unused endgame clock reflowed to midgame
 
     // 2b. E21-C: Recalibrated can_borrow_exact & MpcTable::kMaxDepth==24 regression assertions
-    CHECK(!can_borrow_exact(18, 79));
-    CHECK(can_borrow_exact(18, 80));
+    CHECK(can_borrow_exact(17, 1));
+    CHECK(!can_borrow_exact(18, 24));
+    CHECK(can_borrow_exact(18, 25));
     CHECK(!can_borrow_exact(19, 119));
     CHECK(can_borrow_exact(19, 120));
     CHECK(!can_borrow_exact(20, 149));
