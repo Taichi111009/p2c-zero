@@ -5565,6 +5565,267 @@ static void test_p2_quantize_and_pool_regressions() {
     std::printf("[PASS] P2 regressions (CandA v3 atomic load + step_count, LocalTrainerPool exception safety)\n");
 }
 
+static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
+    static_assert(sizeof(Sample32) == 32, "Sample32 size must stay 32 bytes");
+
+    // 1. RGSC PRB unit test: push_regret, sample_regret preference, update_regret_ema decay
+    {
+        ForkQueue fq;
+        detail::Rng64 rng(0xE250001ULL);
+        const uint64_t p_lo = 0x0000001818000000ULL;
+        const uint64_t o_lo = 0x0000000024000000ULL;
+        const uint64_t p_hi = 0x000000183C000000ULL;
+        const uint64_t o_hi = 0x0000002400000000ULL;
+        fq.push_regret(p_lo, o_lo, 20, true, 1.0f);
+        fq.push_regret(p_hi, o_hi, 22, false, 12.0f);
+        assert(fq.size() == 2u);
+
+        int hi_picks = 0;
+        ForkPosition fp{};
+        for (int i = 0; i < 500; ++i) {
+            assert(fq.sample_regret(fp, rng, 2.0f));
+            if (fp.P == p_hi && fp.O == o_hi) ++hi_picks;
+        }
+        assert(hi_picks > 320); // K=2 with replacement -> P(hi in pool)=0.75 -> E[hi_picks]~375
+
+        // Find slot_id of high-regret entry and verify EMA decay reduces its selection frequency
+        ForkPosition hi_fp{};
+        for (int i = 0; i < 50; ++i) {
+            assert(fq.sample_regret(hi_fp, rng, 2.0f));
+            if (hi_fp.P == p_hi && hi_fp.O == o_hi) break;
+        }
+        assert(hi_fp.P == p_hi);
+        for (int k = 0; k < 10; ++k) {
+            fq.update_regret_ema(hi_fp.slot_id, hi_fp.key, 0.0f, 0.35f);
+        }
+        int hi_picks_after = 0;
+        for (int i = 0; i < 500; ++i) {
+            assert(fq.sample_regret(fp, rng, 2.0f));
+            if (fp.P == p_hi && fp.O == o_hi) ++hi_picks_after;
+        }
+        assert(hi_picks_after < hi_picks);
+    }
+
+    // 2. PFSP unit test: hard opponent (~20% WR) picked much more often than weak (~90% WR), floor > 0
+    {
+        PfspTracker pfsp(2);
+        for (int i = 0; i < 16; ++i) pfsp.record_result(0, -4.0);
+        for (int i = 0; i < 4; ++i)  pfsp.record_result(0, +4.0);
+        for (int i = 0; i < 18; ++i) pfsp.record_result(1, +4.0);
+        for (int i = 0; i < 2; ++i)  pfsp.record_result(1, -4.0);
+
+        detail::Rng64 rng(0xE250002ULL);
+        int cnt0 = 0, cnt1 = 0;
+        for (int i = 0; i < 2000; ++i) {
+            const size_t idx = pfsp.sample_opponent(rng, 2.0f);
+            if (idx == 0u) ++cnt0;
+            else ++cnt1;
+        }
+        assert(cnt0 > 1300); // > 65%
+        assert(cnt1 > 40);   // > 2% uniform floor
+    }
+
+    // 3. RCR ListCE(sigma) numerical gradient verification & calibrated optimum
+    {
+        std::mt19937_64 rng(0xE250003ULL);
+        std::uniform_real_distribution<float> u_dist(-12.0f, 12.0f);
+        std::uniform_real_distribution<float> tau_dist(2.0f, 8.0f);
+        auto rcr_loss = [](float u1, float u2, float y1, float y2, float tau, float pw) -> double {
+            const double inv_tau = 1.0 / static_cast<double>(std::max(tau, 0.25f));
+            const double q1 = 1.0 / (1.0 + std::exp(-std::clamp(static_cast<double>(u1) * inv_tau, -16.0, 16.0)));
+            const double q2 = 1.0 / (1.0 + std::exp(-std::clamp(static_cast<double>(u2) * inv_tau, -16.0, 16.0)));
+            const double S  = q1 + q2 + 1.0e-7;
+            const double t1 = 1.0 / (1.0 + std::exp(-std::clamp(static_cast<double>(y1) * inv_tau, -16.0, 16.0)));
+            const double t2 = 1.0 / (1.0 + std::exp(-std::clamp(static_cast<double>(y2) * inv_tau, -16.0, 16.0)));
+            const double T  = t1 + t2 + 1.0e-7;
+            const double th1 = t1 / T;
+            const double th2 = t2 / T;
+            return -static_cast<double>(pw) * static_cast<double>(tau) * static_cast<double>(tau) *
+                   (th1 * std::log(q1 / S) + th2 * std::log(q2 / S));
+        };
+        for (int k = 0; k < 20; ++k) {
+            const float u1 = u_dist(rng), u2 = u_dist(rng);
+            const float y1 = u_dist(rng), y2 = u_dist(rng);
+            const float tau = tau_dist(rng), pw = 0.75f;
+            float gu1 = 0.0f, gu2 = 0.0f;
+            eval_rcr_pair_grad(u1, u2, y1, y2, tau, pw, gu1, gu2);
+            const float eps = 1.0e-3f;
+            const double fd1 = (rcr_loss(u1 + eps, u2, y1, y2, tau, pw) -
+                                rcr_loss(u1 - eps, u2, y1, y2, tau, pw)) / (2.0 * eps);
+            const double fd2 = (rcr_loss(u1, u2 + eps, y1, y2, tau, pw) -
+                                rcr_loss(u1, u2 - eps, y1, y2, tau, pw)) / (2.0 * eps);
+            assert(std::abs(static_cast<double>(gu1) - fd1) < 1.0e-3);
+            assert(std::abs(static_cast<double>(gu2) - fd2) < 1.0e-3);
+
+            float o1 = 0.0f, o2 = 0.0f;
+            eval_rcr_pair_grad(y1, y2, y1, y2, tau, pw, o1, o2);
+            assert(std::abs(o1) < 1.0e-6f && std::abs(o2) < 1.0e-6f);
+        }
+    }
+
+    // 4. TreeStrap one-sided bound, RGSC/PFSP selfplay, RCR + Zipf E2E
+    {
+        const std::string sp_ring = "/tmp/test_e25_sp.ring";
+        const std::string tr_ring = "/tmp/test_e25_tr.ring";
+        const std::string ts_ring = "/tmp/test_e25_tsonly.ring";
+        const std::string out_p2z = "/tmp/test_e25_out.p2z";
+        std::remove(sp_ring.c_str());
+        std::remove(tr_ring.c_str());
+        std::remove(ts_ring.c_str());
+        std::remove(out_p2z.c_str());
+
+        auto make_v3_eval = [](uint64_t seed) {
+            auto w = std::make_shared<eval::P2CoreV3Eval::Weights>();
+            detail::Rng64 rng(seed);
+            for (int st = 0; st < eval::P2CoreV3Eval::kNumStages; ++st) {
+                auto& tbl = w->stages[static_cast<size_t>(st)];
+                for (size_t i = 0; i < 1024u; ++i) {
+                    tbl.w_i8[i] = static_cast<int8_t>(static_cast<int64_t>(rng.next() % 33ULL) - 16);
+                }
+            }
+            return eval::P2CoreV3Eval(w, false, false);
+        };
+        const eval::P2CoreV3Eval ev = make_v3_eval(0xE251001ULL);
+        std::vector<eval::P2CoreV3Eval> pool;
+        pool.push_back(make_v3_eval(0xE251002ULL));
+        pool.push_back(make_v3_eval(0xE251003ULL));
+
+        MmapRingBufferV2 ring_sp;
+        assert(ring_sp.open(sp_ring, 4096, true));
+        DcrSelfPlayConfig dcfg{};
+        dcfg.num_threads     = 2;
+        dcfg.num_games       = 6;
+        dcfg.tt_mb_per_thread = 4;
+        dcfg.d_fast          = 3;
+        dcfg.d_mid           = 4;
+        dcfg.d_deep          = 6;
+        dcfg.p_deep          = 0.50f;
+        dcfg.eg_anchor_empties = 10;
+        dcfg.clean_v6        = true;
+        dcfg.pool_prob       = 0.50f;
+        dcfg.fork_prob       = 0.35f;
+        dcfg.use_rgsc        = true;
+        dcfg.rgsc_min_regret = 0.5f;
+        dcfg.use_pfsp        = true;
+        dcfg.ts_per_move     = 2;
+        dcfg.ts_min_depth    = 2;
+        dcfg.ts_max_per_game = 8;
+        dcfg.seed            = 0xE250004ULL;
+
+        ForkQueue fq;
+        const auto sp_st = run_selfplay_dcr(ev, pool, nullptr, ring_sp, &fq, dcfg);
+        assert(sp_st.games_completed == 6ULL);
+        assert(sp_st.samples_written > 0ULL);
+        assert(sp_st.pfsp_snapshot.size() == 2u);
+        ring_sp.close();
+
+        // Check sample_ts_bound_kind classification and val_idx exclusion on one-sided bounds
+        auto mk_sample = [](uint64_t P, uint64_t O, uint8_t ply, int16_t val_q8,
+                            uint8_t flags, uint8_t lam_q8, uint8_t salt) -> Sample32 {
+            Sample32 s{};
+            s.P = P; s.O = O;
+            s.leaf_val_q8 = val_q8; s.td_anchor_q8 = val_q8;
+            s.root_q_q8 = val_q8;
+            s.weight_q8 = 256u;
+            s.ply = ply;
+            s.flags = flags;
+            s.depth_eff = 6u;
+            s.lambda_q8 = lam_q8;
+            s.gen_id = 1u;
+            s.pair_salt = salt;
+            return s;
+        };
+
+        const uint64_t bP = 0x0000000810000000ULL;
+        const uint64_t bO = 0x0000001008000000ULL;
+        const Sample32 s_norm = mk_sample(bP, bO, 20, 256, S32_NONE, 128u, 0u);
+        const Sample32 s_lo   = mk_sample(bP, bO, 22, 512, S32_OFFPOLICY_TRUNC, S32_LAM_TS_LOWER, 0u);
+        const Sample32 s_hi   = mk_sample(bP, bO, 24, -512, S32_OFFPOLICY_TRUNC, S32_LAM_TS_UPPER, 0u);
+        const Sample32 s_ex   = mk_sample(bP, bO, 26, 128, S32_OFFPOLICY_TRUNC, S32_LAM_TS_EXACT, 0u);
+        assert(sample_ts_bound_kind(s_norm) == 0);
+        assert(sample_ts_bound_kind(s_lo) == 1);
+        assert(sample_ts_bound_kind(s_hi) == -1);
+        assert(sample_ts_bound_kind(s_ex) == 2);
+
+        // Ring with ONLY one-sided bounds: val_count must be 0
+        {
+            MmapRingBufferV2 r_ts;
+            assert(r_ts.open(ts_ring, 256, true));
+            std::vector<Sample32> singles;
+            std::vector<std::pair<Sample32, Sample32>> pairs;
+            for (int i = 0; i < 64; ++i) {
+                singles.push_back((i & 1) ? s_lo : s_hi);
+            }
+            r_ts.append_samples(singles, pairs);
+            P2CoreTrainConfig tcfg{};
+            tcfg.num_threads = 1;
+            tcfg.num_stages = 60;
+            tcfg.use_pcg = false;
+            tcfg.phase1_epochs = 1;
+            tcfg.batch_size = 32;
+            tcfg.enable_qat = false;
+            tcfg.train_nl_head = false;
+            tcfg.train_sigma = false;
+            P2CoreV3Trainer tr(0xE250005ULL);
+            const auto rep = tr.train_from_ring_v2(r_ts, out_p2z, tcfg);
+            assert(!rep.saved);
+            assert(rep.val_count == 0ULL);
+            r_ts.close();
+        }
+
+        // Mixed ring with normal + TS bounds + pair + ply>=42, trained with RCR + Zipf
+        {
+            MmapRingBufferV2 r_mix;
+            assert(r_mix.open(tr_ring, 512, true));
+            std::vector<Sample32> singles;
+            std::vector<std::pair<Sample32, Sample32>> pairs;
+            for (int i = 0; i < 60; ++i) {
+                const uint8_t ply = (i < 15) ? 44 : static_cast<uint8_t>(14 + (i % 24));
+                singles.push_back(mk_sample(bP ^ (static_cast<uint64_t>(i) << 40),
+                                            bO ^ (static_cast<uint64_t>(i) << 10),
+                                            ply, static_cast<int16_t>((i % 9) * 64 - 256),
+                                            S32_NONE, 128u, 0u));
+            }
+            for (int i = 0; i < 20; ++i) {
+                singles.push_back(s_lo);
+                singles.push_back(s_hi);
+            }
+            for (int i = 0; i < 8; ++i) {
+                Sample32 p1 = mk_sample(bP, bO, 22, 512, static_cast<uint8_t>(S32_PAIR_FIRST | S32_ROOT_SIGN_NEG), 255u, 1u);
+                Sample32 p2 = mk_sample(bP, bO, 22, -256, static_cast<uint8_t>(S32_PAIR_SECOND | S32_ROOT_SIGN_NEG), 255u, 1u);
+                pairs.emplace_back(p1, p2);
+            }
+            r_mix.append_samples(singles, pairs);
+
+            P2CoreTrainConfig tcfg{};
+            tcfg.num_threads      = 2;
+            tcfg.num_stages       = 60;
+            tcfg.use_pcg          = false;
+            tcfg.phase1_epochs    = 2;
+            tcfg.batch_size       = 32;
+            tcfg.pair_weight      = 0.25f;
+            tcfg.use_rcr_pair     = true;
+            tcfg.eg_weight_scale  = 0.35f;
+            tcfg.treestrap_weight = 0.50f;
+            tcfg.enable_qat       = true;
+            tcfg.qat_epochs       = 1;
+            tcfg.train_nl_head    = false;
+            tcfg.train_sigma      = false;
+            P2CoreV3Trainer tr(0xE250006ULL);
+            const auto rep = tr.train_from_ring_v2(r_mix, out_p2z, tcfg);
+            assert(rep.saved);
+            assert(rep.train_count > 0ULL);
+            r_mix.close();
+        }
+
+        std::remove(sp_ring.c_str());
+        std::remove(tr_ring.c_str());
+        std::remove(ts_ring.c_str());
+        std::remove(out_p2z.c_str());
+    }
+    std::printf("[PASS] Phase E25 (RGSC PRB, PFSP, TreeStrap bounds, RCR ListCE, Zipf <=18e suppression)\n");
+}
+
 } // namespace
 
 int main() {
@@ -5608,6 +5869,7 @@ int main() {
     test_phase_e22a_p2core_v3_qat_and_stage_shifts();
     test_p1_ring_wrap_and_eofm_p2zero();
     test_p2_quantize_and_pool_regressions();
+    test_phase_e25_rgsc_pfsp_treestrap_rcr();
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }

@@ -542,11 +542,15 @@ struct ForkPosition {
     uint64_t O            = 0;
     uint8_t  ply          = 0;
     bool     stm_is_black = true;
+    float    regret       = 0.0f;
+    uint64_t key          = 0ULL;
+    size_t   slot_id      = 0u;
 };
 
 class ForkQueue {
 public:
     static constexpr size_t kMaxCap = 65536u;
+    static constexpr size_t kPrbCap = 16384u;
 
     void push(uint64_t P, uint64_t O, int ply, bool stm_is_black) {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -556,6 +560,78 @@ public:
         } else {
             buf_[write_pos_] = fp;
             write_pos_ = (write_pos_ + 1u) % kMaxCap;
+        }
+    }
+
+    void push_regret(uint64_t P, uint64_t O, int ply, bool stm_is_black, float regret) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        const uint64_t key = hash_board(P, O);
+        const size_t start = (buf_.size() > 64u) ? (buf_.size() - 64u) : 0u;
+        for (size_t i = buf_.size(); i > start; --i) {
+            if (buf_[i - 1u].key == key) {
+                buf_[i - 1u].regret = 0.65f * buf_[i - 1u].regret + 0.35f * regret;
+                return;
+            }
+        }
+        const uint8_t cply = static_cast<uint8_t>(std::clamp(ply, 0, 59));
+        if (buf_.size() < kPrbCap) {
+            const size_t idx = buf_.size();
+            buf_.push_back(ForkPosition{P, O, cply, stm_is_black, regret, key, idx});
+            return;
+        }
+        auto next_rand = [&]() noexcept -> uint64_t {
+            uint64_t z = (rng_state_ += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        size_t min_idx = static_cast<size_t>(next_rand() % static_cast<uint64_t>(buf_.size()));
+        for (int k = 1; k < 16; ++k) {
+            const size_t idx = static_cast<size_t>(next_rand() % static_cast<uint64_t>(buf_.size()));
+            if (buf_[idx].regret < buf_[min_idx].regret) {
+                min_idx = idx;
+            }
+        }
+        if (regret > buf_[min_idx].regret) {
+            buf_[min_idx] = ForkPosition{P, O, cply, stm_is_black, regret, key, min_idx};
+        }
+    }
+
+    template <typename Rng>
+    bool sample_regret(ForkPosition& out, Rng& rng, float tau = 2.0f) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (buf_.empty()) return false;
+        const size_t K = std::min<size_t>(16u, buf_.size());
+        size_t cand[16]{};
+        double w[16]{};
+        double sum_w = 0.0;
+        const double inv_tau = 1.0 / static_cast<double>(std::max(tau, 0.25f));
+        for (size_t i = 0; i < K; ++i) {
+            const size_t idx = static_cast<size_t>(rng.next() % static_cast<uint64_t>(buf_.size()));
+            cand[i] = idx;
+            const double r = std::min(static_cast<double>(buf_[idx].regret), 16.0);
+            w[i] = std::exp(r * inv_tau);
+            sum_w += w[i];
+        }
+        double u = rng.next_unit() * sum_w;
+        size_t sel = cand[K - 1u];
+        for (size_t i = 0; i < K; ++i) {
+            u -= w[i];
+            if (u <= 0.0) {
+                sel = cand[i];
+                break;
+            }
+        }
+        out = buf_[sel];
+        out.slot_id = sel;
+        out.key = buf_[sel].key;
+        return true;
+    }
+
+    void update_regret_ema(size_t slot_id, uint64_t key, float new_regret, float alpha = 0.35f) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (slot_id < buf_.size() && buf_[slot_id].key == key) {
+            buf_[slot_id].regret = (1.0f - alpha) * buf_[slot_id].regret + alpha * new_regret;
         }
     }
 
@@ -586,6 +662,80 @@ private:
     mutable std::mutex mtx_;
     std::vector<ForkPosition> buf_;
     size_t write_pos_ = 0u;
+    uint64_t rng_state_ = 0x9E3779B97F4A7C15ULL;
+};
+
+class PfspTracker {
+public:
+    struct Entry {
+        double wins   = 2.0; // Laplace prior
+        double draws  = 0.0;
+        double losses = 2.0;
+    };
+
+    explicit PfspTracker(size_t n = 0) : entries_(n) {}
+
+    size_t size() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return entries_.size();
+    }
+
+    template <typename Rng>
+    size_t sample_opponent(Rng& rng, float power = 2.0f) const {
+        std::vector<Entry> snap;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            snap = entries_;
+        }
+        const size_t N = snap.size();
+        if (N <= 1u) return 0u;
+        std::vector<double> f_hard(N, 0.0);
+        std::vector<double> f_var(N, 0.0);
+        double sum_hard = 0.0;
+        double sum_var  = 0.0;
+        const double pwr = static_cast<double>(std::max(power, 0.0f));
+        for (size_t j = 0; j < N; ++j) {
+            const double tot = std::max(1.0, snap[j].wins + snap[j].draws + snap[j].losses);
+            const double omega = (snap[j].wins + 0.5 * snap[j].draws) / tot;
+            const double fh = std::pow(std::max(0.0, 1.0 - omega), pwr);
+            const double fv = std::max(0.0, omega * (1.0 - omega));
+            f_hard[j] = fh;
+            f_var[j]  = fv;
+            sum_hard += fh;
+            sum_var  += fv;
+        }
+        const double inv_n = 1.0 / static_cast<double>(N);
+        double u = rng.next_unit();
+        for (size_t j = 0; j < N; ++j) {
+            const double ph = (sum_hard > 0.0) ? (f_hard[j] / sum_hard) : inv_n;
+            const double pv = (sum_var > 0.0)  ? (f_var[j] / sum_var)   : inv_n;
+            const double pj = 0.05 * inv_n + 0.95 * (0.5 * ph + 0.5 * pv);
+            u -= pj;
+            if (u <= 0.0) return j;
+        }
+        return N - 1u;
+    }
+
+    void record_result(size_t idx, double champ_diff) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (idx >= entries_.size()) return;
+        if (champ_diff > 0.0) {
+            entries_[idx].wins += 1.0;
+        } else if (champ_diff < 0.0) {
+            entries_[idx].losses += 1.0;
+        } else {
+            entries_[idx].draws += 1.0;
+        }
+    }
+
+    std::vector<Entry> snapshot() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return entries_;
+    }
+
+private:
+    mutable std::mutex mtx_;
+    std::vector<Entry> entries_;
 };
 
 struct DcrTraceEntry {
@@ -722,6 +872,15 @@ struct DcrSelfPlayConfig {
     bool     mid_mpc_d3        = true;
     int      mo_1ply_top_k     = 5;
     int      etc_min_depth     = 6;
+    bool     use_rgsc          = false; // E25-1: Prioritized Regret Buffer restart & EMA decay
+    float    rgsc_tau          = 2.0f;  // E25-1: PRB softmax temperature (discs)
+    float    rgsc_min_regret   = 3.0f;  // E25-1: min |v_search - y_final| (discs) to insert into PRB
+    float    rgsc_ema_alpha    = 0.35f; // E25-1: EMA decay alpha on PRB revisit
+    bool     use_pfsp          = false; // E25-2: PFSP opponent sampling over pool_engines
+    float    pfsp_power        = 2.0f;  // E25-2: (1 - winrate)^p exponent
+    int      ts_per_move       = 0;     // E25-3: TreeStrap(alpha-beta) interior nodes per deep/mid move (0 = OFF)
+    int      ts_min_depth      = 4;     // E25-3: min search depth for TreeStrap collector
+    int      ts_max_per_game   = 24;    // E25-3: cap TreeStrap samples per game
     std::shared_ptr<const eval::EndgameMoEval> mo_eval;
     std::shared_ptr<const eval::MidMoEval>     mid_mo_eval;
 };
@@ -739,7 +898,10 @@ struct DcrSelfPlayStats {
     uint64_t fork_starts       = 0;
     uint64_t pool_games        = 0;
     uint64_t pass_samples      = 0;
+    uint64_t ts_samples        = 0;
+    uint64_t rgsc_inserts      = 0;
     double   elapsed_sec       = 0.0;
+    std::vector<PfspTracker::Entry> pfsp_snapshot;
 
     double games_per_sec() const noexcept {
         return (elapsed_sec > 0.0) ? (static_cast<double>(games_completed) / elapsed_sec) : 0.0;
@@ -817,7 +979,8 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
                           Rng64& rng,
                           std::vector<Sample32>& out_singles,
                           std::vector<std::pair<Sample32, Sample32>>& out_pairs,
-                          DcrSelfPlayStats& worker_stats) {
+                          DcrSelfPlayStats& worker_stats,
+                          PfspTracker* pfsp = nullptr) {
     out_singles.clear();
     out_pairs.clear();
     out_singles.reserve(64);
@@ -831,15 +994,33 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     int ply = 0;
     bool stm_is_black = true;
     bool is_fork = false;
+    bool from_prb = false;
+    size_t prb_slot = 0u;
+    uint64_t prb_key = 0ULL;
+    bool prb_start_stm = true;
+    bool has_prb_start_score = false;
+    int prb_start_score128 = 0;
+    int ts_recorded = 0;
+    search::TreeStrapCollector ts_col{};
     int n_rand = 0;
     int consec_pass = 0;
 
     if (cfg.clean_v6) {
-        // 1) Tactical ForkQueue start (default fork_prob=0.20)
+        // 1) Tactical ForkQueue / RGSC PRB start (default fork_prob=0.20)
         if (fork_queue != nullptr && cfg.fork_prob > 0.0f &&
             rng.next_unit() < static_cast<double>(cfg.fork_prob)) {
             ForkPosition fp{};
-            if (fork_queue->pop_random(fp, rng)) {
+            if (cfg.use_rgsc && fork_queue->sample_regret(fp, rng, cfg.rgsc_tau)) {
+                b = Board{fp.P, fp.O};
+                ply = static_cast<int>(fp.ply);
+                stm_is_black = fp.stm_is_black;
+                is_fork = true;
+                from_prb = true;
+                prb_slot = fp.slot_id;
+                prb_key = fp.key;
+                prb_start_stm = fp.stm_is_black;
+                ++worker_stats.fork_starts;
+            } else if (!cfg.use_rgsc && fork_queue->pop_random(fp, rng)) {
                 b = Board{fp.P, fp.O};
                 ply = static_cast<int>(fp.ply);
                 stm_is_black = fp.stm_is_black;
@@ -1028,12 +1209,15 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
 
     bool use_pool = false;
     bool pool_plays_black = false;
+    size_t pool_idx = 0u;
     search::SearchEngine<Eval>* opp_engine = nullptr;
     if ((cfg.clean_v6 || (!cfg.clean_v3 && !cfg.clean_v4 && !cfg.clean_v5)) && !pool_engines.empty() && cfg.pool_prob > 0.0f && rng.next_unit() < static_cast<double>(cfg.pool_prob)) {
         use_pool = true;
         pool_plays_black = ((rng.next() & 1ULL) == 0ULL);
-        const size_t pidx = static_cast<size_t>(rng.next() % static_cast<uint64_t>(pool_engines.size()));
-        opp_engine = pool_engines[pidx].get();
+        pool_idx = (cfg.use_pfsp && pfsp != nullptr)
+            ? pfsp->sample_opponent(rng, cfg.pfsp_power)
+            : static_cast<size_t>(rng.next() % static_cast<uint64_t>(pool_engines.size()));
+        opp_engine = pool_engines[pool_idx].get();
         if (pool_tt != nullptr) pool_tt->clear();
         ++worker_stats.pool_games;
     }
@@ -1197,11 +1381,60 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
                     record_pv_leaf(dres.pv2_leaf);
                 }
             } else {
-                const auto res = champ_engine.search(b.P, b.O, std::clamp(ply, 0, 59), active_cfg);
+                const bool collect_ts = (cfg.ts_per_move > 0 && ts_recorded < cfg.ts_max_per_game);
+                if (collect_ts) {
+                    ts_col.min_depth    = cfg.ts_min_depth;
+                    ts_col.max_per_move = static_cast<size_t>(cfg.ts_per_move);
+                }
+                const auto res = champ_engine.search(
+                    b.P, b.O, std::clamp(ply, 0, 59), active_cfg,
+                    collect_ts ? &ts_col : nullptr);
                 worker_stats.total_nodes += res.nodes;
                 root_score = res.score;
                 best_sq    = res.best_move;
                 used_depth = (res.completed_depth > 0) ? res.completed_depth : active_cfg.max_depth;
+
+                if (collect_ts && !ts_col.samples.empty()) {
+                    for (const auto& nd : ts_col.samples) {
+                        if (ts_recorded >= cfg.ts_max_per_game) break;
+                        if (static_cast<int>(nd.ply) < cfg.min_record_ply || nd.ply > 44) continue;
+                        const bool lb = (nd.flags & FLAG_BOUND_LOWER) != 0;
+                        const bool ub = (nd.flags & FLAG_BOUND_UPPER) != 0;
+                        const bool is_exact = lb && ub;
+                        const bool is_lo    = lb && !ub;
+                        const bool is_hi    = !lb && ub;
+                        if (!is_exact && !is_lo && !is_hi) continue;
+                        const int raw_st = local_ev.evaluate_stateless_fast(
+                            nd.P, nd.O, static_cast<int>(nd.ply)).score;
+                        if (is_lo && !(raw_st + 96 < nd.search_score)) continue;
+                        if (is_hi && !(raw_st - 96 > nd.search_score)) continue;
+                        if (is_exact && !(std::abs(raw_st - nd.search_score) >= 128)) continue;
+
+                        Sample32 tss{};
+                        tss.P            = nd.P;
+                        tss.O            = nd.O;
+                        tss.leaf_val_q8  = score128_to_q8(nd.search_score);
+                        tss.td_anchor_q8 = tss.leaf_val_q8;
+                        tss.root_q_q8    = 0;
+                        tss.weight_q8    = 128u;
+                        tss.ply          = nd.ply;
+                        tss.flags        = S32_OFFPOLICY_TRUNC;
+                        tss.depth_eff    = nd.search_depth;
+                        tss.lambda_q8    = is_exact ? S32_LAM_TS_EXACT
+                                                    : (is_lo ? S32_LAM_TS_LOWER : S32_LAM_TS_UPPER);
+                        tss.gen_id       = cfg.gen_id;
+                        tss.pair_salt    = 0u;
+                        out_singles.push_back(tss);
+                        ++worker_stats.ts_samples;
+                        ++ts_recorded;
+                    }
+                    ts_col.clear_move();
+                }
+            }
+
+            if (from_prb && !has_prb_start_score) {
+                prb_start_score128 = (stm_is_black == prb_start_stm) ? root_score : -root_score;
+                has_prb_start_score = true;
             }
 
             if (cfg.early_abort_diff > 0 && std::abs(root_score) >= cfg.early_abort_diff * SCORE_UNIT) {
@@ -1214,8 +1447,10 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
                 consec_lopsided = 0;
             }
 
-            // Accumulate tactical ForkQueue positions on balanced midgame turns
-            if (!is_fork && fork_queue != nullptr && ply >= 14 && ply <= 36 &&
+            // Accumulate tactical ForkQueue positions on balanced midgame turns (skip unconditional push in RGSC)
+            if (!is_fork && fork_queue != nullptr &&
+                (!cfg.use_rgsc || fork_queue->size() < 64u) &&
+                ply >= 14 && ply <= 36 &&
                 std::abs(root_score) <= 6 * SCORE_UNIT) {
                 fork_queue->push(b.P, b.O, ply, stm_is_black);
             }
@@ -2110,6 +2345,48 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
         backfill_dcr_td_lambda(trace, eg_anchor_diff, eg_anchor_stm, static_cast<double>(cfg.td_lambda));
     }
 
+    if (!early_aborted && use_pool && cfg.use_pfsp && pfsp != nullptr) {
+        const double champ_diff = static_cast<double>(
+            (pool_plays_black == eg_anchor_stm) ? -eg_anchor_diff : eg_anchor_diff);
+        pfsp->record_result(pool_idx, champ_diff);
+    }
+
+    if (cfg.use_rgsc && fork_queue != nullptr && !early_aborted) {
+        if (from_prb && has_prb_start_score) {
+            const float s_fin = static_cast<float>(
+                (prb_start_stm == eg_anchor_stm) ? eg_anchor_diff : -eg_anchor_diff);
+            const float r_new = std::abs(static_cast<float>(prb_start_score128) / 128.0f - s_fin);
+            fork_queue->update_regret_ema(prb_slot, prb_key, r_new, cfg.rgsc_ema_alpha);
+        }
+        int best_i[2] = {-1, -1};
+        float best_r[2] = {-1.0f, -1.0f};
+        for (int ti = 0; ti < static_cast<int>(trace.size()); ++ti) {
+            const auto& te = trace[static_cast<size_t>(ti)];
+            if (!te.is_deep || te.ply < 12 || te.ply > 38) continue;
+            if ((te.flags & S32_OFFPOLICY_TRUNC) != 0) continue;
+            const float signed_final = static_cast<float>(
+                (te.stm_is_black == eg_anchor_stm) ? eg_anchor_diff : -eg_anchor_diff);
+            const float r = std::abs(static_cast<float>(te.deep_score128) / 128.0f - signed_final);
+            if (r < cfg.rgsc_min_regret) continue;
+            if (r > best_r[0]) {
+                best_r[1] = best_r[0];
+                best_i[1] = best_i[0];
+                best_r[0] = r;
+                best_i[0] = ti;
+            } else if (r > best_r[1]) {
+                best_r[1] = r;
+                best_i[1] = ti;
+            }
+        }
+        for (int k = 0; k < 2; ++k) {
+            if (best_i[k] >= 0) {
+                const auto& te = trace[static_cast<size_t>(best_i[k])];
+                fork_queue->push_regret(te.P, te.O, static_cast<int>(te.ply), te.stm_is_black, best_r[k]);
+                ++worker_stats.rgsc_inserts;
+            }
+        }
+    }
+
     for (const auto& te : trace) {
         if (!te.is_deep) continue;
         if (cfg.min_record_ply > 0 && static_cast<int>(te.ply) < cfg.min_record_ply) continue;
@@ -2142,6 +2419,10 @@ inline DcrSelfPlayStats run_selfplay_dcr(const Eval& base_eval,
                                            const DcrSelfPlayConfig& cfg) {
     const int nthreads = std::max(1, cfg.num_threads);
     const int total_games = std::max(0, cfg.num_games);
+    std::unique_ptr<PfspTracker> pfsp_tracker;
+    if (cfg.use_pfsp && !pool_evals.empty()) {
+        pfsp_tracker = std::make_unique<PfspTracker>(pool_evals.size());
+    }
     std::atomic<int> next_game{0};
     std::vector<DcrSelfPlayStats> t_stats(static_cast<size_t>(nthreads));
     std::vector<std::thread> workers;
@@ -2180,7 +2461,7 @@ inline DcrSelfPlayStats run_selfplay_dcr(const Eval& base_eval,
 
                 detail::play_dcr_game<Eval>(
                     champ_engine, tt, tt_gen, base_eval, pool_engines, pool_tt.get(),
-                    mpc, fork_queue, cfg, rng, singles, pairs, st
+                    mpc, fork_queue, cfg, rng, singles, pairs, st, pfsp_tracker.get()
                 );
                 if (!singles.empty() || !pairs.empty()) {
                     ring_v2.append_samples(singles, pairs);
@@ -2210,6 +2491,11 @@ inline DcrSelfPlayStats run_selfplay_dcr(const Eval& base_eval,
         total.fork_starts       += s.fork_starts;
         total.pool_games        += s.pool_games;
         total.pass_samples      += s.pass_samples;
+        total.ts_samples        += s.ts_samples;
+        total.rgsc_inserts      += s.rgsc_inserts;
+    }
+    if (pfsp_tracker != nullptr) {
+        total.pfsp_snapshot = pfsp_tracker->snapshot();
     }
     return total;
 }

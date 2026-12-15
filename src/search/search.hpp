@@ -4283,6 +4283,7 @@ private:
             if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
             return -sc;
         }
+        const uint64_t all_moves = moves;
 
         // Lazy static eval: before MPC only when Eval::kHasSigma, else lazily at move_index == 3 for LMR
         eval::EvalOutput static_eo{0, 0};
@@ -4555,7 +4556,7 @@ private:
                                   uint64_t child_key = 0ULL,
                                   const eval::EndgameMoEval::MoState3* pre_child_mo3 = nullptr) -> bool {
             if (!cfg.disable_lmr && mpc_lvl > 0 && mpc_probe_depth == 0 && !is_pv && depth < empties && move_index >= 3 && depth >= 3 && !has_static_eval) {
-                static_eo = eval.evaluate_with_moves(P, O, ply, moves);
+                static_eo = eval.evaluate_with_moves(P, O, ply, all_moves);
                 static_eo.score = static_cast<int16_t>(
                     apply_corr(static_eo.score, P, O, ply, empties, prev_sq, cfg, ts));
                 has_static_eval = true;
@@ -4727,7 +4728,7 @@ private:
             std::abs(best) < SCORE_MAX - 128) {
             const int corr_static = has_static_eval
                 ? static_cast<int>(static_eo.score)
-                : apply_corr(eval_static_score_only(eval, P, O, ply, moves),
+                : apply_corr(eval_static_score_only(eval, P, O, ply, all_moves),
                              P, O, ply, empties, prev_sq, cfg, ts);
             const bool bound_ok = (best > a0 && best < b0) ||
                                   (best >= b0 && best > corr_static) ||

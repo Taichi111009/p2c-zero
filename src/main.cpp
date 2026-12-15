@@ -565,6 +565,15 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
     dcfg.mid_mpc_d3        = !ap.has_flag("--no-mid-mpc-d3");
     dcfg.mo_1ply_top_k     = ap.get_int("--mo-1ply-top-k", 5);
     dcfg.etc_min_depth     = ap.get_int("--etc-min-depth", 6);
+    dcfg.use_rgsc          = ap.has_flag("--rgsc");
+    dcfg.rgsc_tau          = static_cast<float>(ap.get_double("--rgsc-tau", 2.0));
+    dcfg.rgsc_min_regret   = static_cast<float>(ap.get_double("--rgsc-min-regret", 3.0));
+    dcfg.rgsc_ema_alpha    = static_cast<float>(ap.get_double("--rgsc-ema", 0.35));
+    dcfg.use_pfsp          = ap.has_flag("--pfsp");
+    dcfg.pfsp_power        = static_cast<float>(ap.get_double("--pfsp-power", 2.0));
+    dcfg.ts_per_move       = ap.get_int("--ts-per-move", 0);
+    dcfg.ts_min_depth      = ap.get_int("--ts-min-depth", 4);
+    dcfg.ts_max_per_game   = ap.get_int("--ts-max-per-game", 24);
     dcfg.mo_eval           = mo_eval;
     dcfg.mid_mo_eval       = mid_mo_eval;
 
@@ -602,7 +611,7 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
         ring_v2.sync();
         const double mnps = (st.elapsed_sec > 0.0)
             ? (static_cast<double>(st.total_nodes) / (st.elapsed_sec * 1.0e6)) : 0.0;
-        std::printf("SelfPlayDCR[%s]: games=%llu samples=%llu (deep_root=%llu leaf=%llu ood=%llu eg_ood=%llu pairs=%llu exact=%llu fork=%llu pool=%llu) | ring_size=%llu | %.2f games/s, %.0f samples/s, %.2f MNPS (%.2fs)\n",
+        std::printf("SelfPlayDCR[%s]: games=%llu samples=%llu (deep_root=%llu leaf=%llu ood=%llu eg_ood=%llu pairs=%llu exact=%llu fork=%llu pool=%llu ts=%llu rgsc=%llu) | ring_size=%llu | %.2f games/s, %.0f samples/s, %.2f MNPS (%.2fs)\n",
                     model_kind_name(mk),
                     static_cast<unsigned long long>(st.games_completed),
                     static_cast<unsigned long long>(st.samples_written),
@@ -614,8 +623,23 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
                     static_cast<unsigned long long>(st.exact_samples),
                     static_cast<unsigned long long>(st.fork_starts),
                     static_cast<unsigned long long>(st.pool_games),
+                    static_cast<unsigned long long>(st.ts_samples),
+                    static_cast<unsigned long long>(st.rgsc_inserts),
                     static_cast<unsigned long long>(ring_v2.size()),
                     st.games_per_sec(), st.samples_per_sec(), mnps, st.elapsed_sec);
+        if (dcfg.use_pfsp && !st.pfsp_snapshot.empty()) {
+            std::printf("  PFSP pool:");
+            for (size_t j = 0; j < st.pfsp_snapshot.size(); ++j) {
+                const auto& e = st.pfsp_snapshot[j];
+                const double g_w = std::max(0.0, e.wins - 2.0);
+                const double g_d = std::max(0.0, e.draws);
+                const double g_l = std::max(0.0, e.losses - 2.0);
+                const double tot = g_w + g_d + g_l;
+                const double wr  = (tot > 0.0) ? ((g_w + 0.5 * g_d) / tot * 100.0) : 50.0;
+                std::printf(" opp%zu=%.0f/%.0f/%.0f(%.1f%%)", j, g_w, g_d, g_l, wr);
+            }
+            std::printf("\n");
+        }
     }, pwl_csv, fg_csv);
     ring_v2.close();
     return (ok && pool_ok) ? 0 : 1;
@@ -3007,6 +3031,9 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.qat_anchor_reg       = static_cast<float>(ap.get_double("--qat-anchor-reg", 5.0e-4));
     cfg.qat_sat_penalty      = static_cast<float>(ap.get_double("--qat-sat-penalty", 0.05));
     cfg.qat_stage_shifts     = !ap.has_flag("--no-qat-stage-shifts");
+    cfg.use_rcr_pair         = ap.has_flag("--rcr-pair");
+    cfg.eg_weight_scale      = static_cast<float>(std::clamp(ap.get_double("--eg-weight-scale", 1.0), 0.0, 2.0));
+    cfg.treestrap_weight     = static_cast<float>(std::clamp(ap.get_double("--treestrap-weight", 0.50), 0.0, 2.0));
     cfg.seed                 = ap.get_u64("--seed", 0xC0DE6401ULL);
 
     p2c::train::P2CorePipelineReport rep{};

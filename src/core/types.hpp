@@ -52,6 +52,12 @@ enum Sample32Flags : uint8_t {
     S32_HIGH_SIGMA       = 1u << 7  // high uncertainty frontier sample
 };
 
+// Phase E25: TreeStrap(alpha-beta) one-sided bound sentinels in Sample32::lambda_q8
+// Valid ONLY on non-pair single samples with (flags & S32_OFFPOLICY_TRUNC) != 0 and pair_salt == 0.
+constexpr uint8_t S32_LAM_TS_EXACT = 251u; // interior exact PV node (two-sided)
+constexpr uint8_t S32_LAM_TS_UPPER = 252u; // fail-low upper bound: v* <= leaf_val (penalize pred > target)
+constexpr uint8_t S32_LAM_TS_LOWER = 253u; // fail-high lower bound: v* >= leaf_val (penalize pred < target)
+
 // Unified Q8 conversion helpers (1 disc = 256, distinct from search SCORE_UNIT = 128)
 inline constexpr int16_t score128_to_q8(int sc128) noexcept {
     return static_cast<int16_t>(std::clamp(sc128 * 2, -16384, 16384));

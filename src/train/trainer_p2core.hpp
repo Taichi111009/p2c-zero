@@ -240,8 +240,43 @@ struct P2CoreTrainConfig {
     float    qat_anchor_reg       = 5.0e-4f;
     float    qat_sat_penalty      = 0.05f;
     bool     qat_stage_shifts     = true;
+    // Phase E25: RCR ListCE(sigma), Zipf endgame weight suppression, TreeStrap one-sided bound weight
+    bool     use_rcr_pair         = false; // E25-4a: Regression-Compatible Ranking ListCE(sigmoid)
+    float    eg_weight_scale      = 1.00f; // E25-4b: Weight multiplier for ply >= 42 (<=18e exact zone)
+    float    treestrap_weight     = 0.50f; // E25-3: Weight scale for TreeStrap one-sided bound samples
     uint64_t seed                 = 0xC0DE6401ULL;
 };
+
+// Phase E25: TreeStrap(alpha-beta) bound kind on non-pair S32_OFFPOLICY_TRUNC samples.
+// Returns +1 (LOWER: penalize pred < target), -1 (UPPER: penalize pred > target),
+// 2 (EXACT interior: two-sided with treestrap_weight), or 0 (normal sample).
+inline int sample_ts_bound_kind(const Sample32& s) noexcept {
+    if ((s.flags & (S32_PAIR_FIRST | S32_PAIR_SECOND)) == 0u &&
+        s.pair_salt == 0u &&
+        (s.flags & S32_OFFPOLICY_TRUNC) != 0u) {
+        if (s.lambda_q8 == S32_LAM_TS_LOWER) return 1;
+        if (s.lambda_q8 == S32_LAM_TS_UPPER) return -1;
+        if (s.lambda_q8 == S32_LAM_TS_EXACT) return 2;
+    }
+    return 0;
+}
+
+// Phase E25-4a: CIKM 2023 Proposition 3 RCR ListCE(sigmoid) pair gradient.
+inline void eval_rcr_pair_grad(float u1, float u2, float y1, float y2,
+                               float tau, float pw,
+                               float& out_gu1, float& out_gu2) noexcept {
+    const float inv_tau = 1.0f / std::max(tau, 0.25f);
+    const float q1 = 1.0f / (1.0f + std::exp(-std::clamp(u1 * inv_tau, -16.0f, 16.0f)));
+    const float q2 = 1.0f / (1.0f + std::exp(-std::clamp(u2 * inv_tau, -16.0f, 16.0f)));
+    const float S  = q1 + q2 + 1.0e-7f;
+    const float t1 = 1.0f / (1.0f + std::exp(-std::clamp(y1 * inv_tau, -16.0f, 16.0f)));
+    const float t2 = 1.0f / (1.0f + std::exp(-std::clamp(y2 * inv_tau, -16.0f, 16.0f)));
+    const float T  = t1 + t2 + 1.0e-7f;
+    const float th1 = t1 / T;
+    const float th2 = t2 / T;
+    out_gu1 = pw * tau * (1.0f - q1) * (q1 / S - th1);
+    out_gu2 = pw * tau * (1.0f - q2) * (q2 / S - th2);
+}
 
 struct P2CoreValReport {
     double overall_mae_discs = 0.0;
@@ -1232,6 +1267,12 @@ public:
             } else if (is_dag_idx(gidx)) {
                 wt *= static_cast<double>(cfg.dag_weight);
             }
+            if (s.ply >= 42) {
+                wt *= static_cast<double>(cfg.eg_weight_scale);
+            }
+            if (sample_ts_bound_kind(s) != 0) {
+                wt *= static_cast<double>(cfg.treestrap_weight);
+            }
             return wt;
         };
 
@@ -1365,7 +1406,8 @@ public:
                     ? (off2 + (phys >> 1))
                     : (from_extra ? (off1 + (phys >> 1)) : (phys >> 1)));
             const uint64_t h = splitmix64(pair_id ^ 0x9E3779B97F4A7C15ULL);
-            const bool is_val = from_dag ? false : ((h % 20ULL) == 0ULL);
+            const int ts_bk = sample_ts_bound_kind(s);
+            const bool is_val = (from_dag || ts_bk == 1 || ts_bk == -1) ? false : ((h % 20ULL) == 0ULL);
             const bool replace_by_dag = (!from_dag && N3 > 0ULL && cfg.dag_replace_ply > 0 &&
                                          static_cast<int>(s.ply) < cfg.dag_replace_ply);
             const bool skip_single = (from_extra && cfg.extra_skip_d4_leaves && ((s.flags & S32_IS_LEAF_RESEARCH) != 0u)) ||
@@ -1882,6 +1924,14 @@ public:
             }
             if (is_old) {
                 wt *= static_cast<double>(cfg.old_weight);
+            }
+            const int bk = sample_ts_bound_kind(s);
+            if (cfg.use_pcg && (bk == 1 || bk == -1)) return false;
+            if (s.ply >= 42) {
+                wt *= static_cast<double>(cfg.eg_weight_scale);
+            }
+            if (bk != 0) {
+                wt *= static_cast<double>(cfg.treestrap_weight);
             }
             return wt > 0.0;
         };
@@ -4345,7 +4395,10 @@ public:
                         EvalT::extract_indices(s.P, s.O, eff);
                         float g[kNumGroups];
                         const float pred = forward_hpf_linear(st_id, eff, g, dp, par_i, pot_i, est_i);
-                        const float g_val = wt * loss_grad_scalar(st_id, pred, static_cast<float>(target_d));
+                        const float target_f = static_cast<float>(target_d);
+                        const int bk = sample_ts_bound_kind(s);
+                        if ((bk == 1 && pred >= target_f) || (bk == -1 && pred <= target_f)) continue;
+                        const float g_val = wt * loss_grad_scalar(st_id, pred, target_f);
                         bg[static_cast<size_t>(st_id)] += static_cast<double>(g_val);
                         bc[static_cast<size_t>(st_id)] += 1u;
                         if constexpr (kHasSurplus) {
@@ -4393,19 +4446,33 @@ public:
                             float g1[kNumGroups], g2[kNumGroups];
                             const float p1 = forward_hpf_linear(st_id, e1, g1, dp1, pa1, po1, es1);
                             const float p2 = forward_hpf_linear(st_id, e2, g2, dp2, pa2, po2, es2);
-                            // L = log(1 + exp(-y_sign * (sg1*p1 - sg2*p2) * 0.5))
                             const float sg1 = ((s1.flags & S32_ROOT_SIGN_NEG) != 0u) ? -1.0f : 1.0f;
                             const float sg2 = ((s2.flags & S32_ROOT_SIGN_NEG) != 0u) ? -1.0f : 1.0f;
-                            const float y_sign = (s1.root_q_q8 > s2.root_q_q8) ? 1.0f : -1.0f;
-                            const float margin = y_sign * (sg1 * p1 - sg2 * p2) * 0.5f;
-                            const float prob_err = 1.0f / (1.0f + std::exp(std::clamp(margin, -12.0f, 12.0f)));
-                            // dL/dp1 = -0.5 * y_sign * sg1 * prob_err, dL/dp2 = +0.5 * y_sign * sg2 * prob_err
                             float pw = cfg.pair_weight;
                             if (is_extra_idx(idx))       pw *= cfg.extra_weight;
                             else if (is_extra2_idx(idx)) pw *= cfg.extra2_weight;
                             else if (is_dag_idx(idx))    pw *= cfg.dag_weight;
-                            const float gp1 = -0.5f * pw * y_sign * sg1 * prob_err;
-                            const float gp2 =  0.5f * pw * y_sign * sg2 * prob_err;
+                            float gp1 = 0.0f, gp2 = 0.0f;
+                            if (cfg.use_rcr_pair) {
+                                const float tau = static_cast<float>(
+                                    EoFmTrainer::band_schedule(mid22_of(st_id) >> 1).wdl_tau);
+                                const float u1 = sg1 * p1;
+                                const float u2 = sg2 * p2;
+                                const float y1 = static_cast<float>(q8_to_discs(s1.root_q_q8));
+                                const float y2 = static_cast<float>(q8_to_discs(s2.root_q_q8));
+                                float gu1 = 0.0f, gu2 = 0.0f;
+                                eval_rcr_pair_grad(u1, u2, y1, y2, tau, pw, gu1, gu2);
+                                gp1 = gu1 * sg1;
+                                gp2 = gu2 * sg2;
+                            } else {
+                                // L = log(1 + exp(-y_sign * (sg1*p1 - sg2*p2) * 0.5))
+                                const float y_sign = (s1.root_q_q8 > s2.root_q_q8) ? 1.0f : -1.0f;
+                                const float margin = y_sign * (sg1 * p1 - sg2 * p2) * 0.5f;
+                                const float prob_err = 1.0f / (1.0f + std::exp(std::clamp(margin, -12.0f, 12.0f)));
+                                // dL/dp1 = -0.5 * y_sign * sg1 * prob_err, dL/dp2 = +0.5 * y_sign * sg2 * prob_err
+                                gp1 = -0.5f * pw * y_sign * sg1 * prob_err;
+                                gp2 =  0.5f * pw * y_sign * sg2 * prob_err;
+                            }
                             if constexpr (kHasSurplus) {
                                 if (dp1 != dp2 || sg1 != sg2) {
                                     pout.push_back(GradRec{static_cast<uint8_t>(st_id), 2u, static_cast<uint32_t>(dp1), gp1});
@@ -4961,7 +5028,7 @@ public:
                 EvalT::extract_indices(s.P, s.O, eff);
                 uint8_t pm = 0u, po = 32u, es = 16u;
                 if constexpr (kHasGlobalFeats) {
-                    pm = EvalT::quad_parity_mask(s.P, s.O);
+                    pm = kParityCanon[EvalT::quad_parity_mask(s.P, s.O)];
                     po = EvalT::potmob_diff_idx(s.P, s.O);
                     es = EvalT::edge_stab_diff_idx(s.P, s.O);
                 }
@@ -5351,7 +5418,10 @@ public:
                                         const uint8_t est_i = EvalT::edge_stab_diff_idx(s.P, s.O);
                                         EvalT::extract_indices(s.P, s.O, eff);
                                         const float pred = forward_qat(st_id, eff, dp, par_i, pot_i, est_i);
-                                        const float g_val = wt * loss_grad_scalar(st_id, pred, static_cast<float>(target_d));
+                                        const float target_f = static_cast<float>(target_d);
+                                        const int bk = sample_ts_bound_kind(s);
+                                        if ((bk == 1 && pred >= target_f) || (bk == -1 && pred <= target_f)) continue;
+                                        const float g_val = wt * loss_grad_scalar(st_id, pred, target_f);
                                         auto& out = by_st[static_cast<size_t>(st_id)];
                                         const uint8_t st8 = static_cast<uint8_t>(st_id);
                                         out.push_back(QatGradRec{st8, 5u, 0u, g_val});
@@ -5456,7 +5526,18 @@ public:
                                             if (is_old)                  pw *= cfg.old_weight;
                                             if (pw <= 0.0f) continue;
                                             float gp1 = 0.0f, gp2 = 0.0f;
-                                            if (cfg.pcg_pair_bounded) {
+                                            if (cfg.use_rcr_pair) {
+                                                const float tau = static_cast<float>(
+                                                    EoFmTrainer::band_schedule(mid22_of(st_id) >> 1).wdl_tau);
+                                                const float u1 = sg1 * p1;
+                                                const float u2 = sg2 * p2;
+                                                const float y1 = static_cast<float>(q8_to_discs(s1.root_q_q8));
+                                                const float y2 = static_cast<float>(q8_to_discs(s2.root_q_q8));
+                                                float gu1 = 0.0f, gu2 = 0.0f;
+                                                eval_rcr_pair_grad(u1, u2, y1, y2, tau, pw, gu1, gu2);
+                                                gp1 = gu1 * sg1;
+                                                gp2 = gu2 * sg2;
+                                            } else if (cfg.pcg_pair_bounded) {
                                                 const float dy_target = std::clamp(
                                                     std::abs(static_cast<float>(s1.root_q_q8 - s2.root_q_q8)) / 256.0f,
                                                     1.0f, 6.0f);
