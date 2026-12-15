@@ -35,6 +35,7 @@ struct MpcEntry {
     float b     = 0.0f;
     float sigma = 0.0f;
     bool  valid = false;
+    float inv_a = 1.0f;
 };
 
 struct EofmFgCsvRow {
@@ -96,6 +97,7 @@ public:
     MpcTable() noexcept {
         mean_leaf_sigma_.fill(640.0f);
         fast_gate_sigma_.fill(640.0f);
+        rebuild_luts();
     }
 
     // CSV columns: ply_bucket,depth,d_shallow,a,b,sigma
@@ -176,7 +178,7 @@ public:
                         if (emp >= kEgMpcMinEmpties && emp <= kEgMpcMaxEmpties &&
                             ds == eg_mpc_shallow_depth(emp) &&
                             a > 0.1f && sig >= 0.0f) {
-                            eg_tmp[emp] = MpcEntry{a, b, sig, true};
+                            eg_tmp[emp] = MpcEntry{a, b, sig, true, calc_inv_a(a)};
                             ++eg_loaded;
                         }
                     }
@@ -231,7 +233,7 @@ public:
             if (ds != eg_d2_shallow_depth(d)) continue;
             if (a <= 0.1f || sig < 0.0f) continue;
 
-            tmp[pb][d] = MpcEntry{a, b, sig, true};
+            tmp[pb][d] = MpcEntry{a, b, sig, true, calc_inv_a(a)};
             ++loaded;
         }
         if (loaded == 0 && eg_loaded == 0 && eofm_fg_tmp.empty() && !has_pmid && !has_peg) return false;
@@ -247,6 +249,7 @@ public:
         has_param_eg_  = has_peg;
         extrapolate_high_depths();
         extrapolate_eg_entries();
+        rebuild_luts();
         return true;
     }
 
@@ -255,9 +258,15 @@ public:
         if (e.a <= 0.1f || e.sigma < 0.0f) return;
         entries_[ply_bucket][depth] = e;
         entries_[ply_bucket][depth].valid = true;
+        entries_[ply_bucket][depth].inv_a = calc_inv_a(e.a);
+        rebuild_luts();
     }
 
-    void set_param_mid(const ParamMid& pm) noexcept { param_mid_ = pm; has_param_mid_ = true; }
+    void set_param_mid(const ParamMid& pm) noexcept {
+        param_mid_ = pm;
+        has_param_mid_ = true;
+        rebuild_luts();
+    }
     void set_param_eg(const ParamEg& pe) noexcept   { param_eg_ = pe; has_param_eg_ = true; }
     void override_param_eg_c0(float c0, float k_eg = 1.0f) noexcept {
         if (c0 <= 0.05f || k_eg <= 0.1f) return;
@@ -267,7 +276,7 @@ public:
         for (int e = kEgMpcMinEmpties; e <= kEgMpcMaxEmpties; ++e) {
             const int ds = eg_mpc_shallow_depth(e);
             const float sig = eval_param_eg_units(param_eg_, e, ds);
-            eg_entries_[e] = MpcEntry{1.0f, 0.0f, sig, true};
+            eg_entries_[e] = MpcEntry{1.0f, 0.0f, sig, true, 1.0f};
         }
     }
     bool has_param_mid() const noexcept { return has_param_mid_; }
@@ -293,6 +302,11 @@ public:
     }
 
     float mid_sigma_units(int ply, int d, int ds) const noexcept {
+        const int p = std::clamp(ply, 0, 60);
+        if (d >= 0 && d <= kMaxDepth) {
+            if (ds == 0) return mid_sigma_ds0_lut_[p][d];
+            if (ds == eg_d2_shallow_depth(d)) return mid_sigma_rec_lut_[p][d];
+        }
         if (has_param_mid_) {
             return eval_param_mid_units(param_mid_, ply, d, ds);
         }
@@ -327,7 +341,7 @@ public:
             return true;
         }
         if (has_param_eg_) {
-            out = MpcEntry{1.0f, 0.0f, eval_param_eg_units(param_eg_, empties, eg_mpc_shallow_depth(empties)), true};
+            out = MpcEntry{1.0f, 0.0f, eval_param_eg_units(param_eg_, empties, eg_mpc_shallow_depth(empties)), true, 1.0f};
             return true;
         }
         return false;
@@ -338,6 +352,7 @@ public:
         if (e.a <= 0.1f || e.sigma < 0.0f) return;
         eg_entries_[empties] = e;
         eg_entries_[empties].valid = true;
+        eg_entries_[empties].inv_a = calc_inv_a(e.a);
     }
 
     bool has_eg_entries() const noexcept {
@@ -354,6 +369,7 @@ public:
                 entries_[pb][d] = MpcEntry{};
             }
         }
+        rebuild_luts();
     }
 
     void extrapolate_high_depths() noexcept {
@@ -361,7 +377,7 @@ public:
             if (!entries_[pb][2].valid && entries_[pb][4].valid) {
                 const MpcEntry& ref4 = entries_[pb][4];
                 entries_[pb][2] = MpcEntry{
-                    ref4.a, ref4.b, std::max(ref4.sigma * 1.15f, 160.0f), true
+                    ref4.a, ref4.b, std::max(ref4.sigma * 1.15f, 160.0f), true, calc_inv_a(ref4.a)
                 };
             }
             for (int d = 4; d <= kMaxDepth; ++d) {
@@ -381,10 +397,11 @@ public:
                 const float den = static_cast<float>(std::max(1, d_ref - ds_ref));
                 const float scale = std::sqrt(num / den);
                 entries_[pb][d] = MpcEntry{
-                    ref.a, ref.b, std::max(ref.sigma * scale, 64.0f), true
+                    ref.a, ref.b, std::max(ref.sigma * scale, 64.0f), true, calc_inv_a(ref.a)
                 };
             }
         }
+        rebuild_luts();
     }
 
     void extrapolate_eg_entries() noexcept {
@@ -414,7 +431,7 @@ public:
                 const float den = static_cast<float>(std::max(1, best_d - ds_ref));
                 const float scale = std::sqrt(num / den);
                 eg_entries_[emp] = MpcEntry{
-                    ref.a, ref.b, std::max(ref.sigma * scale, 128.0f), true
+                    ref.a, ref.b, std::max(ref.sigma * scale, 128.0f), true, calc_inv_a(ref.a)
                 };
             }
         }
@@ -424,7 +441,7 @@ public:
             if (has_param_eg_) {
                 const int ds = eg_mpc_shallow_depth(emp);
                 eg_entries_[emp] = MpcEntry{
-                    1.0f, 0.0f, eval_param_eg_units(param_eg_, emp, ds), true
+                    1.0f, 0.0f, eval_param_eg_units(param_eg_, emp, ds), true, 1.0f
                 };
                 continue;
             }
@@ -461,7 +478,7 @@ public:
             const float scale = std::pow(num / den, g1)
                               * std::pow(static_cast<float>(ds + 2) / static_cast<float>(ds_ref + 2), -g2);
             eg_entries_[emp] = MpcEntry{
-                ref.a, ref.b, std::max(ref.sigma * scale, 64.0f), true
+                ref.a, ref.b, std::max(ref.sigma * scale, 64.0f), true, calc_inv_a(ref.a)
             };
         }
     }
@@ -469,6 +486,7 @@ public:
     void set_mean_leaf_sigma(int bucket, float val) noexcept {
         if (bucket >= 0 && bucket < kNumBuckets && val > 1.0f) {
             mean_leaf_sigma_[bucket] = val;
+            rebuild_luts();
         }
     }
 
@@ -478,6 +496,7 @@ public:
                 mean_leaf_sigma_[pb] = vals[pb];
             }
         }
+        rebuild_luts();
     }
 
     float mean_leaf_sigma(int bucket) const noexcept {
@@ -507,7 +526,8 @@ public:
     bool get_entry(int ply, int depth, MpcEntry& out) const noexcept {
         if (depth < kMinDepth || depth > kMaxDepth) return false;
         if (has_param_mid_) {
-            out = MpcEntry{1.0f, 0.0f, eval_param_mid_units(param_mid_, ply, depth, eg_d2_shallow_depth(depth)), true};
+            const int p = std::clamp(ply, 0, 60);
+            out = MpcEntry{1.0f, 0.0f, mid_sigma_lut_[p][depth], true, 1.0f};
             return true;
         }
         const int pb = std::clamp(ply / 10, 0, kNumBuckets - 1);
@@ -556,10 +576,38 @@ public:
     }
 
 private:
+    static constexpr float calc_inv_a(float a) noexcept {
+        return (a == 1.0f) ? 1.0f : (1.0f / a);
+    }
+
+    void rebuild_luts() noexcept {
+        for (int p = 0; p <= 60; ++p) {
+            const int pb = std::clamp(p / 10, 0, kNumBuckets - 1);
+            for (int d = 0; d <= kMaxDepth; ++d) {
+                if (has_param_mid_) {
+                    mid_sigma_lut_[p][d]     = eval_param_mid_units(param_mid_, p, d, eg_d2_shallow_depth(d));
+                    mid_sigma_ds0_lut_[p][d] = eval_param_mid_units(param_mid_, p, d, 0);
+                    mid_sigma_rec_lut_[p][d] = mid_sigma_lut_[p][d];
+                } else {
+                    mid_sigma_ds0_lut_[p][d] = entries_[pb][2].valid
+                        ? std::max(64.0f, entries_[pb][2].sigma * std::sqrt(static_cast<float>(std::max(1, d)) * 0.5f))
+                        : mean_leaf_sigma_[pb];
+                    mid_sigma_rec_lut_[p][d] = (d >= kMinDepth && entries_[pb][d].valid)
+                        ? entries_[pb][d].sigma
+                        : mean_leaf_sigma_[pb];
+                    mid_sigma_lut_[p][d] = mid_sigma_rec_lut_[p][d];
+                }
+            }
+        }
+    }
+
     std::array<std::array<MpcEntry, kMaxDepth + 1>, kNumBuckets> entries_{};
     std::array<MpcEntry, kEgMpcMaxEmpties + 1> eg_entries_{};
     std::array<float, kNumBuckets> mean_leaf_sigma_{};
     std::array<float, kNumBuckets> fast_gate_sigma_{};
+    std::array<std::array<float, kMaxDepth + 1>, 61> mid_sigma_lut_{};
+    std::array<std::array<float, kMaxDepth + 1>, 61> mid_sigma_ds0_lut_{};
+    std::array<std::array<float, kMaxDepth + 1>, 61> mid_sigma_rec_lut_{};
     std::vector<EofmFgCsvRow> eofm_fg_rows_{};
     ParamMid param_mid_{};
     ParamEg  param_eg_{};

@@ -4267,7 +4267,7 @@ private:
                         if (bound_b > SCORE_MAX) return false;
                         const int t_b = (me.a == 1.0f && me.b == 0.0f)
                             ? bound_b
-                            : static_cast<int>(std::ceil((static_cast<float>(bound_b) - me.b) / me.a));
+                            : static_cast<int>(std::ceil((static_cast<float>(bound_b) - me.b) * me.inv_a));
                         if (t_b > SCORE_MAX) return false;
                         const int probe_b = std::clamp(t_b, -SCORE_MAX + 1, SCORE_MAX);
                         const int sc = pvs(P, O, ds, probe_b - 1, probe_b, ply, false, probe_mpc_lvl, cfg, eval, ts,
@@ -4290,7 +4290,7 @@ private:
                         if (bound_a < -SCORE_MAX) return false;
                         const int t_a = (me.a == 1.0f && me.b == 0.0f)
                             ? bound_a
-                            : static_cast<int>(std::floor((static_cast<float>(bound_a) - me.b) / me.a));
+                            : static_cast<int>(std::floor((static_cast<float>(bound_a) - me.b) * me.inv_a));
                         if (t_a < -SCORE_MAX) return false;
                         const int probe_a = std::clamp(t_a, -SCORE_MAX, SCORE_MAX - 1);
                         const int sc = pvs(P, O, ds, probe_a, probe_a + 1, ply, false, probe_mpc_lvl, cfg, eval, ts,

@@ -102,7 +102,51 @@ static void test_mpc_eg_d2_and_csv() {
     assert(mpc.neural_scale(1, 20) == 0.85f);
     assert(mpc.neural_scale(10000, 20) == 1.60f);
 
-    std::printf("[PASS] eg_d2 8 pairs, CSV load, dyn-t & Neural-MPC scale tests\n");
+    // Rank 1: Parametric LUT exactness + inv_a consistency
+    {
+        MpcTable mpc_p;
+        const MpcTable::ParamMid pm{1.35f, 0.75f, 4.20f, 0.34f, 0.38f, 1.05f};
+        mpc_p.set_param_mid(pm);
+        for (int ply = 0; ply <= 60; ++ply) {
+            for (int d = MpcTable::kMinDepth; d <= MpcTable::kMaxDepth; ++d) {
+                MpcEntry me{};
+                assert(mpc_p.get_entry(ply, d, me));
+                const int ds = eg_d2_shallow_depth(d);
+                assert(me.sigma == MpcTable::eval_param_mid_units(pm, ply, d, ds));
+                assert(me.inv_a == 1.0f / me.a);
+                assert(mpc_p.mid_sigma_units(ply, d, 0) == MpcTable::eval_param_mid_units(pm, ply, d, 0));
+                assert(mpc_p.mid_sigma_units(ply, d, ds) == me.sigma);
+            }
+        }
+    }
+
+    // Rank 1: Non-parametric CSV LUT exactness + dynamic LUT update on set_entry / set_mean_leaf_sigma
+    assert(!mpc.has_param_mid());
+    for (int ply = 0; ply <= 60; ++ply) {
+        const int pb = std::clamp(ply / 10, 0, MpcTable::kNumBuckets - 1);
+        MpcEntry e2{};
+        assert(mpc.get_entry(ply, 2, e2));
+        for (int d = MpcTable::kMinDepth; d <= 10; ++d) {
+            MpcEntry me{};
+            assert(mpc.get_entry(ply, d, me));
+            assert(me.inv_a == 1.0f / me.a);
+            const float ref_ds0 = std::max(64.0f, e2.sigma * std::sqrt(static_cast<float>(d) * 0.5f));
+            assert(mpc.mid_sigma_units(ply, d, 0) == ref_ds0);
+            assert(mpc.mid_sigma_units(ply, d, eg_d2_shallow_depth(d)) == me.sigma);
+        }
+        (void)pb;
+    }
+    mpc.set_entry(2, 4, MpcEntry{1.25f, 10.0f, 333.0f, true});
+    mpc.set_mean_leaf_sigma(2, 777.0f);
+    {
+        MpcEntry me{};
+        assert(mpc.get_entry(25, 4, me));
+        assert(me.inv_a == 1.0f / 1.25f);
+        assert(mpc.mid_sigma_units(25, 4, eg_d2_shallow_depth(4)) == 333.0f);
+        assert(mpc.mid_sigma_units(25, MpcTable::kMaxDepth + 1, 1) == 777.0f);
+    }
+
+    std::printf("[PASS] eg_d2 8 pairs, CSV load, dyn-t, Neural-MPC scale & Rank1 LUT/inv_a tests\n");
 }
 
 static void test_abort_non_pollution() {
