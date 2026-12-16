@@ -57,7 +57,7 @@ struct SearchConfig {
     bool    disable_lmr            = true;  // E10-A: midgame LMR disabled by default (audit flag)
     bool    mpc_no_recursive       = false; // E5-B: audit flag to disable recursive MPC (probe_mpc_lvl = 0)
     bool    mid_mpc_recursive      = false; // E9-B: midgame recursive MPC disabled by default (endgame recursive stays ON)
-    int     d1_skip_moves_empties  = 41;    // E18-A: skip d=1 child get_moves when empties-1 >= threshold (empties > 40 guard)
+    int     d1_skip_moves_empties  = 20;    // E18-A: skip d=1 child get_moves when empties-1 >= threshold
     bool    d2_tt_probe            = true;  // E18-A: gate d=2 NWS TT probe
     float   static_mpc_d2_t_offset = 0.35f; // E18-A: d=2 static MPC selectivity offset over mpc_t_base
     bool    mid_mpc_d3             = true;  // E18-B: enable d==3 -> ds=1 midgame MPC
@@ -272,7 +272,7 @@ inline bool apply_search_param_kv(SearchConfig& cfg, const std::string& key, dou
     if (key == "eg_child_t_offset")      { cfg.eg_child_t_offset      = static_cast<float>(std::clamp(val, 0.00, 1.20)); return true; }
     if (key == "mo_1ply_top_k")          { cfg.mo_1ply_top_k          = std::clamp(static_cast<int>(std::lround(val)), 0, 16); return true; }
     if (key == "etc_min_depth")          { cfg.etc_min_depth          = std::clamp(static_cast<int>(std::lround(val)), 3, 12); return true; }
-    if (key == "d1_skip_moves_empties")  { cfg.d1_skip_moves_empties  = std::clamp(static_cast<int>(std::lround(val)), 12, 36); return true; }
+    if (key == "d1_skip_moves_empties")  { cfg.d1_skip_moves_empties  = std::clamp(static_cast<int>(std::lround(val)), 12, 60); return true; }
     if (key == "tm_w_open")              { cfg.tm_w_open              = static_cast<float>(std::clamp(val, 0.40, 1.60)); return true; }
     if (key == "tm_w_mid_late")          { cfg.tm_w_mid_late          = static_cast<float>(std::clamp(val, 0.80, 2.50)); return true; }
     if (key == "tm_w_eg_21_24")          { cfg.tm_w_eg_21_24          = static_cast<float>(std::clamp(val, 1.00, 3.20)); return true; }
@@ -3252,7 +3252,7 @@ private:
             const uint8_t sq8 = static_cast<uint8_t>(sq);
             int child_sc;
             if constexpr (!detail::needs_leaf_moves_v<Eval> && detail::has_reg_diff_v<Eval> && !detail::has_cascade_fg_v<Eval>) {
-                if (empties > 40 && empties - 1 >= cfg.d1_skip_moves_empties) {
+                if (empties - 1 >= cfg.d1_skip_moves_empties) {
                     const eval::EvalOutput eo = eval.evaluate_d1_child(
                         d1_st, sq, fl, cP, cO, ply + 1,
                         -alpha - 1, -alpha, fg_margin, use_fg, ~0ULL

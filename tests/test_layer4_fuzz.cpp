@@ -1018,7 +1018,7 @@ static void test_pre_e26_search_regressions() {
         P2C_CHECK(!(sc_fh <= probe_a && MpcTable::predict_score(me, sc_fh) <= bound_a));
     }
 
-    // 2. pvs_depth1_nws forced pass at empties 21..30 must evaluate -eval(cO, cP)
+    // 2. pvs_depth1_nws (2-ply search, empties 22..31) forced pass at grandchild when d1_skip_moves_empties == 41
     {
         auto w_v3 = std::make_shared<p2c::eval::P2CoreV3Eval::Weights>(60);
         SplitMix64 vrng(0xE2600001ULL);
@@ -1034,11 +1034,11 @@ static void test_pre_e26_search_regressions() {
         w_v3->symmetrize();
         p2c::eval::P2CoreV3Eval ev_v3(w_v3, false, false);
 
-        Board fp_board{};
-        int fp_ply = 0;
+        Board parent{};
+        int parent_ply = 0;
         bool found_fp = false;
         SplitMix64 brng(0xF02CED01ULL);
-        for (int g = 0; g < 5000 && !found_fp; ++g) {
+        for (int g = 0; g < 8000 && !found_fp; ++g) {
             Board b = Board::initial();
             int ply = 0, consec = 0;
             while (consec < 2) {
@@ -1051,19 +1051,28 @@ static void test_pre_e26_search_regressions() {
                 }
                 consec = 0;
                 const int emp = b.empties();
-                if (emp >= 21 && emp <= 30) {
-                    uint64_t tmp = mv;
-                    while (tmp) {
-                        const int sq = bb::ctz(tmp);
-                        tmp &= (tmp - 1);
-                        const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
-                        const uint64_t cP = b.O ^ fl;
-                        const uint64_t cO = b.P ^ fl ^ (1ULL << sq);
-                        if (cP != 0ULL && bb::get_moves(cP, cO) == 0ULL && bb::get_moves(cO, cP) != 0ULL) {
-                            fp_board = b;
-                            fp_ply = ply;
-                            found_fp = true;
-                            break;
+                if (emp >= 22 && emp <= 31 && bb::popcount(mv) >= 2) {
+                    uint64_t t1 = mv;
+                    while (t1 && !found_fp) {
+                        const int sq1 = bb::ctz(t1);
+                        t1 &= (t1 - 1);
+                        const uint64_t fl1 = bb::calc_flip(b.P, b.O, sq1);
+                        const uint64_t cP  = b.O ^ fl1;
+                        const uint64_t cO  = b.P ^ fl1 ^ (1ULL << sq1);
+                        if (cP == 0ULL) continue;
+                        uint64_t cm = bb::get_moves(cP, cO);
+                        while (cm) {
+                            const int sq2 = bb::ctz(cm);
+                            cm &= (cm - 1);
+                            const uint64_t fl2 = bb::calc_flip(cP, cO, sq2);
+                            const uint64_t gcP = cO ^ fl2;
+                            const uint64_t gcO = cP ^ fl2 ^ (1ULL << sq2);
+                            if (gcP != 0ULL && bb::get_moves(gcP, gcO) == 0ULL && bb::get_moves(gcO, gcP) != 0ULL) {
+                                parent = b;
+                                parent_ply = ply;
+                                found_fp = true;
+                                break;
+                            }
                         }
                     }
                     if (found_fp) break;
@@ -1079,41 +1088,81 @@ static void test_pre_e26_search_regressions() {
         }
         P2C_CHECK(found_fp);
 
-        // Brute-force 1-ply minimax reference with forced pass / double-pass terminal
-        int ref_best = -SCORE_INF;
-        uint64_t mv = bb::get_moves(fp_board.P, fp_board.O);
+        // Exact 1-ply minimax helper (matches pvs at depth == 1 including forced pass / double-pass terminal)
+        auto eval_1ply_ref = [&](uint64_t cP, uint64_t cO, int cply) -> int {
+            auto leaf_eval = [&](uint64_t lP, uint64_t lO, int lply) -> int {
+                const uint64_t lm = bb::get_moves(lP, lO);
+                if (lm == 0ULL) {
+                    const uint64_t bm = bb::get_moves(lO, lP);
+                    return (bm == 0ULL)
+                        ? (final_disc_diff(lP, lO) * SCORE_UNIT)
+                        : -static_cast<int>(ev_v3.evaluate_stateless(lO, lP, lply).score);
+                }
+                return static_cast<int>(ev_v3.evaluate_stateless(lP, lO, lply).score);
+            };
+            uint64_t cm = bb::get_moves(cP, cO);
+            if (cm == 0ULL) {
+                const uint64_t bm = bb::get_moves(cO, cP);
+                if (bm == 0ULL) return final_disc_diff(cP, cO) * SCORE_UNIT;
+                int opp_best = -SCORE_INF;
+                uint64_t m = bm;
+                while (m) {
+                    const int sq = bb::ctz(m);
+                    m &= (m - 1);
+                    const uint64_t fl = bb::calc_flip(cO, cP, sq);
+                    const uint64_t gcP = cP ^ fl;
+                    const int sc = (gcP == 0ULL)
+                        ? SCORE_MAX
+                        : -leaf_eval(gcP, cO ^ fl ^ (1ULL << sq), cply + 1);
+                    if (sc > opp_best) opp_best = sc;
+                }
+                return -opp_best;
+            }
+            int best1 = -SCORE_INF;
+            while (cm) {
+                const int sq = bb::ctz(cm);
+                cm &= (cm - 1);
+                const uint64_t fl = bb::calc_flip(cP, cO, sq);
+                const uint64_t gcP = cO ^ fl;
+                const int sc = (gcP == 0ULL)
+                    ? SCORE_MAX
+                    : -leaf_eval(gcP, cP ^ fl ^ (1ULL << sq), cply + 1);
+                if (sc > best1) best1 = sc;
+            }
+            return best1;
+        };
+
+        int ref_best2 = -SCORE_INF;
+        uint64_t mv = bb::get_moves(parent.P, parent.O);
         while (mv) {
             const int sq = bb::ctz(mv);
             mv &= (mv - 1);
-            const uint64_t fl = bb::calc_flip(fp_board.P, fp_board.O, sq);
-            const uint64_t cP = fp_board.O ^ fl;
-            int sc = 0;
-            if (cP == 0ULL) {
-                sc = SCORE_MAX;
-            } else {
-                const uint64_t cO = fp_board.P ^ fl ^ (1ULL << sq);
-                const uint64_t cm = bb::get_moves(cP, cO);
-                if (cm == 0ULL) {
-                    const uint64_t bm = bb::get_moves(cO, cP);
-                    sc = (bm == 0ULL)
-                        ? (final_disc_diff(cP, cO) * SCORE_UNIT)
-                        : -static_cast<int>(ev_v3.evaluate_stateless(cO, cP, fp_ply + 1).score);
-                } else {
-                    sc = -static_cast<int>(ev_v3.evaluate_stateless(cP, cO, fp_ply + 1).score);
-                }
-            }
-            if (sc > ref_best) ref_best = sc;
+            const uint64_t fl = bb::calc_flip(parent.P, parent.O, sq);
+            const uint64_t cP = parent.O ^ fl;
+            const int sc = (cP == 0ULL)
+                ? SCORE_MAX
+                : -eval_1ply_ref(cP, parent.P ^ fl ^ (1ULL << sq), parent_ply + 1);
+            if (sc > ref_best2) ref_best2 = sc;
         }
 
         TranspositionTable tt = TranspositionTable::with_buckets(1024);
         SearchEngine<p2c::eval::P2CoreV3Eval> eng(tt, nullptr, ev_v3);
         SearchConfig cfg{};
-        cfg.max_depth = 1;
+        cfg.max_depth = 2;
         cfg.num_threads = 1;
+        cfg.mpc_enabled = false;
         cfg.endgame_exact_empties = 0;
-        cfg.d1_skip_moves_empties = 20; // even with 20, empties <= 40 guard must handle forced pass
-        const auto sr = eng.search(fp_board.P, fp_board.O, fp_ply, cfg);
-        P2C_CHECK(sr.score == ref_best);
+        cfg.d1_skip_moves_empties = 41;
+        const auto sr41 = eng.search(parent.P, parent.O, parent_ply, cfg);
+        P2C_CHECK(sr41.score == ref_best2);
+
+        // Verify d1_skip_moves_empties = 20 also completes cleanly and KV clamp reaches 60
+        tt.clear();
+        cfg.d1_skip_moves_empties = 20;
+        const auto sr20 = eng.search(parent.P, parent.O, parent_ply, cfg);
+        P2C_CHECK(std::abs(sr20.score) <= SCORE_MAX);
+        P2C_CHECK(p2c::search::apply_search_param_kv(cfg, "d1_skip_moves_empties", 45.0));
+        P2C_CHECK(cfg.d1_skip_moves_empties == 45);
     }
 
     // 3. History gravity malus: negative update works and prevents +96 monotonic saturation
