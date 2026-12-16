@@ -1405,6 +1405,7 @@ inline int cmd_train_eg_mo_v1(const ArgParser& ap) {
     std::vector<float> w_fp(static_cast<size_t>(kTotalW), 0.0f);
     std::vector<float> m_w(static_cast<size_t>(kTotalW), 0.0f);
     std::vector<float> v_w(static_cast<size_t>(kTotalW), 0.0f);
+    std::vector<uint16_t> t_w(static_cast<size_t>(kTotalW), 0u);
     std::vector<float> grad_acc(static_cast<size_t>(kTotalW), 0.0f);
     std::vector<int>   seen_step(static_cast<size_t>(kTotalW), 0);
     std::vector<int>   touched;
@@ -1413,6 +1414,7 @@ inline int cmd_train_eg_mo_v1(const ArgParser& ap) {
     float b_fp[2]{0.0f, 0.0f};
     float m_b[2]{0.0f, 0.0f};
     float v_b[2]{0.0f, 0.0f};
+    uint16_t t_b[2]{0u, 0u};
 
     auto eval_fp_val = [&](double& out_mae, double& out_rmse) {
         if (val.empty()) { out_mae = 0.0; out_rmse = 0.0; return; }
@@ -1465,8 +1467,21 @@ inline int cmd_train_eg_mo_v1(const ArgParser& ap) {
     constexpr double kPi   = 3.14159265358979323846;
 
     std::vector<uint32_t> batch_idx(static_cast<size_t>(batch_sz));
-    float b1_pow = 1.0f;
-    float b2_pow = 1.0f;
+    std::array<float, 256> inv_bc1_lut{};
+    std::array<float, 4096> inv_bc2_lut{};
+    inv_bc1_lut[0] = 1.0f;
+    inv_bc2_lut[0] = 1.0f;
+    {
+        double p1 = 1.0, p2 = 1.0;
+        for (size_t i = 1; i < 256; ++i) {
+            p1 *= static_cast<double>(kBeta1);
+            inv_bc1_lut[i] = static_cast<float>(1.0 / (1.0 - p1));
+        }
+        for (size_t i = 1; i < 4096; ++i) {
+            p2 *= static_cast<double>(kBeta2);
+            inv_bc2_lut[i] = static_cast<float>(1.0 / (1.0 - p2));
+        }
+    }
 
     for (int st = 1; st <= steps; ++st) {
         for (int i = 0; i < batch_sz; ++i) {
@@ -1545,12 +1560,12 @@ inline int cmd_train_eg_mo_v1(const ArgParser& ap) {
         const double cos_d = 0.05 + 0.95 * 0.5 * (1.0 + std::cos(kPi * prog));
         const float lr = static_cast<float>(base_lr * warmup * cos_d);
 
-        b1_pow *= kBeta1;
-        b2_pow *= kBeta2;
-        const float inv_bc1 = 1.0f / (1.0f - b1_pow);
-        const float inv_bc2 = 1.0f / (1.0f - b2_pow);
-
         for (int par = 0; par < 2; ++par) {
+            if (bg[par] == 0.0f) continue;
+            if (t_b[par] < 65535u) ++t_b[par];
+            const uint16_t tc = t_b[par];
+            const float inv_bc1 = (tc < 256u)  ? inv_bc1_lut[tc]  : 1.0f;
+            const float inv_bc2 = (tc < 4096u) ? inv_bc2_lut[tc] : 1.0f;
             m_b[par] = kBeta1 * m_b[par] + (1.0f - kBeta1) * bg[par];
             v_b[par] = kBeta2 * v_b[par] + (1.0f - kBeta2) * (bg[par] * bg[par]);
             const float mh = m_b[par] * inv_bc1;
@@ -1559,15 +1574,20 @@ inline int cmd_train_eg_mo_v1(const ArgParser& ap) {
         }
 
         for (int idx : touched) {
-            const float g = grad_acc[static_cast<size_t>(idx)];
-            const float m = kBeta1 * m_w[static_cast<size_t>(idx)] + (1.0f - kBeta1) * g;
-            const float v = kBeta2 * v_w[static_cast<size_t>(idx)] + (1.0f - kBeta2) * (g * g);
-            m_w[static_cast<size_t>(idx)] = m;
-            v_w[static_cast<size_t>(idx)] = v;
+            const size_t u = static_cast<size_t>(idx);
+            if (t_w[u] < 65535u) ++t_w[u];
+            const uint16_t tc = t_w[u];
+            const float inv_bc1 = (tc < 256u)  ? inv_bc1_lut[tc]  : 1.0f;
+            const float inv_bc2 = (tc < 4096u) ? inv_bc2_lut[tc] : 1.0f;
+            const float g = grad_acc[u];
+            const float m = kBeta1 * m_w[u] + (1.0f - kBeta1) * g;
+            const float v = kBeta2 * v_w[u] + (1.0f - kBeta2) * (g * g);
+            m_w[u] = m;
+            v_w[u] = v;
             const float mh = m * inv_bc1;
             const float vh = v * inv_bc2;
-            const float wi = w_fp[static_cast<size_t>(idx)];
-            w_fp[static_cast<size_t>(idx)] = wi * (1.0f - lr * kWd) - lr * mh / (std::sqrt(vh) + kEps);
+            const float wi = w_fp[u];
+            w_fp[u] = wi * (1.0f - lr * kWd) - lr * mh / (std::sqrt(vh) + kEps);
         }
     }
 
@@ -2493,6 +2513,7 @@ inline int cmd_train_eg_mo(const ArgParser& ap) {
     std::vector<float> w_fp(static_cast<size_t>(kTotalW), 0.0f);
     std::vector<float> m_w(static_cast<size_t>(kTotalW), 0.0f);
     std::vector<float> v_w(static_cast<size_t>(kTotalW), 0.0f);
+    std::vector<uint16_t> t_w(static_cast<size_t>(kTotalW), 0u);
     std::vector<float> grad_acc(static_cast<size_t>(kTotalW), 0.0f);
     std::vector<int>   seen_step(static_cast<size_t>(kTotalW), 0);
     std::vector<int>   touched;
@@ -2501,6 +2522,7 @@ inline int cmd_train_eg_mo(const ArgParser& ap) {
     float b_fp[kStages]{};
     float m_b[kStages]{};
     float v_b[kStages]{};
+    uint16_t t_b[kStages]{};
 
     auto eval_exact_fp = [&](const std::vector<ExactSample>& vs, double& out_mae, double& out_rmse) {
         if (vs.empty()) { out_mae = 0.0; out_rmse = 0.0; return; }
@@ -2594,8 +2616,21 @@ inline int cmd_train_eg_mo(const ArgParser& ap) {
 
     std::vector<uint32_t> exact_bidx(static_cast<size_t>(exact_bs));
     std::vector<uint32_t> group_bidx(static_cast<size_t>(par_gs));
-    float b1_pow = 1.0f;
-    float b2_pow = 1.0f;
+    std::array<float, 256> inv_bc1_lut{};
+    std::array<float, 4096> inv_bc2_lut{};
+    inv_bc1_lut[0] = 1.0f;
+    inv_bc2_lut[0] = 1.0f;
+    {
+        double p1 = 1.0, p2 = 1.0;
+        for (size_t i = 1; i < 256; ++i) {
+            p1 *= static_cast<double>(kBeta1);
+            inv_bc1_lut[i] = static_cast<float>(1.0 / (1.0 - p1));
+        }
+        for (size_t i = 1; i < 4096; ++i) {
+            p2 *= static_cast<double>(kBeta2);
+            inv_bc2_lut[i] = static_cast<float>(1.0 / (1.0 - p2));
+        }
+    }
 
     for (int st = 1; st <= steps; ++st) {
         for (int i = 0; i < exact_bs; ++i) {
@@ -2749,12 +2784,12 @@ inline int cmd_train_eg_mo(const ArgParser& ap) {
         const double cos_d = 0.05 + 0.95 * 0.5 * (1.0 + std::cos(kPi * prog));
         const float lr = static_cast<float>(base_lr * warmup * cos_d);
 
-        b1_pow *= kBeta1;
-        b2_pow *= kBeta2;
-        const float inv_bc1 = 1.0f / (1.0f - b1_pow);
-        const float inv_bc2 = 1.0f / (1.0f - b2_pow);
-
         for (int s = 0; s < kStages; ++s) {
+            if (bg[s] == 0.0f) continue;
+            if (t_b[s] < 65535u) ++t_b[s];
+            const uint16_t tc = t_b[s];
+            const float inv_bc1 = (tc < 256u)  ? inv_bc1_lut[tc]  : 1.0f;
+            const float inv_bc2 = (tc < 4096u) ? inv_bc2_lut[tc] : 1.0f;
             m_b[s] = kBeta1 * m_b[s] + (1.0f - kBeta1) * bg[s];
             v_b[s] = kBeta2 * v_b[s] + (1.0f - kBeta2) * (bg[s] * bg[s]);
             const float mh = m_b[s] * inv_bc1;
@@ -2763,15 +2798,20 @@ inline int cmd_train_eg_mo(const ArgParser& ap) {
         }
 
         for (int idx : touched) {
-            const float g = grad_acc[static_cast<size_t>(idx)];
-            const float m = kBeta1 * m_w[static_cast<size_t>(idx)] + (1.0f - kBeta1) * g;
-            const float v = kBeta2 * v_w[static_cast<size_t>(idx)] + (1.0f - kBeta2) * (g * g);
-            m_w[static_cast<size_t>(idx)] = m;
-            v_w[static_cast<size_t>(idx)] = v;
+            const size_t u = static_cast<size_t>(idx);
+            if (t_w[u] < 65535u) ++t_w[u];
+            const uint16_t tc = t_w[u];
+            const float inv_bc1 = (tc < 256u)  ? inv_bc1_lut[tc]  : 1.0f;
+            const float inv_bc2 = (tc < 4096u) ? inv_bc2_lut[tc] : 1.0f;
+            const float g = grad_acc[u];
+            const float m = kBeta1 * m_w[u] + (1.0f - kBeta1) * g;
+            const float v = kBeta2 * v_w[u] + (1.0f - kBeta2) * (g * g);
+            m_w[u] = m;
+            v_w[u] = v;
             const float mh = m * inv_bc1;
             const float vh = v * inv_bc2;
-            const float wi = w_fp[static_cast<size_t>(idx)];
-            w_fp[static_cast<size_t>(idx)] = wi * (1.0f - lr * kWd) - lr * mh / (std::sqrt(vh) + kEps);
+            const float wi = w_fp[u];
+            w_fp[u] = wi * (1.0f - lr * kWd) - lr * mh / (std::sqrt(vh) + kEps);
         }
     }
 

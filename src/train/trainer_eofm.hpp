@@ -156,46 +156,49 @@ public:
         n_s1_sub_gz2_ = ct.num_s1_sub_gz2;
         n_s2_sub_d4_  = ct.num_s2_sub_d4;
 
-        auto alloc_zero = [](std::vector<float>& p, std::vector<float>& m, std::vector<float>& v, size_t sz) {
+        auto alloc_zero = [](std::vector<float>& p, std::vector<float>& m, std::vector<float>& v,
+                             std::vector<uint16_t>& t, size_t sz) {
             p.assign(sz, 0.0f); m.assign(sz, 0.0f); v.assign(sz, 0.0f);
+            t.assign(sz, static_cast<uint16_t>(0));
         };
 
         // Stage-1 Linear (w)
-        alloc_zero(w_glob_,     m_w_glob_,     v_w_glob_,     n_s1_d4_);
-        alloc_zero(w_c6_,       m_w_c6_,       v_w_c6_,       static_cast<size_t>(kNumCoarse) * n_s1_d4_);
-        alloc_zero(w_fine_,     m_w_fine_,     v_w_fine_,     static_cast<size_t>(kNumStages) * n_s1_d4_);
-        alloc_zero(w_sub_glob_, m_w_sub_glob_, v_w_sub_glob_, n_s1_sub_d4_);
-        alloc_zero(w_sub_c6_,   m_w_sub_c6_,   v_w_sub_c6_,   static_cast<size_t>(kNumCoarse) * n_s1_sub_d4_);
+        alloc_zero(w_glob_,     m_w_glob_,     v_w_glob_,     t_w_glob_,     n_s1_d4_);
+        alloc_zero(w_c6_,       m_w_c6_,       v_w_c6_,       t_w_c6_,       static_cast<size_t>(kNumCoarse) * n_s1_d4_);
+        alloc_zero(w_fine_,     m_w_fine_,     v_w_fine_,     t_w_fine_,     static_cast<size_t>(kNumStages) * n_s1_d4_);
+        alloc_zero(w_sub_glob_, m_w_sub_glob_, v_w_sub_glob_, t_w_sub_glob_, n_s1_sub_d4_);
+        alloc_zero(w_sub_c6_,   m_w_sub_c6_,   v_w_sub_c6_,   t_w_sub_c6_,   static_cast<size_t>(kNumCoarse) * n_s1_sub_d4_);
 
         // Stage-1 EO-FM (e, o)
-        alloc_zero(e_glob_,     m_e_glob_,     v_e_glob_,     static_cast<size_t>(n_s1_gz2_) * 6u);
-        alloc_zero(e_c6_,       m_e_c6_,       v_e_c6_,       static_cast<size_t>(kNumCoarse) * n_s1_gz2_ * 6u);
-        alloc_zero(e_fine_,     m_e_fine_,     v_e_fine_,     static_cast<size_t>(kNumStages) * n_s1_gz2_ * 6u);
-        alloc_zero(e_sub_glob_, m_e_sub_glob_, v_e_sub_glob_, static_cast<size_t>(n_s1_sub_gz2_) * 6u);
-        alloc_zero(e_sub_c6_,   m_e_sub_c6_,   v_e_sub_c6_,   static_cast<size_t>(kNumCoarse) * n_s1_sub_gz2_ * 6u);
+        alloc_zero(e_glob_,     m_e_glob_,     v_e_glob_,     t_e_glob_,     static_cast<size_t>(n_s1_gz2_) * 6u);
+        alloc_zero(e_c6_,       m_e_c6_,       v_e_c6_,       t_e_c6_,       static_cast<size_t>(kNumCoarse) * n_s1_gz2_ * 6u);
+        alloc_zero(e_fine_,     m_e_fine_,     v_e_fine_,     t_e_fine_,     static_cast<size_t>(kNumStages) * n_s1_gz2_ * 6u);
+        alloc_zero(e_sub_glob_, m_e_sub_glob_, v_e_sub_glob_, t_e_sub_glob_, static_cast<size_t>(n_s1_sub_gz2_) * 6u);
+        alloc_zero(e_sub_c6_,   m_e_sub_c6_,   v_e_sub_c6_,   t_e_sub_c6_,   static_cast<size_t>(kNumCoarse) * n_s1_sub_gz2_ * 6u);
 
-        alloc_zero(o_glob_,     m_o_glob_,     v_o_glob_,     static_cast<size_t>(n_s1_gz2_) * 6u);
-        alloc_zero(o_c6_,       m_o_c6_,       v_o_c6_,       static_cast<size_t>(kNumCoarse) * n_s1_gz2_ * 6u);
-        alloc_zero(o_fine_,     m_o_fine_,     v_o_fine_,     static_cast<size_t>(kNumStages) * n_s1_gz2_ * 6u);
-        alloc_zero(o_sub_glob_, m_o_sub_glob_, v_o_sub_glob_, static_cast<size_t>(n_s1_sub_gz2_) * 6u);
-        alloc_zero(o_sub_c6_,   m_o_sub_c6_,   v_o_sub_c6_,   static_cast<size_t>(kNumCoarse) * n_s1_sub_gz2_ * 6u);
+        alloc_zero(o_glob_,     m_o_glob_,     v_o_glob_,     t_o_glob_,     static_cast<size_t>(n_s1_gz2_) * 6u);
+        alloc_zero(o_c6_,       m_o_c6_,       v_o_c6_,       t_o_c6_,       static_cast<size_t>(kNumCoarse) * n_s1_gz2_ * 6u);
+        alloc_zero(o_fine_,     m_o_fine_,     v_o_fine_,     t_o_fine_,     static_cast<size_t>(kNumStages) * n_s1_gz2_ * 6u);
+        alloc_zero(o_sub_glob_, m_o_sub_glob_, v_o_sub_glob_, t_o_sub_glob_, static_cast<size_t>(n_s1_sub_gz2_) * 6u);
+        alloc_zero(o_sub_c6_,   m_o_sub_c6_,   v_o_sub_c6_,   t_o_sub_c6_,   static_cast<size_t>(kNumCoarse) * n_s1_sub_gz2_ * 6u);
 
         // Stage-2 Linear (s2)
-        alloc_zero(s2_glob_,     m_s2_glob_,     v_s2_glob_,     n_s2_d4_);
-        alloc_zero(s2_c6_,       m_s2_c6_,       v_s2_c6_,       static_cast<size_t>(kNumCoarse) * n_s2_d4_);
-        alloc_zero(s2_fine_,     m_s2_fine_,     v_s2_fine_,     static_cast<size_t>(kNumStages) * n_s2_d4_);
-        alloc_zero(s2_sub_glob_, m_s2_sub_glob_, v_s2_sub_glob_, n_s2_sub_d4_);
-        alloc_zero(s2_sub_c6_,   m_s2_sub_c6_,   v_s2_sub_c6_,   static_cast<size_t>(kNumCoarse) * n_s2_sub_d4_);
+        alloc_zero(s2_glob_,     m_s2_glob_,     v_s2_glob_,     t_s2_glob_,     n_s2_d4_);
+        alloc_zero(s2_c6_,       m_s2_c6_,       v_s2_c6_,       t_s2_c6_,       static_cast<size_t>(kNumCoarse) * n_s2_d4_);
+        alloc_zero(s2_fine_,     m_s2_fine_,     v_s2_fine_,     t_s2_fine_,     static_cast<size_t>(kNumStages) * n_s2_d4_);
+        alloc_zero(s2_sub_glob_, m_s2_sub_glob_, v_s2_sub_glob_, t_s2_sub_glob_, n_s2_sub_d4_);
+        alloc_zero(s2_sub_c6_,   m_s2_sub_c6_,   v_s2_sub_c6_,   t_s2_sub_c6_,   static_cast<size_t>(kNumCoarse) * n_s2_sub_d4_);
 
         // VMob + bias + faithful sigma
         const size_t vm_sz = static_cast<size_t>(kNumStages) * kVmobStride;
         const size_t gz_sz = static_cast<size_t>(kNumStages) * n_s1_gz2_;
-        alloc_zero(vmob_mob_, m_vm_mob_, v_vm_mob_, vm_sz);
-        alloc_zero(vmob_pot_, m_vm_pot_, v_vm_pot_, vm_sz);
-        alloc_zero(bias_,     m_bias_,   v_bias_,   kNumStages);
+        alloc_zero(vmob_mob_, m_vm_mob_, v_vm_mob_, t_vm_mob_, vm_sz);
+        alloc_zero(vmob_pot_, m_vm_pot_, v_vm_pot_, t_vm_pot_, vm_sz);
+        alloc_zero(bias_,     m_bias_,   v_bias_,   t_bias_,   kNumStages);
         var_fp_.assign(gz_sz, 0.04f);
         m_var_.assign(gz_sz, 0.0f);
         v_var_.assign(gz_sz, 0.0f);
+        t_var_.assign(gz_sz, static_cast<uint16_t>(0));
 
         stage_scale_.fill(1.0);
         stage_bias_off_.fill(0.0);
@@ -253,15 +256,17 @@ public:
             return (static_cast<double>(z >> 11) + 0.5) * (1.0 / 9007199254740992.0);
         };
         auto fill_pair = [&](std::vector<float>& ep, std::vector<float>& op,
-                             std::vector<float>& me, std::vector<float>& ve,
-                             std::vector<float>& mo, std::vector<float>& vo,
+                             std::vector<float>& me, std::vector<float>& ve, std::vector<uint16_t>& te,
+                             std::vector<float>& mo, std::vector<float>& vo, std::vector<uint16_t>& to,
                              const std::vector<uint32_t>& cnts, double sd_scale) {
             std::fill(ep.begin(), ep.end(), 0.0f);
             std::fill(op.begin(), op.end(), 0.0f);
             std::fill(me.begin(), me.end(), 0.0f);
             std::fill(ve.begin(), ve.end(), 0.0f);
+            std::fill(te.begin(), te.end(), static_cast<uint16_t>(0));
             std::fill(mo.begin(), mo.end(), 0.0f);
             std::fill(vo.begin(), vo.end(), 0.0f);
+            std::fill(to.begin(), to.end(), static_cast<uint16_t>(0));
             if (sd_scale <= 0.0) return;
             const double sd = stddev * sd_scale;
             for (size_t idx = 0; idx < cnts.size(); ++idx) {
@@ -276,11 +281,11 @@ public:
                 }
             }
         };
-        fill_pair(e_sub_glob_, o_sub_glob_, m_e_sub_glob_, v_e_sub_glob_, m_o_sub_glob_, v_o_sub_glob_, cnt_gz_sub_glob_, 0.65);
-        fill_pair(e_sub_c6_,   o_sub_c6_,   m_e_sub_c6_,   v_e_sub_c6_,   m_o_sub_c6_,   v_o_sub_c6_,   cnt_gz_sub_c6_,   0.35);
-        fill_pair(e_glob_,     o_glob_,     m_e_glob_,     v_e_glob_,     m_o_glob_,     v_o_glob_,     cnt_gz_glob_,     0.55);
-        fill_pair(e_c6_,       o_c6_,       m_e_c6_,       v_e_c6_,       m_o_c6_,       v_o_c6_,       cnt_gz_c6_,       0.30);
-        fill_pair(e_fine_,     o_fine_,     m_e_fine_,     v_e_fine_,     m_o_fine_,     v_o_fine_,     cnt_gz_fine_,     init_fine ? 0.15 : 0.0);
+        fill_pair(e_sub_glob_, o_sub_glob_, m_e_sub_glob_, v_e_sub_glob_, t_e_sub_glob_, m_o_sub_glob_, v_o_sub_glob_, t_o_sub_glob_, cnt_gz_sub_glob_, 0.65);
+        fill_pair(e_sub_c6_,   o_sub_c6_,   m_e_sub_c6_,   v_e_sub_c6_,   t_e_sub_c6_,   m_o_sub_c6_,   v_o_sub_c6_,   t_o_sub_c6_,   cnt_gz_sub_c6_,   0.35);
+        fill_pair(e_glob_,     o_glob_,     m_e_glob_,     v_e_glob_,     t_e_glob_,     m_o_glob_,     v_o_glob_,     t_o_glob_,     cnt_gz_glob_,     0.55);
+        fill_pair(e_c6_,       o_c6_,       m_e_c6_,       v_e_c6_,       t_e_c6_,       m_o_c6_,       v_o_c6_,       t_o_c6_,       cnt_gz_c6_,       0.30);
+        fill_pair(e_fine_,     o_fine_,     m_e_fine_,     v_e_fine_,     t_e_fine_,     m_o_fine_,     v_o_fine_,     t_o_fine_,     cnt_gz_fine_,     init_fine ? 0.15 : 0.0);
     }
 
     struct ForwardCache {
@@ -1237,7 +1242,8 @@ public:
 
     std::pair<double, double> train_faithful_sigma_oof(const MmapRingBufferV2& ring,
                                                        const std::vector<uint64_t>& val_indices,
-                                                       const EoFmTrainConfig& cfg) {
+                                                       const EoFmTrainConfig& cfg,
+                                                       float init_var_val = 0.04f) {
         if (val_indices.empty()) return {0.0, 0.0};
         EoFmTrainConfig eval_cfg = cfg;
         eval_cfg.apply_dropout = false;
@@ -1263,9 +1269,11 @@ public:
         }
         if (samples.empty()) return {0.0, 0.0};
 
-        std::fill(var_fp_.begin(), var_fp_.end(), 0.04f);
+        std::fill(var_fp_.begin(), var_fp_.end(), init_var_val);
         std::fill(m_var_.begin(), m_var_.end(), 0.0f);
         std::fill(v_var_.begin(), v_var_.end(), 0.0f);
+        std::fill(t_var_.begin(), t_var_.end(), static_cast<uint16_t>(0));
+        ensure_bc_cache(0.9f, 0.999f);
 
         auto compute_val_nll = [&]() -> double {
             double nll = 0.0;
@@ -1285,7 +1293,6 @@ public:
         const int epochs = std::max(1, cfg.sigma_epochs);
         const size_t bs = std::min<size_t>(static_cast<size_t>(cfg.batch_size), samples.size());
         const size_t steps_per_epoch = std::max<size_t>(1, samples.size() / bs);
-        uint32_t adam_t = 0u;
         std::vector<uint32_t> perm(samples.size());
         for (size_t i = 0; i < samples.size(); ++i) perm[i] = static_cast<uint32_t>(i);
         uint64_t rng = seed_ ^ 0x516A00001ULL;
@@ -1312,10 +1319,9 @@ public:
                     for (int p = 0; p < kNumS1Inst; ++p) {
                         s2_var += static_cast<double>(var_fp_[base + ss.gz2[p]]);
                     }
-                    const double sig2 = std::max(0.04, s2_var);
-                    const double g_sig2 = (s2_var > 0.04)
-                        ? (inv_n * 0.5 * (1.0 / sig2 - static_cast<double>(ss.r1_sq) / (sig2 * sig2)))
-                        : 0.0;
+                    const double sig2  = std::max(0.04, s2_var);
+                    const double raw_g = inv_n * 0.5 * (1.0 / sig2 - static_cast<double>(ss.r1_sq) / (sig2 * sig2));
+                    const double g_sig2 = (s2_var > 0.04 || raw_g < 0.0) ? raw_g : 0.0;
                     if (g_sig2 != 0.0) {
                         const float gf = static_cast<float>(g_sig2);
                         for (int p = 0; p < kNumS1Inst; ++p) {
@@ -1327,10 +1333,6 @@ public:
                 std::sort(grad_kv.begin(), grad_kv.end(), [](const SparseKV& a, const SparseKV& b) {
                     return a.key < b.key;
                 });
-
-                ++adam_t;
-                const float bc1 = 1.0f - std::pow(0.9f, static_cast<float>(adam_t));
-                const float bc2 = 1.0f - std::pow(0.999f, static_cast<float>(adam_t));
 
                 struct VarCoal {
                     uint32_t k;
@@ -1367,12 +1369,14 @@ public:
                 for (const auto& vc : coal) {
                     const uint32_t k = vc.k;
                     const float gf = vc.g;
+                    if (t_var_[k] < 65535u) ++t_var_[k];
+                    const uint16_t tc = t_var_[k];
                     float& mv = m_var_[k];
                     float& vv = v_var_[k];
                     mv = 0.9f * mv + 0.1f * gf;
                     vv = 0.999f * vv + 0.001f * gf * gf;
-                    const float mhat = mv / bc1;
-                    const float vhat = vv / bc2;
+                    const float mhat = mv * inv_bc1_at(tc);
+                    const float vhat = vv * inv_bc2_at(tc);
                     float nxt = var_fp_[k] * (1.0f - lr * 1e-4f) - lr * mhat / (std::sqrt(vhat) + 1e-8f);
                     if (vc.has_nbr) {
                         nxt -= lr * 0.02f * (nxt - vc.avg_nbr);
@@ -2113,8 +2117,10 @@ public:
             std::fill(o_fine_.begin(), o_fine_.end(), 0.0f);
             std::fill(m_e_fine_.begin(), m_e_fine_.end(), 0.0f);
             std::fill(v_e_fine_.begin(), v_e_fine_.end(), 0.0f);
+            std::fill(t_e_fine_.begin(), t_e_fine_.end(), static_cast<uint16_t>(0));
             std::fill(m_o_fine_.begin(), m_o_fine_.end(), 0.0f);
             std::fill(v_o_fine_.begin(), v_o_fine_.end(), 0.0f);
+            std::fill(t_o_fine_.begin(), t_o_fine_.end(), static_cast<uint16_t>(0));
 
             const size_t half_steps = std::max<size_t>(1, steps_per_epoch / 2u);
             const size_t p2b_total  = static_cast<size_t>(p2b_ep) * steps_per_epoch;
@@ -2676,13 +2682,10 @@ private:
 
     void apply_sharded_updates(int active_threads, const EoFmTrainConfig& cfg, bool has_pairs) {
         ++adam_step_lin_;
-        const float b1      = cfg.beta1;
-        const float b2      = cfg.beta2;
-        const float bc1_lin = 1.0f - std::pow(b1, static_cast<float>(adam_step_lin_));
-        const float bc2_lin = 1.0f - std::pow(b2, static_cast<float>(adam_step_lin_));
+        const float b1 = cfg.beta1;
+        const float b2 = cfg.beta2;
         if (cfg.fm_enabled) ++adam_step_fm_;
-        const float bc1_fm  = cfg.fm_enabled ? (1.0f - std::pow(b1, static_cast<float>(adam_step_fm_))) : 1.0f;
-        const float bc2_fm  = cfg.fm_enabled ? (1.0f - std::pow(b2, static_cast<float>(adam_step_fm_))) : 1.0f;
+        ensure_bc_cache(b1, b2);
         const float lr_fm   = cfg.lr;
         const float lr_lin  = cfg.lr * cfg.lin_lr_mult;
 
@@ -2693,18 +2696,22 @@ private:
                 if (has_pairs) g += pair_work_[static_cast<size_t>(t)].g_bias[static_cast<size_t>(st)];
             }
             if (g == 0.0) continue;
+            const size_t stu = static_cast<size_t>(st);
+            if (t_bias_[stu] < 65535u) ++t_bias_[stu];
+            const uint16_t tc = t_bias_[stu];
             const float gf = static_cast<float>(g);
-            float& m = m_bias_[static_cast<size_t>(st)];
-            float& v = v_bias_[static_cast<size_t>(st)];
+            float& m = m_bias_[stu];
+            float& v = v_bias_[stu];
             m = b1 * m + (1.0f - b1) * gf;
             v = b2 * v + (1.0f - b2) * gf * gf;
-            bias_[static_cast<size_t>(st)] -= lr_lin * (m / bc1_lin) / (std::sqrt(v / bc2_lin) + cfg.eps);
+            bias_[stu] -= lr_lin * (m * inv_bc1_at(tc)) / (std::sqrt(v * inv_bc2_at(tc)) + cfg.eps);
         }
 
         const int num_shards = 4;
         auto run_shard = [&](int sh) {
             auto collect_and_update_lin = [&](auto member, uint32_t stage_N, int num_lvls,
                                               std::vector<float>& param, std::vector<float>& m_vec, std::vector<float>& v_vec,
+                                              std::vector<uint16_t>& t_vec,
                                               float smooth_alpha, float max_abs, double fixed_wd) {
                 std::vector<SparseKV> grad_vec;
                 for (int t = 0; t < active_threads; ++t) {
@@ -2757,12 +2764,14 @@ private:
                 for (const auto& kv : coal) {
                     const uint32_t k = kv.key;
                     const float g    = kv.val;
+                    if (t_vec[k] < 65535u) ++t_vec[k];
+                    const uint16_t tc = t_vec[k];
                     float& mp = m_vec[k];
                     float& vp = v_vec[k];
                     mp = b1 * mp + (1.0f - b1) * g;
                     vp = b2 * vp + (1.0f - b2) * g * g;
-                    const float mhat = mp / bc1_lin;
-                    const float vhat = vp / bc2_lin;
+                    const float mhat = mp * inv_bc1_at(tc);
+                    const float vhat = vp * inv_bc2_at(tc);
                     float updated = param[k] * static_cast<float>(1.0 - static_cast<double>(lr_lin) * fixed_wd)
                                   - lr_lin * mhat / (std::sqrt(vhat) + cfg.eps);
                     if (smooth_alpha > 0.0f && kv.has_nbr) {
@@ -2774,6 +2783,7 @@ private:
 
             auto collect_and_update_fm = [&](auto member, uint32_t gz_N, int num_lvls,
                                              std::vector<float>& param, std::vector<float>& m_vec, std::vector<float>& v_vec,
+                                             std::vector<uint16_t>& t_vec,
                                              float smooth_alpha, double base_wd) {
                 const uint32_t stage_N = gz_N * 6u;
                 std::vector<SparseKV> grad_vec;
@@ -2830,12 +2840,14 @@ private:
                     const uint32_t k = kv.key;
                     const uint32_t d = k % 6u;
                     const float g = kv.val;
+                    if (t_vec[k] < 65535u) ++t_vec[k];
+                    const uint16_t tc = t_vec[k];
                     float& mp = m_vec[k];
                     float& vp = v_vec[k];
                     mp = b1 * mp + (1.0f - b1) * g;
                     vp = b2 * vp + (1.0f - b2) * g * g;
-                    const float mhat = mp / bc1_fm;
-                    const float vhat = vp / bc2_fm;
+                    const float mhat = mp * inv_bc1_at(tc);
+                    const float vhat = vp * inv_bc2_at(tc);
                     const double wd  = base_wd * kArdMult[d];
                     float updated = param[k] * static_cast<float>(1.0 - static_cast<double>(lr_fm) * wd)
                                   - lr_fm * mhat / (std::sqrt(vhat) + cfg.eps);
@@ -2847,36 +2859,36 @@ private:
             };
 
             // Stage-1 linear
-            collect_and_update_lin(&ThreadGrad::g_w_sub_glob, n_s1_sub_d4_, 1,          w_sub_glob_, m_w_sub_glob_, v_w_sub_glob_, 0.0f,                  12.0f, 1e-5);
-            collect_and_update_lin(&ThreadGrad::g_w_glob,     n_s1_d4_,     1,          w_glob_,     m_w_glob_,     v_w_glob_,     0.0f,                  12.0f, 2e-5);
-            collect_and_update_lin(&ThreadGrad::g_w_sub_c6,   n_s1_sub_d4_, kNumCoarse, w_sub_c6_,   m_w_sub_c6_,   v_w_sub_c6_,   cfg.smooth_alpha_lin,  12.0f, 4e-5);
-            collect_and_update_lin(&ThreadGrad::g_w_c6,       n_s1_d4_,     kNumCoarse, w_c6_,       m_w_c6_,       v_w_c6_,       cfg.smooth_alpha_lin,  12.0f, 6e-5);
-            collect_and_update_lin(&ThreadGrad::g_w_fine,     n_s1_d4_,     kNumStages, w_fine_,     m_w_fine_,     v_w_fine_,     cfg.smooth_alpha_lin,  12.0f, 2.5e-4);
+            collect_and_update_lin(&ThreadGrad::g_w_sub_glob, n_s1_sub_d4_, 1,          w_sub_glob_, m_w_sub_glob_, v_w_sub_glob_, t_w_sub_glob_, 0.0f,                  12.0f, 1e-5);
+            collect_and_update_lin(&ThreadGrad::g_w_glob,     n_s1_d4_,     1,          w_glob_,     m_w_glob_,     v_w_glob_,     t_w_glob_,     0.0f,                  12.0f, 2e-5);
+            collect_and_update_lin(&ThreadGrad::g_w_sub_c6,   n_s1_sub_d4_, kNumCoarse, w_sub_c6_,   m_w_sub_c6_,   v_w_sub_c6_,   t_w_sub_c6_,   cfg.smooth_alpha_lin,  12.0f, 4e-5);
+            collect_and_update_lin(&ThreadGrad::g_w_c6,       n_s1_d4_,     kNumCoarse, w_c6_,       m_w_c6_,       v_w_c6_,       t_w_c6_,       cfg.smooth_alpha_lin,  12.0f, 6e-5);
+            collect_and_update_lin(&ThreadGrad::g_w_fine,     n_s1_d4_,     kNumStages, w_fine_,     m_w_fine_,     v_w_fine_,     t_w_fine_,     cfg.smooth_alpha_lin,  12.0f, 2.5e-4);
 
             // Stage-2 linear
-            collect_and_update_lin(&ThreadGrad::g_s2_sub_glob, n_s2_sub_d4_, 1,          s2_sub_glob_, m_s2_sub_glob_, v_s2_sub_glob_, 0.0f,                 15.0f, 1e-5);
-            collect_and_update_lin(&ThreadGrad::g_s2_glob,     n_s2_d4_,     1,          s2_glob_,     m_s2_glob_,     v_s2_glob_,     0.0f,                 15.0f, 2e-5);
-            collect_and_update_lin(&ThreadGrad::g_s2_sub_c6,   n_s2_sub_d4_, kNumCoarse, s2_sub_c6_,   m_s2_sub_c6_,   v_s2_sub_c6_,   cfg.smooth_alpha_lin, 15.0f, 4e-5);
-            collect_and_update_lin(&ThreadGrad::g_s2_c6,       n_s2_d4_,     kNumCoarse, s2_c6_,       m_s2_c6_,       v_s2_c6_,       cfg.smooth_alpha_lin, 15.0f, 6e-5);
-            collect_and_update_lin(&ThreadGrad::g_s2_fine,     n_s2_d4_,     kNumStages, s2_fine_,     m_s2_fine_,     v_s2_fine_,     cfg.smooth_alpha_lin, 15.0f, 2.5e-4);
+            collect_and_update_lin(&ThreadGrad::g_s2_sub_glob, n_s2_sub_d4_, 1,          s2_sub_glob_, m_s2_sub_glob_, v_s2_sub_glob_, t_s2_sub_glob_, 0.0f,                 15.0f, 1e-5);
+            collect_and_update_lin(&ThreadGrad::g_s2_glob,     n_s2_d4_,     1,          s2_glob_,     m_s2_glob_,     v_s2_glob_,     t_s2_glob_,     0.0f,                 15.0f, 2e-5);
+            collect_and_update_lin(&ThreadGrad::g_s2_sub_c6,   n_s2_sub_d4_, kNumCoarse, s2_sub_c6_,   m_s2_sub_c6_,   v_s2_sub_c6_,   t_s2_sub_c6_,   cfg.smooth_alpha_lin, 15.0f, 4e-5);
+            collect_and_update_lin(&ThreadGrad::g_s2_c6,       n_s2_d4_,     kNumCoarse, s2_c6_,       m_s2_c6_,       v_s2_c6_,       t_s2_c6_,       cfg.smooth_alpha_lin, 15.0f, 6e-5);
+            collect_and_update_lin(&ThreadGrad::g_s2_fine,     n_s2_d4_,     kNumStages, s2_fine_,     m_s2_fine_,     v_s2_fine_,     t_s2_fine_,     cfg.smooth_alpha_lin, 15.0f, 2.5e-4);
 
             // VMob
-            collect_and_update_lin(&ThreadGrad::g_vm_mob, kVmobStride, kNumStages, vmob_mob_, m_vm_mob_, v_vm_mob_, cfg.smooth_alpha_lin, 15.5f, 5e-4);
-            collect_and_update_lin(&ThreadGrad::g_vm_pot, kVmobStride, kNumStages, vmob_pot_, m_vm_pot_, v_vm_pot_, cfg.smooth_alpha_lin, 15.5f, 5e-4);
+            collect_and_update_lin(&ThreadGrad::g_vm_mob, kVmobStride, kNumStages, vmob_mob_, m_vm_mob_, v_vm_mob_, t_vm_mob_, cfg.smooth_alpha_lin, 15.5f, 5e-4);
+            collect_and_update_lin(&ThreadGrad::g_vm_pot, kVmobStride, kNumStages, vmob_pot_, m_vm_pot_, v_vm_pot_, t_vm_pot_, cfg.smooth_alpha_lin, 15.5f, 5e-4);
 
             // Stage-1 EO-FM
             if (cfg.fm_enabled) {
-                collect_and_update_fm(&ThreadGrad::g_e_sub_glob, n_s1_sub_gz2_, 1,          e_sub_glob_, m_e_sub_glob_, v_e_sub_glob_, 0.0f,                2e-5);
-                collect_and_update_fm(&ThreadGrad::g_e_glob,     n_s1_gz2_,     1,          e_glob_,     m_e_glob_,     v_e_glob_,     0.0f,                5e-5);
-                collect_and_update_fm(&ThreadGrad::g_e_sub_c6,   n_s1_sub_gz2_, kNumCoarse, e_sub_c6_,   m_e_sub_c6_,   v_e_sub_c6_,   cfg.smooth_alpha_fm, 1e-4);
-                collect_and_update_fm(&ThreadGrad::g_e_c6,       n_s1_gz2_,     kNumCoarse, e_c6_,       m_e_c6_,       v_e_c6_,       cfg.smooth_alpha_fm, 2e-4);
-                collect_and_update_fm(&ThreadGrad::g_o_sub_glob, n_s1_sub_gz2_, 1,          o_sub_glob_, m_o_sub_glob_, v_o_sub_glob_, 0.0f,                2e-5);
-                collect_and_update_fm(&ThreadGrad::g_o_glob,     n_s1_gz2_,     1,          o_glob_,     m_o_glob_,     v_o_glob_,     0.0f,                5e-5);
-                collect_and_update_fm(&ThreadGrad::g_o_sub_c6,   n_s1_sub_gz2_, kNumCoarse, o_sub_c6_,   m_o_sub_c6_,   v_o_sub_c6_,   cfg.smooth_alpha_fm, 1e-4);
-                collect_and_update_fm(&ThreadGrad::g_o_c6,       n_s1_gz2_,     kNumCoarse, o_c6_,       m_o_c6_,       v_o_c6_,       cfg.smooth_alpha_fm, 2e-4);
+                collect_and_update_fm(&ThreadGrad::g_e_sub_glob, n_s1_sub_gz2_, 1,          e_sub_glob_, m_e_sub_glob_, v_e_sub_glob_, t_e_sub_glob_, 0.0f,                2e-5);
+                collect_and_update_fm(&ThreadGrad::g_e_glob,     n_s1_gz2_,     1,          e_glob_,     m_e_glob_,     v_e_glob_,     t_e_glob_,     0.0f,                5e-5);
+                collect_and_update_fm(&ThreadGrad::g_e_sub_c6,   n_s1_sub_gz2_, kNumCoarse, e_sub_c6_,   m_e_sub_c6_,   v_e_sub_c6_,   t_e_sub_c6_,   cfg.smooth_alpha_fm, 1e-4);
+                collect_and_update_fm(&ThreadGrad::g_e_c6,       n_s1_gz2_,     kNumCoarse, e_c6_,       m_e_c6_,       v_e_c6_,       t_e_c6_,       cfg.smooth_alpha_fm, 2e-4);
+                collect_and_update_fm(&ThreadGrad::g_o_sub_glob, n_s1_sub_gz2_, 1,          o_sub_glob_, m_o_sub_glob_, v_o_sub_glob_, t_o_sub_glob_, 0.0f,                2e-5);
+                collect_and_update_fm(&ThreadGrad::g_o_glob,     n_s1_gz2_,     1,          o_glob_,     m_o_glob_,     v_o_glob_,     t_o_glob_,     0.0f,                5e-5);
+                collect_and_update_fm(&ThreadGrad::g_o_sub_c6,   n_s1_sub_gz2_, kNumCoarse, o_sub_c6_,   m_o_sub_c6_,   v_o_sub_c6_,   t_o_sub_c6_,   cfg.smooth_alpha_fm, 1e-4);
+                collect_and_update_fm(&ThreadGrad::g_o_c6,       n_s1_gz2_,     kNumCoarse, o_c6_,       m_o_c6_,       v_o_c6_,       t_o_c6_,       cfg.smooth_alpha_fm, 2e-4);
                 if (cfg.fm_fine_enabled) {
-                    collect_and_update_fm(&ThreadGrad::g_e_fine, n_s1_gz2_, kNumStages, e_fine_, m_e_fine_, v_e_fine_, cfg.smooth_alpha_fm, 5e-4);
-                    collect_and_update_fm(&ThreadGrad::g_o_fine, n_s1_gz2_, kNumStages, o_fine_, m_o_fine_, v_o_fine_, cfg.smooth_alpha_fm, 5e-4);
+                    collect_and_update_fm(&ThreadGrad::g_e_fine, n_s1_gz2_, kNumStages, e_fine_, m_e_fine_, v_e_fine_, t_e_fine_, cfg.smooth_alpha_fm, 5e-4);
+                    collect_and_update_fm(&ThreadGrad::g_o_fine, n_s1_gz2_, kNumStages, o_fine_, m_o_fine_, v_o_fine_, t_o_fine_, cfg.smooth_alpha_fm, 5e-4);
                 }
             }
         };
@@ -2891,6 +2903,28 @@ private:
         }
     }
 
+    static constexpr size_t kBcCacheSize = 16384u;
+    void ensure_bc_cache(float beta1, float beta2) {
+        if (cached_beta1_ == beta1 && cached_beta2_ == beta2 && inv_bc1_.size() == kBcCacheSize) return;
+        inv_bc1_.assign(kBcCacheSize, 1.0f);
+        inv_bc2_.assign(kBcCacheSize, 1.0f);
+        double p1 = 1.0, p2 = 1.0;
+        for (size_t t = 1; t < kBcCacheSize; ++t) {
+            p1 *= static_cast<double>(beta1);
+            p2 *= static_cast<double>(beta2);
+            inv_bc1_[t] = static_cast<float>(1.0 / std::max(1e-12, 1.0 - p1));
+            inv_bc2_[t] = static_cast<float>(1.0 / std::max(1e-12, 1.0 - p2));
+        }
+        cached_beta1_ = beta1;
+        cached_beta2_ = beta2;
+    }
+    float inv_bc1_at(uint16_t tc) const noexcept {
+        return inv_bc1_[std::min<size_t>(tc, kBcCacheSize - 1u)];
+    }
+    float inv_bc2_at(uint16_t tc) const noexcept {
+        return inv_bc2_[std::min<size_t>(tc, kBcCacheSize - 1u)];
+    }
+
     uint64_t seed_         = 0xE6B00001ULL;
     uint32_t n_s1_d4_      = 0;
     uint32_t n_s1_gz2_     = 0;
@@ -2900,35 +2934,43 @@ private:
     uint32_t n_s2_sub_d4_  = 0;
     uint64_t adam_step_lin_ = 0;
     uint64_t adam_step_fm_  = 0;
+    float    cached_beta1_  = -1.0f;
+    float    cached_beta2_  = -1.0f;
+    std::vector<float> inv_bc1_, inv_bc2_;
 
     std::vector<float> w_glob_, m_w_glob_, v_w_glob_;
     std::vector<float> w_c6_, m_w_c6_, v_w_c6_;
     std::vector<float> w_fine_, m_w_fine_, v_w_fine_;
     std::vector<float> w_sub_glob_, m_w_sub_glob_, v_w_sub_glob_;
     std::vector<float> w_sub_c6_, m_w_sub_c6_, v_w_sub_c6_;
+    std::vector<uint16_t> t_w_glob_, t_w_c6_, t_w_fine_, t_w_sub_glob_, t_w_sub_c6_;
 
     std::vector<float> e_glob_, m_e_glob_, v_e_glob_;
     std::vector<float> e_c6_, m_e_c6_, v_e_c6_;
     std::vector<float> e_fine_, m_e_fine_, v_e_fine_;
     std::vector<float> e_sub_glob_, m_e_sub_glob_, v_e_sub_glob_;
     std::vector<float> e_sub_c6_, m_e_sub_c6_, v_e_sub_c6_;
+    std::vector<uint16_t> t_e_glob_, t_e_c6_, t_e_fine_, t_e_sub_glob_, t_e_sub_c6_;
 
     std::vector<float> o_glob_, m_o_glob_, v_o_glob_;
     std::vector<float> o_c6_, m_o_c6_, v_o_c6_;
     std::vector<float> o_fine_, m_o_fine_, v_o_fine_;
     std::vector<float> o_sub_glob_, m_o_sub_glob_, v_o_sub_glob_;
     std::vector<float> o_sub_c6_, m_o_sub_c6_, v_o_sub_c6_;
+    std::vector<uint16_t> t_o_glob_, t_o_c6_, t_o_fine_, t_o_sub_glob_, t_o_sub_c6_;
 
     std::vector<float> s2_glob_, m_s2_glob_, v_s2_glob_;
     std::vector<float> s2_c6_, m_s2_c6_, v_s2_c6_;
     std::vector<float> s2_fine_, m_s2_fine_, v_s2_fine_;
     std::vector<float> s2_sub_glob_, m_s2_sub_glob_, v_s2_sub_glob_;
     std::vector<float> s2_sub_c6_, m_s2_sub_c6_, v_s2_sub_c6_;
+    std::vector<uint16_t> t_s2_glob_, t_s2_c6_, t_s2_fine_, t_s2_sub_glob_, t_s2_sub_c6_;
 
     std::vector<float> vmob_mob_, m_vm_mob_, v_vm_mob_;
     std::vector<float> vmob_pot_, m_vm_pot_, v_vm_pot_;
     std::vector<float> bias_, m_bias_, v_bias_;
     std::vector<float> var_fp_, m_var_, v_var_;
+    std::vector<uint16_t> t_vm_mob_, t_vm_pot_, t_bias_, t_var_;
 
     std::array<double, kNumStages> stage_scale_{};
     std::array<double, kNumStages> stage_bias_off_{};

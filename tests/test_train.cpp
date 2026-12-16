@@ -2950,10 +2950,77 @@ static void test_eofm_trainer_all() {
                 ev_chk.unmake_pass();
             }
         }
+        // Verify train_faithful_sigma_oof escapes <0.04 floor trap when r1_sq is large
+        {
+            EoFmTrainer tr_sig(0xE6B8888ULL);
+            std::fill(tr_sig.mut_s2_glob().begin(), tr_sig.mut_s2_glob().end(), 0.5f);
+            std::vector<uint64_t> val_idx;
+            const size_t n_v = std::min<size_t>(64u, static_cast<size_t>(rv2.size()));
+            for (size_t i = 0; i < n_v; ++i) val_idx.push_back(i);
+            EoFmTrainConfig scfg = ec;
+            scfg.sigma_epochs = 2;
+            scfg.batch_size   = 32;
+            (void)tr_sig.train_faithful_sigma_oof(rv2, val_idx, scfg, 0.0005f);
+            bool any_above = false;
+            for (float v : tr_sig.var_fp()) {
+                if (v > 0.0006f) { any_above = true; break; }
+            }
+            assert(any_above);
+            const auto& ct_s = EoFmTrainer::canon_tables();
+            bool sum_escaped = false;
+            for (uint64_t idx : val_idx) {
+                const auto& sm = rv2.at(idx);
+                const auto fc = tr_sig.forward_fp32(sm.P, sm.O, static_cast<int>(sm.ply), scfg, 0ULL);
+                const size_t base = static_cast<size_t>(fc.st) * ct_s.num_s1_gz2;
+                double s2v = 0.0;
+                for (int p = 0; p < EoFmTrainer::kNumS1Inst; ++p) {
+                    s2v += static_cast<double>(tr_sig.var_fp()[base + fc.s1_gz2[p]]);
+                }
+                if (s2v > 0.04) { sum_escaped = true; break; }
+            }
+            assert(sum_escaped);
+        }
+
         rv2.close();
     }
     std::remove(ring_p.c_str());
     std::remove(p2z_p.c_str());
+
+    // 4b. Rare-state first-step update must NOT overshoot (>1.05 * lr) after >200 steps
+    {
+        EoFmTrainer tr_rare(0xE6B9999ULL);
+        EoFmTrainConfig rc{};
+        rc.fm_enabled       = false;
+        rc.num_threads      = 1;
+        rc.lr               = 0.01f;
+        rc.lin_lr_mult      = 1.0f;
+        rc.smooth_alpha_lin = 0.0f;
+        std::vector<Sample32> b_common(1, batch[0]);
+        for (int step = 0; step < 220; ++step) {
+            (void)tr_rare.train_step(b_common, rc, nullptr, 0x300ULL + static_cast<uint64_t>(step));
+        }
+        const auto& ct_r = EoFmTrainer::canon_tables();
+        size_t k_rare = SIZE_MAX;
+        Sample32 s_rare{};
+        for (const auto& cand : batch) {
+            const auto fc = tr_rare.forward_fp32(cand.P, cand.O, static_cast<int>(cand.ply), rc, 0ULL);
+            const size_t base = static_cast<size_t>(fc.st) * ct_r.num_s1_d4;
+            for (int p = 0; p < EoFmTrainer::kNumS1Inst; ++p) {
+                const size_t k = base + fc.s1_d4[p];
+                if (tr_rare.w_fine()[k] == 0.0f) {
+                    k_rare = k;
+                    s_rare = cand;
+                    break;
+                }
+            }
+            if (k_rare != SIZE_MAX) break;
+        }
+        assert(k_rare != SIZE_MAX);
+        std::vector<Sample32> b_rare(1, s_rare);
+        (void)tr_rare.train_step(b_rare, rc, nullptr, 0x400ULL);
+        const float dw = std::abs(tr_rare.w_fine()[k_rare]);
+        assert(dw > 0.0f && dw <= rc.lr * 1.05f);
+    }
 
     std::printf("[PASS] Phase E8-A P2-HPF-EOFM (5-level FD max_rel=%.2e < 1e-3, GxZ2+D4 sym==0, var>0, 1T==4T=%.1e, QuantGate PASS)\n",
                 max_rel, diff14);
