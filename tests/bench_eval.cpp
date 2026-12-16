@@ -52,6 +52,17 @@ struct TraceOp {
     uint8_t  sq;
     uint8_t  ply;
     Kind     kind;
+    uint64_t parent_P = 0ULL;
+    uint64_t parent_O = 0ULL;
+};
+
+template <typename E, bool = search::detail::has_reg_diff_v<E>>
+struct BenchD1State {
+    using type = int;
+};
+template <typename E>
+struct BenchD1State<E, true> {
+    using type = typename E::PreInvertedState;
 };
 
 static std::vector<std::pair<Board, int>> make_search_positions(size_t count, int target_ply, uint64_t seed) {
@@ -103,7 +114,7 @@ static void record_tree(Board b, int ply, int depth, int& eval_count, int max_ev
             uint64_t fl = bb::calc_flip(b.P, b.O, sq);
             Board nxt = apply_move(b, sq, fl);
             ops.push_back(TraceOp{nxt.P, nxt.O, fl, static_cast<uint8_t>(sq),
-                                  static_cast<uint8_t>(ply + 1), TraceOp::LEAF_MOVE_EVAL});
+                                  static_cast<uint8_t>(ply + 1), TraceOp::LEAF_MOVE_EVAL, b.P, b.O});
             ++eval_count;
         }
         return;
@@ -156,22 +167,29 @@ static double run_leaf_worker(const Eval& base_eval, const std::vector<TraceOp>&
     }
 
     auto execute_trace = [&](int64_t& acc) {
+        typename BenchD1State<Eval>::type d1_st{};
+        bool d1_dirty = true;
         for (const auto& op : ops) {
             switch (op.kind) {
                 case TraceOp::RESET:
                     if constexpr (Eval::kIncremental) ev.reset(op.P, op.O);
+                    d1_dirty = true;
                     break;
                 case TraceOp::PUSH_MOVE:
                     if constexpr (Eval::kIncremental) ev.make_move(op.P, op.O, op.sq, op.fl);
+                    d1_dirty = true;
                     break;
                 case TraceOp::POP_MOVE:
                     if constexpr (Eval::kIncremental) ev.unmake_move(op.P, op.O, op.sq, op.fl);
+                    d1_dirty = true;
                     break;
                 case TraceOp::PUSH_PASS:
                     if constexpr (Eval::kIncremental) ev.make_pass();
+                    d1_dirty = true;
                     break;
                 case TraceOp::POP_PASS:
                     if constexpr (Eval::kIncremental) ev.unmake_pass();
+                    d1_dirty = true;
                     break;
                 case TraceOp::LEAF_MOVE_EVAL: {
                     if (with_tt_sim) {
@@ -185,15 +203,17 @@ static double run_leaf_worker(const Eval& base_eval, const std::vector<TraceOp>&
                     if constexpr (Eval::kIncremental) {
                         if constexpr (search::detail::has_reg_diff_v<Eval>) {
                             if (d1_child_leaf) {
-                                typename Eval::PreInvertedState d1_st{};
-                                ev.prepare_d1_state(d1_st);
+                                if (d1_dirty) {
+                                    ev.prepare_d1_state(d1_st);
+                                    d1_dirty = false;
+                                }
                                 const EvalOutput eo = ev.evaluate_d1_child(
                                     d1_st, op.sq, op.fl, op.P, op.O, op.ply, -32000, 32000, 0, false, ~0ULL);
                                 acc += eo.score + static_cast<int64_t>(eo.sigma);
                                 break;
                             }
                         }
-                        ev.make_move(0ULL, 0ULL, op.sq, op.fl);
+                        ev.make_move(op.parent_P, op.parent_O, op.sq, op.fl);
                         EvalOutput eo{};
                         if constexpr (search::detail::has_cascade_fg_v<Eval>) {
                             if (cascade_fg_leaf) {
@@ -207,7 +227,7 @@ static double run_leaf_worker(const Eval& base_eval, const std::vector<TraceOp>&
                             (void)cascade_fg_leaf;
                             eo = ev.evaluate(op.P, op.O, op.ply);
                         }
-                        ev.unmake_move(0ULL, 0ULL, op.sq, op.fl);
+                        ev.unmake_move(op.parent_P, op.parent_O, op.sq, op.fl);
                         acc += eo.score + static_cast<int64_t>(eo.sigma);
                     } else {
                         (void)cascade_fg_leaf;
@@ -299,10 +319,13 @@ static BenchRow benchmark_evaluator(const char* name, double footprint_kib, cons
     row.lat_4t_tt_ns = run_4t_leaf(true);
 
     // 3. Real SearchEngine<Eval> NPS (1T vs 4T independent self-play)
-    MpcTable empty_mpc;
+    MpcTable bench_mpc;
+    if (fast_gate_on) {
+        (void)bench_mpc.load_csv("data/mpc_default.csv");
+    }
     auto measure_search_1t = [&](int depth, const std::vector<std::pair<Board, int>>& positions) -> double {
         TranspositionTable tt(64);
-        SearchEngine<Eval> engine(tt, fast_gate_on ? &empty_mpc : nullptr, ev);
+        SearchEngine<Eval> engine(tt, fast_gate_on ? &bench_mpc : nullptr, ev);
         SearchConfig cfg{};
         cfg.max_depth = depth;
         cfg.endgame_exact_empties = 0;
@@ -334,7 +357,7 @@ static BenchRow benchmark_evaluator(const char* name, double footprint_kib, cons
         for (int t = 0; t < 4; ++t) {
             ths[t] = std::thread([&, t]() {
                 TranspositionTable tt(64);
-                SearchEngine<Eval> engine(tt, fast_gate_on ? &empty_mpc : nullptr, ev);
+                SearchEngine<Eval> engine(tt, fast_gate_on ? &bench_mpc : nullptr, ev);
                 SearchConfig cfg{};
                 cfg.max_depth = depth;
                 cfg.endgame_exact_empties = 0;
@@ -392,11 +415,13 @@ int main(int argc, char** argv) {
     std::string eofm_fg_path;
     std::string p2core_weights_path;
     std::string p2core_v2_weights_path;
+    std::string p2core_v3_weights_path;
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--eofm-weights") == 0)      eofm_weights_path      = argv[i + 1];
         if (std::strcmp(argv[i], "--eofm-fg") == 0)           eofm_fg_path           = argv[i + 1];
         if (std::strcmp(argv[i], "--p2core-weights") == 0)    p2core_weights_path    = argv[i + 1];
         if (std::strcmp(argv[i], "--p2core-v2-weights") == 0) p2core_v2_weights_path = argv[i + 1];
+        if (std::strcmp(argv[i], "--p2core-v3-weights") == 0) p2core_v3_weights_path = argv[i + 1];
     }
 
     std::printf("Preparing Neoverse N1 Eval Microbenchmark...\n");
@@ -486,8 +511,59 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "Failed to load --p2core-v2-weights '%s'\n", p2core_v2_weights_path.c_str());
             return 1;
         }
+    } else {
+        Rng64 p2rng_v2(0xC02E0260ULL);
+        for (int st = 0; st < P2CoreV2Eval::kMaxStages; ++st) {
+            auto& tab = w_p2core_v2_60->stages[static_cast<size_t>(st)];
+            for (int i = 0; i < P2CoreV2Eval::kTotalStates; ++i) {
+                tab.w[i] = static_cast<int16_t>(static_cast<int64_t>(p2rng_v2.next() % 1025ULL) - 512);
+            }
+            for (int i = 0; i < P2CoreV2Eval::kSurplusStates; ++i) {
+                tab.surplus[i] = static_cast<int16_t>(static_cast<int64_t>(p2rng_v2.next() % 513ULL) - 256);
+            }
+        }
+        w_p2core_v2_60->symmetrize();
     }
     P2CoreV2Eval p2core_v2_60_lin_eval(w_p2core_v2_60, false, false);
+
+    auto w_p2core_v3_60 = std::make_shared<P2CoreV3Eval::Weights>(P2CoreV3Eval::kMaxStages);
+    if (!p2core_v3_weights_path.empty()) {
+        if (!w_p2core_v3_60->load(p2core_v3_weights_path)) {
+            std::fprintf(stderr, "Failed to load --p2core-v3-weights '%s'\n", p2core_v3_weights_path.c_str());
+            return 1;
+        }
+    } else {
+        Rng64 p2rng_v3(0xC02E0360ULL);
+        for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
+            auto& tab = w_p2core_v3_60->stages[static_cast<size_t>(st)];
+            for (int i = 0; i < P2CoreV3Eval::kV3NumI8States; ++i) {
+                tab.w_i8[i] = static_cast<int8_t>(static_cast<int64_t>(p2rng_v3.next() % 65ULL) - 32);
+            }
+            for (int i = 0; i < P2CoreV3Eval::kV3NumI16States; ++i) {
+                tab.w_i16[i] = static_cast<int16_t>(static_cast<int64_t>(p2rng_v3.next() % 1025ULL) - 512);
+            }
+            for (int i = 0; i < P2CoreV3Eval::kSurplusStates; ++i) {
+                tab.surplus[i] = static_cast<int16_t>(static_cast<int64_t>(p2rng_v3.next() % 513ULL) - 256);
+            }
+            for (int i = 0; i < P2CoreV3Eval::kParityStates; ++i) {
+                tab.parity_lut[i] = static_cast<int16_t>(static_cast<int64_t>(p2rng_v3.next() % 257ULL) - 128);
+            }
+            for (int i = 0; i < P2CoreV3Eval::kPotMobStates; ++i) {
+                tab.potmob_diff[i] = static_cast<int16_t>(static_cast<int64_t>(p2rng_v3.next() % 257ULL) - 128);
+            }
+            for (int i = 0; i < P2CoreV3Eval::kEdgeStabStates; ++i) {
+                tab.edge_stab_diff[i] = static_cast<int16_t>(static_cast<int64_t>(p2rng_v3.next() % 257ULL) - 128);
+            }
+            tab.qb_enabled = 1u;
+            for (int i = 0; i < P2CoreV3Eval::kQuadBilinearDim; ++i) {
+                const int q = static_cast<int>(p2rng_v3.next() % 81ULL) - 40;
+                tab.qb_w[i] = static_cast<float>(q) * 0.001f;
+            }
+        }
+        w_p2core_v3_60->symmetrize();
+    }
+    P2CoreV3Eval p2core_v3_60_lin_eval(w_p2core_v3_60, false, false);
+    P2CoreV3Eval p2core_v3_60_full_eval(w_p2core_v3_60, true, false);
 
     // Measure empirical Gate-1 / Gate-2 / Stage-3 breakdown across the leaf trace for EO-FM 50 (FG ON)
     {
@@ -502,12 +578,12 @@ int main(int argc, char** argv) {
                 case TraceOp::PUSH_PASS:  probe.make_pass(); break;
                 case TraceOp::POP_PASS:   probe.unmake_pass(); break;
                 case TraceOp::LEAF_MOVE_EVAL: {
-                    probe.make_move(0ULL, 0ULL, op.sq, op.fl);
+                    probe.make_move(op.parent_P, op.parent_O, op.sq, op.fl);
                     bool hit = false;
                     uint8_t stg = 0;
                     const int a = static_cast<int>(((acc * 37LL + static_cast<int64_t>(op.sq) * 131LL) & 4095LL)) - 2048;
                     const auto eo = probe.evaluate_cascade_lazy(op.P, op.O, op.ply, ~0ULL, a, a + 1, 0, hit, &stg);
-                    probe.unmake_move(0ULL, 0ULL, op.sq, op.fl);
+                    probe.unmake_move(op.parent_P, op.parent_O, op.sq, op.fl);
                     acc += eo.score + static_cast<int64_t>(eo.sigma);
                     if (stg == 1u) ++g1;
                     else if (stg == 2u) ++g2;
@@ -532,6 +608,7 @@ int main(int argc, char** argv) {
     const double p2core_kib   = static_cast<double>(w_p2core->memory_bytes()) / 1024.0;
     const double p2core60_kib    = static_cast<double>(w_p2core60->memory_bytes()) / 1024.0;
     const double p2core_v2_60_kib = static_cast<double>(w_p2core_v2_60->memory_bytes()) / 1024.0;
+    const double p2core_v3_60_kib = static_cast<double>(w_p2core_v3_60->memory_bytes()) / 1024.0;
 
     std::vector<BenchRow> rows;
     rows.push_back(benchmark_evaluator("MobilityEval",     0.0,          mob_eval,          leaf_ops, actual_evals, pos_d6, pos_d8));
@@ -546,6 +623,9 @@ int main(int argc, char** argv) {
     rows.push_back(benchmark_evaluator("P2Core-Lin (d1)",  p2core_kib,   p2core_lin_eval,   leaf_ops, actual_evals, pos_d6, pos_d8, false, true));
     rows.push_back(benchmark_evaluator("P2Core-Full",      p2core_kib,       p2core_full_eval,      leaf_ops, actual_evals, pos_d6, pos_d8, false));
     rows.push_back(benchmark_evaluator("P2CoreV2-Lin (60st)", p2core_v2_60_kib, p2core_v2_60_lin_eval, leaf_ops, actual_evals, pos_d6, pos_d8, false));
+    rows.push_back(benchmark_evaluator("P2CoreV3-Lin (60st)", p2core_v3_60_kib, p2core_v3_60_lin_eval, leaf_ops, actual_evals, pos_d6, pos_d8, false, false));
+    rows.push_back(benchmark_evaluator("P2CoreV3-Lin (d1)",   p2core_v3_60_kib, p2core_v3_60_lin_eval, leaf_ops, actual_evals, pos_d6, pos_d8, false, true));
+    rows.push_back(benchmark_evaluator("P2CoreV3-Full (60st)",p2core_v3_60_kib, p2core_v3_60_full_eval,leaf_ops, actual_evals, pos_d6, pos_d8, false, false));
 
     std::printf("\n=========================================================================================================\n");
     std::printf("Model                   Size(KiB) | Leaf1T(ns)  Leaf4T(ns)  4T+TT(ns) (Deg) |  d6 1T/4T (kNPS)  |  d8 1T/4T (kNPS)\n");

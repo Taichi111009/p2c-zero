@@ -3,7 +3,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
+#include <thread>
+#include <type_traits>
+#include <vector>
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
@@ -21,6 +25,7 @@ struct alignas(64) TTBucket {
     uint64_t data[4];
 };
 static_assert(sizeof(TTBucket) == 64, "TTBucket must be 64 bytes");
+static_assert(std::is_trivially_copyable_v<TTBucket>, "TTBucket must be trivially copyable");
 
 struct TTData {
     int16_t score_lo;
@@ -62,12 +67,30 @@ public:
     }
 
     void clear() noexcept {
-        for (size_t i = 0; i < num_buckets_; ++i) {
-            for (int w = 0; w < 4; ++w) {
-                __atomic_store_n(&buckets_[i].key_xor_data[w], 0ULL, __ATOMIC_RELAXED);
-                __atomic_store_n(&buckets_[i].data[w], 0ULL, __ATOMIC_RELAXED);
-            }
+        if (num_buckets_ > 0u) {
+            std::memset(buckets_.data(), 0, num_buckets_ * sizeof(TTBucket));
         }
+    }
+
+    void clear(int num_threads) noexcept {
+        if (num_buckets_ == 0u) return;
+        if (num_threads <= 1 || num_buckets_ < 65536u) {
+            std::memset(buckets_.data(), 0, num_buckets_ * sizeof(TTBucket));
+            return;
+        }
+        const size_t nth = static_cast<size_t>(std::min<size_t>(static_cast<size_t>(num_threads), num_buckets_));
+        std::vector<std::thread> ths;
+        ths.reserve(nth - 1u);
+        auto worker = [&](size_t tid) noexcept {
+            const size_t b0 = (num_buckets_ * tid) / nth;
+            const size_t b1 = (num_buckets_ * (tid + 1u)) / nth;
+            if (b1 > b0) {
+                std::memset(buckets_.data() + b0, 0, (b1 - b0) * sizeof(TTBucket));
+            }
+        };
+        for (size_t t = 1u; t < nth; ++t) ths.emplace_back(worker, t);
+        worker(0u);
+        for (auto& th : ths) th.join();
     }
 
     size_t bucket_index(uint64_t key) const noexcept {

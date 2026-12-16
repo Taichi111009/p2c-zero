@@ -326,6 +326,44 @@ static void test_tt_semantics() {
         assert(got.depth == 2 && got.best_move == 23);
     }
 
+    // 13. Parallel clear(num_threads) on large (>=65536 buckets) and small tables
+    {
+        TranspositionTable ptt = TranspositionTable::with_buckets(65536);
+        std::vector<uint64_t> pkeys;
+        pkeys.reserve(256);
+        for (int i = 0; i < 256; ++i) {
+            const uint64_t hk = hash_board(0x400000000ULL + static_cast<uint64_t>(i) * 19ULL,
+                                           0x800000000ULL + static_cast<uint64_t>(i) * 37ULL);
+            pkeys.push_back(hk);
+            ptt.store_st(hk, 10, false, 1, static_cast<int16_t>(-100 + i), static_cast<int16_t>(100 + i),
+                         static_cast<uint8_t>(i & 63), static_cast<uint8_t>(i & 15), static_cast<uint8_t>(i & 31));
+            TTData got{};
+            assert(ptt.probe(hk, got));
+        }
+        ptt.clear(4);
+        TTData got{};
+        for (uint64_t hk : pkeys) {
+            assert(!ptt.probe(hk, got));
+            assert(!ptt.probe_st(hk, got));
+        }
+        for (int i = 0; i < 256; ++i) {
+            const uint64_t hk = pkeys[static_cast<size_t>(i)];
+            ptt.store(hk, 12, true, 0, static_cast<int16_t>(-50 + i), static_cast<int16_t>(50 + i),
+                      static_cast<uint8_t>((i + 5) & 63), static_cast<uint8_t>(i & 15), static_cast<uint8_t>(i & 31));
+            assert(ptt.probe_st(hk, got));
+            assert(got.depth == 12 && got.is_exact &&
+                   got.score_lo == static_cast<int16_t>(-50 + i) &&
+                   got.score_hi == static_cast<int16_t>(50 + i) &&
+                   got.best_move == static_cast<uint8_t>((i + 5) & 63));
+        }
+
+        TranspositionTable stt = TranspositionTable::with_buckets(16);
+        stt.store_st(pkeys[0], 8, false, 0, -10, 10, 19, 1, 1);
+        assert(stt.probe(pkeys[0], got));
+        stt.clear(4);
+        assert(!stt.probe(pkeys[0], got));
+    }
+
     std::printf("[PASS] TranspositionTable lock-free 64B SoA bucket, ST NEON probe, cost5, gen4, Exact protection, E18-A rescue\n");
 }
 
