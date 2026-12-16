@@ -5647,7 +5647,7 @@ public:
                         const double err = std::abs(pred - vc.target);
                         la += err;
                         ls += err * err;
-                        if (vc.ply >= 30 && vc.ply <= 40) {
+                        if (vc.ply >= 30 && vc.ply <= 39) {
                             lm += err;
                             ++lmn;
                         }
@@ -5788,7 +5788,6 @@ public:
                     if (bw > 0.0) {
                         const double mean_err = bsum / bw;
                         qw->stages[static_cast<size_t>(st_id)].linear_bias += static_cast<int32_t>(std::llround(mean_err * EvalT::kWeightScaleQ3));
-                        stages[static_cast<size_t>(st_id)].bias += static_cast<float>(mean_err);
                     }
                 }
             });
