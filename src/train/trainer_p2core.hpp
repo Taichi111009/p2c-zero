@@ -1364,12 +1364,9 @@ public:
             return static_cast<float>(bs.hub_ratio) * d_hub + static_cast<float>(bs.wdl_ratio) * d_wdl;
         };
 
-        const uint64_t recent_start = (cfg.recent_window > 0 && total_n > cfg.recent_window)
-            ? (total_n - cfg.recent_window) : 0ULL;
+        const uint64_t recent_start = (cfg.recent_window > 0 && N123 > cfg.recent_window)
+            ? (N123 - cfg.recent_window) : 0ULL;
 
-        const uint64_t off1 = (N1 + 1ULL) >> 1;
-        const uint64_t off2 = off1 + ((N2 + 1ULL) >> 1);
-        const uint64_t off3 = off2 + ((N2b + 1ULL) >> 1);
         for (uint64_t i = 0; i < total_n; ++i) {
             const Sample32& s = at_merged(i);
             if (s.weight_q8 == 0u || (s.P == 0ULL && s.O == 0ULL)) continue;
@@ -1383,12 +1380,25 @@ public:
                     : (from_extra
                         ? extra_ring->logical_to_physical(start2 + (i - N1))
                         : ring.logical_to_physical(i)));
-            const uint64_t pair_id = from_dag
-                ? (off3 + (phys >> 1))
-                : (from_extra2
-                    ? (off2 + (phys >> 1))
-                    : (from_extra ? (off1 + (phys >> 1)) : (phys >> 1)));
-            const uint64_t h = splitmix64(pair_id ^ 0x9E3779B97F4A7C15ULL);
+            const uint64_t ring_base = from_dag ? N123 : (from_extra2 ? N12 : (from_extra ? N1 : 0ULL));
+            const uint64_t ring_end  = from_dag ? total_n : (from_extra2 ? N123 : (from_extra ? N12 : N1));
+            const bool has_prev_in_ring = (i > ring_base);
+            const bool has_next_in_ring = (i + 1ULL < ring_end);
+
+            uint64_t split_P = s.P;
+            uint64_t split_O = s.O;
+            if (((phys & 1ULL) == 1ULL) && has_prev_in_ring &&
+                ((s.flags & S32_PAIR_SECOND) != 0u) && s.pair_salt != 0u) {
+                const Sample32& sp = at_merged(i - 1ULL);
+                if (((sp.flags & S32_PAIR_FIRST) != 0u) &&
+                    sp.weight_q8 > 0u && sp.pair_salt == s.pair_salt &&
+                    sp.ply == s.ply && std::abs(static_cast<int>(sp.root_q_q8) - static_cast<int>(s.root_q_q8)) >= 256) {
+                    split_P = sp.P;
+                    split_O = sp.O;
+                }
+            }
+
+            const uint64_t h = hash_board_d4_canonical(split_P, split_O);
             const int ts_bk = sample_ts_bound_kind(s);
             const bool is_val = (from_dag || ts_bk == 1 || ts_bk == -1) ? false : ((h % 20ULL) == 0ULL);
             const bool replace_by_dag = (!from_dag && N3 > 0ULL && cfg.dag_replace_ply > 0 &&
@@ -1401,16 +1411,11 @@ public:
                     val_idx.push_back(i);
                 } else {
                     train_idx.push_back(i);
-                    if (i >= recent_start) recent_idx.push_back(i);
-                    else                   old_idx.push_back(i);
+                    if (!from_dag && i >= recent_start) recent_idx.push_back(i);
+                    else                                old_idx.push_back(i);
                 }
             }
             // Detect valid Sample32Pair at even physical index within its own logical ring (never cross write_pos or ring boundary)
-            const bool has_next_in_ring = from_dag
-                ? (i + 1ULL < total_n)
-                : (from_extra2
-                    ? (i + 1ULL < N123)
-                    : (from_extra ? (i + 1ULL < N12) : (i + 1ULL < N1)));
             const bool is_pair_head = ((phys & 1ULL) == 0ULL) && has_next_in_ring &&
                                       ((s.flags & S32_PAIR_FIRST) != 0u) && s.pair_salt != 0u;
             if (is_pair_head) {

@@ -1361,6 +1361,8 @@ inline int cmd_train_eg_mo_v1(const ArgParser& ap) {
     std::vector<MoSample> val;
     pool.reserve(target_pool);
     val.reserve(val_target);
+    std::unordered_set<uint64_t> seen_keys;
+    seen_keys.reserve(target_pool + val_target);
 
     const size_t max_draws = (target_pool + val_target) * 10u;
     size_t drawn = 0u;
@@ -1378,16 +1380,21 @@ inline int cmd_train_eg_mo_v1(const ArgParser& ap) {
             if (ts_bk == 1 || ts_bk == -1) continue;
             const int emp = 64 - p2c::bb::popcount(s.P | s.O);
             if (emp < 6 || emp > 26) continue;
+            const uint64_t key = p2c::hash_board_d4_canonical(s.P, s.O);
+            const bool is_val = ((key % 20ULL) == 0ULL);
+            if (is_val) {
+                if (val.size() >= val_target) continue;
+            } else {
+                if (pool.size() >= target_pool) continue;
+            }
+            if (!seen_keys.insert(key).second) continue;
             const int16_t raw_q8 = (s.flags & p2c::S32_ENDGAME_EXACT)
                 ? s.td_anchor_q8
                 : ((s.td_anchor_q8 != 0) ? s.td_anchor_q8 : s.leaf_val_q8);
             const float y = static_cast<float>(std::clamp(p2c::q8_to_discs(raw_q8), -64.0, 64.0));
             const MoSample ms{s.P, s.O, y, static_cast<uint8_t>(emp), static_cast<uint8_t>(emp & 1)};
-            if (val.size() < val_target && ((drawn + pool.size()) % 17u) == 0u) {
-                val.push_back(ms);
-            } else if (pool.size() < target_pool) {
-                pool.push_back(ms);
-            }
+            if (is_val) val.push_back(ms);
+            else        pool.push_back(ms);
             if (pool.size() >= target_pool && val.size() >= val_target) break;
         }
     }
@@ -1706,8 +1713,8 @@ inline int cmd_train_eg_mo_v3(const ArgParser& ap) {
             const int emp = 64 - p2c::bb::popcount(s.P | s.O);
             if (emp < 10 || emp > 28) continue;
 
-            const uint64_t key = p2c::hash_board(s.P, s.O);
-            const bool is_val = (((key >> 1) % 20ULL) == 0ULL);
+            const uint64_t key = p2c::hash_board_d4_canonical(s.P, s.O);
+            const bool is_val = ((key % 20ULL) == 0ULL);
             if (is_val) {
                 if (val_samples.size() >= kMaxVal) continue;
             } else {
@@ -2033,8 +2040,8 @@ inline int cmd_train_mid_mo(const ArgParser& ap) {
             if (ply < 0 || ply > 59) continue;
 
             const int st = p2c::eval::MidMoEval::stage_of_ply(ply);
-            const uint64_t key = p2c::hash_board(s.P, s.O);
-            const bool is_val = (!rsrc.is_dag) && (((key >> 1) % 20ULL) == 0ULL);
+            const uint64_t key = p2c::hash_board_d4_canonical(s.P, s.O);
+            const bool is_val = (!rsrc.is_dag) && ((key % 20ULL) == 0ULL);
             if (is_val) {
                 if (val_samples[static_cast<size_t>(st)].size() >= kMaxValPerStage) continue;
             } else {

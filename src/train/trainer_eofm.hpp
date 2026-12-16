@@ -1741,17 +1741,22 @@ public:
             ? ((cfg.recent_window > 0ULL) ? std::min(total_sz, cfg.recent_window) : std::max<uint64_t>(2ULL, total_sz / 5ULL))
             : 0ULL;
 
-        auto split_is_val = [](uint64_t pair_id) noexcept -> bool {
-            uint64_t z = pair_id * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL;
-            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-            return ((z ^ (z >> 31)) % 100ULL) < 3ULL;
-        };
-
         for (uint64_t i = 0; i < total_sz; ++i) {
             const Sample32& s = ring.at(i);
             if (s.weight_q8 == 0u) continue;
-            const bool is_val = split_is_val(i >> 1);
+            uint64_t split_P = s.P;
+            uint64_t split_O = s.O;
+            if ((i & 1ULL) == 1ULL && i > 0ULL && (s.flags & S32_PAIR_SECOND) != 0u && s.pair_salt != 0u) {
+                const Sample32& sp = ring.at(i - 1ULL);
+                if ((sp.flags & S32_PAIR_FIRST) != 0u && sp.pair_salt == s.pair_salt && sp.weight_q8 > 0u) {
+                    const double dy = std::abs(q8_to_discs(sp.root_q_q8) - q8_to_discs(s.root_q_q8));
+                    if (dy >= 0.5 && dy <= 8.0) {
+                        split_P = sp.P;
+                        split_O = sp.O;
+                    }
+                }
+            }
+            const bool is_val = (hash_board_d4_canonical(split_P, split_O) % 100ULL) < 3ULL;
             const uint64_t age = (i < wp) ? (wp - i) : (wp + cap - i);
             const bool is_recent = (eff_recent_win > 0ULL) && !is_val && (age >= 1ULL) && (age <= eff_recent_win);
             if (is_val) {

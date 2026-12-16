@@ -5510,10 +5510,36 @@ static void test_p1_ring_wrap_and_eofm_p2zero() {
         {
             MmapRingBufferV2 rw;
             assert(rw.open(wrap_p, 16ULL, true, false));
-            Board b = Board::initial();
-            auto mk_s = [&](int tag) {
+            // Generate distinct boards: 1 guaranteed Val ((h % 20)==0) and 15 Train ((h % 20)!=0)
+            std::vector<Board> dboards;
+            Board val_b{};
+            bool has_val_b = false;
+            for (uint64_t g = 0; dboards.size() < 16u && g < 500u; ++g) {
+                Board b = Board::initial();
+                uint64_t rng = 0xD4160001ULL + g * 1315423911ULL;
+                for (int mv = 0; mv < 12; ++mv) {
+                    const uint64_t m = bb::get_moves(b.P, b.O);
+                    if (!m) break;
+                    const int cnt = bb::popcount(m);
+                    rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+                    int pick = static_cast<int>((rng >> 32) % static_cast<uint64_t>(cnt));
+                    uint64_t mm = m;
+                    while (pick-- > 0) mm &= (mm - 1ULL);
+                    const int sq = bb::ctz(mm);
+                    b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                }
+                const uint64_t h = hash_board_d4_canonical(b.P, b.O);
+                if ((h % 20ULL) == 0ULL) {
+                    if (!has_val_b) { val_b = b; has_val_b = true; }
+                } else if (dboards.size() < 15u) {
+                    dboards.push_back(b);
+                }
+                if (has_val_b && dboards.size() == 15u) break;
+            }
+            assert(has_val_b && dboards.size() == 15u);
+            auto mk_s = [&](const Board& bd, int tag) {
                 Sample32 s{};
-                s.P = b.P; s.O = b.O;
+                s.P = bd.P; s.O = bd.O;
                 s.ply = 12; s.depth_eff = 8; s.weight_q8 = 256;
                 s.root_q_q8 = static_cast<int16_t>(tag * 256);
                 s.leaf_val_q8 = s.root_q_q8;
@@ -5521,11 +5547,13 @@ static void test_p1_ring_wrap_and_eofm_p2zero() {
                 return s;
             };
             // Write 2 pairs + 13 singles -> total 17 slots on cap=16 -> wrapped with write_pos = 1 (odd!)
-            std::vector<Sample32> s1(1, mk_s(1));
-            std::vector<std::pair<Sample32, Sample32>> p1(2, std::make_pair(mk_s(2), mk_s(-2)));
+            std::vector<Sample32> s1(1, mk_s(val_b, 1));
+            std::vector<std::pair<Sample32, Sample32>> p1;
+            p1.emplace_back(mk_s(dboards[0], 2), mk_s(dboards[1], -2));
+            p1.emplace_back(mk_s(dboards[2], 2), mk_s(dboards[3], -2));
             rw.append_samples(s1, p1);
             std::vector<Sample32> s2;
-            for (int k = 0; k < 12; ++k) s2.push_back(mk_s((k % 5) - 2));
+            for (int k = 0; k < 12; ++k) s2.push_back(mk_s(dboards[static_cast<size_t>(3 + k)], (k % 5) - 2));
             std::vector<std::pair<Sample32, Sample32>> empty_p;
             rw.append_samples(s2, empty_p);
             assert(rw.is_wrapped());
@@ -5557,12 +5585,31 @@ static void test_p1_ring_wrap_and_eofm_p2zero() {
         {
             MmapRingBufferV2 rw;
             assert(rw.open(eo_ring, 1024ULL, true, false));
-            Board b = Board::initial();
+            std::vector<Board> eboards;
+            eboards.reserve(1024);
+            for (uint64_t k = 0; k < 1024ULL; ++k) {
+                Board b = Board::initial();
+                uint64_t rng = 0xE0F00001ULL + k * 2685821657736338717ULL;
+                const int steps = 4 + static_cast<int>(k % 10ULL);
+                for (int mv = 0; mv < steps; ++mv) {
+                    const uint64_t m = bb::get_moves(b.P, b.O);
+                    if (!m) break;
+                    const int cnt = bb::popcount(m);
+                    rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+                    int pick = static_cast<int>((rng >> 32) % static_cast<uint64_t>(cnt));
+                    uint64_t mm = m;
+                    while (pick-- > 0) mm &= (mm - 1ULL);
+                    const int sq = bb::ctz(mm);
+                    b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                }
+                eboards.push_back(b);
+            }
             std::vector<Sample32> ss;
             ss.reserve(1024);
             for (int k = 0; k < 1024; ++k) {
                 Sample32 s{};
-                s.P = b.P; s.O = b.O;
+                s.P = eboards[static_cast<size_t>(k)].P;
+                s.O = eboards[static_cast<size_t>(k)].O;
                 s.ply = static_cast<uint8_t>(4 + (k % 10));
                 s.depth_eff = 6; s.weight_q8 = 256;
                 s.root_q_q8 = static_cast<int16_t>(((k % 3) - 1) * 256);
@@ -6063,6 +6110,107 @@ static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
     std::printf("[PASS] Phase E25 (RGSC PRB, PFSP, TreeStrap bounds, RCR ListCE, Zipf <=18e suppression)\n");
 }
 
+static void test_d4_canonical_split_and_no_leakage() {
+    // 1. hash_board_d4_canonical: 1000 boards x 8 D4 symmetries == identical, (O,P) != (P,O)
+    uint64_t rng = 0xD4CA401CULL;
+    auto nxt = [&]() -> uint64_t {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        return rng;
+    };
+    Board val_b{}, tr_b{};
+    bool found_val = false, found_tr = false;
+    int color_diff_cnt = 0;
+    for (int i = 0; i < 1000; ++i) {
+        Board b = Board::initial();
+        const int steps = 4 + (i % 30);
+        for (int mv = 0; mv < steps; ++mv) {
+            const uint64_t m = bb::get_moves(b.P, b.O);
+            if (!m) break;
+            const int cnt = bb::popcount(m);
+            int pick = static_cast<int>((nxt() >> 32) % static_cast<uint64_t>(cnt));
+            uint64_t mm = m;
+            while (pick-- > 0) mm &= (mm - 1ULL);
+            const int sq = bb::ctz(mm);
+            b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+        }
+        const uint64_t h0 = hash_board_d4_canonical(b.P, b.O);
+        for (int sym = 0; sym < 8; ++sym) {
+            const uint64_t Ps = eval::transform_bb(b.P, sym);
+            const uint64_t Os = eval::transform_bb(b.O, sym);
+            assert(hash_board_d4_canonical(Ps, Os) == h0);
+        }
+        if (b.P != b.O && hash_board_d4_canonical(b.O, b.P) != h0) {
+            ++color_diff_cnt;
+        }
+        if (!found_val && (h0 % 100ULL) < 3ULL && (h0 % 20ULL) == 0ULL) {
+            val_b = b; found_val = true;
+        }
+        if (!found_tr && (h0 % 100ULL) >= 3ULL && (h0 % 20ULL) != 0ULL) {
+            tr_b = b; found_tr = true;
+        }
+    }
+    assert(color_diff_cnt >= 990);
+    assert(found_val && found_tr);
+
+    // 2. D4-rotated copies of a board must NEVER split across Train and Val (P2CoreV3Trainer & EoFmTrainer)
+    const std::string rp = "/tmp/p2c_test_d4_noleak.ring";
+    const std::string p2z = "/tmp/p2c_test_d4_noleak.p2z";
+    const std::string ep2z = "/tmp/p2c_test_d4_noleak_eofm.p2z";
+    std::remove(rp.c_str()); std::remove(p2z.c_str()); std::remove(ep2z.c_str());
+    {
+        MmapRingBufferV2 rv2;
+        assert(rv2.open(rp, 2048ULL, true, false));
+        std::vector<Sample32> singles;
+        std::vector<std::pair<Sample32, Sample32>> empty_p;
+        auto push_orbit = [&](const Board& bd, int16_t val_q8) {
+            for (int sym = 0; sym < 8; ++sym) {
+                Sample32 s{};
+                s.P = eval::transform_bb(bd.P, sym);
+                s.O = eval::transform_bb(bd.O, sym);
+                s.ply = 20; s.depth_eff = 6; s.weight_q8 = 256;
+                s.root_q_q8 = val_q8; s.leaf_val_q8 = val_q8; s.td_anchor_q8 = val_q8;
+                singles.push_back(s);
+            }
+        };
+        // 2 Val orbits (16 samples) + 125 Train orbits (1000 samples) -> total 1016 >= 1000
+        push_orbit(val_b, 256);
+        push_orbit(val_b, -256);
+        for (int r = 0; r < 125; ++r) {
+            push_orbit(tr_b, static_cast<int16_t>((r % 3 - 1) * 256));
+        }
+        rv2.append_samples(singles, empty_p);
+        rv2.close();
+
+        assert(rv2.open(rp, 0ULL, false, true));
+        P2CoreTrainConfig pcfg{};
+        pcfg.num_threads   = 1;
+        pcfg.num_stages    = 60;
+        pcfg.use_pcg       = false;
+        pcfg.phase1_epochs = 1;
+        pcfg.batch_size    = 64;
+        pcfg.enable_qat    = false;
+        pcfg.train_nl_head = false;
+        pcfg.train_sigma   = false;
+        P2CoreV3Trainer ptr(0xD40001ULL);
+        const auto prep = ptr.train_from_ring_v2(rv2, p2z, pcfg);
+        assert(prep.saved);
+        assert(prep.val_count == 16ULL && prep.train_count == 1000ULL);
+
+        EoFmTrainConfig ecfg{};
+        ecfg.num_threads   = 1;
+        ecfg.phase1_epochs = 1;
+        ecfg.phase2_epochs = 0;
+        ecfg.batch_size    = 64;
+        EoFmTrainer etr(0xD40002ULL);
+        const auto erep = etr.train_from_ring_v2(rv2, ep2z, ecfg);
+        assert(erep.saved);
+        assert(erep.val_count == 16ULL && erep.train_count == 1000ULL);
+        rv2.close();
+    }
+    std::remove(rp.c_str()); std::remove(p2z.c_str()); std::remove(ep2z.c_str());
+    std::printf("[PASS] D4 canonical hash & zero Train/Val orbit leakage (P2CoreV3 + EoFm)\n");
+}
+
 } // namespace
 
 int main() {
@@ -6107,6 +6255,7 @@ int main() {
     test_p1_ring_wrap_and_eofm_p2zero();
     test_p2_quantize_and_pool_regressions();
     test_phase_e25_rgsc_pfsp_treestrap_rcr();
+    test_d4_canonical_split_and_no_leakage();
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }
