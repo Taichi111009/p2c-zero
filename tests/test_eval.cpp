@@ -629,7 +629,11 @@ void test_egmo_v2(const std::vector<SamplePos>& positions) {
     P2C_CHECK(mo.is_v2());
     P2C_CHECK(mo.weights_v2.byte_size() == 4u * 104976u);
 
-    const auto& cmap = EndgameMoEval::tables_v2().canon_map;
+    const auto& tbl2 = EndgameMoEval::tables_v2();
+    for (int p = 0; p < EndgameMoEval::kV2NumPatterns; ++p) {
+        P2C_CHECK(EndgameMoEval::kV2PatOff[static_cast<size_t>(p)] == tbl2.pat_offset[static_cast<size_t>(p)]);
+    }
+    const auto& cmap = tbl2.canon_map;
     uint64_t rng = 0xE6302026ULL;
     auto next_u64 = [&]() -> uint64_t {
         uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
@@ -892,7 +896,11 @@ void test_egmo_v3(const std::vector<SamplePos>& positions) {
     static_assert(EndgameMoEval::kV3NumStates == 91854);
     static_assert(EndgameMoEval::kV3Scale == 8);
 
-    const auto& cmap = EndgameMoEval::tables_v3().canon_map;
+    const auto& tbl3 = EndgameMoEval::tables_v3();
+    for (int p = 0; p < EndgameMoEval::kV3NumPatterns; ++p) {
+        P2C_CHECK(EndgameMoEval::kV3PatOff[static_cast<size_t>(p)] == tbl3.pat_offset[static_cast<size_t>(p)]);
+    }
+    const auto& cmap = tbl3.canon_map;
     uint64_t rng = 0xE6303026ULL;
     auto next_u64 = [&]() -> uint64_t {
         uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
@@ -2317,6 +2325,39 @@ int main() {
                 const EvalOutput es = ev_sig.evaluate_stateless(bP, bO, ply);
                 const EvalOutput ss = ev_sig.evaluate_scalar_ref(bP, bO, ply);
                 P2C_CHECK(es.score == ss.score && es.sigma == ss.sigma);
+
+                // Incremental reset + evaluate + evaluate_sigma_only + d1_child + 8-way D4 symmetry
+                ev_full.reset(bP, bO);
+                ev_sig.reset(bP, bO);
+                const EvalOutput inc_f10k = ev_full.evaluate(bP, bO, ply);
+                const EvalOutput inc_s10k = ev_sig.evaluate(bP, bO, ply);
+                P2C_CHECK(inc_f10k.score == sf.score && inc_f10k.sigma == 0u);
+                P2C_CHECK(inc_s10k.score == ss.score && inc_s10k.sigma == ss.sigma);
+                P2C_CHECK(ev_sig.evaluate_sigma_only(ply) == ss.sigma);
+                const uint64_t m10k = bb::get_moves(bP, bO);
+                if (m10k != 0ULL) {
+                    P2CoreV3Eval::PreInvertedState d1_f10k{}, d1_s10k{};
+                    ev_full.prepare_d1_state(d1_f10k);
+                    ev_sig.prepare_d1_state(d1_s10k);
+                    const int sq = bb::ctz(m10k);
+                    const uint64_t fl = bb::calc_flip(bP, bO, sq);
+                    const uint64_t cP = bO ^ fl;
+                    const uint64_t cO = bP ^ fl ^ (1ULL << sq);
+                    const int cply = std::min(59, ply + 1);
+                    const EvalOutput d1_ef = ev_full.evaluate_d1_child(d1_f10k, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false);
+                    const EvalOutput d1_es = ev_sig.evaluate_d1_child(d1_s10k, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false);
+                    const EvalOutput d1_ref = ev_sig.evaluate_scalar_ref(cP, cO, cply);
+                    P2C_CHECK(d1_ef.score == d1_ref.score && d1_ef.sigma == 0u);
+                    P2C_CHECK(d1_es.score == d1_ref.score && d1_es.sigma == 0u);
+                }
+                for (int sym = 0; sym < 8; ++sym) {
+                    const uint64_t Ps = transform_bb(bP, sym);
+                    const uint64_t Os = transform_bb(bO, sym);
+                    const EvalOutput df = ev_full.evaluate_stateless(Ps, Os, ply);
+                    const EvalOutput ds = ev_sig.evaluate_stateless(Ps, Os, ply);
+                    P2C_CHECK(df.score == sf.score && df.sigma == 0u);
+                    P2C_CHECK(ds.score == ss.score && ds.sigma == ss.sigma);
+                }
                 if (ef.score != el.score) ++diff_fl;
                 uint16_t eff3[P2CoreV3Eval::kNumPatterns];
                 P2CoreV3Eval::extract_indices(bP, bO, eff3);

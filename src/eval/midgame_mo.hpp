@@ -93,10 +93,11 @@ public:
 
     static int32_t evaluate_state_with_ptr(const EndgameMoEval::MoState3& st,
                                            const int8_t* w, int32_t b) noexcept {
-        const auto& tbl = EndgameMoEval::tables_v3();
-        const uint32_t* po = tbl.pat_offset.data();
-
         static_assert(kNumPatterns == 14, "Unrolled accumulator expects 14 patterns");
+        const int8_t* w0 = w + EndgameMoEval::kV3PatOff[0];
+        const int8_t* w1 = w + EndgameMoEval::kV3PatOff[4];
+        const int8_t* w2 = w + EndgameMoEval::kV3PatOff[8];
+        const int8_t* w3 = w + EndgameMoEval::kV3PatOff[10];
         int32_t s0 = b, s1 = 0, s2 = 0, s3 = 0;
 #if defined(__ARM_NEON) || defined(__aarch64__)
         const uint64x2_t q0 = vreinterpretq_u64_u16(st.lo);
@@ -106,39 +107,39 @@ public:
         const uint64_t u10 = vgetq_lane_u64(q1, 0);
         const uint64_t u11 = vgetq_lane_u64(q1, 1);
 
-        s0 += static_cast<int32_t>(w[po[0]  + static_cast<uint16_t>(u00)]);
-        s1 += static_cast<int32_t>(w[po[1]  + static_cast<uint16_t>(u00 >> 16)]);
-        s2 += static_cast<int32_t>(w[po[2]  + static_cast<uint16_t>(u00 >> 32)]);
-        s3 += static_cast<int32_t>(w[po[3]  + static_cast<uint16_t>(u00 >> 48)]);
+        s0 += static_cast<int32_t>(w0[static_cast<uint16_t>(u00)]);
+        s1 += static_cast<int32_t>(w0[static_cast<uint16_t>(u00 >> 16)]);
+        s2 += static_cast<int32_t>(w0[static_cast<uint16_t>(u00 >> 32)]);
+        s3 += static_cast<int32_t>(w0[static_cast<uint16_t>(u00 >> 48)]);
 
-        s0 += static_cast<int32_t>(w[po[4]  + static_cast<uint16_t>(u01)]);
-        s1 += static_cast<int32_t>(w[po[5]  + static_cast<uint16_t>(u01 >> 16)]);
-        s2 += static_cast<int32_t>(w[po[6]  + static_cast<uint16_t>(u01 >> 32)]);
-        s3 += static_cast<int32_t>(w[po[7]  + static_cast<uint16_t>(u01 >> 48)]);
+        s0 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01)]);
+        s1 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 16)]);
+        s2 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 32)]);
+        s3 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 48)]);
 
-        s0 += static_cast<int32_t>(w[po[8]  + static_cast<uint16_t>(u10)]);
-        s1 += static_cast<int32_t>(w[po[9]  + static_cast<uint16_t>(u10 >> 16)]);
-        s2 += static_cast<int32_t>(w[po[10] + static_cast<uint16_t>(u10 >> 32)]);
-        s3 += static_cast<int32_t>(w[po[11] + static_cast<uint16_t>(u10 >> 48)]);
+        s0 += static_cast<int32_t>(w2[static_cast<uint16_t>(u10)]);
+        s1 += static_cast<int32_t>(w2[static_cast<uint16_t>(u10 >> 16)]);
+        s2 += static_cast<int32_t>(w3[static_cast<uint16_t>(u10 >> 32)]);
+        s3 += static_cast<int32_t>(w3[static_cast<uint16_t>(u10 >> 48)]);
 
-        s0 += static_cast<int32_t>(w[po[12] + static_cast<uint16_t>(u11)]);
-        s1 += static_cast<int32_t>(w[po[13] + static_cast<uint16_t>(u11 >> 16)]);
+        s0 += static_cast<int32_t>(w3[static_cast<uint16_t>(u11)]);
+        s1 += static_cast<int32_t>(w3[static_cast<uint16_t>(u11 >> 16)]);
 #else
         const uint16_t* idx = st.idx;
-        s0 += static_cast<int32_t>(w[po[0]  + idx[0]]);
-        s1 += static_cast<int32_t>(w[po[1]  + idx[1]]);
-        s2 += static_cast<int32_t>(w[po[2]  + idx[2]]);
-        s3 += static_cast<int32_t>(w[po[3]  + idx[3]]);
-        s0 += static_cast<int32_t>(w[po[4]  + idx[4]]);
-        s1 += static_cast<int32_t>(w[po[5]  + idx[5]]);
-        s2 += static_cast<int32_t>(w[po[6]  + idx[6]]);
-        s3 += static_cast<int32_t>(w[po[7]  + idx[7]]);
-        s0 += static_cast<int32_t>(w[po[8]  + idx[8]]);
-        s1 += static_cast<int32_t>(w[po[9]  + idx[9]]);
-        s2 += static_cast<int32_t>(w[po[10] + idx[10]]);
-        s3 += static_cast<int32_t>(w[po[11] + idx[11]]);
-        s0 += static_cast<int32_t>(w[po[12] + idx[12]]);
-        s1 += static_cast<int32_t>(w[po[13] + idx[13]]);
+        s0 += static_cast<int32_t>(w0[idx[0]]);
+        s1 += static_cast<int32_t>(w0[idx[1]]);
+        s2 += static_cast<int32_t>(w0[idx[2]]);
+        s3 += static_cast<int32_t>(w0[idx[3]]);
+        s0 += static_cast<int32_t>(w1[idx[4]]);
+        s1 += static_cast<int32_t>(w1[idx[5]]);
+        s2 += static_cast<int32_t>(w1[idx[6]]);
+        s3 += static_cast<int32_t>(w1[idx[7]]);
+        s0 += static_cast<int32_t>(w2[idx[8]]);
+        s1 += static_cast<int32_t>(w2[idx[9]]);
+        s2 += static_cast<int32_t>(w3[idx[10]]);
+        s3 += static_cast<int32_t>(w3[idx[11]]);
+        s0 += static_cast<int32_t>(w3[idx[12]]);
+        s1 += static_cast<int32_t>(w3[idx[13]]);
 #endif
         return std::clamp<int32_t>((s0 + s1 + s2 + s3) * 16, -SCORE_MAX, SCORE_MAX);
     }

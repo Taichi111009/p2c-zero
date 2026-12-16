@@ -369,7 +369,50 @@ inline void sdot_linear_neon(const int8_t* x, const int8_t* w_packed,
     constexpr int kInBlocks16 = IN / 16;
     constexpr int kInGroups   = IN / 4;
 
-    for (int ob = 0; ob < kOutBlocks; ++ob) {
+    int ob = 0;
+    for (; ob + 3 < kOutBlocks; ob += 4) {
+        int32x4_t acc0 = vld1q_s32(bias + (ob + 0) * 4);
+        int32x4_t acc1 = vld1q_s32(bias + (ob + 1) * 4);
+        int32x4_t acc2 = vld1q_s32(bias + (ob + 2) * 4);
+        int32x4_t acc3 = vld1q_s32(bias + (ob + 3) * 4);
+        const size_t stride = static_cast<size_t>(kInGroups) * 16u;
+        const int8_t* wp0 = w_packed + static_cast<size_t>(ob + 0) * stride;
+        const int8_t* wp1 = w_packed + static_cast<size_t>(ob + 1) * stride;
+        const int8_t* wp2 = w_packed + static_cast<size_t>(ob + 2) * stride;
+        const int8_t* wp3 = w_packed + static_cast<size_t>(ob + 3) * stride;
+        for (int ib = 0; ib < kInBlocks16; ++ib) {
+            const int8x16_t vx = vld1q_s8(x + ib * 16);
+            acc0 = vdotq_laneq_s32(acc0, vld1q_s8(wp0 + 0),  vx, 0);
+            acc0 = vdotq_laneq_s32(acc0, vld1q_s8(wp0 + 16), vx, 1);
+            acc0 = vdotq_laneq_s32(acc0, vld1q_s8(wp0 + 32), vx, 2);
+            acc0 = vdotq_laneq_s32(acc0, vld1q_s8(wp0 + 48), vx, 3);
+
+            acc1 = vdotq_laneq_s32(acc1, vld1q_s8(wp1 + 0),  vx, 0);
+            acc1 = vdotq_laneq_s32(acc1, vld1q_s8(wp1 + 16), vx, 1);
+            acc1 = vdotq_laneq_s32(acc1, vld1q_s8(wp1 + 32), vx, 2);
+            acc1 = vdotq_laneq_s32(acc1, vld1q_s8(wp1 + 48), vx, 3);
+
+            acc2 = vdotq_laneq_s32(acc2, vld1q_s8(wp2 + 0),  vx, 0);
+            acc2 = vdotq_laneq_s32(acc2, vld1q_s8(wp2 + 16), vx, 1);
+            acc2 = vdotq_laneq_s32(acc2, vld1q_s8(wp2 + 32), vx, 2);
+            acc2 = vdotq_laneq_s32(acc2, vld1q_s8(wp2 + 48), vx, 3);
+
+            acc3 = vdotq_laneq_s32(acc3, vld1q_s8(wp3 + 0),  vx, 0);
+            acc3 = vdotq_laneq_s32(acc3, vld1q_s8(wp3 + 16), vx, 1);
+            acc3 = vdotq_laneq_s32(acc3, vld1q_s8(wp3 + 32), vx, 2);
+            acc3 = vdotq_laneq_s32(acc3, vld1q_s8(wp3 + 48), vx, 3);
+
+            wp0 += 64;
+            wp1 += 64;
+            wp2 += 64;
+            wp3 += 64;
+        }
+        vst1q_s32(out + (ob + 0) * 4, acc0);
+        vst1q_s32(out + (ob + 1) * 4, acc1);
+        vst1q_s32(out + (ob + 2) * 4, acc2);
+        vst1q_s32(out + (ob + 3) * 4, acc3);
+    }
+    for (; ob < kOutBlocks; ++ob) {
         int32x4_t acc = vld1q_s32(bias + ob * 4);
         const int8_t* wp = w_packed + static_cast<size_t>(ob * kInGroups) * 16u;
         for (int ib = 0; ib < kInBlocks16; ++ib) {
