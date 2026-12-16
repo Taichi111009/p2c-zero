@@ -1969,7 +1969,7 @@ public:
                         cs.target      = static_cast<float>(target_d);
                         cs.base_weight = static_cast<float>(wt);
                         cs.stage       = static_cast<uint8_t>(st_id);
-                        cs.is_endgame  = static_cast<uint8_t>(((ply >= 40) ? 1u : 0u) | ((idx >= recent_start) ? 2u : 0u));
+                        cs.is_endgame  = static_cast<uint8_t>(((ply >= 40) ? 1u : 0u) | ((!is_dag_idx(idx) && idx >= recent_start) ? 2u : 0u));
                         cs.disc_p      = static_cast<uint8_t>(bb::popcount(s.P));
                         cs.pad[0]      = static_cast<uint8_t>(bb::popcount(s.O));
                         if constexpr (kHasGlobalFeats) {
@@ -4196,19 +4196,29 @@ public:
         struct AdamScratch {
             std::vector<float>    w_sum;
             std::vector<uint32_t> w_cnt;
+            std::vector<float>    w_pair_sum;
+            std::vector<uint32_t> w_pair_cnt;
             std::vector<float>    p_sum;
             std::vector<uint32_t> p_cnt;
+            std::vector<float>    p_pair_sum;
+            std::vector<uint32_t> p_pair_cnt;
             std::vector<uint32_t> touched_w;
             std::vector<uint32_t> touched_p;
             AlignedSurplusAcc     surp{};
+            AlignedSurplusAcc     surp_pair{};
             AlignedGlobalAcc      glob{};
+            AlignedGlobalAcc      glob_pair{};
         };
         std::vector<AdamScratch> t_adam_sc(static_cast<size_t>(n_threads));
         for (auto& sc : t_adam_sc) {
             sc.w_sum.assign(kTotalStates, 0.0f);
             sc.w_cnt.assign(kTotalStates, 0u);
+            sc.w_pair_sum.assign(kTotalStates, 0.0f);
+            sc.w_pair_cnt.assign(kTotalStates, 0u);
             sc.p_sum.assign(P_STATES, 0.0f);
             sc.p_cnt.assign(P_STATES, 0u);
+            sc.p_pair_sum.assign(P_STATES, 0.0f);
+            sc.p_pair_cnt.assign(P_STATES, 0u);
         }
 
         // Precomputed fast LUTs & reverse stage lists for stage -> mid22 / coarse6
@@ -4252,6 +4262,8 @@ public:
             static_cast<size_t>(n_threads), std::vector<std::vector<GradRec>>(static_cast<size_t>(n_stages)));
         std::vector<std::vector<double>>  t_bias(static_cast<size_t>(n_threads), std::vector<double>(static_cast<size_t>(n_stages), 0.0));
         std::vector<std::vector<uint32_t>> t_bcnt(static_cast<size_t>(n_threads), std::vector<uint32_t>(static_cast<size_t>(n_stages), 0u));
+        std::vector<std::vector<double>>  t_pair_bias(static_cast<size_t>(n_threads), std::vector<double>(static_cast<size_t>(n_stages), 0.0));
+        std::vector<std::vector<uint32_t>> t_pair_bcnt(static_cast<size_t>(n_threads), std::vector<uint32_t>(static_cast<size_t>(n_stages), 0u));
 
         // Compact 2-lane parity smoothing buffers (replaces full 60+22 stage snapshot copies)
         struct SmoothLaneBuf {
@@ -4352,6 +4364,10 @@ public:
                     // PairRank auxiliary gradient on Sample32 pairs (4T partitioned, deterministic)
                     auto& pout_st = t_pair_grads[static_cast<size_t>(tid)];
                     for (auto& v : pout_st) v.clear();
+                    auto& pbg = t_pair_bias[static_cast<size_t>(tid)];
+                    auto& pbc = t_pair_bcnt[static_cast<size_t>(tid)];
+                    std::fill(pbg.begin(), pbg.end(), 0.0);
+                    std::fill(pbc.begin(), pbc.end(), 0u);
                     if (n_pr > 0u) {
                         const size_t pk0 = (n_pr * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
                         const size_t pk1 = (n_pr * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
@@ -4409,8 +4425,8 @@ public:
                             auto& pout = pout_st[static_cast<size_t>(st_id)];
                             const bool same_cancels = (!cfg.use_rcr_pair && sg1 == sg2);
                             if (!same_cancels) {
-                                bg[static_cast<size_t>(st_id)] += static_cast<double>(gp1 + gp2);
-                                bc[static_cast<size_t>(st_id)] += 1u;
+                                pbg[static_cast<size_t>(st_id)] += static_cast<double>(gp1 + gp2);
+                                pbc[static_cast<size_t>(st_id)] += 1u;
                             }
                             if constexpr (kHasSurplus) {
                                 if (dp1 != dp2) {
@@ -4476,32 +4492,44 @@ public:
                     const uint32_t my_gp_e = gp_end[static_cast<size_t>(tid)];
                     auto& sc = t_adam_sc[static_cast<size_t>(tid)];
 
-                    auto accum_vec = [&](const std::vector<GradRec>& vec, bool filter_glob, bool do_surp_glob) {
+                    auto accum_vec = [&](const std::vector<GradRec>& vec, bool filter_glob, bool do_surp_glob, bool is_pair) {
                         for (const auto& gr : vec) {
                             if (gr.is_parent == 0u) {
                                 if (!filter_glob || (gr.off >= my_gw_b && gr.off < my_gw_e)) {
-                                    if (sc.w_cnt[gr.off] == 0u) sc.touched_w.push_back(gr.off);
-                                    sc.w_sum[gr.off] += gr.g;
-                                    sc.w_cnt[gr.off] += 1u;
+                                    if ((sc.w_cnt[gr.off] | sc.w_pair_cnt[gr.off]) == 0u) sc.touched_w.push_back(gr.off);
+                                    if (is_pair) {
+                                        sc.w_pair_sum[gr.off] += gr.g;
+                                        sc.w_pair_cnt[gr.off] += 1u;
+                                    } else {
+                                        sc.w_sum[gr.off] += gr.g;
+                                        sc.w_cnt[gr.off] += 1u;
+                                    }
                                 }
                             } else if (gr.is_parent == 1u) {
                                 if (!filter_glob || (gr.off >= my_gp_b && gr.off < my_gp_e)) {
-                                    if (sc.p_cnt[gr.off] == 0u) sc.touched_p.push_back(gr.off);
-                                    sc.p_sum[gr.off] += gr.g;
-                                    sc.p_cnt[gr.off] += 1u;
+                                    if ((sc.p_cnt[gr.off] | sc.p_pair_cnt[gr.off]) == 0u) sc.touched_p.push_back(gr.off);
+                                    if (is_pair) {
+                                        sc.p_pair_sum[gr.off] += gr.g;
+                                        sc.p_pair_cnt[gr.off] += 1u;
+                                    } else {
+                                        sc.p_sum[gr.off] += gr.g;
+                                        sc.p_cnt[gr.off] += 1u;
+                                    }
                                 }
                             } else if (gr.is_parent == 2u) {
                                 if constexpr (kHasSurplus) {
                                     if (do_surp_glob) {
-                                        sc.surp.acc[gr.off] += gr.g;
-                                        sc.surp.cnt[gr.off] += 1u;
+                                        auto& sa = is_pair ? sc.surp_pair : sc.surp;
+                                        sa.acc[gr.off] += gr.g;
+                                        sa.cnt[gr.off] += 1u;
                                     }
                                 }
                             } else if constexpr (kHasGlobalFeats) {
                                 if (do_surp_glob) {
-                                    if (gr.is_parent == 3u)      { sc.glob.par_acc[gr.off] += gr.g; sc.glob.par_cnt[gr.off] += 1u; }
-                                    else if (gr.is_parent == 4u) { sc.glob.pot_acc[gr.off] += gr.g; sc.glob.pot_cnt[gr.off] += 1u; }
-                                    else                         { sc.glob.est_acc[gr.off] += gr.g; sc.glob.est_cnt[gr.off] += 1u; }
+                                    auto& ga = is_pair ? sc.glob_pair : sc.glob;
+                                    if (gr.is_parent == 3u)      { ga.par_acc[gr.off] += gr.g; ga.par_cnt[gr.off] += 1u; }
+                                    else if (gr.is_parent == 4u) { ga.pot_acc[gr.off] += gr.g; ga.pot_cnt[gr.off] += 1u; }
+                                    else                         { ga.est_acc[gr.off] += gr.g; ga.est_cnt[gr.off] += 1u; }
                                 }
                             }
                         }
@@ -4510,13 +4538,13 @@ public:
                     auto accum_stage_list = [&](const std::vector<int>& st_list, bool filter_glob, bool do_surp_glob) {
                         for (int st_i : st_list) {
                             for (int t = 0; t < n_threads; ++t) {
-                                accum_vec(t_grads[static_cast<size_t>(t)][static_cast<size_t>(st_i)], filter_glob, do_surp_glob);
+                                accum_vec(t_grads[static_cast<size_t>(t)][static_cast<size_t>(st_i)], filter_glob, do_surp_glob, false);
                             }
                         }
                         if (n_pr > 0u) {
                             for (int st_i : st_list) {
                                 for (int t = 0; t < n_threads; ++t) {
-                                    accum_vec(t_pair_grads[static_cast<size_t>(t)][static_cast<size_t>(st_i)], filter_glob, do_surp_glob);
+                                    accum_vec(t_pair_grads[static_cast<size_t>(t)][static_cast<size_t>(st_i)], filter_glob, do_surp_glob, true);
                                 }
                             }
                         }
@@ -4524,16 +4552,22 @@ public:
 
                     auto apply_and_clear = [&](auto& lvl, float wd_w, float wd_p, bool do_surp_glob) {
                         for (uint32_t off : sc.touched_w) {
-                            const float g_avg = sc.w_sum[off] / static_cast<float>(sc.w_cnt[off]);
-                            sc.w_sum[off] = 0.0f;
-                            sc.w_cnt[off] = 0u;
+                            const uint32_t wc = sc.w_cnt[off];
+                            const uint32_t pc = sc.w_pair_cnt[off];
+                            const float g_avg = ((wc > 0u) ? (sc.w_sum[off] / static_cast<float>(wc)) : 0.0f)
+                                              + ((pc > 0u) ? (sc.w_pair_sum[off] / static_cast<float>(pc)) : 0.0f);
+                            sc.w_sum[off] = 0.0f; sc.w_cnt[off] = 0u;
+                            sc.w_pair_sum[off] = 0.0f; sc.w_pair_cnt[off] = 0u;
                             adamw_update(lvl.w[off], lvl.w_m[off], lvl.w_v[off], lvl.w_step[off], g_avg, lr, wd_w, 24.0f);
                         }
                         sc.touched_w.clear();
                         for (uint32_t off : sc.touched_p) {
-                            const float g_avg = sc.p_sum[off] / static_cast<float>(sc.p_cnt[off]);
-                            sc.p_sum[off] = 0.0f;
-                            sc.p_cnt[off] = 0u;
+                            const uint32_t wc = sc.p_cnt[off];
+                            const uint32_t pc = sc.p_pair_cnt[off];
+                            const float g_avg = ((wc > 0u) ? (sc.p_sum[off] / static_cast<float>(wc)) : 0.0f)
+                                              + ((pc > 0u) ? (sc.p_pair_sum[off] / static_cast<float>(pc)) : 0.0f);
+                            sc.p_sum[off] = 0.0f; sc.p_cnt[off] = 0u;
+                            sc.p_pair_sum[off] = 0.0f; sc.p_pair_cnt[off] = 0u;
                             adamw_update(lvl.pw[off], lvl.pw_m[off], lvl.pw_v[off], lvl.pw_step[off], g_avg, lr, wd_p, 24.0f);
                         }
                         sc.touched_p.clear();
@@ -4541,32 +4575,43 @@ public:
                             if (do_surp_glob) {
                                 for (size_t dp = 0; dp < kSurplusStates; ++dp) {
                                     const uint32_t s_c = sc.surp.cnt[dp];
-                                    if (s_c == 0u) continue;
-                                    const float g_avg = sc.surp.acc[dp] / static_cast<float>(s_c);
-                                    sc.surp.acc[dp] = 0.0f;
-                                    sc.surp.cnt[dp] = 0u;
+                                    const uint32_t p_c = sc.surp_pair.cnt[dp];
+                                    if ((s_c | p_c) == 0u) continue;
+                                    const float g_avg = ((s_c > 0u) ? (sc.surp.acc[dp] / static_cast<float>(s_c)) : 0.0f)
+                                                      + ((p_c > 0u) ? (sc.surp_pair.acc[dp] / static_cast<float>(p_c)) : 0.0f);
+                                    sc.surp.acc[dp] = 0.0f; sc.surp.cnt[dp] = 0u;
+                                    sc.surp_pair.acc[dp] = 0.0f; sc.surp_pair.cnt[dp] = 0u;
                                     adamw_update(lvl.surplus[dp], lvl.surplus_m[dp], lvl.surplus_v[dp], lvl.surplus_step[dp], g_avg, lr, wd_w, 24.0f);
                                 }
                                 if constexpr (kHasGlobalFeats) {
                                     for (size_t i = 0; i < kParityStates; ++i) {
                                         const uint32_t s_c = sc.glob.par_cnt[i];
-                                        if (s_c == 0u) continue;
-                                        const float g_avg = sc.glob.par_acc[i] / static_cast<float>(s_c);
+                                        const uint32_t p_c = sc.glob_pair.par_cnt[i];
+                                        if ((s_c | p_c) == 0u) continue;
+                                        const float g_avg = ((s_c > 0u) ? (sc.glob.par_acc[i] / static_cast<float>(s_c)) : 0.0f)
+                                                          + ((p_c > 0u) ? (sc.glob_pair.par_acc[i] / static_cast<float>(p_c)) : 0.0f);
                                         sc.glob.par_acc[i] = 0.0f; sc.glob.par_cnt[i] = 0u;
+                                        sc.glob_pair.par_acc[i] = 0.0f; sc.glob_pair.par_cnt[i] = 0u;
                                         adamw_update(lvl.parity[i], lvl.parity_m[i], lvl.parity_v[i], lvl.parity_step[i], g_avg, lr, wd_w, 24.0f);
                                     }
                                     for (size_t i = 0; i < kPotMobStates; ++i) {
                                         const uint32_t s_c = sc.glob.pot_cnt[i];
-                                        if (s_c == 0u) continue;
-                                        const float g_avg = sc.glob.pot_acc[i] / static_cast<float>(s_c);
+                                        const uint32_t p_c = sc.glob_pair.pot_cnt[i];
+                                        if ((s_c | p_c) == 0u) continue;
+                                        const float g_avg = ((s_c > 0u) ? (sc.glob.pot_acc[i] / static_cast<float>(s_c)) : 0.0f)
+                                                          + ((p_c > 0u) ? (sc.glob_pair.pot_acc[i] / static_cast<float>(p_c)) : 0.0f);
                                         sc.glob.pot_acc[i] = 0.0f; sc.glob.pot_cnt[i] = 0u;
+                                        sc.glob_pair.pot_acc[i] = 0.0f; sc.glob_pair.pot_cnt[i] = 0u;
                                         adamw_update(lvl.potmob[i], lvl.potmob_m[i], lvl.potmob_v[i], lvl.potmob_step[i], g_avg, lr, wd_w, 24.0f);
                                     }
                                     for (size_t i = 0; i < kEdgeStabStates; ++i) {
                                         const uint32_t s_c = sc.glob.est_cnt[i];
-                                        if (s_c == 0u) continue;
-                                        const float g_avg = sc.glob.est_acc[i] / static_cast<float>(s_c);
+                                        const uint32_t p_c = sc.glob_pair.est_cnt[i];
+                                        if ((s_c | p_c) == 0u) continue;
+                                        const float g_avg = ((s_c > 0u) ? (sc.glob.est_acc[i] / static_cast<float>(s_c)) : 0.0f)
+                                                          + ((p_c > 0u) ? (sc.glob_pair.est_acc[i] / static_cast<float>(p_c)) : 0.0f);
                                         sc.glob.est_acc[i] = 0.0f; sc.glob.est_cnt[i] = 0u;
+                                        sc.glob_pair.est_acc[i] = 0.0f; sc.glob_pair.est_cnt[i] = 0u;
                                         adamw_update(lvl.estab[i], lvl.estab_m[i], lvl.estab_v[i], lvl.estab_step[i], g_avg, lr, wd_w, 24.0f);
                                     }
                                 }
@@ -4595,16 +4640,20 @@ public:
                     // 4. Owned Fine stages (bias + weights)
                     std::vector<int> one_st(1, 0);
                     for (int st = tid; st < n_stages; st += n_threads) {
-                        double gb = 0.0;
-                        uint32_t gc = 0u;
+                        double gb = 0.0, pgb = 0.0;
+                        uint32_t gc = 0u, pgc = 0u;
                         for (int t = 0; t < n_threads; ++t) {
-                            gb += t_bias[static_cast<size_t>(t)][static_cast<size_t>(st)];
-                            gc += t_bcnt[static_cast<size_t>(t)][static_cast<size_t>(st)];
+                            gb  += t_bias[static_cast<size_t>(t)][static_cast<size_t>(st)];
+                            gc  += t_bcnt[static_cast<size_t>(t)][static_cast<size_t>(st)];
+                            pgb += t_pair_bias[static_cast<size_t>(t)][static_cast<size_t>(st)];
+                            pgc += t_pair_bcnt[static_cast<size_t>(t)][static_cast<size_t>(st)];
                         }
-                        if (gc > 0u) {
+                        if ((gc | pgc) > 0u) {
                             auto& S = stages[static_cast<size_t>(st)];
+                            const double g_bias_avg = ((gc > 0u) ? (gb / static_cast<double>(gc)) : 0.0)
+                                                    + ((pgc > 0u) ? (pgb / static_cast<double>(pgc)) : 0.0);
                             adamw_update(S.bias, S.bias_m, S.bias_v, S.bias_step,
-                                         static_cast<float>(gb / static_cast<double>(gc)), lr, 0.0f, 32.0f);
+                                         static_cast<float>(g_bias_avg), lr, 0.0f, 32.0f);
                         }
                         one_st[0] = st;
                         accum_stage_list(one_st, false, true);
@@ -5066,8 +5115,11 @@ public:
                     struct QatThreadScratch {
                         std::vector<float>    w_sum;
                         std::vector<uint32_t> w_cnt;
+                        std::vector<float>    w_pair_sum;
+                        std::vector<uint32_t> w_pair_cnt;
                         std::vector<uint32_t> touched;
-                        explicit QatThreadScratch(uint32_t n) : w_sum(n, 0.0f), w_cnt(n, 0u) {
+                        explicit QatThreadScratch(uint32_t n)
+                            : w_sum(n, 0.0f), w_cnt(n, 0u), w_pair_sum(n, 0.0f), w_pair_cnt(n, 0u) {
                             touched.reserve(16384u);
                         }
                     };
@@ -5426,42 +5478,55 @@ public:
                                 for (int st = tid; st < n_stages; st += n_threads) {
                                     auto& qs = qst[static_cast<size_t>(st)];
                                     sc.touched.clear();
-                                    float surp_g[kSurplusStates]{}; uint32_t surp_c[kSurplusStates]{};
-                                    float par_g[kParityStates]{};   uint32_t par_c[kParityStates]{};
-                                    float pot_g[kPotMobStates]{};   uint32_t pot_c[kPotMobStates]{};
-                                    float est_g[kEdgeStabStates]{}; uint32_t est_c[kEdgeStabStates]{};
-                                    float bias_g = 0.0f;            uint32_t bias_c = 0u;
+                                    float surp_g[kSurplusStates]{};   uint32_t surp_c[kSurplusStates]{};
+                                    float surp_pg[kSurplusStates]{};  uint32_t surp_pc[kSurplusStates]{};
+                                    float par_g[kParityStates]{};     uint32_t par_c[kParityStates]{};
+                                    float par_pg[kParityStates]{};    uint32_t par_pc[kParityStates]{};
+                                    float pot_g[kPotMobStates]{};     uint32_t pot_c[kPotMobStates]{};
+                                    float pot_pg[kPotMobStates]{};    uint32_t pot_pc[kPotMobStates]{};
+                                    float est_g[kEdgeStabStates]{};   uint32_t est_c[kEdgeStabStates]{};
+                                    float est_pg[kEdgeStabStates]{};  uint32_t est_pc[kEdgeStabStates]{};
+                                    float bias_g = 0.0f;              uint32_t bias_c = 0u;
+                                    float bias_pg = 0.0f;             uint32_t bias_pc = 0u;
 
-                                    auto ingest = [&](const std::vector<QatGradRec>& vec) {
+                                    auto ingest = [&](const std::vector<QatGradRec>& vec, bool is_pair) {
                                         for (const auto& rec : vec) {
                                             switch (rec.kind) {
                                                 case 0u: {
                                                     const uint32_t cid = rec.idx;
-                                                    if (sc.w_cnt[cid] == 0u) sc.touched.push_back(cid);
-                                                    sc.w_sum[cid] += rec.g;
-                                                    sc.w_cnt[cid] += 1u;
+                                                    if ((sc.w_cnt[cid] | sc.w_pair_cnt[cid]) == 0u) sc.touched.push_back(cid);
+                                                    if (is_pair) {
+                                                        sc.w_pair_sum[cid] += rec.g;
+                                                        sc.w_pair_cnt[cid] += 1u;
+                                                    } else {
+                                                        sc.w_sum[cid] += rec.g;
+                                                        sc.w_cnt[cid] += 1u;
+                                                    }
                                                     break;
                                                 }
-                                                case 1u: surp_g[rec.idx] += rec.g; surp_c[rec.idx] += 1u; break;
-                                                case 2u: par_g[rec.idx]  += rec.g; par_c[rec.idx]  += 1u; break;
-                                                case 3u: pot_g[rec.idx]  += rec.g; pot_c[rec.idx]  += 1u; break;
-                                                case 4u: est_g[rec.idx]  += rec.g; est_c[rec.idx]  += 1u; break;
-                                                case 5u: bias_g          += rec.g; bias_c          += 1u; break;
+                                                case 1u: if (is_pair) { surp_pg[rec.idx] += rec.g; surp_pc[rec.idx] += 1u; } else { surp_g[rec.idx] += rec.g; surp_c[rec.idx] += 1u; } break;
+                                                case 2u: if (is_pair) { par_pg[rec.idx]  += rec.g; par_pc[rec.idx]  += 1u; } else { par_g[rec.idx]  += rec.g; par_c[rec.idx]  += 1u; } break;
+                                                case 3u: if (is_pair) { pot_pg[rec.idx]  += rec.g; pot_pc[rec.idx]  += 1u; } else { pot_g[rec.idx]  += rec.g; pot_c[rec.idx]  += 1u; } break;
+                                                case 4u: if (is_pair) { est_pg[rec.idx]  += rec.g; est_pc[rec.idx]  += 1u; } else { est_g[rec.idx]  += rec.g; est_c[rec.idx]  += 1u; } break;
+                                                case 5u: if (is_pair) { bias_pg          += rec.g; bias_pc          += 1u; } else { bias_g          += rec.g; bias_c          += 1u; } break;
                                                 default: break;
                                             }
                                         }
                                     };
                                     for (int t = 0; t < n_threads; ++t) {
-                                        ingest(t_qgrads[static_cast<size_t>(t)][static_cast<size_t>(st)]);
+                                        ingest(t_qgrads[static_cast<size_t>(t)][static_cast<size_t>(st)], false);
                                     }
                                     for (int t = 0; t < n_threads; ++t) {
-                                        ingest(t_qpair_grads[static_cast<size_t>(t)][static_cast<size_t>(st)]);
+                                        ingest(t_qpair_grads[static_cast<size_t>(t)][static_cast<size_t>(st)], true);
                                     }
 
                                     for (uint32_t cid : sc.touched) {
-                                        const float g_avg = sc.w_sum[cid] / static_cast<float>(sc.w_cnt[cid]);
-                                        sc.w_sum[cid] = 0.0f;
-                                        sc.w_cnt[cid] = 0u;
+                                        const uint32_t wc = sc.w_cnt[cid];
+                                        const uint32_t pc = sc.w_pair_cnt[cid];
+                                        const float g_avg = ((wc > 0u) ? (sc.w_sum[cid] / static_cast<float>(wc)) : 0.0f)
+                                                          + ((pc > 0u) ? (sc.w_pair_sum[cid] / static_cast<float>(pc)) : 0.0f);
+                                        sc.w_sum[cid] = 0.0f; sc.w_cnt[cid] = 0u;
+                                        sc.w_pair_sum[cid] = 0.0f; sc.w_pair_cnt[cid] = 0u;
                                         const int8_t g = canon_grp[cid];
                                         const float Q   = (g < 0) ? 1024.0f : qs.Q_grp[g];
                                         const float lim = (g < 0) ? 31.5f   : qs.lim_grp[g];
@@ -5470,39 +5535,44 @@ public:
                                                          g_avg, Q, lim);
                                     }
                                     for (int i = 0; i < kSurplusStates; ++i) {
-                                        if (surp_c[i] == 0u) continue;
-                                        const float g_avg = surp_g[i] / static_cast<float>(surp_c[i]);
+                                        if ((surp_c[i] | surp_pc[i]) == 0u) continue;
+                                        const float g_avg = ((surp_c[i] > 0u) ? (surp_g[i] / static_cast<float>(surp_c[i])) : 0.0f)
+                                                          + ((surp_pc[i] > 0u) ? (surp_pg[i] / static_cast<float>(surp_pc[i])) : 0.0f);
                                         apply_ste_update(qs.surplus[static_cast<size_t>(i)], qs.surplus_init[static_cast<size_t>(i)],
                                                          qs.surplus_fq[static_cast<size_t>(i)], qs.surplus_m[static_cast<size_t>(i)],
                                                          qs.surplus_v[static_cast<size_t>(i)], qs.surplus_step[static_cast<size_t>(i)],
                                                          g_avg, 1024.0f, 31.5f);
                                     }
                                     for (int i = 0; i < kParityStates; ++i) {
-                                        if (par_c[i] == 0u) continue;
-                                        const float g_avg = par_g[i] / static_cast<float>(par_c[i]);
+                                        if ((par_c[i] | par_pc[i]) == 0u) continue;
+                                        const float g_avg = ((par_c[i] > 0u) ? (par_g[i] / static_cast<float>(par_c[i])) : 0.0f)
+                                                          + ((par_pc[i] > 0u) ? (par_pg[i] / static_cast<float>(par_pc[i])) : 0.0f);
                                         apply_ste_update(qs.parity[static_cast<size_t>(i)], qs.parity_init[static_cast<size_t>(i)],
                                                          qs.parity_fq[static_cast<size_t>(i)], qs.parity_m[static_cast<size_t>(i)],
                                                          qs.parity_v[static_cast<size_t>(i)], qs.parity_step[static_cast<size_t>(i)],
                                                          g_avg, 1024.0f, 31.5f);
                                     }
                                     for (int i = 0; i < kPotMobStates; ++i) {
-                                        if (pot_c[i] == 0u) continue;
-                                        const float g_avg = pot_g[i] / static_cast<float>(pot_c[i]);
+                                        if ((pot_c[i] | pot_pc[i]) == 0u) continue;
+                                        const float g_avg = ((pot_c[i] > 0u) ? (pot_g[i] / static_cast<float>(pot_c[i])) : 0.0f)
+                                                          + ((pot_pc[i] > 0u) ? (pot_pg[i] / static_cast<float>(pot_pc[i])) : 0.0f);
                                         apply_ste_update(qs.potmob[static_cast<size_t>(i)], qs.potmob_init[static_cast<size_t>(i)],
                                                          qs.potmob_fq[static_cast<size_t>(i)], qs.potmob_m[static_cast<size_t>(i)],
                                                          qs.potmob_v[static_cast<size_t>(i)], qs.potmob_step[static_cast<size_t>(i)],
                                                          g_avg, 1024.0f, 31.5f);
                                     }
                                     for (int i = 0; i < kEdgeStabStates; ++i) {
-                                        if (est_c[i] == 0u) continue;
-                                        const float g_avg = est_g[i] / static_cast<float>(est_c[i]);
+                                        if ((est_c[i] | est_pc[i]) == 0u) continue;
+                                        const float g_avg = ((est_c[i] > 0u) ? (est_g[i] / static_cast<float>(est_c[i])) : 0.0f)
+                                                          + ((est_pc[i] > 0u) ? (est_pg[i] / static_cast<float>(est_pc[i])) : 0.0f);
                                         apply_ste_update(qs.estab[static_cast<size_t>(i)], qs.estab_init[static_cast<size_t>(i)],
                                                          qs.estab_fq[static_cast<size_t>(i)], qs.estab_m[static_cast<size_t>(i)],
                                                          qs.estab_v[static_cast<size_t>(i)], qs.estab_step[static_cast<size_t>(i)],
                                                          g_avg, 1024.0f, 31.5f);
                                     }
-                                    if (bias_c > 0u) {
-                                        float g_avg = bias_g / static_cast<float>(bias_c);
+                                    if ((bias_c | bias_pc) > 0u) {
+                                        float g_avg = ((bias_c > 0u) ? (bias_g / static_cast<float>(bias_c)) : 0.0f)
+                                                    + ((bias_pc > 0u) ? (bias_pg / static_cast<float>(bias_pc)) : 0.0f);
                                         if (cfg.qat_anchor_reg > 0.0f) {
                                             g_avg += cfg.qat_anchor_reg * (qs.bias - qs.bias_init);
                                         }
@@ -5542,11 +5612,198 @@ public:
         }
 
         // ---------------------------------------------------------------------
+        // Pre-allocate quantized weights and stage-bucketed validation index;
+        // for P2CoreV3 (kPatternVer == 3), finalize linear quantization,
+        // symmetrization, and int8 bias correction BEFORE Phase 2a QB & Phase 2b var.
+        // ---------------------------------------------------------------------
+        auto qw = std::make_shared<typename EvalT::Weights>(n_stages);
+        std::vector<std::vector<uint32_t>> val_by_stage(static_cast<size_t>(n_stages));
+        for (size_t k = 0; k < val_cache.size(); ++k) {
+            val_by_stage[static_cast<size_t>(val_cache[k].stage)].push_back(static_cast<uint32_t>(k));
+        }
+
+        auto evaluate_quant_val_v3 = [&](bool use_qb, std::vector<double>* per_stage_mae = nullptr) -> P2CoreValReport {
+            P2CoreValReport vr{};
+            if (val_cache.empty()) return vr;
+            std::vector<double> st_abs(static_cast<size_t>(n_stages), 0.0);
+            std::vector<double> st_sq(static_cast<size_t>(n_stages), 0.0);
+            std::vector<double> st_mid_abs(static_cast<size_t>(n_stages), 0.0);
+            std::vector<uint64_t> st_mid_n(static_cast<size_t>(n_stages), 0u);
+            std::vector<uint64_t> st_n(static_cast<size_t>(n_stages), 0u);
+            struct PairAcc { uint64_t p_ok = 0, p_tot = 0; };
+            std::vector<PairAcc> t_pacc(static_cast<size_t>(n_threads));
+            const size_t vp_n = val_pair_cache.size();
+            trainer_pool->run([&](int tid) {
+                EvalT qeval_v(qw, use_qb, false);
+                for (int st_id = tid; st_id < n_stages; st_id += n_threads) {
+                    const auto& st_list = val_by_stage[static_cast<size_t>(st_id)];
+                    double la = 0.0, ls = 0.0, lm = 0.0;
+                    uint64_t lmn = 0u;
+                    for (uint32_t vk : st_list) {
+                        const auto& vc = val_cache[vk];
+                        const Sample32& s = at_merged(val_idx[vk]);
+                        const double pred = static_cast<double>(qeval_v.evaluate_stateless(s.P, s.O, static_cast<int>(vc.ply)).score)
+                                          / static_cast<double>(SCORE_UNIT);
+                        const double err = std::abs(pred - vc.target);
+                        la += err;
+                        ls += err * err;
+                        if (vc.ply >= 30 && vc.ply <= 40) {
+                            lm += err;
+                            ++lmn;
+                        }
+                    }
+                    st_abs[static_cast<size_t>(st_id)]     = la;
+                    st_sq[static_cast<size_t>(st_id)]      = ls;
+                    st_mid_abs[static_cast<size_t>(st_id)] = lm;
+                    st_mid_n[static_cast<size_t>(st_id)]   = lmn;
+                    st_n[static_cast<size_t>(st_id)]       = static_cast<uint64_t>(st_list.size());
+                }
+                auto& pa = t_pacc[static_cast<size_t>(tid)];
+                const size_t p0 = (vp_n * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
+                const size_t p1 = (vp_n * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
+                for (size_t i = p0; i < p1; ++i) {
+                    const auto& vp = val_pair_cache[i];
+                    const Sample32& s1 = at_merged(val_pairs[i]);
+                    const Sample32& s2 = at_merged(val_pairs[i] + 1ULL);
+                    const int ply1 = std::clamp<int>(static_cast<int>(s1.ply), 0, EvalT::kNumPlies - 1);
+                    const int ply2 = std::clamp<int>(static_cast<int>(s2.ply), 0, EvalT::kNumPlies - 1);
+                    const double p1v = static_cast<double>(qeval_v.evaluate_stateless(s1.P, s1.O, ply1).score) / static_cast<double>(SCORE_UNIT);
+                    const double p2v = static_cast<double>(qeval_v.evaluate_stateless(s2.P, s2.O, ply2).score) / static_cast<double>(SCORE_UNIT);
+                    const double dv = static_cast<double>(vp.sg1) * p1v - static_cast<double>(vp.sg2) * p2v;
+                    if ((vp.cmp > 0 && dv > 0.0) || (vp.cmp < 0 && dv < 0.0)) ++pa.p_ok;
+                    ++pa.p_tot;
+                }
+            });
+            double sum_abs = 0.0, sum_sq = 0.0, mid_abs = 0.0;
+            uint64_t mid_n = 0u, p_ok = 0u, p_tot = 0u;
+            for (int st = 0; st < n_stages; ++st) {
+                sum_abs += st_abs[static_cast<size_t>(st)];
+                sum_sq  += st_sq[static_cast<size_t>(st)];
+                mid_abs += st_mid_abs[static_cast<size_t>(st)];
+                mid_n   += st_mid_n[static_cast<size_t>(st)];
+            }
+            for (int t = 0; t < n_threads; ++t) {
+                p_ok  += t_pacc[static_cast<size_t>(t)].p_ok;
+                p_tot += t_pacc[static_cast<size_t>(t)].p_tot;
+            }
+            vr.count             = val_cache.size();
+            vr.overall_mae_discs = sum_abs / static_cast<double>(vr.count);
+            vr.overall_rmse      = std::sqrt(sum_sq / static_cast<double>(vr.count));
+            vr.mid20_30_mae      = (mid_n > 0u) ? (mid_abs / static_cast<double>(mid_n)) : 0.0;
+            vr.pair_acc          = (p_tot > 0u) ? (static_cast<double>(p_ok) / static_cast<double>(p_tot)) : 0.0;
+            if (per_stage_mae) {
+                per_stage_mae->assign(static_cast<size_t>(n_stages), 0.0);
+                for (int st = 0; st < n_stages; ++st) {
+                    (*per_stage_mae)[static_cast<size_t>(st)] =
+                        (st_n[static_cast<size_t>(st)] > 0u)
+                        ? (st_abs[static_cast<size_t>(st)] / static_cast<double>(st_n[static_cast<size_t>(st)]))
+                        : 0.0;
+                }
+            }
+            return vr;
+        };
+
+        if constexpr (EvalT::kPatternVer == 3) {
+            for (int st_id = 0; st_id < n_stages; ++st_id) {
+                const auto& src = stages[static_cast<size_t>(st_id)];
+                auto& dst       = qw->stages[static_cast<size_t>(st_id)];
+                dst.linear_bias   = static_cast<int32_t>(std::llround(static_cast<double>(src.bias) * EvalT::kWeightScaleQ3));
+                dst.stage_shift_a = stage_shifts[static_cast<size_t>(st_id)][0];
+                dst.stage_shift_b = stage_shifts[static_cast<size_t>(st_id)][1];
+                dst.stage_shift_c = stage_shifts[static_cast<size_t>(st_id)][2];
+                for (int tid = 0; tid < kNumTypes; ++tid) {
+                    const auto& ts = tbl.types[static_cast<size_t>(tid)];
+                    const uint32_t sc = ts.state_count;
+                    if (EvalT::v3_is_i16_type(tid)) {
+                        int16_t* wp = dst.w_i16 + EvalT::kV3I16Off[static_cast<size_t>(tid)];
+                        for (uint32_t s = 0; s < sc; ++s) {
+                            const long v = std::lround(static_cast<double>(src.w[ts.w_offset + s]) * 1024.0);
+                            wp[s] = static_cast<int16_t>(std::clamp<long>(v, -32767L, 32767L));
+                        }
+                    } else {
+                        const uint8_t sh = EvalT::v3_stage_shift_for_type(dst, tid);
+                        const double scale = static_cast<double>(EvalT::v3_scale_from_shift(sh));
+                        int8_t* wp = dst.w_i8 + EvalT::kV3I8Off[static_cast<size_t>(tid)];
+                        for (uint32_t s = 0; s < sc; ++s) {
+                            const long v = std::lround(static_cast<double>(src.w[ts.w_offset + s]) * scale);
+                            wp[s] = static_cast<int8_t>(std::clamp<long>(v, -127L, 127L));
+                        }
+                    }
+                }
+                for (int dp = 0; dp < kSurplusStates; ++dp) {
+                    const long sv = std::lround(static_cast<double>(src.surplus[static_cast<size_t>(dp)]) * EvalT::kWeightScaleQ3);
+                    dst.surplus[dp] = static_cast<int16_t>(std::clamp<long>(sv, -32767L, 32767L));
+                }
+                for (int m = 0; m < kParityStates; ++m) {
+                    const long pv = std::lround(static_cast<double>(src.parity[static_cast<size_t>(m)]) * EvalT::kWeightScaleQ3);
+                    dst.parity_lut[m] = static_cast<int16_t>(std::clamp<long>(pv, -32767L, 32767L));
+                }
+                for (int k = 0; k < kPotMobStates; ++k) {
+                    const long pv = std::lround(static_cast<double>(src.potmob[static_cast<size_t>(k)]) * EvalT::kWeightScaleQ3);
+                    dst.potmob_diff[k] = static_cast<int16_t>(std::clamp<long>(pv, -32767L, 32767L));
+                }
+                for (int k = 0; k < kEdgeStabStates; ++k) {
+                    const long ev = std::lround(static_cast<double>(src.estab[static_cast<size_t>(k)]) * EvalT::kWeightScaleQ3);
+                    dst.edge_stab_diff[k] = static_cast<int16_t>(std::clamp<long>(ev, -32767L, 32767L));
+                }
+                dst.qb_enabled = 0u;
+                for (int j = 0; j < kQuadBilinearDim; ++j) dst.qb_w[j] = 0.0f;
+            }
+            qw->symmetrize();
+
+            // Post-Phase-1.5 int8 quantization bias correction on filtered training split (zero val leakage, 1T==4T deterministic)
+            struct BcItem { uint64_t gidx; double wt; };
+            std::vector<std::vector<BcItem>> bc_by_stage(static_cast<size_t>(n_stages));
+            const size_t n_tr = train_idx.size();
+            const size_t stride_bc = std::max<size_t>(1u, n_tr / 65536u) | 1u;
+            for (size_t i = 0; i < n_tr; i += stride_bc) {
+                const uint64_t gidx = train_idx[i];
+                const Sample32& s = at_merged(gidx);
+                double td = 0.0, wt = 0.0;
+                if (!filter_and_weight_sample(gidx, s, td, wt)) continue;
+                const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
+                bc_by_stage[static_cast<size_t>(stage_of(ply))].push_back(BcItem{gidx, wt});
+            }
+            trainer_pool->run([&](int tid) {
+                EvalT qeval_lin(qw, false, false);
+                uint16_t eff[kNumPatterns];
+                float g[kNumGroups];
+                for (int st_id = tid; st_id < n_stages; st_id += n_threads) {
+                    double bsum = 0.0, bw = 0.0;
+                    for (const auto& bi : bc_by_stage[static_cast<size_t>(st_id)]) {
+                        const Sample32& s = at_merged(bi.gidx);
+                        const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
+                        EvalT::extract_indices(s.P, s.O, eff);
+                        const uint8_t dp = static_cast<uint8_t>(bb::popcount(s.P));
+                        const uint8_t pm = EvalT::quad_parity_mask(s.P, s.O);
+                        const uint8_t po = EvalT::potmob_diff_idx(s.P, s.O);
+                        const uint8_t es = EvalT::edge_stab_diff_idx(s.P, s.O);
+                        const double fp_lin = std::clamp(
+                            static_cast<double>(forward_hpf_linear(st_id, eff, g, dp, pm, po, es)),
+                            -64.0, 64.0);
+                        const double qp_lin = static_cast<double>(qeval_lin.evaluate_stateless(s.P, s.O, ply).score) / static_cast<double>(SCORE_UNIT);
+                        bsum += bi.wt * (fp_lin - qp_lin);
+                        bw   += bi.wt;
+                    }
+                    if (bw > 0.0) {
+                        const double mean_err = bsum / bw;
+                        qw->stages[static_cast<size_t>(st_id)].linear_bias += static_cast<int32_t>(std::llround(mean_err * EvalT::kWeightScaleQ3));
+                        stages[static_cast<size_t>(st_id)].bias += static_cast<float>(mean_err);
+                    }
+                }
+            });
+        }
+
+        // ---------------------------------------------------------------------
         // Phase 2a: L1 Spatial-Group Nonlinear Head (8 -> 4 SCReLU -> 1)
         //           Zero-initialized W2 residual; AdamW; enabled per-stage only if Val MAE improves
         // ---------------------------------------------------------------------
         if constexpr (kHasQuadBilinear) {
             if (cfg.train_nl_head && cfg.phase2_epochs > 0) {
+                std::vector<double> q_p1_st_mae(static_cast<size_t>(n_stages), 0.0);
+                if constexpr (EvalT::kPatternVer == 3) {
+                    (void)evaluate_quant_val_v3(false, &q_p1_st_mae);
+                }
                 const bool use_compact_qb = cfg.use_pcg && !lifted_samples.empty() && lifted_hmap != nullptr;
                 std::vector<std::vector<uint64_t>> tr_by_stage;
                 std::array<uint32_t, kNumPatterns> qb_pat_canon_off{};
@@ -5617,14 +5874,6 @@ public:
                 };
 
                 trainer_pool->run([&](int tid) {
-                    auto fq_i16 = [](float v) noexcept -> float {
-                        const long q = std::lround(static_cast<double>(v) * 1024.0);
-                        return static_cast<float>(std::clamp<long>(q, -32767L, 32767L)) / 1024.0f;
-                    };
-                    auto fq_i8 = [](float v, float scale) noexcept -> float {
-                        const long q = std::lround(static_cast<double>(v) * static_cast<double>(scale));
-                        return static_cast<float>(std::clamp<long>(q, -127L, 127L)) / scale;
-                    };
                     std::vector<float> fq_w;
                     for (int st_id = tid; st_id < n_stages; st_id += n_threads) {
                         auto& st = stages[static_cast<size_t>(st_id)];
@@ -5636,21 +5885,17 @@ public:
                             : tr_by_stage[static_cast<size_t>(st_id)].size();
                         if (n_st_s < 16u) continue;
 
-                        // Fake-quantize stage linear weights to align QB features & residuals with int8/int16 inference
-                        float Q_grp[3];
-                        for (int g = 0; g < 3; ++g) {
-                            Q_grp[g] = static_cast<float>(EvalT::v3_scale_from_shift(
-                                stage_shifts[static_cast<size_t>(st_id)][static_cast<size_t>(g)]));
-                        }
-                        const float fq_bias = static_cast<float>(std::llround(static_cast<double>(st.bias) * 1024.0)) / 1024.0f;
+                        // Use finalized, symmetrized, bias-corrected quantized linear weights from qw->stages[st_id]
+                        const auto& qtab = qw->stages[static_cast<size_t>(st_id)];
+                        const float fq_bias = static_cast<float>(qtab.linear_bias) / 1024.0f;
                         std::array<float, kSurplusStates>  fq_surp{};
                         std::array<float, kParityStates>   fq_par{};
                         std::array<float, kPotMobStates>   fq_pot{};
                         std::array<float, kEdgeStabStates> fq_est{};
-                        for (int i = 0; i < kSurplusStates; ++i)  fq_surp[static_cast<size_t>(i)] = fq_i16(st.surplus[static_cast<size_t>(i)]);
-                        for (int i = 0; i < kParityStates; ++i)   fq_par[static_cast<size_t>(i)]  = fq_i16(st.parity[static_cast<size_t>(i)]);
-                        for (int i = 0; i < kPotMobStates; ++i)   fq_pot[static_cast<size_t>(i)]  = fq_i16(st.potmob[static_cast<size_t>(i)]);
-                        for (int i = 0; i < kEdgeStabStates; ++i) fq_est[static_cast<size_t>(i)]  = fq_i16(st.estab[static_cast<size_t>(i)]);
+                        for (int i = 0; i < kSurplusStates; ++i)  fq_surp[static_cast<size_t>(i)] = static_cast<float>(qtab.surplus[static_cast<size_t>(i)]) / 1024.0f;
+                        for (int i = 0; i < kParityStates; ++i)   fq_par[static_cast<size_t>(i)]  = static_cast<float>(qtab.parity_lut[static_cast<size_t>(i)]) / 1024.0f;
+                        for (int i = 0; i < kPotMobStates; ++i)   fq_pot[static_cast<size_t>(i)]  = static_cast<float>(qtab.potmob_diff[static_cast<size_t>(i)]) / 1024.0f;
+                        for (int i = 0; i < kEdgeStabStates; ++i) fq_est[static_cast<size_t>(i)]  = static_cast<float>(qtab.edge_stab_diff[static_cast<size_t>(i)]) / 1024.0f;
 
                         constexpr int D = kQuadBilinearDim;
                         struct QbRow {
@@ -5664,10 +5909,22 @@ public:
                         if (use_compact_qb) {
                             const uint32_t C_c = lifted_hmap->C_c;
                             fq_w.resize(C_c);
-                            for (uint32_t cid = 0u; cid < C_c; ++cid) {
-                                const float w0 = st.w[qb_canon_rep[cid]];
-                                const int8_t g = qb_canon_grp[cid];
-                                fq_w[cid] = (g < 0) ? fq_i16(w0) : fq_i8(w0, Q_grp[g]);
+                            for (int t_id = 0; t_id < kNumTypes; ++t_id) {
+                                const auto& ts = tbl.types[static_cast<size_t>(t_id)];
+                                const uint32_t sc = ts.state_count;
+                                if (EvalT::v3_is_i16_type(t_id)) {
+                                    const int16_t* wp = qtab.w_i16 + EvalT::kV3I16Off[static_cast<size_t>(t_id)];
+                                    for (uint32_t s = 0; s < sc; ++s) {
+                                        fq_w[lifted_hmap->raw_to_canon[ts.w_offset + s]] = static_cast<float>(wp[s]) / 1024.0f;
+                                    }
+                                } else {
+                                    const uint8_t sh = EvalT::v3_stage_shift_for_type(qtab, t_id);
+                                    const float scale = static_cast<float>(EvalT::v3_scale_from_shift(sh));
+                                    const int8_t* wp = qtab.w_i8 + EvalT::kV3I8Off[static_cast<size_t>(t_id)];
+                                    for (uint32_t s = 0; s < sc; ++s) {
+                                        fq_w[lifted_hmap->raw_to_canon[ts.w_offset + s]] = static_cast<float>(wp[s]) / scale;
+                                    }
+                                }
                             }
                             const size_t s_beg = lifted_stage_off[static_cast<size_t>(st_id)];
                             const size_t s_end = lifted_stage_off[static_cast<size_t>(st_id + 1)];
@@ -5696,10 +5953,19 @@ public:
                             fq_w.resize(static_cast<size_t>(kTotalStates));
                             for (int t_id = 0; t_id < kNumTypes; ++t_id) {
                                 const auto& ts = tbl.types[static_cast<size_t>(t_id)];
-                                const int8_t g = static_cast<int8_t>(EvalT::v3_group_of_type(t_id));
-                                for (uint32_t s = 0; s < ts.state_count; ++s) {
-                                    const uint32_t raw = ts.w_offset + s;
-                                    fq_w[raw] = (g < 0) ? fq_i16(st.w[raw]) : fq_i8(st.w[raw], Q_grp[g]);
+                                const uint32_t sc = ts.state_count;
+                                if (EvalT::v3_is_i16_type(t_id)) {
+                                    const int16_t* wp = qtab.w_i16 + EvalT::kV3I16Off[static_cast<size_t>(t_id)];
+                                    for (uint32_t s = 0; s < sc; ++s) {
+                                        fq_w[ts.w_offset + s] = static_cast<float>(wp[s]) / 1024.0f;
+                                    }
+                                } else {
+                                    const uint8_t sh = EvalT::v3_stage_shift_for_type(qtab, t_id);
+                                    const float scale = static_cast<float>(EvalT::v3_scale_from_shift(sh));
+                                    const int8_t* wp = qtab.w_i8 + EvalT::kV3I8Off[static_cast<size_t>(t_id)];
+                                    for (uint32_t s = 0; s < sc; ++s) {
+                                        fq_w[ts.w_offset + s] = static_cast<float>(wp[s]) / scale;
+                                    }
                                 }
                             }
                             const auto& st_samples = tr_by_stage[static_cast<size_t>(st_id)];
@@ -5792,25 +6058,35 @@ public:
                                 w_cur[i] = std::clamp(sum / M[i][i], -2.0, 2.0);
                             }
                         }
-                        for (int j = 0; j < D; ++j) st.qb_w[j] = static_cast<float>(w_cur[j]);
+                        for (int j = 0; j < D; ++j) {
+                            const float qbw = static_cast<float>(w_cur[j]);
+                            st.qb_w[j] = qbw;
+                            qw->stages[static_cast<size_t>(st_id)].qb_w[j] = qbw;
+                        }
                         st.qb_enabled = true;
+                        qw->stages[static_cast<size_t>(st_id)].qb_enabled = 1u;
                     }
                 });
 
-                std::vector<double> p2_st_mae(static_cast<size_t>(n_stages), 0.0);
-                (void)evaluate_val(true, &p2_st_mae);
+                std::vector<double> q_p2_st_mae(static_cast<size_t>(n_stages), 0.0);
+                (void)evaluate_quant_val_v3(true, &q_p2_st_mae);
                 int enabled_cnt = 0;
                 for (int st = 0; st < n_stages; ++st) {
-                    if (p2_st_mae[static_cast<size_t>(st)] + 0.002 < p1_st_mae[static_cast<size_t>(st)]) {
+                    if (q_p2_st_mae[static_cast<size_t>(st)] + 0.002 < q_p1_st_mae[static_cast<size_t>(st)]) {
                         stages[static_cast<size_t>(st)].qb_enabled = true;
+                        qw->stages[static_cast<size_t>(st)].qb_enabled = 1u;
                         ++enabled_cnt;
                     } else {
                         stages[static_cast<size_t>(st)].qb_enabled = false;
-                        for (int j = 0; j < kQuadBilinearDim; ++j) stages[static_cast<size_t>(st)].qb_w[j] = 0.0f;
+                        qw->stages[static_cast<size_t>(st)].qb_enabled = 0u;
+                        for (int j = 0; j < kQuadBilinearDim; ++j) {
+                            stages[static_cast<size_t>(st)].qb_w[j] = 0.0f;
+                            qw->stages[static_cast<size_t>(st)].qb_w[j] = 0.0f;
+                        }
                     }
                 }
                 rep.nl_stages_enabled = enabled_cnt;
-                rep.phase2_val = evaluate_val(true);
+                rep.phase2_val = evaluate_quant_val_v3(true);
             } else {
                 rep.phase2_val = rep.phase1_val;
             }
@@ -5984,31 +6260,35 @@ public:
         // ---------------------------------------------------------------------
         std::vector<std::vector<uint32_t>> var_cnt(static_cast<size_t>(n_stages), std::vector<uint32_t>(kVarStates, 0u));
         if (cfg.train_sigma && cfg.sigma_epochs > 0) {
-            std::vector<std::vector<uint32_t>> val_by_stage(static_cast<size_t>(n_stages));
-            for (size_t k = 0; k < val_cache.size(); ++k) {
-                val_by_stage[static_cast<size_t>(val_cache[k].stage)].push_back(static_cast<uint32_t>(k));
-            }
             std::vector<double> stage_s_sq(static_cast<size_t>(n_stages), 0.0);
             std::vector<uint64_t> stage_ev_n(static_cast<size_t>(n_stages), 0u);
             trainer_pool->run([&](int tid) {
+                std::unique_ptr<EvalT> qeval_sig;
+                if constexpr (EvalT::kPatternVer == 3) {
+                    qeval_sig = std::make_unique<EvalT>(qw, cfg.train_nl_head, false);
+                }
                 for (int st_id = tid; st_id < n_stages; st_id += n_threads) {
                     auto& st_samples = val_by_stage[static_cast<size_t>(st_id)];
                     if (st_samples.empty()) continue;
                     auto& st = stages[static_cast<size_t>(st_id)];
                     std::vector<float> st_abs_err(st_samples.size());
                     for (size_t j = 0; j < st_samples.size(); ++j) {
-                        const auto& vc = val_cache[st_samples[j]];
-                        float g[kNumGroups];
-                        float pred = forward_hpf_linear(st_id, vc.eff, g, vc.dp, vc.pmask, vc.pot_i, vc.stab_i);
-                        if constexpr (kHasQuadBilinear) {
-                            if (st.qb_enabled) {
-                                pred += forward_qb_fp32(st, vc.eff, vc.pmask, vc.dp, vc.do_c);
+                        const uint32_t vk = st_samples[j];
+                        const auto& vc = val_cache[vk];
+                        if constexpr (EvalT::kPatternVer == 3) {
+                            const Sample32& s = at_merged(val_idx[vk]);
+                            const double pred = static_cast<double>(qeval_sig->evaluate_stateless(s.P, s.O, static_cast<int>(vc.ply)).score)
+                                              / static_cast<double>(SCORE_UNIT);
+                            st_abs_err[j] = static_cast<float>(std::abs(pred - vc.target));
+                        } else {
+                            float g[kNumGroups];
+                            float pred = forward_hpf_linear(st_id, vc.eff, g, vc.dp, vc.pmask, vc.pot_i, vc.stab_i);
+                            if (st.nl_enabled) {
+                                float a[kNlHidden], sv[kNlHidden];
+                                pred += forward_nl(st, g, a, sv);
                             }
-                        } else if (st.nl_enabled) {
-                            float a[kNlHidden], sv[kNlHidden];
-                            pred += forward_nl(st, g, a, sv);
+                            st_abs_err[j] = static_cast<float>(std::abs(static_cast<double>(pred) - vc.target));
                         }
-                        st_abs_err[j] = static_cast<float>(std::abs(static_cast<double>(pred) - vc.target));
                     }
                     const bool use_oof_split = (val_idx.size() >= 100u && st_samples.size() >= 5u);
                     std::vector<uint32_t> tr_perm, ev_list;
@@ -6076,60 +6356,16 @@ public:
         }
 
         // ---------------------------------------------------------------------
-        // Quantize to P2CoreEval::Weights, symmetrize, verify RMS, and save
+        // Finalize quantized weights (for V3, linear + bias correction + QB are already in qw; write var[] only)
         // ---------------------------------------------------------------------
-        auto qw = std::make_shared<typename EvalT::Weights>(n_stages);
         uint64_t var_unseen_cnt = 0;
         uint64_t var_zero_cnt = 0;
         const uint64_t var_tot_cnt = static_cast<uint64_t>(n_stages) * static_cast<uint64_t>(kVarStates);
         for (int st_id = 0; st_id < n_stages; ++st_id) {
             const auto& src = stages[static_cast<size_t>(st_id)];
             auto& dst       = qw->stages[static_cast<size_t>(st_id)];
-            dst.linear_bias = static_cast<int32_t>(std::llround(static_cast<double>(src.bias) * EvalT::kWeightScaleQ3));
-            if constexpr (EvalT::kPatternVer == 3) {
-                dst.stage_shift_a = stage_shifts[static_cast<size_t>(st_id)][0];
-                dst.stage_shift_b = stage_shifts[static_cast<size_t>(st_id)][1];
-                dst.stage_shift_c = stage_shifts[static_cast<size_t>(st_id)][2];
-                for (int tid = 0; tid < kNumTypes; ++tid) {
-                    const auto& ts = tbl.types[static_cast<size_t>(tid)];
-                    const uint32_t sc = ts.state_count;
-                    if (EvalT::v3_is_i16_type(tid)) {
-                        int16_t* wp = dst.w_i16 + EvalT::kV3I16Off[static_cast<size_t>(tid)];
-                        for (uint32_t s = 0; s < sc; ++s) {
-                            const long v = std::lround(static_cast<double>(src.w[ts.w_offset + s]) * 1024.0);
-                            wp[s] = static_cast<int16_t>(std::clamp<long>(v, -32767L, 32767L));
-                        }
-                    } else {
-                        const uint8_t sh = EvalT::v3_stage_shift_for_type(dst, tid);
-                        const double scale = static_cast<double>(EvalT::v3_scale_from_shift(sh));
-                        int8_t* wp = dst.w_i8 + EvalT::kV3I8Off[static_cast<size_t>(tid)];
-                        for (uint32_t s = 0; s < sc; ++s) {
-                            const long v = std::lround(static_cast<double>(src.w[ts.w_offset + s]) * scale);
-                            wp[s] = static_cast<int8_t>(std::clamp<long>(v, -127L, 127L));
-                        }
-                    }
-                }
-                for (int dp = 0; dp < kSurplusStates; ++dp) {
-                    const long sv = std::lround(static_cast<double>(src.surplus[static_cast<size_t>(dp)]) * EvalT::kWeightScaleQ3);
-                    dst.surplus[dp] = static_cast<int16_t>(std::clamp<long>(sv, -32767L, 32767L));
-                }
-                for (int m = 0; m < kParityStates; ++m) {
-                    const long pv = std::lround(static_cast<double>(src.parity[static_cast<size_t>(m)]) * EvalT::kWeightScaleQ3);
-                    dst.parity_lut[m] = static_cast<int16_t>(std::clamp<long>(pv, -32767L, 32767L));
-                }
-                for (int k = 0; k < kPotMobStates; ++k) {
-                    const long pv = std::lround(static_cast<double>(src.potmob[static_cast<size_t>(k)]) * EvalT::kWeightScaleQ3);
-                    dst.potmob_diff[k] = static_cast<int16_t>(std::clamp<long>(pv, -32767L, 32767L));
-                }
-                for (int k = 0; k < kEdgeStabStates; ++k) {
-                    const long ev = std::lround(static_cast<double>(src.estab[static_cast<size_t>(k)]) * EvalT::kWeightScaleQ3);
-                    dst.edge_stab_diff[k] = static_cast<int16_t>(std::clamp<long>(ev, -32767L, 32767L));
-                }
-                dst.qb_enabled = src.qb_enabled ? 1u : 0u;
-                for (int j = 0; j < kQuadBilinearDim; ++j) {
-                    dst.qb_w[j] = src.qb_enabled ? src.qb_w[j] : 0.0f;
-                }
-            } else {
+            if constexpr (EvalT::kPatternVer != 3) {
+                dst.linear_bias = static_cast<int32_t>(std::llround(static_cast<double>(src.bias) * EvalT::kWeightScaleQ3));
                 for (int i = 0; i < kTotalStates; ++i) {
                     const long v = std::lround(static_cast<double>(src.w[static_cast<size_t>(i)]) * EvalT::kWeightScaleQ3);
                     dst.w[i] = static_cast<int16_t>(std::clamp<long>(v, -32767L, 32767L));
@@ -6186,48 +6422,8 @@ public:
                 var_zero_cnt   += static_cast<uint64_t>(kVarStates);
             }
         }
-        qw->symmetrize();
-        if constexpr (EvalT::kPatternVer == 3) {
-            // Post-training int8 quantization bias correction on filtered training split (zero val leakage, 1T==4T deterministic)
-            struct BcItem { uint64_t gidx; double wt; };
-            std::vector<std::vector<BcItem>> bc_by_stage(static_cast<size_t>(n_stages));
-            const size_t n_tr = train_idx.size();
-            const size_t stride_bc = std::max<size_t>(1u, n_tr / 65536u) | 1u;
-            for (size_t i = 0; i < n_tr; i += stride_bc) {
-                const uint64_t gidx = train_idx[i];
-                const Sample32& s = at_merged(gidx);
-                double td = 0.0, wt = 0.0;
-                if (!filter_and_weight_sample(gidx, s, td, wt)) continue;
-                const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
-                bc_by_stage[static_cast<size_t>(stage_of(ply))].push_back(BcItem{gidx, wt});
-            }
-            trainer_pool->run([&](int tid) {
-                EvalT qeval_lin(qw, false, false);
-                uint16_t eff[kNumPatterns];
-                float g[kNumGroups];
-                for (int st_id = tid; st_id < n_stages; st_id += n_threads) {
-                    double bsum = 0.0, bw = 0.0;
-                    for (const auto& bi : bc_by_stage[static_cast<size_t>(st_id)]) {
-                        const Sample32& s = at_merged(bi.gidx);
-                        const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
-                        EvalT::extract_indices(s.P, s.O, eff);
-                        const uint8_t dp = static_cast<uint8_t>(bb::popcount(s.P));
-                        const uint8_t pm = EvalT::quad_parity_mask(s.P, s.O);
-                        const uint8_t po = EvalT::potmob_diff_idx(s.P, s.O);
-                        const uint8_t es = EvalT::edge_stab_diff_idx(s.P, s.O);
-                        const double fp_lin = std::clamp(
-                            static_cast<double>(forward_hpf_linear(st_id, eff, g, dp, pm, po, es)),
-                            -64.0, 64.0);
-                        const double qp_lin = static_cast<double>(qeval_lin.evaluate_stateless(s.P, s.O, ply).score) / static_cast<double>(SCORE_UNIT);
-                        bsum += bi.wt * (fp_lin - qp_lin);
-                        bw   += bi.wt;
-                    }
-                    if (bw > 0.0) {
-                        const double mean_err = bsum / bw;
-                        qw->stages[static_cast<size_t>(st_id)].linear_bias += static_cast<int32_t>(std::llround(mean_err * EvalT::kWeightScaleQ3));
-                    }
-                }
-            });
+        if constexpr (EvalT::kPatternVer != 3) {
+            qw->symmetrize();
         }
         std::printf("P2CoreExport: var_unseen(n==0)=%llu / %llu (%.2f%%), var==0=%llu\n",
                     static_cast<unsigned long long>(var_unseen_cnt),

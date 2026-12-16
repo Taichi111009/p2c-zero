@@ -6221,6 +6221,149 @@ static void test_d4_canonical_split_and_no_leakage() {
     std::printf("[PASS] D4 canonical hash & zero Train/Val orbit leakage (P2CoreV3 + EoFm)\n");
 }
 
+static void test_tier1_dag_recent_and_v3_qb_order_1t4t() {
+    const std::string rp1   = "/tmp/p2c_test_t1_main.ring";
+    const std::string rpdag = "/tmp/p2c_test_t1_dag.ring";
+    const std::string out1  = "/tmp/p2c_test_t1_1t.p2z";
+    const std::string out4  = "/tmp/p2c_test_t1_4t.p2z";
+    std::remove(rp1.c_str()); std::remove(rpdag.c_str());
+    std::remove(out1.c_str()); std::remove(out4.c_str());
+
+    {
+        MmapRingBufferV2 rv2, rdag;
+        P2C_CHECK(rv2.open(rp1, 2048, true, false));
+        P2C_CHECK(rdag.open(rpdag, 512, true, false));
+        std::vector<Sample32> main_s, dag_s;
+        std::vector<std::pair<Sample32, Sample32>> main_p;
+        Rng64 rng(0x71E20001ULL);
+        for (int g = 0; g < 40; ++g) {
+            Board b = Board::initial();
+            int ply = 0, consec = 0;
+            while (ply < 56 && consec < 2) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (!m) {
+                    if (!bb::get_moves(b.O, b.P)) break;
+                    b = apply_pass(b);
+                    ++consec;
+                    continue;
+                }
+                consec = 0;
+                const int cnt = bb::popcount(m);
+                const int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                uint64_t mtmp = m;
+                for (int k = 0; k < pick; ++k) mtmp &= (mtmp - 1);
+                const int sq = bb::ctz(mtmp);
+                const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+                if (ply >= 8) {
+                    Sample32 s{};
+                    s.P = b.P; s.O = b.O;
+                    const int md = cnt - bb::popcount(bb::get_moves(b.O, b.P));
+                    s.leaf_val_q8 = discs_to_q8(static_cast<double>(md));
+                    s.td_anchor_q8 = s.leaf_val_q8;
+                    s.root_q_q8 = s.leaf_val_q8;
+                    s.weight_q8 = 256u;
+                    s.ply = static_cast<uint8_t>(ply);
+                    s.depth_eff = (ply >= 40) ? 64u : 10u;
+                    s.flags = (ply >= 40) ? S32_ENDGAME_EXACT : S32_IS_FORK;
+                    s.lambda_q8 = 128u;
+                    main_s.push_back(s);
+                    if (cnt >= 2 && main_p.size() < 128) {
+                        const int sq1 = bb::ctz(m);
+                        const int sq2 = bb::ctz(m & (m - 1));
+                        Board b1 = apply_move(b, sq1, bb::calc_flip(b.P, b.O, sq1));
+                        Board b2 = apply_move(b, sq2, bb::calc_flip(b.P, b.O, sq2));
+                        Sample32 s1{}, s2{};
+                        s1.P = b1.P; s1.O = b1.O; s1.ply = static_cast<uint8_t>(ply + 1);
+                        s2.P = b2.P; s2.O = b2.O; s2.ply = static_cast<uint8_t>(ply + 1);
+                        s1.weight_q8 = s2.weight_q8 = 256u;
+                        s1.root_q_q8 = discs_to_q8(2.0);
+                        s2.root_q_q8 = discs_to_q8(-1.5);
+                        s1.flags = S32_PAIR_FIRST; s2.flags = S32_PAIR_SECOND;
+                        s1.pair_salt = s2.pair_salt = static_cast<uint16_t>(main_p.size() + 1u);
+                        main_p.emplace_back(s1, s2);
+                    }
+                } else if (dag_s.size() < 200) {
+                    Sample32 s{};
+                    s.P = b.P; s.O = b.O;
+                    s.leaf_val_q8 = discs_to_q8(0.5);
+                    s.td_anchor_q8 = s.leaf_val_q8;
+                    s.root_q_q8 = s.leaf_val_q8;
+                    s.weight_q8 = 256u;
+                    s.ply = static_cast<uint8_t>(ply);
+                    s.depth_eff = 10u;
+                    s.flags = S32_IS_FORK;
+                    s.lambda_q8 = 128u;
+                    dag_s.push_back(s);
+                }
+                b = apply_move(b, sq, fl);
+                ++ply;
+            }
+        }
+        rv2.append_samples(main_s, main_p);
+        rv2.sync(); rv2.close();
+        rdag.append_samples(dag_s, {});
+        rdag.sync(); rdag.close();
+
+        P2C_CHECK(rv2.open(rp1, 0, false, true));
+        P2C_CHECK(rdag.open(rpdag, 0, false, true));
+
+        auto make_cfg = [&](int nth) {
+            P2CoreTrainConfig c{};
+            c.num_threads   = nth;
+            c.num_stages    = 22;
+            c.batch_size    = 256;
+            c.phase1_epochs = 2;
+            c.phase2_epochs = 1;
+            c.sigma_epochs  = 2;
+            c.use_pcg       = true;
+            c.enable_qat    = true;
+            c.qat_epochs    = 1;
+            c.train_nl_head = true;
+            c.train_sigma   = true;
+            c.recent_ratio  = 0.5f;
+            c.recent_window = std::max<uint64_t>(64ULL, rv2.size() / 2ULL);
+            c.dag_weight    = 1.0f;
+            c.seed          = 0x71E20002ULL;
+            return c;
+        };
+
+        P2CoreV3Trainer tr1(0x71E20002ULL);
+        P2CoreV3Trainer tr4(0x71E20002ULL);
+        const auto rep1 = tr1.train_from_ring_v2(rv2, out1, make_cfg(1), nullptr, nullptr, &rdag);
+        const auto rep4 = tr4.train_from_ring_v2(rv2, out4, make_cfg(4), nullptr, nullptr, &rdag);
+        P2C_CHECK(rep1.saved && rep1.quant_passed);
+        P2C_CHECK(rep4.saved && rep4.quant_passed);
+        P2C_CHECK(rep1.nl_stages_enabled == rep4.nl_stages_enabled);
+
+        auto read_bytes = [](const std::string& p) {
+            std::ifstream ifs(p, std::ios::binary);
+            return std::vector<uint8_t>(std::istreambuf_iterator<char>(ifs), {});
+        };
+        const auto b1 = read_bytes(out1);
+        const auto b4 = read_bytes(out4);
+        P2C_CHECK(!b1.empty() && b1 == b4);
+
+        auto qw = std::make_shared<eval::P2CoreV3Eval::Weights>(22);
+        P2C_CHECK(qw->load(out1));
+        int cnt_en = 0;
+        for (int st = 0; st < 22; ++st) {
+            const auto& tab = qw->stages[static_cast<size_t>(st)];
+            if (tab.qb_enabled) {
+                ++cnt_en;
+            } else {
+                for (int j = 0; j < eval::P2CoreV3Eval::kQuadBilinearDim; ++j) {
+                    P2C_CHECK(tab.qb_w[j] == 0.0f);
+                }
+            }
+        }
+        P2C_CHECK(cnt_en == rep1.nl_stages_enabled);
+        rv2.close(); rdag.close();
+    }
+    std::remove(rp1.c_str()); std::remove(rpdag.c_str());
+    std::remove(out1.c_str()); std::remove(out4.c_str());
+    std::printf("[PASS] Tier-1 DAG recent flag, pair dilution, V3 QB+bias_corr+var order (1T==4T byte-exact)\n");
+}
+
 } // namespace
 
 int main() {
@@ -6266,6 +6409,7 @@ int main() {
     test_p2_quantize_and_pool_regressions();
     test_phase_e25_rgsc_pfsp_treestrap_rcr();
     test_d4_canonical_split_and_no_leakage();
+    test_tier1_dag_recent_and_v3_qb_order_1t4t();
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }
