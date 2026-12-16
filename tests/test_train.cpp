@@ -5262,6 +5262,7 @@ static void test_phase_e22a_p2core_v3_qat_and_stage_shifts() {
     std::remove(r_p.c_str());
     std::remove(out_ptq.c_str());
     std::remove(out_q1.c_str());
+    std::remove(out_q1.c_str());
     std::remove(out_q4.c_str());
 
     {
@@ -5383,7 +5384,10 @@ static void test_phase_e22a_p2core_v3_qat_and_stage_shifts() {
     P2C_CHECK(rep_ptq.avg_shift_a == 7.0 && rep_ptq.avg_shift_b == 6.0 && rep_ptq.avg_shift_c == 6.0);
     P2C_CHECK(rep_ptq.quant_val.count > 0 && rep_ptq.quant_val.overall_mae_discs > 0.0);
 
-    // 2. QAT + stage shifts on PCG: lower QuantRMS, finer shifts, valid QuantVal
+    // 2. QAT + stage shifts on PCG: lower QuantRMS, finer shifts, valid QuantVal + 1T==4T consistency
+    P2CoreV3Trainer tr_q1(0xE22A0001ULL);
+    const auto rep_q1 = tr_q1.train_from_ring_v2(ring, out_q1, make_cfg(1, true, true, true));
+    P2C_CHECK(rep_q1.saved && rep_q1.quant_passed);
     P2CoreV3Trainer tr_q4(0xE22A0001ULL);
     const auto rep_q4 = tr_q4.train_from_ring_v2(ring, out_q4, make_cfg(4, true, true, true));
     P2C_CHECK(rep_q4.saved && rep_q4.quant_passed);
@@ -5391,6 +5395,9 @@ static void test_phase_e22a_p2core_v3_qat_and_stage_shifts() {
     P2C_CHECK(rep_q4.quant_rms_discs < 0.15);
     P2C_CHECK(rep_q4.avg_shift_a < 7.0 || rep_q4.avg_shift_c < 6.0);
     P2C_CHECK(rep_q4.quant_val.count == rep_ptq.quant_val.count && rep_q4.quant_val.overall_mae_discs > 0.0);
+    P2C_CHECK(rep_q1.quant_val.count == rep_q4.quant_val.count);
+    P2C_CHECK(std::abs(rep_q1.phase1_val.overall_mae_discs - rep_q4.phase1_val.overall_mae_discs) < 1.0e-4);
+    P2C_CHECK(std::abs(rep_q1.quant_val.overall_mae_discs - rep_q4.quant_val.overall_mae_discs) < 1.0e-4);
 
     // 3. QAT + stage shifts: 1T vs 4T byte-for-byte determinism (AdamW + Phase 1.5 QAT + shifts)
     P2CoreV3Trainer tr_a1(0xE22A0001ULL);
@@ -5405,7 +5412,6 @@ static void test_phase_e22a_p2core_v3_qat_and_stage_shifts() {
     const auto b1 = read_file_bytes(out_a1);
     const auto b4 = read_file_bytes(out_a4);
     P2C_CHECK(b1.size() == b4.size() && std::memcmp(b1.data(), b4.data(), b1.size()) == 0);
-    (void)out_q1;
 
     // Reloaded weights: valid shift range [4, 7] and exact D4 symmetry
     {
@@ -5433,6 +5439,7 @@ static void test_phase_e22a_p2core_v3_qat_and_stage_shifts() {
     ring.close();
     std::remove(r_p.c_str());
     std::remove(out_ptq.c_str());
+    std::remove(out_q1.c_str());
     std::remove(out_q1.c_str());
     std::remove(out_q4.c_str());
     std::remove(out_a1.c_str());
