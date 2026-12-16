@@ -1499,7 +1499,7 @@ private:
         const int ply_c = std::clamp(ply, 0, kNumPlies - 1);
         const int blk   = (ply_c / 8) * 2 + (ply_c & 1);
         const float th  = theta_rank_[static_cast<size_t>(blk)];
-        out_saturated   = (std::abs(th) >= 1.0f);
+        out_saturated   = false;
         return std::exp(std::clamp(static_cast<double>(th), -1.0, 1.0));
     }
 
@@ -2455,6 +2455,8 @@ private:
                 const size_t bu = static_cast<size_t>(b);
                 const double g = th_g[bu];
                 if (g == 0.0) continue;
+                const float cur_th = theta_rank_[bu];
+                if ((cur_th >= 1.0f && g < 0.0) || (cur_th <= -1.0f && g > 0.0)) continue;
                 if (t_theta_[bu] < 65535u) ++t_theta_[bu];
                 const uint16_t tc = t_theta_[bu];
                 const double m = static_cast<double>(cfg.beta1) * m_theta_[bu] + (1.0 - cfg.beta1) * g;

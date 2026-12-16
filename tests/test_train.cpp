@@ -2252,17 +2252,63 @@ static void test_e1_1_alpha_ldiff_slope_reg_gradients() {
     }
     assert(th_checked >= 6);
 
-    // Saturation check: |theta| >= 1.0 -> d_theta == 0.0
+    // Boundary check: analytical gradient stays non-zero at +/-1.0, outward AdamW steps are clamped/skipped,
+    // and inward gradients recover theta_rank_ strictly inside (-1.0, +1.0) without deadlocking.
     {
         const int p0 = std::clamp<int>(batch[0].sample.ply, 0, 59);
         const int blk0 = (p0 / 8) * 2 + (p0 & 1);
+        std::vector<TrainBatchItemV2> one_a(1, batch[0]);
+        one_a[0].sample.leaf_val_q8 = 32 * 256;
+        one_a[0].sample.td_anchor_q8 = 32 * 256;
+        std::vector<TrainBatchItemV2> one_b(1, batch[0]);
+        one_b[0].sample.leaf_val_q8 = -32 * 256;
+        one_b[0].sample.td_anchor_q8 = -32 * 256;
+
         tr.mut_theta_rank()[static_cast<size_t>(blk0)] = 1.0f;
-        std::vector<TrainBatchItemV2> one(1, batch[0]);
-        auto g_sat = tr.compute_analytical_gradients_v2(one, nullptr, cfg);
-        assert(g_sat.theta_rank[static_cast<size_t>(blk0)] == 0.0);
-        tr.mut_theta_rank()[static_cast<size_t>(blk0)] = -1.0f;
-        g_sat = tr.compute_analytical_gradients_v2(one, nullptr, cfg);
-        assert(g_sat.theta_rank[static_cast<size_t>(blk0)] == 0.0);
+        const double g_a_pos = tr.compute_analytical_gradients_v2(one_a, nullptr, cfg).theta_rank[static_cast<size_t>(blk0)];
+        const double g_b_pos = tr.compute_analytical_gradients_v2(one_b, nullptr, cfg).theta_rank[static_cast<size_t>(blk0)];
+        assert(g_a_pos != 0.0 && g_b_pos != 0.0 && (g_a_pos * g_b_pos < 0.0));
+        const auto& one_out_pos = (g_a_pos < 0.0) ? one_a : one_b;
+        const auto& one_in_pos  = (g_a_pos > 0.0) ? one_a : one_b;
+
+        TrainConfig cfg_step = cfg;
+        cfg_step.num_threads = 1;
+        cfg_step.lr = 1e-2f;
+
+        // Fresh trainer for +1.0 boundary test
+        {
+            FusedNTupleTrainer tr_p(0xE11A01ULL);
+            tr_p.mut_rest_w()  = tr.mut_rest_w();
+            tr_p.mut_fused_w() = tr.mut_fused_w();
+            tr_p.mut_dense()   = tr.mut_dense();
+            tr_p.mut_theta_rank() = tr.mut_theta_rank();
+            tr_p.mut_theta_rank()[static_cast<size_t>(blk0)] = 1.0f;
+            tr_p.train_step_v2(one_out_pos, cfg_step, nullptr);
+            assert(tr_p.mut_theta_rank()[static_cast<size_t>(blk0)] == 1.0f);
+            tr_p.train_step_v2(one_in_pos, cfg_step, nullptr);
+            const float th_after = tr_p.mut_theta_rank()[static_cast<size_t>(blk0)];
+            assert(th_after < 1.0f && th_after > -1.0f);
+        }
+
+        // Fresh trainer for -1.0 boundary test
+        {
+            FusedNTupleTrainer tr_n(0xE11A02ULL);
+            tr_n.mut_rest_w()  = tr.mut_rest_w();
+            tr_n.mut_fused_w() = tr.mut_fused_w();
+            tr_n.mut_dense()   = tr.mut_dense();
+            tr_n.mut_theta_rank() = tr.mut_theta_rank();
+            tr_n.mut_theta_rank()[static_cast<size_t>(blk0)] = -1.0f;
+            const double g_a_neg = tr_n.compute_analytical_gradients_v2(one_a, nullptr, cfg).theta_rank[static_cast<size_t>(blk0)];
+            const double g_b_neg = tr_n.compute_analytical_gradients_v2(one_b, nullptr, cfg).theta_rank[static_cast<size_t>(blk0)];
+            assert(g_a_neg != 0.0 && g_b_neg != 0.0 && (g_a_neg * g_b_neg < 0.0));
+            const auto& one_out_neg = (g_a_neg > 0.0) ? one_a : one_b;
+            const auto& one_in_neg  = (g_a_neg < 0.0) ? one_a : one_b;
+            tr_n.train_step_v2(one_out_neg, cfg_step, nullptr);
+            assert(tr_n.mut_theta_rank()[static_cast<size_t>(blk0)] == -1.0f);
+            tr_n.train_step_v2(one_in_neg, cfg_step, nullptr);
+            const float th_after = tr_n.mut_theta_rank()[static_cast<size_t>(blk0)];
+            assert(th_after > -1.0f && th_after < 1.0f);
+        }
     }
 
     assert(max_rel < 1e-3);
@@ -2637,6 +2683,7 @@ static void test_e1_3_l_fast_aux_loss() {
 }
 
 static void test_eofm_trainer_all() {
+    assert(EoFmTrainer::canon_tables().num_s1_sub_gz2 == 3389u);
     // Construct synthetic Sample32 batch + Sample32Pair spanning midgame/endgame plies
     Rng64 rng(0xE6B72A1400ULL);
     std::vector<Sample32> batch;

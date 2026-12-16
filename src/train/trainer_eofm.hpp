@@ -2459,13 +2459,6 @@ private:
             }
             next_s2_sub_d4 += 6561u;
         }
-        {
-            std::vector<uint32_t> c9_d4, c9_gz2;
-            std::vector<int8_t>   c9_sgn;
-            build_sub_d4_gz2(9, {{{0,1,2,3,4,5,6,7,8,0}}, {{0,3,6,1,4,7,2,5,8,0}}},
-                             next_s2_sub_d4, next_s1_sub_gz2 /*unused*/, c9_d4, c9_gz2, c9_sgn);
-            // Note: do not alter next_s1_sub_gz2! Use a dummy counter.
-        }
         // Re-do tid 8 and tid 9 cleanly with dummy gz2 counter
         next_s2_sub_d4 = 6561u;
         {

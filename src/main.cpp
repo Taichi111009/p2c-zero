@@ -1196,6 +1196,8 @@ inline int cmd_calibrate_pwl(const ArgParser& ap) {
 
                 for (const auto& s : batch) {
                     if ((s.flags & p2c::S32_IS_LEAF_RESEARCH) != 0u || s.weight_q8 == 0u) continue;
+                    const int ts_bk = p2c::train::sample_ts_bound_kind(s);
+                    if (ts_bk == 1 || ts_bk == -1) continue;
                     const bool is_exact = ((s.flags & p2c::S32_ENDGAME_EXACT) != 0u);
                     const double y = p2c::q8_to_discs(is_exact ? s.td_anchor_q8 : s.leaf_val_q8);
                     if (std::abs(y) > 36.0) continue;
@@ -1372,6 +1374,8 @@ inline int cmd_train_eg_mo_v1(const ArgParser& ap) {
         drawn += batch.size();
         for (const auto& s : batch) {
             if ((s.flags & p2c::S32_IS_LEAF_RESEARCH) != 0u || s.weight_q8 == 0u) continue;
+            const int ts_bk = p2c::train::sample_ts_bound_kind(s);
+            if (ts_bk == 1 || ts_bk == -1) continue;
             const int emp = 64 - p2c::bb::popcount(s.P | s.O);
             if (emp < 6 || emp > 26) continue;
             const int16_t raw_q8 = (s.flags & p2c::S32_ENDGAME_EXACT)
@@ -1677,6 +1681,8 @@ inline int cmd_train_eg_mo_v3(const ArgParser& ap) {
             ++scanned_total;
             const auto& s = ring.at_logical(k - 1ULL);
             if (s.weight_q8 == 0u || (s.flags & p2c::S32_IS_LEAF_RESEARCH) != 0u) continue;
+            const int ts_bk = p2c::train::sample_ts_bound_kind(s);
+            if (ts_bk == 1 || ts_bk == -1) continue;
             const int emp = 64 - p2c::bb::popcount(s.P | s.O);
             if (emp < 10 || emp > 28) continue;
 
@@ -2000,6 +2006,8 @@ inline int cmd_train_mid_mo(const ArgParser& ap) {
             ++scanned_total;
             const auto& s = ring.at_logical(k - 1ULL);
             if (s.weight_q8 == 0u || (s.flags & p2c::S32_IS_LEAF_RESEARCH) != 0u) continue;
+            const int ts_bk = p2c::train::sample_ts_bound_kind(s);
+            if (ts_bk == 1 || ts_bk == -1) continue;
             const int emp = 64 - p2c::bb::popcount(s.P | s.O);
             const int ply = 60 - emp;
             if (ply < 0 || ply > 59) continue;
@@ -2326,6 +2334,8 @@ inline int cmd_train_eg_mo(const ArgParser& ap) {
             ++scanned;
             const auto& s = ring_v2.at_logical(rsz - 1ULL - idx);
             if ((s.flags & p2c::S32_IS_LEAF_RESEARCH) != 0u || s.weight_q8 == 0u) continue;
+            const int ts_bk = p2c::train::sample_ts_bound_kind(s);
+            if (ts_bk == 1 || ts_bk == -1) continue;
             const int emp = 64 - p2c::bb::popcount(s.P | s.O);
             // Strictly restrict to empties in [14..26] (never empties < 14)
             if (emp < 14 || emp > 26) continue;
