@@ -554,11 +554,13 @@ public:
 
     void push(uint64_t P, uint64_t O, int ply, bool stm_is_black) {
         std::lock_guard<std::mutex> lk(mtx_);
-        const ForkPosition fp{P, O, static_cast<uint8_t>(std::clamp(ply, 0, 59)), stm_is_black};
+        const uint8_t cply = static_cast<uint8_t>(std::clamp(ply, 0, 59));
+        const uint64_t key = hash_board(P, O);
         if (buf_.size() < kMaxCap) {
-            buf_.push_back(fp);
+            const size_t slot_id = buf_.size();
+            buf_.push_back(ForkPosition{P, O, cply, stm_is_black, 0.0f, key, slot_id});
         } else {
-            buf_[write_pos_] = fp;
+            buf_[write_pos_] = ForkPosition{P, O, cply, stm_is_black, 0.0f, key, write_pos_};
             write_pos_ = (write_pos_ + 1u) % kMaxCap;
         }
     }
@@ -643,6 +645,7 @@ public:
         out = buf_[idx];
         buf_[idx] = buf_.back();
         buf_.pop_back();
+        if (idx < buf_.size()) buf_[idx].slot_id = idx;
         if (write_pos_ > buf_.size()) write_pos_ = 0u;
         return true;
     }
@@ -980,7 +983,8 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
                           std::vector<Sample32>& out_singles,
                           std::vector<std::pair<Sample32, Sample32>>& out_pairs,
                           DcrSelfPlayStats& worker_stats,
-                          PfspTracker* pfsp = nullptr) {
+                          PfspTracker* pfsp = nullptr,
+                          search::TreeStrapCollector* ts_col_ptr = nullptr) {
     out_singles.clear();
     out_pairs.clear();
     out_singles.reserve(64);
@@ -1001,7 +1005,14 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     bool has_prb_start_score = false;
     int prb_start_score128 = 0;
     int ts_recorded = 0;
-    search::TreeStrapCollector ts_col{};
+    std::unique_ptr<search::TreeStrapCollector> local_ts_col;
+    if (ts_col_ptr == nullptr && cfg.ts_per_move > 0) {
+        local_ts_col = std::make_unique<search::TreeStrapCollector>();
+        ts_col_ptr = local_ts_col.get();
+    }
+    if (ts_col_ptr != nullptr) {
+        ts_col_ptr->rng_state = rng.next() | 1ULL;
+    }
     int n_rand = 0;
     int consec_pass = 0;
 
@@ -1310,11 +1321,12 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
                 worker_stats.total_nodes += ores.nodes;
 
                 DcrTraceEntry te{};
-                te.P            = b.P;
-                te.O            = b.O;
-                te.ply          = static_cast<uint8_t>(std::clamp(ply, 0, 59));
-                te.stm_is_black = stm_is_black;
-                te.is_deep      = false;
+                te.P               = b.P;
+                te.O               = b.O;
+                te.ply             = static_cast<uint8_t>(std::clamp(ply, 0, 59));
+                te.stm_is_black    = stm_is_black;
+                te.is_deep         = false;
+                te.offpolicy_after = true;
                 trace.push_back(te);
 
                 int opp_sq = ores.best_move;
@@ -1381,21 +1393,21 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
                     record_pv_leaf(dres.pv2_leaf);
                 }
             } else {
-                const bool collect_ts = (cfg.ts_per_move > 0 && ts_recorded < cfg.ts_max_per_game);
+                const bool collect_ts = (ts_col_ptr != nullptr && cfg.ts_per_move > 0 && ts_recorded < cfg.ts_max_per_game);
                 if (collect_ts) {
-                    ts_col.min_depth    = cfg.ts_min_depth;
-                    ts_col.max_per_move = static_cast<size_t>(cfg.ts_per_move);
+                    ts_col_ptr->min_depth    = cfg.ts_min_depth;
+                    ts_col_ptr->max_per_move = static_cast<size_t>(cfg.ts_per_move);
                 }
                 const auto res = champ_engine.search(
                     b.P, b.O, std::clamp(ply, 0, 59), active_cfg,
-                    collect_ts ? &ts_col : nullptr);
+                    collect_ts ? ts_col_ptr : nullptr);
                 worker_stats.total_nodes += res.nodes;
                 root_score = res.score;
                 best_sq    = res.best_move;
                 used_depth = (res.completed_depth > 0) ? res.completed_depth : active_cfg.max_depth;
 
-                if (collect_ts && !ts_col.samples.empty()) {
-                    for (const auto& nd : ts_col.samples) {
+                if (collect_ts && !ts_col_ptr->samples.empty()) {
+                    for (const auto& nd : ts_col_ptr->samples) {
                         if (ts_recorded >= cfg.ts_max_per_game) break;
                         if (static_cast<int>(nd.ply) < cfg.min_record_ply || nd.ply > 44) continue;
                         const bool lb = (nd.flags & FLAG_BOUND_LOWER) != 0;
@@ -1428,7 +1440,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
                         ++worker_stats.ts_samples;
                         ++ts_recorded;
                     }
-                    ts_col.clear_move();
+                    ts_col_ptr->clear_move();
                 }
             }
 
@@ -2451,6 +2463,7 @@ inline DcrSelfPlayStats run_selfplay_dcr(const Eval& base_eval,
             }
 
             detail::Rng64 rng(cfg.seed ^ (0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(tid + 1)));
+            auto worker_ts_col = std::make_unique<search::TreeStrapCollector>();
             std::vector<Sample32> singles;
             std::vector<std::pair<Sample32, Sample32>> pairs;
             DcrSelfPlayStats st{};
@@ -2461,7 +2474,8 @@ inline DcrSelfPlayStats run_selfplay_dcr(const Eval& base_eval,
 
                 detail::play_dcr_game<Eval>(
                     champ_engine, tt, tt_gen, base_eval, pool_engines, pool_tt.get(),
-                    mpc, fork_queue, cfg, rng, singles, pairs, st, pfsp_tracker.get()
+                    mpc, fork_queue, cfg, rng, singles, pairs, st, pfsp_tracker.get(),
+                    worker_ts_col.get()
                 );
                 if (!singles.empty() || !pairs.empty()) {
                     ring_v2.append_samples(singles, pairs);

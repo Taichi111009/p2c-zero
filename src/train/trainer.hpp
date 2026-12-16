@@ -1632,6 +1632,8 @@ private:
 
     void apply_dense_adamw(size_t idx, float g, const TrainConfig& cfg,
                            bool ema_on, double ema_d, double ema_log_d) noexcept {
+        if (g == 0.0f) return;
+
         float lr_scale = 1.0f;
         float clip_mag = 127.0f;
         if (idx < kOffBeta) {
@@ -1654,17 +1656,12 @@ private:
             clip_mag = 8192.0f;
         }
 
+        const bool apply_wd = (idx >= kOffW1 && idx < kOffB1) || (idx >= kOffW2 && idx < kOffB2);
+        const double wd = apply_wd ? static_cast<double>(cfg.weight_decay) : 0.0;
+
         const double lr_eff = static_cast<double>(cfg.lr) * static_cast<double>(lr_scale);
         const float w_old = dense_[idx];
         double w = static_cast<double>(w_old);
-        if (g == 0.0f && t_d_[idx] == 0u) {
-            if (ema_on) lazy_ema_before_update(w_old, ema_st_d_[idx], ema_d_[idx], step_count_, ema_log_d);
-            w -= lr_eff * cfg.weight_decay * w;
-            const float w_new = std::clamp(static_cast<float>(w), -clip_mag, clip_mag);
-            dense_[idx] = w_new;
-            if (ema_on) lazy_ema_after_update(w_new, ema_st_d_[idx], ema_d_[idx], step_count_, ema_d);
-            return;
-        }
 
         if (ema_on) lazy_ema_before_update(w_old, ema_st_d_[idx], ema_d_[idx], step_count_, ema_log_d);
         if (t_d_[idx] < 65535u) ++t_d_[idx];
@@ -1679,7 +1676,7 @@ private:
         const double damp = (cfg.count_damp_n0 > 0.0f)
             ? std::min(1.0, std::sqrt(static_cast<double>(tc) / static_cast<double>(cfg.count_damp_n0)))
             : 1.0;
-        w -= lr_eff * (damp * (mhat / (std::sqrt(vhat) + cfg.eps)) + cfg.weight_decay * w);
+        w -= lr_eff * (damp * (mhat / (std::sqrt(vhat) + cfg.eps)) + wd * w);
         const float w_new = std::clamp(static_cast<float>(w), -clip_mag, clip_mag);
         dense_[idx] = w_new;
         if (ema_on) lazy_ema_after_update(w_new, ema_st_d_[idx], ema_d_[idx], step_count_, ema_d);
@@ -2296,7 +2293,7 @@ private:
                         g += pair_work_[static_cast<size_t>(t)].dense_g[idx];
                     }
                 }
-                if (g == 0.0 && cfg.weight_decay == 0.0f) continue;
+                if (g == 0.0) continue;
                 apply_dense_adamw(idx, static_cast<float>(g), cfg, ema_on, ema_d, ema_log_d);
             }
 
@@ -3043,7 +3040,7 @@ public:
                 for (int t = 0; t < active_threads; ++t) {
                     g += work_[static_cast<size_t>(t)].grad[idx];
                 }
-                if (g == 0.0 && cfg.weight_decay == 0.0f) continue;
+                if (g == 0.0) continue;
                 apply_param_adamw(idx, static_cast<float>(g), cfg);
             }
         };
@@ -3198,16 +3195,22 @@ private:
     }
 
     void apply_param_adamw(size_t idx, float g, const TrainConfig& cfg) noexcept {
+        if (g == 0.0f) return;
+
         float lr_scale = 1.0f, clip_mag = 127.0f;
         param_tier(idx, lr_scale, clip_mag);
 
+        const bool no_wd = (idx >= kOffFilmGamma && idx < kOffPatchLut)
+                        || (idx >= kOffPatchBiasC && idx < kOffWCornerP)
+                        || (idx >= kOffBCornerP && idx < kOffWEdgeP)
+                        || (idx >= kOffBEdgeP && idx < kOffWH1)
+                        || (idx >= kOffBH1 && idx < kOffWH2)
+                        || (idx >= kOffBH2 && idx < kOffWH3)
+                        || (idx >= kOffBH3);
+        const double wd = no_wd ? 0.0 : static_cast<double>(cfg.weight_decay);
+
         const double lr_eff = static_cast<double>(cfg.lr) * static_cast<double>(lr_scale);
         double w = static_cast<double>(params_[idx]);
-        if (g == 0.0f && t_[idx] == 0u) {
-            w -= lr_eff * cfg.weight_decay * w;
-            params_[idx] = std::clamp(static_cast<float>(w), -clip_mag, clip_mag);
-            return;
-        }
 
         if (t_[idx] < 65535u) ++t_[idx];
         const uint16_t tc = t_[idx];
@@ -3221,7 +3224,7 @@ private:
         const double damp = (cfg.count_damp_n0 > 0.0f)
             ? std::min(1.0, std::sqrt(static_cast<double>(tc) / static_cast<double>(cfg.count_damp_n0)))
             : 1.0;
-        w -= lr_eff * (damp * (mhat / (std::sqrt(vhat) + cfg.eps)) + cfg.weight_decay * w);
+        w -= lr_eff * (damp * (mhat / (std::sqrt(vhat) + cfg.eps)) + wd * w);
         params_[idx] = std::clamp(static_cast<float>(w), -clip_mag, clip_mag);
     }
 

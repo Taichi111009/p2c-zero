@@ -2981,6 +2981,17 @@ static void test_eofm_trainer_all() {
             }
             P2C_CHECK(sum_escaped);
         }
+        // Verify verify_quantization_gate(..., use_eb_shrink=false) applies stage_scale_ & stage_bias_off_
+        {
+            for (int st = 0; st < EoFmTrainer::kNumStages; ++st) {
+                tr_e2e.mut_stage_scale()[static_cast<size_t>(st)]    = 1.15;
+                tr_e2e.mut_stage_bias_off()[static_cast<size_t>(st)] = 0.75;
+            }
+            auto qw_aff = tr_e2e.export_quantized_weights(0, false, false);
+            const auto [q_rms_aff, q_max_aff] = tr_e2e.verify_quantization_gate(batch, *qw_aff, 0, false);
+            (void)q_max_aff;
+            P2C_CHECK(q_rms_aff < 0.05);
+        }
 
         rv2.close();
     }
@@ -6364,6 +6375,177 @@ static void test_tier1_dag_recent_and_v3_qb_order_1t4t() {
     std::printf("[PASS] Tier-1 DAG recent flag, pair dilution, V3 QB+bias_corr+var order (1T==4T byte-exact)\n");
 }
 
+static void test_wd_exemption_and_fork_pool_regressions() {
+    // 1. FusedNTupleTrainer: unseen ply & bias parameters must not decay under weight_decay > 0
+    {
+        FusedNTupleTrainer tr0(false), tr_wd(false);
+        tr0.init_phase0_zero();
+        tr_wd.init_phase0_zero();
+        for (size_t i = 0; i < FusedNTupleTrainer::kDenseParams; ++i) {
+            const float val = 1.0f + static_cast<float>(i % 7u) * 0.25f;
+            tr0.mut_dense()[i]   = val;
+            tr_wd.mut_dense()[i] = val;
+        }
+        std::vector<float> snap_ply20_before(FusedNTupleTrainer::kDenseParams);
+        snap_ply20_before = tr_wd.dense();
+
+        TrainBatchItem item{};
+        item.sample.P = 0x0000000810000000ULL;
+        item.sample.O = 0x0000001008000000ULL;
+        item.sample.ply = 10;
+        item.sample.final_diff = 4;
+        item.sample.search_score = 4 * SCORE_UNIT;
+        item.sample.search_depth = 4;
+        std::vector<TrainBatchItem> one{item};
+
+        TrainConfig cfg0{};
+        cfg0.batch_size = 1;
+        cfg0.num_threads = 1;
+        cfg0.lr = 0.05f;
+        cfg0.weight_decay = 0.0f;
+
+        TrainConfig cfg_wd = cfg0;
+        cfg_wd.weight_decay = 1e-2f;
+
+        tr0.train_step(one, cfg0);
+        tr_wd.train_step(one, cfg_wd);
+
+        const int p_unseen = 20;
+        P2C_CHECK(tr_wd.dense()[FusedNTupleTrainer::kOffLinearBias + p_unseen] ==
+                  snap_ply20_before[FusedNTupleTrainer::kOffLinearBias + p_unseen]);
+        for (size_t k = 0; k < 48u; ++k) {
+            P2C_CHECK(tr_wd.dense()[FusedNTupleTrainer::kOffBeta + static_cast<size_t>(p_unseen) * 48u + k] ==
+                      snap_ply20_before[FusedNTupleTrainer::kOffBeta + static_cast<size_t>(p_unseen) * 48u + k]);
+        }
+        for (size_t k = 0; k < 512u; ++k) {
+            P2C_CHECK(tr_wd.dense()[FusedNTupleTrainer::kOffW1 + static_cast<size_t>(p_unseen) * 512u + k] ==
+                      snap_ply20_before[FusedNTupleTrainer::kOffW1 + static_cast<size_t>(p_unseen) * 512u + k]);
+        }
+        for (size_t k = 0; k < 16u; ++k) {
+            P2C_CHECK(tr_wd.dense()[FusedNTupleTrainer::kOffB1 + static_cast<size_t>(p_unseen) * 16u + k] ==
+                      snap_ply20_before[FusedNTupleTrainer::kOffB1 + static_cast<size_t>(p_unseen) * 16u + k]);
+        }
+        for (size_t k = 0; k < 64u; ++k) {
+            P2C_CHECK(tr_wd.dense()[FusedNTupleTrainer::kOffW2 + static_cast<size_t>(p_unseen) * 64u + k] ==
+                      snap_ply20_before[FusedNTupleTrainer::kOffW2 + static_cast<size_t>(p_unseen) * 64u + k]);
+        }
+        for (size_t k = 0; k < 4u; ++k) {
+            P2C_CHECK(tr_wd.dense()[FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p_unseen) * 4u + k] ==
+                      snap_ply20_before[FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p_unseen) * 4u + k]);
+        }
+        // Seen ply=10 linear_bias must match bit-for-bit between wd=0 and wd=1e-2 (no WD on bias)
+        P2C_CHECK(tr_wd.dense()[FusedNTupleTrainer::kOffLinearBias + 10] ==
+                  tr0.dense()[FusedNTupleTrainer::kOffLinearBias + 10]);
+    }
+
+    // 2. L2HybridTrainer: unseen ply & film_gamma/film_beta/biases must not decay under weight_decay > 0
+    {
+        using Tr = L2HybridTrainer<16>;
+        Tr tr0(0xA1B2C3ULL), tr_wd(0xA1B2C3ULL);
+        const std::vector<float> snap_before = tr_wd.params();
+
+        TrainBatchItem item{};
+        item.sample.P = 0x0000000810000000ULL;
+        item.sample.O = 0x0000001008000000ULL;
+        item.sample.ply = 10;
+        item.sample.final_diff = 4;
+        item.sample.search_score = 4 * SCORE_UNIT;
+        item.sample.search_depth = 4;
+        std::vector<TrainBatchItem> one{item};
+
+        TrainConfig cfg0{};
+        cfg0.batch_size = 1;
+        cfg0.num_threads = 1;
+        cfg0.lr = 0.05f;
+        cfg0.weight_decay = 0.0f;
+
+        TrainConfig cfg_wd = cfg0;
+        cfg_wd.weight_decay = 1e-2f;
+
+        tr0.train_step(one, cfg0);
+        tr_wd.train_step(one, cfg_wd);
+
+        // Unseen ply=20 film_gamma must stay strictly 64.0f
+        for (size_t c = 0; c < 16u; ++c) {
+            const size_t idx_unseen = Tr::kOffFilmGamma + 20u * 16u + c;
+            P2C_CHECK(tr_wd.params()[idx_unseen] == 64.0f);
+            P2C_CHECK(tr_wd.params()[idx_unseen] == snap_before[idx_unseen]);
+        }
+        // Seen ply=10 film_gamma, film_beta, and BH3 biases must match bit-for-bit between wd=0 and wd=1e-2
+        for (size_t c = 0; c < 16u; ++c) {
+            const size_t ig = Tr::kOffFilmGamma + 10u * 16u + c;
+            const size_t ib = Tr::kOffFilmBeta + 10u * 16u + c;
+            P2C_CHECK(tr_wd.params()[ig] == tr0.params()[ig]);
+            P2C_CHECK(tr_wd.params()[ib] == tr0.params()[ib]);
+        }
+        for (size_t k = 0; k < 4u; ++k) {
+            const size_t ibh3 = Tr::kOffBH3 + 10u * 4u + k;
+            P2C_CHECK(tr_wd.params()[ibh3] == tr0.params()[ibh3]);
+        }
+    }
+
+    // 3. ForkQueue::push() & pop_random() key/slot_id consistency
+    {
+        ForkQueue fq;
+        detail::Rng64 rng(0xF024001ULL);
+        for (int i = 0; i < 5; ++i) {
+            const uint64_t P = 0x0000000810000000ULL | static_cast<uint64_t>(i + 1);
+            const uint64_t O = 0x0000001008000000ULL | (static_cast<uint64_t>(i + 1) << 40);
+            fq.push(P, O, 12 + i, (i & 1) == 0);
+        }
+        P2C_CHECK(fq.size() == 5u);
+
+        ForkPosition popped{};
+        for (int i = 0; i < 2; ++i) {
+            P2C_CHECK(fq.pop_random(popped, rng));
+            P2C_CHECK(popped.key == hash_board(popped.P, popped.O));
+            P2C_CHECK(popped.key != 0ULL);
+        }
+        P2C_CHECK(fq.size() == 3u);
+
+        for (int i = 0; i < 20; ++i) {
+            ForkPosition fp{};
+            P2C_CHECK(fq.sample_regret(fp, rng, 2.0f));
+            P2C_CHECK(fp.key == hash_board(fp.P, fp.O));
+            P2C_CHECK(fp.key != 0ULL);
+            fq.update_regret_ema(fp.slot_id, fp.key, 5.0f, 1.0f);
+        }
+        while (fq.size() > 0u) {
+            ForkPosition fp{};
+            P2C_CHECK(fq.pop_random(fp, rng));
+            P2C_CHECK(fp.key == hash_board(fp.P, fp.O));
+            P2C_CHECK(std::abs(fp.regret - 5.0f) < 1e-4f || fp.regret == 0.0f);
+        }
+    }
+
+    // 4. Pool-turn offpolicy_after truncates earlier deep entries in both raw_final and td_lambda backfills
+    {
+        std::vector<DcrTraceEntry> tr_raw(3);
+        tr_raw[0].is_deep = true;
+        tr_raw[0].stm_is_black = true;
+        tr_raw[0].deep_score128 = 3 * SCORE_UNIT;
+        tr_raw[1].is_deep = false;
+        tr_raw[1].stm_is_black = false;
+        tr_raw[1].offpolicy_after = true;
+        tr_raw[2].is_deep = true;
+        tr_raw[2].stm_is_black = true;
+        tr_raw[2].deep_score128 = 5 * SCORE_UNIT;
+
+        auto tr_td = tr_raw;
+        backfill_dcr_raw_final(tr_raw, 10.0, true, false);
+        P2C_CHECK((tr_raw[0].flags & S32_OFFPOLICY_TRUNC) != 0u);
+        P2C_CHECK(tr_raw[0].lambda_q8 == 255u);
+        P2C_CHECK((tr_raw[2].flags & S32_OFFPOLICY_TRUNC) == 0u);
+
+        backfill_dcr_td_lambda(tr_td, 10.0, true, 0.75);
+        P2C_CHECK((tr_td[0].flags & S32_OFFPOLICY_TRUNC) != 0u);
+        P2C_CHECK(tr_td[0].lambda_q8 == 255u);
+        P2C_CHECK((tr_td[2].flags & S32_OFFPOLICY_TRUNC) == 0u);
+    }
+
+    std::printf("[PASS] WD exemptions (FusedNTuple/L2Hybrid), ForkQueue slot_id/key & pool offpolicy_after\n");
+}
+
 } // namespace
 
 int main() {
@@ -6410,6 +6592,7 @@ int main() {
     test_phase_e25_rgsc_pfsp_treestrap_rcr();
     test_d4_canonical_split_and_no_leakage();
     test_tier1_dag_recent_and_v3_qb_order_1t4t();
+    test_wd_exemption_and_fork_pool_regressions();
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }

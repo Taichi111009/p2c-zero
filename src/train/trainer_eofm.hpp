@@ -1705,9 +1705,14 @@ public:
         size_t n = 0;
         for (const auto& s : samples) {
             if (s.weight_q8 == 0u) continue;
-            const double fp = use_eb_shrink
-                ? eval_baked_fp32(baked_stages, s.P, s.O, static_cast<int>(s.ply))
-                : forward_fp32(s.P, s.O, static_cast<int>(s.ply), ref_cfg, 0ULL).y_full;
+            double fp = 0.0;
+            if (use_eb_shrink) {
+                fp = eval_baked_fp32(baked_stages, s.P, s.O, static_cast<int>(s.ply));
+            } else {
+                const auto fc = forward_fp32(s.P, s.O, static_cast<int>(s.ply), ref_cfg, 0ULL);
+                fp = fc.y_full * stage_scale_[static_cast<size_t>(fc.st)]
+                   + stage_bias_off_[static_cast<size_t>(fc.st)];
+            }
             const double fp_clamped = std::clamp(fp, -64.0, 64.0);
             const auto eo = ev.evaluate_stateless(s.P, s.O, static_cast<int>(s.ply));
             const double q_discs = static_cast<double>(eo.score) / static_cast<double>(SCORE_UNIT);
@@ -1976,8 +1981,8 @@ public:
                 ema_init = true;
                 return;
             }
-            constexpr float beta = 0.995f;
-            constexpr float omb  = 1.0f - beta;
+            const float beta = std::pow(0.9995f, 250.0f);
+            const float omb  = 1.0f - beta;
             auto blend = [&](std::vector<float>& dst, const std::vector<float>& src) {
                 for (size_t i = 0; i < dst.size(); ++i) dst[i] = beta * dst[i] + omb * src[i];
             };
@@ -2306,6 +2311,8 @@ public:
     std::vector<float>& mut_vmob_mob() noexcept { return vmob_mob_; }
     std::vector<float>& mut_vmob_pot() noexcept { return vmob_pot_; }
     std::vector<float>& mut_bias() noexcept { return bias_; }
+    std::array<double, kNumStages>& mut_stage_scale() noexcept { return stage_scale_; }
+    std::array<double, kNumStages>& mut_stage_bias_off() noexcept { return stage_bias_off_; }
 
     uint32_t num_s1_d4() const noexcept { return n_s1_d4_; }
     uint32_t num_s1_gz2() const noexcept { return n_s1_gz2_; }
