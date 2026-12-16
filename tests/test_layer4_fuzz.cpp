@@ -1,7 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cassert>
+#include "test_common.hpp"
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -52,37 +52,37 @@ static void verify_tt_integrity(const TranspositionTable& tt) {
             const int16_t hi = td.score_hi;
             const bool is_exact = td.is_exact;
 
-            assert(std::abs(lo) < SCORE_ABORT);
-            assert(std::abs(hi) < SCORE_ABORT);
+            P2C_CHECK(std::abs(lo) < SCORE_ABORT);
+            P2C_CHECK(std::abs(hi) < SCORE_ABORT);
             if (is_exact) {
-                assert(lo == -SCORE_INF || (lo >= -64 && lo <= 64));
-                assert(hi ==  SCORE_INF || (hi >= -64 && hi <= 64));
+                P2C_CHECK(lo == -SCORE_INF || (lo >= -64 && lo <= 64));
+                P2C_CHECK(hi ==  SCORE_INF || (hi >= -64 && hi <= 64));
             } else {
-                assert(lo == -SCORE_INF || (lo >= -SCORE_MAX && lo <= SCORE_MAX));
-                assert(hi ==  SCORE_INF || (hi >= -SCORE_MAX && hi <= SCORE_MAX));
+                P2C_CHECK(lo == -SCORE_INF || (lo >= -SCORE_MAX && lo <= SCORE_MAX));
+                P2C_CHECK(hi ==  SCORE_INF || (hi >= -SCORE_MAX && hi <= SCORE_MAX));
             }
             if (lo > -SCORE_INF && hi < SCORE_INF) {
-                assert(lo <= hi);
+                P2C_CHECK(lo <= hi);
             }
         }
     }
-    assert(populated > 0);
+    P2C_CHECK(populated > 0);
 }
 
 static void test_mpc_eg_d2_and_csv() {
     constexpr std::array<int, 8> kExpectedShallow = {1, 2, 3, 2, 3, 4, 5, 4};
     for (int d = 3; d <= 10; ++d) {
-        assert(eg_d2_shallow_depth(d) == kExpectedShallow[d - 3]);
+        P2C_CHECK(eg_d2_shallow_depth(d) == kExpectedShallow[d - 3]);
     }
 
     MpcTable mpc;
-    assert(mpc.load_csv("data/mpc_default.csv"));
+    P2C_CHECK(mpc.load_csv("data/mpc_default.csv"));
 
     for (int pb = 0; pb < 6; ++pb) {
         for (int d = 3; d <= 10; ++d) {
             MpcEntry e{};
-            assert(mpc.get_entry(pb * 10, d, e));
-            assert(e.valid && e.sigma > 0.0f);
+            P2C_CHECK(mpc.get_entry(pb * 10, d, e));
+            P2C_CHECK(e.valid && e.sigma > 0.0f);
         }
     }
 
@@ -90,17 +90,17 @@ static void test_mpc_eg_d2_and_csv() {
     float t25 = mpc.effective_t(1.28f, 25, true);
     float t24 = mpc.effective_t(1.28f, 24, true);
     float t16 = mpc.effective_t(1.28f, 16, true);
-    assert(t25 == 1.28f);
-    assert(t24 == 1.28f);
-    assert(t16 > t24);
-    assert(mpc.effective_t(1.28f, 10, false) == 1.28f);
-    assert(mpc.effective_t(3.30f, 16, true) == 3.30f);
-    assert(mpc.effective_t(2.60f, 16, true) == 2.60f);
+    P2C_CHECK(t25 == 1.28f);
+    P2C_CHECK(t24 == 1.28f);
+    P2C_CHECK(t16 > t24);
+    P2C_CHECK(mpc.effective_t(1.28f, 10, false) == 1.28f);
+    P2C_CHECK(mpc.effective_t(3.30f, 16, true) == 3.30f);
+    P2C_CHECK(mpc.effective_t(2.60f, 16, true) == 2.60f);
 
     // Neural-MPC scale clamp [0.85, 1.60] and fallback 1.0 when sigma == 0
-    assert(mpc.neural_scale(0, 20) == 1.0f);
-    assert(mpc.neural_scale(1, 20) == 0.85f);
-    assert(mpc.neural_scale(10000, 20) == 1.60f);
+    P2C_CHECK(mpc.neural_scale(0, 20) == 1.0f);
+    P2C_CHECK(mpc.neural_scale(1, 20) == 0.85f);
+    P2C_CHECK(mpc.neural_scale(10000, 20) == 1.60f);
 
     // Rank 1: Parametric LUT exactness + inv_a consistency
     {
@@ -110,29 +110,29 @@ static void test_mpc_eg_d2_and_csv() {
         for (int ply = 0; ply <= 60; ++ply) {
             for (int d = MpcTable::kMinDepth; d <= MpcTable::kMaxDepth; ++d) {
                 MpcEntry me{};
-                assert(mpc_p.get_entry(ply, d, me));
+                P2C_CHECK(mpc_p.get_entry(ply, d, me));
                 const int ds = eg_d2_shallow_depth(d);
-                assert(me.sigma == MpcTable::eval_param_mid_units(pm, ply, d, ds));
-                assert(me.inv_a == 1.0f / me.a);
-                assert(mpc_p.mid_sigma_units(ply, d, 0) == MpcTable::eval_param_mid_units(pm, ply, d, 0));
-                assert(mpc_p.mid_sigma_units(ply, d, ds) == me.sigma);
+                P2C_CHECK(me.sigma == MpcTable::eval_param_mid_units(pm, ply, d, ds));
+                P2C_CHECK(me.inv_a == 1.0f / me.a);
+                P2C_CHECK(mpc_p.mid_sigma_units(ply, d, 0) == MpcTable::eval_param_mid_units(pm, ply, d, 0));
+                P2C_CHECK(mpc_p.mid_sigma_units(ply, d, ds) == me.sigma);
             }
         }
     }
 
     // Rank 1: Non-parametric CSV LUT exactness + dynamic LUT update on set_entry / set_mean_leaf_sigma
-    assert(!mpc.has_param_mid());
+    P2C_CHECK(!mpc.has_param_mid());
     for (int ply = 0; ply <= 60; ++ply) {
         const int pb = std::clamp(ply / 10, 0, MpcTable::kNumBuckets - 1);
         MpcEntry e2{};
-        assert(mpc.get_entry(ply, 2, e2));
+        P2C_CHECK(mpc.get_entry(ply, 2, e2));
         for (int d = MpcTable::kMinDepth; d <= 10; ++d) {
             MpcEntry me{};
-            assert(mpc.get_entry(ply, d, me));
-            assert(me.inv_a == 1.0f / me.a);
+            P2C_CHECK(mpc.get_entry(ply, d, me));
+            P2C_CHECK(me.inv_a == 1.0f / me.a);
             const float ref_ds0 = std::max(64.0f, e2.sigma * std::sqrt(static_cast<float>(d) * 0.5f));
-            assert(mpc.mid_sigma_units(ply, d, 0) == ref_ds0);
-            assert(mpc.mid_sigma_units(ply, d, eg_d2_shallow_depth(d)) == me.sigma);
+            P2C_CHECK(mpc.mid_sigma_units(ply, d, 0) == ref_ds0);
+            P2C_CHECK(mpc.mid_sigma_units(ply, d, eg_d2_shallow_depth(d)) == me.sigma);
         }
         (void)pb;
     }
@@ -140,10 +140,10 @@ static void test_mpc_eg_d2_and_csv() {
     mpc.set_mean_leaf_sigma(2, 777.0f);
     {
         MpcEntry me{};
-        assert(mpc.get_entry(25, 4, me));
-        assert(me.inv_a == 1.0f / 1.25f);
-        assert(mpc.mid_sigma_units(25, 4, eg_d2_shallow_depth(4)) == 333.0f);
-        assert(mpc.mid_sigma_units(25, MpcTable::kMaxDepth + 1, 1) == 777.0f);
+        P2C_CHECK(mpc.get_entry(25, 4, me));
+        P2C_CHECK(me.inv_a == 1.0f / 1.25f);
+        P2C_CHECK(mpc.mid_sigma_units(25, 4, eg_d2_shallow_depth(4)) == 333.0f);
+        P2C_CHECK(mpc.mid_sigma_units(25, MpcTable::kMaxDepth + 1, 1) == 777.0f);
     }
 
     std::printf("[PASS] eg_d2 8 pairs, CSV load, dyn-t, Neural-MPC scale & Rank1 LUT/inv_a tests\n");
@@ -160,12 +160,12 @@ static void test_abort_non_pollution() {
         int sc = detail::solve_endgame_tt_abort(
             b.P, b.O, -64, 64, compute_parity(b.P, b.O), 20, empty_tt, 1, nodes, guard, 0
         );
-        assert(sc == SCORE_ABORT);
+        P2C_CHECK(sc == SCORE_ABORT);
 
         const TTBucket* buckets = empty_tt.data_ptr();
         for (size_t i = 0; i < empty_tt.num_buckets(); ++i) {
             for (int w = 0; w < 4; ++w) {
-                assert((__atomic_load_n(&buckets[i].data[w], __ATOMIC_RELAXED) >> 63) == 0ULL);
+                P2C_CHECK((__atomic_load_n(&buckets[i].data[w], __ATOMIC_RELAXED) >> 63) == 0ULL);
             }
         }
     }
@@ -173,7 +173,7 @@ static void test_abort_non_pollution() {
     // 2. Forced 1ms abort on 4-thread SearchEngine leaves zero SCORE_ABORT in TT
     {
         MpcTable mpc;
-        assert(mpc.load_csv("data/mpc_default.csv"));
+        P2C_CHECK(mpc.load_csv("data/mpc_default.csv"));
         TranspositionTable tt(4);
         SearchEngine<eval::MobilityEval> eng(tt, &mpc);
         SearchConfig cfg;
@@ -184,9 +184,9 @@ static void test_abort_non_pollution() {
 
         Board b = Board::initial();
         SearchResult res = eng.search(b.P, b.O, 0, cfg);
-        assert(std::abs(res.score) <= SCORE_MAX);
-        assert(res.best_move >= 0 && res.best_move < 64);
-        assert(((bb::get_moves(b.P, b.O) >> res.best_move) & 1ULL) != 0ULL);
+        P2C_CHECK(std::abs(res.score) <= SCORE_MAX);
+        P2C_CHECK(res.best_move >= 0 && res.best_move < 64);
+        P2C_CHECK(((bb::get_moves(b.P, b.O) >> res.best_move) & 1ULL) != 0ULL);
         verify_tt_integrity(tt);
     }
 
@@ -240,7 +240,7 @@ static std::vector<std::pair<Board, int>> generate_fuzz_positions(size_t count) 
 
 static void test_4thread_fuzz_10000() {
     MpcTable mpc;
-    assert(mpc.load_csv("data/mpc_default.csv"));
+    P2C_CHECK(mpc.load_csv("data/mpc_default.csv"));
 
     TranspositionTable tt(16);
     SearchEngine<eval::MobilityEval> eng_mob(tt, &mpc);
@@ -268,20 +268,20 @@ static void test_4thread_fuzz_10000() {
                                ? eng_null.search(b.P, b.O, ply, cfg)
                                : eng_mob.search(b.P, b.O, ply, cfg);
 
-        assert(std::abs(res.score) <= SCORE_MAX);
+        P2C_CHECK(std::abs(res.score) <= SCORE_MAX);
         total_nodes += res.nodes;
 
         uint64_t moves = bb::get_moves(b.P, b.O);
         if (moves == 0ULL) {
             if (bb::get_moves(b.O, b.P) == 0ULL) {
-                assert(res.best_move == MOVE_NONE);
-                assert(res.score == final_disc_diff(b.P, b.O) * SCORE_UNIT);
+                P2C_CHECK(res.best_move == MOVE_NONE);
+                P2C_CHECK(res.score == final_disc_diff(b.P, b.O) * SCORE_UNIT);
             } else {
-                assert(res.best_move == MOVE_PASS);
+                P2C_CHECK(res.best_move == MOVE_PASS);
             }
         } else {
-            assert(res.best_move >= 0 && res.best_move < 64);
-            assert(((moves >> res.best_move) & 1ULL) != 0ULL);
+            P2C_CHECK(res.best_move >= 0 && res.best_move < 64);
+            P2C_CHECK(((moves >> res.best_move) & 1ULL) != 0ULL);
         }
     }
 
@@ -303,7 +303,7 @@ struct FfoEntry {
 
 static std::vector<FfoEntry> load_ffo_8() {
     std::ifstream ifs("data/ffo40_59.pos");
-    assert(static_cast<bool>(ifs));
+    P2C_CHECK(static_cast<bool>(ifs));
     std::vector<FfoEntry> out;
     std::string line, mv;
     while (std::getline(ifs, line) && out.size() < 8) {
@@ -314,7 +314,7 @@ static std::vector<FfoEntry> load_ffo_8() {
             out.push_back(e);
         }
     }
-    assert(out.size() == 8);
+    P2C_CHECK(out.size() == 8);
     return out;
 }
 
@@ -341,7 +341,7 @@ static void test_smp_ffo_40_47() {
         int sc1 = solve_endgame_nws_smp(b.P, b.O, tt, 1, 1, bm1, n1, 0);
         auto t1 = std::chrono::steady_clock::now();
         double ms1 = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        assert(sc1 == p.expected_score);
+        P2C_CHECK(sc1 == p.expected_score);
 
         tt.clear();
         int bm4 = MOVE_NONE;
@@ -350,9 +350,9 @@ static void test_smp_ffo_40_47() {
         int sc4 = solve_endgame_nws_smp(b.P, b.O, tt, 2, 4, bm4, n4, 0);
         auto t3 = std::chrono::steady_clock::now();
         double ms4 = std::chrono::duration<double, std::milli>(t3 - t2).count();
-        assert(sc4 == p.expected_score);
+        P2C_CHECK(sc4 == p.expected_score);
         uint64_t legal = bb::get_moves(b.P, b.O);
-        assert(bm4 >= 0 && bm4 < 64 && ((legal >> bm4) & 1ULL));
+        P2C_CHECK(bm4 >= 0 && bm4 < 64 && ((legal >> bm4) & 1ULL));
 
         double sp = (ms4 > 0.0) ? (ms1 / ms4) : 0.0;
         double mnps4 = (ms4 > 0.0) ? (static_cast<double>(n4) / (ms4 * 1000.0)) : 0.0;
@@ -418,10 +418,10 @@ static void test_exact_endgame_trigger() {
 
         const SearchResult res = eng.search(b.P, b.O, 60 - target_empties, cfg);
         const uint64_t legal = bb::get_moves(b.P, b.O);
-        assert(res.exact_endgame);
-        assert(res.completed_depth == target_empties);
-        assert(res.score == exact_disc * SCORE_UNIT);
-        assert(res.best_move >= 0 && res.best_move < 64 && (((legal >> res.best_move) & 1ULL) != 0ULL));
+        P2C_CHECK(res.exact_endgame);
+        P2C_CHECK(res.completed_depth == target_empties);
+        P2C_CHECK(res.score == exact_disc * SCORE_UNIT);
+        P2C_CHECK(res.best_move >= 0 && res.best_move < 64 && (((legal >> res.best_move) & 1ULL) != 0ULL));
     };
 
     // empties <= 12: direct jump without midgame warmup even when max_depth < empties
@@ -451,18 +451,18 @@ static void test_shallow_endgame_and_local_tt_1000() {
 
                 if (emp <= 4) {
                     int full_sc = detail::dispatch_last_le4(b.P, b.O, -65, 65, parity, emp, nodes);
-                    assert(full_sc == exact);
+                    P2C_CHECK(full_sc == exact);
                     int test = -62 + static_cast<int>((rng.next() % 64ULL) * 2ULL);
                     int nw_sc = detail::dispatch_last_le4(b.P, b.O, test - 1, test, parity, emp, nodes);
-                    if (nw_sc >= test) assert(exact >= nw_sc);
-                    else               assert(exact <= nw_sc);
+                    if (nw_sc >= test) P2C_CHECK(exact >= nw_sc);
+                    else               P2C_CHECK(exact <= nw_sc);
                 }
 
                 tt.clear();
                 int bm = MOVE_NONE;
                 uint64_t nws_nodes = 0;
                 int nws_sc = solve_endgame_nws(b.P, b.O, tt, 1, bm, nws_nodes, 0, nullptr, true);
-                assert(nws_sc == exact);
+                P2C_CHECK(nws_sc == exact);
 
                 ++checked;
                 if (checked >= 1000) break;
@@ -529,7 +529,7 @@ static void test_e13b_midgame_exact_p2core() {
         int clean_sc = 0;
         uint64_t clean_nodes = 0;
         bool ok = eng.search_single_depth_clean(b.P, b.O, ply, 9, clean_sc, clean_nodes);
-        assert(ok);
+        P2C_CHECK(ok);
 
         // 2. Full iterative deepening d=1..9 with adaptive Root Aspiration, pv_tt_, PV-IID, 1-ply MO
         tt.clear();
@@ -542,10 +542,10 @@ static void test_e13b_midgame_exact_p2core() {
         cfg.disable_lmr = true;
         cfg.fast_gate = false;
         SearchResult res = eng.search(b.P, b.O, ply, cfg);
-        assert(res.completed_depth == 9);
-        assert(res.score == clean_sc);
-        assert(res.best_move >= 0 && res.best_move < 64);
-        assert(((bb::get_moves(b.P, b.O) >> res.best_move) & 1ULL) != 0ULL);
+        P2C_CHECK(res.completed_depth == 9);
+        P2C_CHECK(res.score == clean_sc);
+        P2C_CHECK(res.best_move >= 0 && res.best_move < 64);
+        P2C_CHECK(((bb::get_moves(b.P, b.O) >> res.best_move) & 1ULL) != 0ULL);
     }
     std::printf("[PASS] Phase E13-B P2Core d=9 non-MPC exact match (pv_tt_, 1-ply MO, PV-IID, adaptive Aspiration)\n");
 }
@@ -569,11 +569,11 @@ static void test_e16a_endgame_helpers() {
         if (i & 2) b |= (1ULL << 7);
         if (i & 4) b |= (1ULL << 56);
         if (i & 8) b |= (1ULL << 63);
-        assert(bb::popcount_corners(b) == bb::popcount(b & kCornerMask));
+        P2C_CHECK(bb::popcount_corners(b) == bb::popcount(b & kCornerMask));
     }
     for (int i = 0; i < 10000; ++i) {
         const uint64_t b = next_u64();
-        assert(bb::popcount_corners(b) == bb::popcount(b & kCornerMask));
+        P2C_CHECK(bb::popcount_corners(b) == bb::popcount(b & kCornerMask));
     }
 
     // 2. solve_1_nws on 10,000 random 1-empty boards (normal, pass, double-pass)
@@ -616,19 +616,19 @@ static void test_e16a_endgame_helpers() {
         uint64_t nodes = 0;
         // Full-window exact check (solve_1_exact)
         const int sc_full = solve_1_exact(P, pos, nodes);
-        assert(sc_full == exact);
+        P2C_CHECK(sc_full == exact);
         // NWS fail-soft soundness checks around exact score (solve_1_nws)
         for (int delta : {-2, -1, 0, 1}) {
             const int alpha = exact + delta;
             const int sc_nws = solve_1_nws(P, alpha, pos, nodes);
             if (sc_nws <= alpha) {
-                assert(exact <= sc_nws && sc_nws <= alpha);
+                P2C_CHECK(exact <= sc_nws && sc_nws <= alpha);
             } else {
-                assert(alpha < sc_nws && sc_nws <= exact);
+                P2C_CHECK(alpha < sc_nws && sc_nws <= exact);
             }
         }
     }
-    assert(tested_normal > 1000 && tested_pass > 1000 && tested_double_pass > 100);
+    P2C_CHECK(tested_normal > 1000 && tested_pass > 1000 && tested_double_pass > 100);
 
     // 3. decode_qcnt_masks across all 495 partitions of 0..8 empties + remove_empty_64 / find_empty_idx_64
     int partition_count = 0;
@@ -648,13 +648,13 @@ static void test_e16a_endgame_helpers() {
                     const uint32_t exp_lone = static_cast<uint32_t>(
                         ((q0 == 1 ? 1 : 0) << 0) | ((q1 == 1 ? 1 : 0) << 1) |
                         ((q2 == 1 ? 1 : 0) << 2) | ((q3 == 1 ? 1 : 0) << 3));
-                    assert(odd_m == exp_odd);
-                    assert(lone_m == exp_lone);
+                    P2C_CHECK(odd_m == exp_odd);
+                    P2C_CHECK(lone_m == exp_lone);
                 }
             }
         }
     }
-    assert(partition_count == 495);
+    P2C_CHECK(partition_count == 495);
 
     // Random build_empties_64 + find_empty_idx_64 + remove_empty_64 sequence down to 0
     for (int t = 0; t < 2000; ++t) {
@@ -677,38 +677,38 @@ static void test_e16a_endgame_helpers() {
         for (int i = 0; i < n_init; ++i) {
             recon |= (1ULL << vec[i]);
             ++q_exp[QUADRANT_ID[vec[i]]];
-            if (i > 0) assert(EG_SQUARE_VALUE[vec[i - 1]] >= EG_SQUARE_VALUE[vec[i]]);
+            if (i > 0) P2C_CHECK(EG_SQUARE_VALUE[vec[i - 1]] >= EG_SQUARE_VALUE[vec[i]]);
         }
-        assert(recon == emp_mask);
+        P2C_CHECK(recon == emp_mask);
         const uint32_t exp_qcnt = static_cast<uint32_t>(q_exp[0])
                                 | (static_cast<uint32_t>(q_exp[1]) << 4)
                                 | (static_cast<uint32_t>(q_exp[2]) << 8)
                                 | (static_cast<uint32_t>(q_exp[3]) << 12);
-        assert(qcnt == exp_qcnt);
+        P2C_CHECK(qcnt == exp_qcnt);
 
         while (!vec.empty()) {
             const int pick = static_cast<int>(next_u64() % vec.size());
             const int sq = vec[pick];
             const int found_idx = find_empty_idx_64(el, sq);
-            assert(found_idx == pick);
+            P2C_CHECK(found_idx == pick);
             el = remove_empty_64(el, found_idx);
             qcnt -= QUADRANT_DEC[sq];
             --q_exp[QUADRANT_ID[sq]];
             vec.erase(vec.begin() + pick);
 
             for (size_t i = 0; i < vec.size(); ++i) {
-                assert(static_cast<int>((el >> (i * 8)) & 0xFFu) == vec[i]);
+                P2C_CHECK(static_cast<int>((el >> (i * 8)) & 0xFFu) == vec[i]);
             }
             const uint32_t cur_exp_qcnt = static_cast<uint32_t>(q_exp[0])
                                         | (static_cast<uint32_t>(q_exp[1]) << 4)
                                         | (static_cast<uint32_t>(q_exp[2]) << 8)
                                         | (static_cast<uint32_t>(q_exp[3]) << 12);
-            assert(qcnt == cur_exp_qcnt);
+            P2C_CHECK(qcnt == cur_exp_qcnt);
             uint32_t om = 0u, lm = 0u;
             decode_qcnt_masks(qcnt, om, lm);
             for (int q = 0; q < 4; ++q) {
-                assert(((om >> q) & 1u) == static_cast<uint32_t>(q_exp[q] & 1));
-                assert(((lm >> q) & 1u) == static_cast<uint32_t>(q_exp[q] == 1 ? 1 : 0));
+                P2C_CHECK(((om >> q) & 1u) == static_cast<uint32_t>(q_exp[q] & 1));
+                P2C_CHECK(((lm >> q) & 1u) == static_cast<uint32_t>(q_exp[q] == 1 ? 1 : 0));
             }
         }
     }
@@ -728,71 +728,71 @@ static void test_e16a_endgame_helpers() {
         ltt.store(k1, 8, 2, 65, 10);
         ltt.store(k2, 8, -65, -4, 11);
         // Both way[0] and way[1] must be populated and hit
-        assert(ltt.probe(k1, 8, lo, hi, bm) && lo == 2 && hi == 65 && bm == 10);
-        assert(ltt.probe(k2, 8, lo, hi, bm) && lo == -65 && hi == -4 && bm == 11);
+        P2C_CHECK(ltt.probe(k1, 8, lo, hi, bm) && lo == 2 && hi == 65 && bm == 10);
+        P2C_CHECK(ltt.probe(k2, 8, lo, hi, bm) && lo == -65 && hi == -4 && bm == 11);
 
         // 8e 6-arg probe(..., sec_m) after upgrading best_move on k1
         ltt.store(k1, 8, 4, 65, 15);
-        assert(ltt.probe(k1, 8, lo, hi, bm, sm) && lo == 4 && hi == 65 && bm == 15 && sm == 10);
+        P2C_CHECK(ltt.probe(k1, 8, lo, hi, bm, sm) && lo == 4 && hi == 65 && bm == 15 && sm == 10);
 
         // 3rd non-exact key evicts older way[1] via LRU shift (k1 kept in way[1], k3 in way[0])
         ltt.store(k3, 8, 6, 65, 12);
-        assert(ltt.probe(k3, 8, lo, hi, bm) && lo == 6 && hi == 65 && bm == 12);
-        assert(ltt.probe(k1, 8, lo, hi, bm) && lo == 4 && hi == 65 && bm == 15);
-        assert(!ltt.probe(k2, 8, lo, hi, bm));
+        P2C_CHECK(ltt.probe(k3, 8, lo, hi, bm) && lo == 6 && hi == 65 && bm == 12);
+        P2C_CHECK(ltt.probe(k1, 8, lo, hi, bm) && lo == 4 && hi == 65 && bm == 15);
+        P2C_CHECK(!ltt.probe(k2, 8, lo, hi, bm));
 
         // Exact entry protection: upgrade k1 to exact, then store k2 -> k3 (non-exact) evicted, k1 preserved
         ltt.store(k1, 8, 4, 4, 15);
         ltt.store(k2, 8, -65, -4, 11);
-        assert(ltt.probe(k1, 8, lo, hi, bm) && lo == 4 && hi == 4);
-        assert(ltt.probe(k2, 8, lo, hi, bm) && lo == -65 && hi == -4);
-        assert(!ltt.probe(k3, 8, lo, hi, bm));
+        P2C_CHECK(ltt.probe(k1, 8, lo, hi, bm) && lo == 4 && hi == 4);
+        P2C_CHECK(ltt.probe(k2, 8, lo, hi, bm) && lo == -65 && hi == -4);
+        P2C_CHECK(!ltt.probe(k3, 8, lo, hi, bm));
 
         // Phase E21-B: 5e / 6e probe56 & store56 (bound merge, always-replace, key==0 normalization)
         for (int emp56 : {5, 6}) {
             const uint64_t ka = (1ULL << 20) | 0x12Cu;
             const uint64_t kb = (2ULL << 20) | 0x12Cu; // same 12-bit idx56
             ltt.store56(ka, emp56, -4, 65, 22);
-            assert(ltt.probe56(ka, emp56, lo, hi, bm) && lo == -4 && hi == 65 && bm == 22);
+            P2C_CHECK(ltt.probe56(ka, emp56, lo, hi, bm) && lo == -4 && hi == 65 && bm == 22);
             // Bound merge on same key + best_move preservation on fail-low
             ltt.store56(ka, emp56, -65, 2, 23);
-            assert(ltt.probe56(ka, emp56, lo, hi, bm) && lo == -4 && hi == 2 && bm == 22);
+            P2C_CHECK(ltt.probe56(ka, emp56, lo, hi, bm) && lo == -4 && hi == 2 && bm == 22);
             // Always-replace on colliding key
             ltt.store56(kb, emp56, 6, 6, 24);
-            assert(ltt.probe56(kb, emp56, lo, hi, bm) && lo == 6 && hi == 6 && bm == 24);
-            assert(!ltt.probe56(ka, emp56, lo, hi, bm));
+            P2C_CHECK(ltt.probe56(kb, emp56, lo, hi, bm) && lo == 6 && hi == 6 && bm == 24);
+            P2C_CHECK(!ltt.probe56(ka, emp56, lo, hi, bm));
             // key == 0ULL normalization
             ltt.store56(0ULL, emp56, -2, -2, 25);
-            assert(ltt.probe56(0ULL, emp56, lo, hi, bm) && lo == -2 && hi == -2 && bm == 25);
+            P2C_CHECK(ltt.probe56(0ULL, emp56, lo, hi, bm) && lo == -2 && hi == -2 && bm == 25);
         }
 
         // key == 0ULL normalization at 7e and 9e
         ltt.store(0ULL, 7, 4, 4, 20);
-        assert(ltt.probe(0ULL, 7, lo, hi, bm) && lo == 4 && hi == 4 && bm == 20);
+        P2C_CHECK(ltt.probe(0ULL, 7, lo, hi, bm) && lo == 4 && hi == 4 && bm == 20);
         ltt.store(0ULL, 9, -2, 65, 21);
-        assert(ltt.probe(0ULL, 9, lo, hi, bm) && lo == -2 && hi == 65 && bm == 21);
+        P2C_CHECK(ltt.probe(0ULL, 9, lo, hi, bm) && lo == -2 && hi == 65 && bm == 21);
 
         // Phase E22-B: LocalEndgameTT dual-mode compact (80 KiB) vs full (288 KiB) boundary safety
         {
-            assert(!ltt.is_compact());
+            P2C_CHECK(!ltt.is_compact());
             ltt.clear();
             ltt.set_compact_mode(true);
-            assert(ltt.is_compact());
+            P2C_CHECK(ltt.is_compact());
             // Compact masks: mask56_=1023, mask7_=1023, mask810_=511
             // Keys differing only at bit 11 (idx diff = 1024) collide in compact 5e/6e/7e, distinct in full
             const uint64_t kc0 = (0ULL << 11) | 0x2Au;
             const uint64_t kc1 = (1ULL << 11) | 0x2Au;
             for (int e56 : {5, 6}) {
                 ltt.store56(kc0, e56, -4, 65, 12);
-                assert(ltt.probe56(kc0, e56, lo, hi, bm) && lo == -4 && hi == 65 && bm == 12);
+                P2C_CHECK(ltt.probe56(kc0, e56, lo, hi, bm) && lo == -4 && hi == 65 && bm == 12);
                 ltt.store56(kc1, e56, 2, 2, 13);
-                assert(ltt.probe56(kc1, e56, lo, hi, bm) && lo == 2 && hi == 2 && bm == 13);
-                assert(!ltt.probe56(kc0, e56, lo, hi, bm));
+                P2C_CHECK(ltt.probe56(kc1, e56, lo, hi, bm) && lo == 2 && hi == 2 && bm == 13);
+                P2C_CHECK(!ltt.probe56(kc0, e56, lo, hi, bm));
             }
             ltt.store(kc0, 7, -6, 65, 14);
             ltt.store(kc1, 7, 4, 4, 15);
-            assert(ltt.probe(kc1, 7, lo, hi, bm) && lo == 4 && hi == 4 && bm == 15);
-            assert(!ltt.probe(kc0, 7, lo, hi, bm));
+            P2C_CHECK(ltt.probe(kc1, 7, lo, hi, bm) && lo == 4 && hi == 4 && bm == 15);
+            P2C_CHECK(!ltt.probe(kc0, 7, lo, hi, bm));
 
             // 8..10e compact mask810_=511: keys differing at bit 10 (idx diff = 512) share bucket (2-way)
             const uint64_t k8a = (0ULL << 10) | 0x1Eu;
@@ -800,19 +800,19 @@ static void test_e16a_endgame_helpers() {
             const uint64_t k8c = (2ULL << 10) | 0x1Eu;
             ltt.store(k8a, 8, 2, 65, 20);
             ltt.store(k8b, 8, -65, -2, 21);
-            assert(ltt.probe(k8a, 8, lo, hi, bm) && lo == 2 && bm == 20);
-            assert(ltt.probe(k8b, 8, lo, hi, bm) && hi == -2 && bm == 21);
+            P2C_CHECK(ltt.probe(k8a, 8, lo, hi, bm) && lo == 2 && bm == 20);
+            P2C_CHECK(ltt.probe(k8b, 8, lo, hi, bm) && hi == -2 && bm == 21);
             ltt.store(k8c, 8, 6, 65, 22);
-            assert(ltt.probe(k8c, 8, lo, hi, bm) && lo == 6 && bm == 22);
+            P2C_CHECK(ltt.probe(k8c, 8, lo, hi, bm) && lo == 6 && bm == 22);
 
             // Switch back to full mode (288 KiB)
             ltt.set_compact_mode(false);
-            assert(!ltt.is_compact());
+            P2C_CHECK(!ltt.is_compact());
             ltt.clear();
             ltt.store56(kc0, 6, -4, 65, 12);
             ltt.store56(kc1, 6, 2, 2, 13);
-            assert(ltt.probe56(kc0, 6, lo, hi, bm) && lo == -4 && bm == 12);
-            assert(ltt.probe56(kc1, 6, lo, hi, bm) && lo == 2 && bm == 13);
+            P2C_CHECK(ltt.probe56(kc0, 6, lo, hi, bm) && lo == -4 && bm == 12);
+            P2C_CHECK(ltt.probe56(kc1, 6, lo, hi, bm) && lo == 2 && bm == 13);
         }
 
         // Phase E22-B: 500-board exact minimax fuzz (1..8 empties) with compact LocalEndgameTT enabled
@@ -834,12 +834,12 @@ static void test_e16a_endgame_helpers() {
                         const uint8_t par = compute_parity(b.P, b.O);
                         const int sc_full = detail::solve_endgame_tt_abort<true>(
                             b.P, b.O, -65, 65, par, emp, ctt, 1, cnodes, no_abort, 0, &ltt);
-                        assert(sc_full == exact);
+                        P2C_CHECK(sc_full == exact);
                         const int test = -62 + static_cast<int>((crng.next() % 64ULL) * 2ULL);
                         const int sc_nws = detail::solve_endgame_tt_abort<true>(
                             b.P, b.O, test - 1, test, par, emp, ctt, 1, cnodes, no_abort, 0, &ltt);
-                        if (sc_nws >= test) assert(exact >= sc_nws);
-                        else                assert(exact <= sc_nws);
+                        if (sc_nws >= test) P2C_CHECK(exact >= sc_nws);
+                        else                P2C_CHECK(exact <= sc_nws);
                         ++c_checked;
                         if (c_checked >= 500) break;
                     }
@@ -862,16 +862,16 @@ static void test_e16a_endgame_helpers() {
         }
 
         // Phase E21-B: Endgame killers (11..31e)
-        assert(ltt.killer0(15) == p2c::MOVE_NONE && ltt.killer1(15) == p2c::MOVE_NONE);
-        assert(ltt.killer0(10) == p2c::MOVE_NONE && ltt.killer0(32) == p2c::MOVE_NONE);
+        P2C_CHECK(ltt.killer0(15) == p2c::MOVE_NONE && ltt.killer1(15) == p2c::MOVE_NONE);
+        P2C_CHECK(ltt.killer0(10) == p2c::MOVE_NONE && ltt.killer0(32) == p2c::MOVE_NONE);
         ltt.record_killer(15, 19);
-        assert(ltt.killer0(15) == 19 && ltt.killer1(15) == p2c::MOVE_NONE);
+        P2C_CHECK(ltt.killer0(15) == 19 && ltt.killer1(15) == p2c::MOVE_NONE);
         ltt.record_killer(15, 19); // duplicate ignored
-        assert(ltt.killer0(15) == 19 && ltt.killer1(15) == p2c::MOVE_NONE);
+        P2C_CHECK(ltt.killer0(15) == 19 && ltt.killer1(15) == p2c::MOVE_NONE);
         ltt.record_killer(15, 26);
-        assert(ltt.killer0(15) == 26 && ltt.killer1(15) == 19);
+        P2C_CHECK(ltt.killer0(15) == 26 && ltt.killer1(15) == 19);
         ltt.record_killer(10, 5); // out of range ignored
-        assert(ltt.killer0(10) == p2c::MOVE_NONE);
+        P2C_CHECK(ltt.killer0(10) == p2c::MOVE_NONE);
     }
 
     std::printf("[PASS] Phase E16-A endgame helpers (popcount_corners, solve_1_nws, EmptiesList64/qcnt16, LocalTT 2-way)\n");
@@ -974,8 +974,8 @@ static void test_e16b_egmo3_endgame_exact() {
             const int exact_1s = p2c::search::detail::solve_endgame_root_window_abort<true>(
                 b.P, b.O, -64, 64, par, emp, tt_v3, 1, bm_1s, n_v3, abort, 0, &ltt_v3, mo_v3_1s.get()
             );
-            assert(exact_1s == exact_ref);
-            assert(bm_1s >= 0 && bm_1s < 64 && (((bb::get_moves(b.P, b.O) >> bm_1s) & 1ULL) != 0ULL));
+            P2C_CHECK(exact_1s == exact_ref);
+            P2C_CHECK(bm_1s >= 0 && bm_1s < 64 && (((bb::get_moves(b.P, b.O) >> bm_1s) & 1ULL) != 0ULL));
 
             // EGMO3 2-parity (direct solve_endgame_tt_abort entry)
             tt_v3.clear();
@@ -984,13 +984,13 @@ static void test_e16b_egmo3_endgame_exact() {
             const int exact_2s = p2c::search::detail::solve_endgame_tt_abort<true>(
                 b.P, b.O, -64, 64, par, emp, tt_v3, 1, n_2s, abort, 0, &ltt_v3, mo_v3_2s.get()
             );
-            assert(exact_2s == exact_ref);
+            P2C_CHECK(exact_2s == exact_ref);
 
             ++found;
             ++checked_pos;
         }
     }
-    assert(checked_pos >= 12);
+    P2C_CHECK(checked_pos >= 12);
     std::printf("[PASS] Phase E16-B EGMO3 bit-exact endgame solver (%d pos across 15e..21e, 1-stage + 2-parity + warmup)\n",
                 checked_pos);
 }

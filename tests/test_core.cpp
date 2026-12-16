@@ -1,4 +1,4 @@
-#include <cassert>
+#include "test_common.hpp"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -16,38 +16,38 @@ using namespace p2c;
 
 static void test_div128() {
     // Explicit critical boundary cases
-    assert(floor_div128(-1) == -1);
-    assert(ceil_div128(0) == 0);
-    assert(floor_div128(-1) < ceil_div128(0));
+    P2C_CHECK(floor_div128(-1) == -1);
+    P2C_CHECK(ceil_div128(0) == 0);
+    P2C_CHECK(floor_div128(-1) < ceil_div128(0));
 
-    assert(floor_div128(-128) == -1);
-    assert(ceil_div128(-128) == -1);
-    assert(floor_div128(-129) == -2);
-    assert(ceil_div128(-129) == -1);
+    P2C_CHECK(floor_div128(-128) == -1);
+    P2C_CHECK(ceil_div128(-128) == -1);
+    P2C_CHECK(floor_div128(-129) == -2);
+    P2C_CHECK(ceil_div128(-129) == -1);
 
-    assert(floor_div128(0) == 0);
-    assert(ceil_div128(1) == 1);
-    assert(floor_div128(127) == 0);
-    assert(ceil_div128(127) == 1);
-    assert(floor_div128(128) == 1);
-    assert(ceil_div128(128) == 1);
-    assert(floor_div128(129) == 1);
-    assert(ceil_div128(129) == 2);
+    P2C_CHECK(floor_div128(0) == 0);
+    P2C_CHECK(ceil_div128(1) == 1);
+    P2C_CHECK(floor_div128(127) == 0);
+    P2C_CHECK(ceil_div128(127) == 1);
+    P2C_CHECK(floor_div128(128) == 1);
+    P2C_CHECK(ceil_div128(128) == 1);
+    P2C_CHECK(floor_div128(129) == 1);
+    P2C_CHECK(ceil_div128(129) == 2);
 
-    assert(floor_div128(-SCORE_MAX) == -64);
-    assert(ceil_div128(SCORE_MAX) == 64);
+    P2C_CHECK(floor_div128(-SCORE_MAX) == -64);
+    P2C_CHECK(ceil_div128(SCORE_MAX) == 64);
 
     // Exhaustive check across [-20000, +20000]
     for (int x = -20000; x <= 20000; ++x) {
         int fl = floor_div128(x);
         int ce = ceil_div128(x);
-        assert(fl * 128 <= x);
-        assert((fl + 1) * 128 > x);
-        assert(ce * 128 >= x);
-        assert((ce - 1) * 128 < x);
+        P2C_CHECK(fl * 128 <= x);
+        P2C_CHECK((fl + 1) * 128 > x);
+        P2C_CHECK(ce * 128 >= x);
+        P2C_CHECK((ce - 1) * 128 < x);
         if (x < 20000) {
             // Non-degenerate window preservation for any alpha < beta
-            assert(floor_div128(x) < ceil_div128(x + 1));
+            P2C_CHECK(floor_div128(x) < ceil_div128(x + 1));
         }
     }
     std::printf("[PASS] floor_div128 / ceil_div128 exhaustive [-20000, +20000]\n");
@@ -59,25 +59,25 @@ static void test_final_disc_diff() {
         for (int o = 0; o <= 64 - p; ++o) {
             uint64_t P = (p == 64) ? ~0ULL : ((p == 0) ? 0ULL : ((1ULL << p) - 1ULL));
             uint64_t O = (o == 64) ? ~0ULL : ((o == 0) ? 0ULL : (((1ULL << o) - 1ULL) << p));
-            assert((P & O) == 0ULL);
+            P2C_CHECK((P & O) == 0ULL);
 
             int d = final_disc_diff(P, O);
             int d_rev = final_disc_diff(O, P);
             int empties = 64 - p - o;
 
             // Antisymmetry
-            assert(d == -d_rev);
+            P2C_CHECK(d == -d_rev);
             // Always even in standard 8x8 Othello
-            assert((d & 1) == 0);
+            P2C_CHECK((d & 1) == 0);
             // Range [-64, +64]
-            assert(d >= -64 && d <= 64);
+            P2C_CHECK(d >= -64 && d <= 64);
             // Official WOF rule
             if (p > o) {
-                assert(d == (p - o) + empties);
+                P2C_CHECK(d == (p - o) + empties);
             } else if (p < o) {
-                assert(d == (p - o) - empties);
+                P2C_CHECK(d == (p - o) - empties);
             } else {
-                assert(d == 0);
+                P2C_CHECK(d == 0);
             }
         }
     }
@@ -112,23 +112,23 @@ static void test_pass_and_terminal_signs() {
     uint64_t O_pass = (1ULL << 61);
     uint64_t P_pass = all_except_empty ^ O_pass;
 
-    assert(bb::get_moves(P_pass, O_pass) == 0ULL);
-    assert(bb::get_moves(O_pass, P_pass) != 0ULL);
+    P2C_CHECK(bb::get_moves(P_pass, O_pass) == 0ULL);
+    P2C_CHECK(bb::get_moves(O_pass, P_pass) != 0ULL);
 
     int bm = -1;
     int sc_p = search::solve_endgame_ab_root(P_pass, O_pass, bm);
-    assert(bm == MOVE_PASS);
+    P2C_CHECK(bm == MOVE_PASS);
     int naive_p = search::solve_minimax_naive(P_pass, O_pass);
-    assert(sc_p == naive_p);
+    P2C_CHECK(sc_p == naive_p);
 
     int bm_o = -1;
     int sc_o = search::solve_endgame_ab_root(O_pass, P_pass, bm_o);
-    assert(bm_o == 63); // h8
-    assert(sc_p == -sc_o);
+    P2C_CHECK(bm_o == 63); // h8
+    P2C_CHECK(sc_p == -sc_o);
     // After O plays h8(63) flipping g8(62), O has 3 discs (61, 62, 63), P has 60 discs, 1 empty (54)
     // Neither has a move at 54 -> P wins 60 vs 3 + 1 empty = +58 for P, so sc_o == -58, sc_p == +58!
-    assert(sc_p == 58);
-    assert(sc_o == -58);
+    P2C_CHECK(sc_p == 58);
+    P2C_CHECK(sc_o == -58);
 
     // Verify FLAG_AFTER_PASS Bellman sign rule consistency:
     // State s0 (O_pass, P_pass) -> O moves -> State s1 (P_pass_after, O_pass_after) where P has 0 moves ->
@@ -146,17 +146,17 @@ static void test_pass_and_terminal_signs() {
     uint64_t empties2 = (1ULL << 55) | (1ULL << 63);
     uint64_t O_2 = (1ULL << 61) | (1ULL << 39);
     uint64_t P_2 = (~empties2) ^ O_2;
-    assert(bb::get_moves(P_2, O_2) == 0ULL);
-    assert(bb::get_moves(O_2, P_2) == (1ULL << 63) || bb::get_moves(O_2, P_2) == ((1ULL << 63) | (1ULL << 55)));
+    P2C_CHECK(bb::get_moves(P_2, O_2) == 0ULL);
+    P2C_CHECK(bb::get_moves(O_2, P_2) == (1ULL << 63) || bb::get_moves(O_2, P_2) == ((1ULL << 63) | (1ULL << 55)));
 
     // O plays 63:
     uint64_t fl63 = bb::calc_flip(O_2, P_2, 63);
-    assert(fl63 == (1ULL << 62));
+    P2C_CHECK(fl63 == (1ULL << 62));
     Board after_o1 = apply_move(Board{O_2, P_2}, 63, fl63); // now P_2's turn
-    assert(bb::get_moves(after_o1.P, after_o1.O) == 0ULL);
+    P2C_CHECK(bb::get_moves(after_o1.P, after_o1.O) == 0ULL);
     // P passes -> back to O's turn (s_{t+1} gets FLAG_AFTER_PASS)
     Board s_after_pass = apply_pass(after_o1);
-    assert(bb::get_moves(s_after_pass.P, s_after_pass.O) == (1ULL << 55));
+    P2C_CHECK(bb::get_moves(s_after_pass.P, s_after_pass.O) == (1ULL << 55));
 
     int bm_o2 = -1;
     int val_s0 = search::solve_endgame_ab_root(O_2, P_2, bm_o2);
@@ -165,33 +165,33 @@ static void test_pass_and_terminal_signs() {
     // Bellman target has SAME sign (not negated) if O had only move 63!
     // Here O also had move 55, so max(val via 63, val via 55) >= val_s1;
     // specifically playing 63 gives exact value == val_s1 (same sign!).
-    assert(val_s0 >= val_s1);
-    assert(val_s1 == search::solve_minimax_naive(s_after_pass.P, s_after_pass.O));
+    P2C_CHECK(val_s0 >= val_s1);
+    P2C_CHECK(val_s1 == search::solve_minimax_naive(s_after_pass.P, s_after_pass.O));
 
     // 2. Double-pass early terminal position (non-zero empties: e.g. 60 discs, 4 empties, no legal moves)
     // Put all 60 discs as X, 0 as O -> wipeout with 4 empties!
     uint64_t X_wipe = ~0xFULL;
     uint64_t O_wipe = 0ULL;
-    assert(bb::get_moves(X_wipe, O_wipe) == 0ULL);
-    assert(bb::get_moves(O_wipe, X_wipe) == 0ULL);
+    P2C_CHECK(bb::get_moves(X_wipe, O_wipe) == 0ULL);
+    P2C_CHECK(bb::get_moves(O_wipe, X_wipe) == 0ULL);
     int bm_w = -1;
-    assert(search::solve_endgame_ab_root(X_wipe, O_wipe, bm_w) == 64);
-    assert(bm_w == MOVE_NONE);
-    assert(search::solve_endgame_ab_root(O_wipe, X_wipe, bm_w) == -64);
-    assert(bm_w == MOVE_NONE);
+    P2C_CHECK(search::solve_endgame_ab_root(X_wipe, O_wipe, bm_w) == 64);
+    P2C_CHECK(bm_w == MOVE_NONE);
+    P2C_CHECK(search::solve_endgame_ab_root(O_wipe, X_wipe, bm_w) == -64);
+    P2C_CHECK(bm_w == MOVE_NONE);
 
     // Non-wipeout double-pass: corner isolated empties where neither side can move
     // Put 1 O at c1(2) (no line reaches 54, 55, 62, 63) and rest X except 4 empties at 54, 55, 62, 63.
     uint64_t empty4 = (1ULL << 63) | (1ULL << 62) | (1ULL << 55) | (1ULL << 54);
     uint64_t O_iso = (1ULL << 2); // c1
     uint64_t X_iso = (~empty4) ^ O_iso;
-    assert(bb::get_moves(X_iso, O_iso) == 0ULL);
-    assert(bb::get_moves(O_iso, X_iso) == 0ULL);
+    P2C_CHECK(bb::get_moves(X_iso, O_iso) == 0ULL);
+    P2C_CHECK(bb::get_moves(O_iso, X_iso) == 0ULL);
     // X has 59 discs, O has 1 disc, 4 empties -> X wins by (59 - 1) + 4 = +62
-    assert(search::solve_endgame_ab_root(X_iso, O_iso, bm_w) == 62);
-    assert(search::solve_endgame_ab_root(O_iso, X_iso, bm_w) == -62);
-    assert(search::solve_minimax_naive(X_iso, O_iso) == 62);
-    assert(search::solve_minimax_naive(O_iso, X_iso) == -62);
+    P2C_CHECK(search::solve_endgame_ab_root(X_iso, O_iso, bm_w) == 62);
+    P2C_CHECK(search::solve_endgame_ab_root(O_iso, X_iso, bm_w) == -62);
+    P2C_CHECK(search::solve_minimax_naive(X_iso, O_iso) == 62);
+    P2C_CHECK(search::solve_minimax_naive(O_iso, X_iso) == -62);
 
     std::printf("[PASS] pass sign-flip & early double-pass terminal tests\n");
 }
@@ -259,10 +259,10 @@ static void test_stability_soundness() {
             if (line_full(r, c, 1, -1)) ref_d7 |= bit;
             if (line_full(r, c, 1, 1))  ref_d9 |= bit;
         }
-        assert(fl.h  == ref_h);
-        assert(fl.v  == ref_v);
-        assert(fl.d7 == ref_d7);
-        assert(fl.d9 == ref_d9);
+        P2C_CHECK(fl.h  == ref_h);
+        P2C_CHECK(fl.v  == ref_v);
+        P2C_CHECK(fl.d7 == ref_d7);
+        P2C_CHECK(fl.d9 == ref_d9);
     }
 
     // 2. Exhaustive game-tree soundness on 300 random endgame positions (empties 1..8)
@@ -278,13 +278,13 @@ static void test_stability_soundness() {
                 uint64_t sP = search::get_stable_discs(b.P, b.P | b.O);
                 uint64_t sO = search::get_stable_discs(b.O, b.P | b.O);
                 if (sP != 0ULL) {
-                    assert((sP & b.P) == sP);
-                    assert(check_never_flipped(b.P, b.O, sP, true));
+                    P2C_CHECK((sP & b.P) == sP);
+                    P2C_CHECK(check_never_flipped(b.P, b.O, sP, true));
                     ++non_zero_stable;
                 }
                 if (sO != 0ULL) {
-                    assert((sO & b.O) == sO);
-                    assert(check_never_flipped(b.P, b.O, sO, false));
+                    P2C_CHECK((sO & b.O) == sO);
+                    P2C_CHECK(check_never_flipped(b.P, b.O, sO, false));
                     ++non_zero_stable;
                 }
                 if (emp <= 6) {
@@ -292,8 +292,8 @@ static void test_stability_soundness() {
                     for (int t = -62; t <= 64; t += 4) {
                         int cut_sc = 0;
                         if (search::stability_cutoff(b.P, b.O, t - 1, t, emp, cut_sc)) {
-                            if (cut_sc >= t) assert(exact >= cut_sc && cut_sc >= t);
-                            else             assert(exact <= cut_sc && cut_sc <= t - 1);
+                            if (cut_sc >= t) P2C_CHECK(exact >= cut_sc && cut_sc >= t);
+                            else             P2C_CHECK(exact <= cut_sc && cut_sc <= t - 1);
                             ++stab_cutoffs;
                         }
                     }
@@ -316,7 +316,7 @@ static void test_stability_soundness() {
             }
         }
     }
-    assert(non_zero_stable > 0);
+    P2C_CHECK(non_zero_stable > 0);
     std::printf("[PASS] stability soundness (100k full-lines + 300 exhaustive endgame trees, %d stable sets, %d cutoffs verified)\n",
                 non_zero_stable, stab_cutoffs);
 }
@@ -332,19 +332,19 @@ static void test_mpc_safety() {
     }
     search::MpcTable mpc;
     mpc.set_mean_leaf_sigma(1, 500.0f);
-    assert(mpc.load_csv(tmp_csv));
+    P2C_CHECK(mpc.load_csv(tmp_csv));
     std::remove(tmp_csv.c_str());
 
     search::MpcEntry me{};
-    assert(!mpc.get_entry(12, 4, me));
-    assert(!mpc.get_entry(12, 6, me));
-    assert(mpc.get_entry(12, 8, me));
+    P2C_CHECK(!mpc.get_entry(12, 4, me));
+    P2C_CHECK(!mpc.get_entry(12, 6, me));
+    P2C_CHECK(mpc.get_entry(12, 8, me));
 
     // mean_leaf_sigma_ must stay independent of load_csv (still 500.0f, not overwritten by 320.0f)
-    assert(std::abs(mpc.mean_leaf_sigma(1) - 500.0f) < 1e-4f);
-    assert(std::abs(mpc.neural_scale(750, 12) - 1.5f) < 1e-4f);
-    assert(std::abs(mpc.neural_scale(100, 12) - 0.85f) < 1e-4f);
-    assert(std::abs(mpc.neural_scale(1500, 12) - 1.60f) < 1e-4f);
+    P2C_CHECK(std::abs(mpc.mean_leaf_sigma(1) - 500.0f) < 1e-4f);
+    P2C_CHECK(std::abs(mpc.neural_scale(750, 12) - 1.5f) < 1e-4f);
+    P2C_CHECK(std::abs(mpc.neural_scale(100, 12) - 0.85f) < 1e-4f);
+    P2C_CHECK(std::abs(mpc.neural_scale(1500, 12) - 1.60f) < 1e-4f);
     std::printf("[PASS] MPC slope guard (a > 0.1) & independent mean_leaf_sigma\n");
 }
 
@@ -361,10 +361,10 @@ static void test_calc_flip_exact() {
         for (int sq = 0; sq < 64; ++sq) {
             const uint64_t ref = bb::scalar::calc_flip(P, O, sq);
             const uint64_t got = bb::calc_flip(P, O, sq);
-            assert(got == ref);
+            P2C_CHECK(got == ref);
             if (((empty >> sq) & 1ULL) != 0ULL) {
                 const uint64_t unchk = bb::calc_flip_unchecked(P, O, sq);
-                assert(unchk == ref);
+                P2C_CHECK(unchk == ref);
             }
         }
     }
@@ -401,12 +401,12 @@ static void test_potential_mobility_exact() {
     {
         const uint64_t a_file_o = 0x0101010101010101ULL;
         const uint64_t h_file_o = 0x8080808080808080ULL;
-        assert(bb::get_potential_mobility_bb(0ULL, a_file_o) == scalar_pot(0ULL, a_file_o));
-        assert(bb::get_potential_mobility_bb(0ULL, h_file_o) == scalar_pot(0ULL, h_file_o));
-        assert(bb::get_potential_mobility_bb(0ULL, 1ULL << 0) == scalar_pot(0ULL, 1ULL << 0));
-        assert(bb::get_potential_mobility_bb(0ULL, 1ULL << 7) == scalar_pot(0ULL, 1ULL << 7));
-        assert(bb::get_potential_mobility_bb(0ULL, 1ULL << 56) == scalar_pot(0ULL, 1ULL << 56));
-        assert(bb::get_potential_mobility_bb(0ULL, 1ULL << 63) == scalar_pot(0ULL, 1ULL << 63));
+        P2C_CHECK(bb::get_potential_mobility_bb(0ULL, a_file_o) == scalar_pot(0ULL, a_file_o));
+        P2C_CHECK(bb::get_potential_mobility_bb(0ULL, h_file_o) == scalar_pot(0ULL, h_file_o));
+        P2C_CHECK(bb::get_potential_mobility_bb(0ULL, 1ULL << 0) == scalar_pot(0ULL, 1ULL << 0));
+        P2C_CHECK(bb::get_potential_mobility_bb(0ULL, 1ULL << 7) == scalar_pot(0ULL, 1ULL << 7));
+        P2C_CHECK(bb::get_potential_mobility_bb(0ULL, 1ULL << 56) == scalar_pot(0ULL, 1ULL << 56));
+        P2C_CHECK(bb::get_potential_mobility_bb(0ULL, 1ULL << 63) == scalar_pot(0ULL, 1ULL << 63));
     }
 
     for (int iter = 0; iter < 10000; ++iter) {
@@ -415,11 +415,11 @@ static void test_potential_mobility_exact() {
         const uint64_t O = occ & ~P;
         const uint64_t ref = scalar_pot(P, O);
         const uint64_t got = bb::get_potential_mobility_bb(P, O);
-        assert(got == ref);
+        P2C_CHECK(got == ref);
         uint64_t got_pot = 0ULL;
         const uint64_t got_moves = bb::get_moves_and_potential(P, O, got_pot);
-        assert(got_moves == bb::get_moves(P, O));
-        assert(got_pot == ref);
+        P2C_CHECK(got_moves == bb::get_moves(P, O));
+        P2C_CHECK(got_pot == ref);
     }
     std::printf("[PASS] get_potential_mobility_bb & get_moves_and_potential exact across 10k boards (incl. A/H files)\n");
 }
@@ -439,8 +439,8 @@ static void test_last_flip_and_flip_context_exact() {
             const int sq = bb::ctz(e);
             e &= e - 1ULL;
             const uint64_t ref = bb::scalar::calc_flip(P, O, sq);
-            assert(fctx.calc_flip(sq) == ref);
-            assert(hfctx.calc_flip_unchecked(sq) == ref);
+            P2C_CHECK(fctx.calc_flip(sq) == ref);
+            P2C_CHECK(hfctx.calc_flip_unchecked(sq) == ref);
         }
 
         // 2. lone_empties_gpr vs 4-quadrant reference (bias sparse empties on half of iters)
@@ -450,12 +450,12 @@ static void test_last_flip_and_flip_context_exact() {
             const uint64_t qe = emp_test & QUADRANT_MASK[q];
             if (qe != 0ULL && (qe & (qe - 1ULL)) == 0ULL) lone_ref |= qe;
         }
-        assert(bb::lone_empties_gpr(emp_test) == lone_ref);
+        P2C_CHECK(bb::lone_empties_gpr(emp_test) == lone_ref);
 
         // 3. bb::rbit64 vs bb::rbit64_portable
         const uint64_t rv = rng.next();
-        assert(bb::rbit64(rv) == bb::rbit64_portable(rv));
-        assert(bb::rbit64(bb::rbit64(rv)) == rv);
+        P2C_CHECK(bb::rbit64(rv) == bb::rbit64_portable(rv));
+        P2C_CHECK(bb::rbit64(bb::rbit64(rv)) == rv);
 
         // 4. count_last_flip_fast vs popcount(scalar::calc_flip) on 1-empty board
         const int pos = iter & 63;
@@ -464,8 +464,8 @@ static void test_last_flip_and_flip_context_exact() {
         const uint64_t O1 = ~(P1 | emp_bit);
         const int ref_p = bb::popcount(bb::scalar::calc_flip(P1, O1, pos));
         const int ref_o = bb::popcount(bb::scalar::calc_flip(O1, P1, pos));
-        assert(bb::count_last_flip_fast(P1, pos) == ref_p);
-        assert(bb::count_last_flip_fast(O1, pos) == ref_o);
+        P2C_CHECK(bb::count_last_flip_fast(P1, pos) == ref_p);
+        P2C_CHECK(bb::count_last_flip_fast(O1, pos) == ref_o);
     }
     std::printf("[PASS] count_last_flip_fast, FlipContext/Hybrid, lone_empties_gpr & rbit64 exact across 10k boards\n");
 }
@@ -482,8 +482,8 @@ int main() {
         // P2-6: out-of-range empties must safely return false (not trigger thr=-64)
         int out_sc = 0;
         const Board b = Board::initial();
-        assert(!search::stability_cutoff(b.P, b.O, 0, 1, -1, out_sc));
-        assert(!search::stability_cutoff(b.P, b.O, 0, 1, 65, out_sc));
+        P2C_CHECK(!search::stability_cutoff(b.P, b.O, 0, 1, -1, out_sc));
+        P2C_CHECK(!search::stability_cutoff(b.P, b.O, 0, 1, 65, out_sc));
     }
     test_mpc_safety();
     std::printf("All test_core checks PASSED!\n");

@@ -1,5 +1,5 @@
 #include <random>
-#include <cassert>
+#include "test_common.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -79,16 +79,16 @@ static void test_zero_init_and_concepts(Eval& ev, const char* name) {
     Board init = Board::initial();
     ev.reset(init.P, init.O);
     EvalOutput eo = ev.evaluate(init.P, init.O, 0);
-    assert(eo.score == 0);
-    assert(eo.sigma == 0);
+    P2C_CHECK(eo.score == 0);
+    P2C_CHECK(eo.sigma == 0);
     EvalOutput eo_ref = ev.evaluate_scalar_ref(init.P, init.O, 0);
-    assert(eo_ref.score == 0 && eo_ref.sigma == 0);
+    P2C_CHECK(eo_ref.score == 0 && eo_ref.sigma == 0);
     std::printf("[PASS] %s zero-init -> score=0, sigma=0\n", name);
 }
 
 template <typename Eval>
 static void test_16_symmetries(Eval& ev, const std::vector<SamplePos>& positions, const char* name) {
-    assert(positions.size() >= 1000);
+    P2C_CHECK(positions.size() >= 1000);
     for (size_t i = 0; i < 1000; ++i) {
         const auto& pos = positions[i];
         const EvalOutput ref = ev.evaluate_stateless(pos.P, pos.O, pos.ply);
@@ -135,7 +135,7 @@ static void test_16_symmetries(Eval& ev, const std::vector<SamplePos>& positions
 
 template <typename Eval>
 static void test_neon_vs_scalar(Eval& ev, const std::vector<SamplePos>& positions, const char* name) {
-    assert(positions.size() >= 100000);
+    P2C_CHECK(positions.size() >= 100000);
     for (size_t i = 0; i < 100000; ++i) {
         const auto& pos = positions[i];
         ev.reset(pos.P, pos.O);
@@ -146,7 +146,7 @@ static void test_neon_vs_scalar(Eval& ev, const std::vector<SamplePos>& position
                          name, i, pos.ply, neon_eo.score, neon_eo.sigma, scalar_eo.score, scalar_eo.sigma);
             std::abort();
         }
-        assert(neon_eo.score >= -SCORE_MAX && neon_eo.score <= SCORE_MAX);
+        P2C_CHECK(neon_eo.score >= -SCORE_MAX && neon_eo.score <= SCORE_MAX);
     }
     std::printf("[PASS] %s NEON SDOT vs scalar ref (100,000 positions): 0 error\n", name);
 }
@@ -202,7 +202,7 @@ static void test_candidate_a_incremental(const std::shared_ptr<FusedNTupleEval::
         while (ply < 60 && consec_pass < 2) {
             const EvalOutput inc_eo  = ev.evaluate(b.P, b.O, ply);
             const EvalOutput stat_eo = ev.evaluate_stateless(b.P, b.O, ply);
-            assert(inc_eo.score == stat_eo.score && inc_eo.sigma == stat_eo.sigma);
+            P2C_CHECK(inc_eo.score == stat_eo.score && inc_eo.sigma == stat_eo.sigma);
             ++checked;
 
             uint64_t m = bb::get_moves(b.P, b.O);
@@ -232,7 +232,7 @@ static void test_candidate_a_incremental(const std::shared_ptr<FusedNTupleEval::
         // After full unmake unwind, state must equal original
         const EvalOutput after_eo = ev.evaluate(pos.P, pos.O, pos.ply);
         const EvalOutput ref_eo   = ev.evaluate_stateless(pos.P, pos.O, pos.ply);
-        assert(after_eo.score == ref_eo.score && after_eo.sigma == ref_eo.sigma);
+        P2C_CHECK(after_eo.score == ref_eo.score && after_eo.sigma == ref_eo.sigma);
     }
 
     // 3. Dedicated forced-pass board from test_core
@@ -248,15 +248,15 @@ static void test_candidate_a_incremental(const std::shared_ptr<FusedNTupleEval::
 
 template <typename Eval>
 static void test_extreme_weights(Eval& ev, const std::vector<SamplePos>& positions, const char* name) {
-    assert(positions.size() >= 1000);
+    P2C_CHECK(positions.size() >= 1000);
     for (size_t i = 0; i < 1000; ++i) {
         const auto& pos = positions[i];
         ev.reset(pos.P, pos.O);
         const EvalOutput ne = ev.evaluate(pos.P, pos.O, pos.ply);
         const EvalOutput sc = ev.evaluate_scalar_ref(pos.P, pos.O, pos.ply);
-        assert(ne.score == sc.score && ne.sigma == sc.sigma);
-        assert(ne.score >= -SCORE_MAX && ne.score <= SCORE_MAX);
-        assert(ne.sigma <= 4096);
+        P2C_CHECK(ne.score == sc.score && ne.sigma == sc.sigma);
+        P2C_CHECK(ne.score >= -SCORE_MAX && ne.score <= SCORE_MAX);
+        P2C_CHECK(ne.sigma <= 4096);
     }
     std::printf("[PASS] %s extreme saturated weights (1,000 positions): no overflow/UB, range OK\n", name);
 }
@@ -280,10 +280,10 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
     // 0. Check 8x resolution SQRT_LUT (2048 units/disc^2)
     {
         const auto& lut = eofm_sqrt_lut();
-        assert(lut[0] == 0);
-        assert(lut[8] == 128);
-        assert(lut[32] == 256);
-        assert(lut[255] == 723);
+        P2C_CHECK(lut[0] == 0);
+        P2C_CHECK(lut[8] == 128);
+        P2C_CHECK(lut[32] == 256);
+        P2C_CHECK(lut[255] == 723);
     }
 
     // 1. Zero-init -> score=0, sigma=0
@@ -293,7 +293,7 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
         for (size_t i = 0; i < 50; ++i) {
             const auto& pos = positions[i];
             const EvalOutput eo = ev_z.evaluate_stateless(pos.P, pos.O, pos.ply);
-            assert(eo.score == 0 && eo.sigma == 0);
+            P2C_CHECK(eo.score == 0 && eo.sigma == 0);
         }
     }
 
@@ -314,11 +314,11 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
             const uint64_t Ps = transform_bb(pos.P, sym);
             const uint64_t Os = transform_bb(pos.O, sym);
             const EvalOutput flip = ev.evaluate_stateless(Os, Ps, pos.ply);
-            assert(flip.sigma == fwd.sigma);
+            P2C_CHECK(flip.sigma == fwd.sigma);
             if (flip.score != -fwd.score) any_nonzero_tempo_diff = true;
         }
     }
-    assert(any_nonzero_tempo_diff);
+    P2C_CHECK(any_nonzero_tempo_diff);
     std::printf("[PASS] EoFmEval(50) D4 x Z2 symmetry (stm=0/1 exact, sigma(O,P)==sigma(P,O) exact, free tempo enabled)\n");
 
     test_neon_vs_scalar(ev, positions, "EoFmEval(50)");
@@ -329,8 +329,8 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
             const EvalOutput inc_eo  = ev.evaluate(P, O, ply);
             const EvalOutput stat_eo = ev.evaluate_stateless(P, O, ply);
             const EvalOutput scal_eo = ev.evaluate_scalar_ref(P, O, ply);
-            assert(inc_eo.score == stat_eo.score && inc_eo.sigma == stat_eo.sigma);
-            assert(inc_eo.score == scal_eo.score && inc_eo.sigma == scal_eo.sigma);
+            P2C_CHECK(inc_eo.score == stat_eo.score && inc_eo.sigma == stat_eo.sigma);
+            P2C_CHECK(inc_eo.score == scal_eo.score && inc_eo.sigma == scal_eo.sigma);
             ++checked;
             if (depth <= 0) return;
 
@@ -363,7 +363,7 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
             while (ply < 60 && consec_pass < 2) {
                 const EvalOutput inc_eo  = ev.evaluate(b.P, b.O, ply);
                 const EvalOutput stat_eo = ev.evaluate_stateless(b.P, b.O, ply);
-                assert(inc_eo.score == stat_eo.score && inc_eo.sigma == stat_eo.sigma);
+                P2C_CHECK(inc_eo.score == stat_eo.score && inc_eo.sigma == stat_eo.sigma);
                 ++checked;
 
                 uint64_t m = bb::get_moves(b.P, b.O);
@@ -390,7 +390,7 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
             verify_eofm_tree(verify_eofm_tree, pos.P, pos.O, 4, pos.ply, checked);
             const EvalOutput after_eo = ev.evaluate(pos.P, pos.O, pos.ply);
             const EvalOutput ref_eo   = ev.evaluate_stateless(pos.P, pos.O, pos.ply);
-            assert(after_eo.score == ref_eo.score && after_eo.sigma == ref_eo.sigma);
+            P2C_CHECK(after_eo.score == ref_eo.score && after_eo.sigma == ref_eo.sigma);
         }
         std::printf("[PASS] EoFmEval(50) incremental == stateless (%llu nodes across 200 games + trees + passes): 0 error\n",
                     static_cast<unsigned long long>(checked));
@@ -429,7 +429,7 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
             }
             const EvalOutput e_base = ev.evaluate_with_moves(pos.P, pos.O, pos.ply, mP);
             const EvalOutput e_ref  = ev.evaluate_scalar_ref(pos.P, pos.O, pos.ply, mP);
-            assert(e_base.score == e_ref.score && e_base.sigma == e_ref.sigma);
+            P2C_CHECK(e_base.score == e_ref.score && e_base.sigma == e_ref.sigma);
 
             if (mP != 0ULL) {
                 EoFmEval::PreInvertedState d1_st{};
@@ -445,7 +445,7 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
                     d1_st, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false, c_moves
                 );
                 const EvalOutput st_full = ev.evaluate_stateless(cP, cO, cply);
-                assert(d1_full.score == st_full.score && d1_full.sigma == st_full.sigma);
+                P2C_CHECK(d1_full.score == st_full.score && d1_full.sigma == st_full.sigma);
 
                 const int alpha = static_cast<int>(st_full.score) - 512;
                 const int fg_mode = static_cast<int>(i & 1u);
@@ -458,15 +458,15 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
                     cP, cO, cply, c_moves, alpha, alpha + 1, fg_mode, hit_ref
                 );
                 ev.unmake_move(pos.P, pos.O, sq, fl);
-                assert(d1_fg.score == cas_ref.score && d1_fg.sigma == cas_ref.sigma);
+                P2C_CHECK(d1_fg.score == cas_ref.score && d1_fg.sigma == cas_ref.sigma);
 
                 const int16_t mo_sc  = ev.eval_mo_delta_neon(d1_st, sq, fl, cply);
                 const int16_t mo_ref = eval_linear50_scalar_ref(cP, cO, cply);
-                assert(mo_sc == mo_ref);
+                P2C_CHECK(mo_sc == mo_ref);
                 ++checked_d1;
             }
         }
-        assert(checked_d1 > 40000);
+        P2C_CHECK(checked_d1 > 40000);
         std::printf("[PASS] EoFmEval(50) 7Q d1_child (FG OFF/ON, stm=0/1) & eval_mo_delta_neon (%zu children): 0 error\n",
                     checked_d1);
     }
@@ -493,8 +493,8 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
             const EvalOutput non_nws = ev_fg.evaluate_cascade_lazy(
                 pos.P, pos.O, pos.ply, ~0ULL, -SCORE_MAX, SCORE_MAX, 0, hit, &stage_hit
             );
-            assert(!hit && stage_hit == 3u);
-            assert(non_nws.score == full.score && non_nws.sigma == full.sigma);
+            P2C_CHECK(!hit && stage_hit == 3u);
+            P2C_CHECK(non_nws.score == full.score && non_nws.sigma == full.sigma);
 
             // Narrow impossible high/low windows probe Gate 1 (empties > 20) vs full Stage-3 bypass (empties <= 20!)
             const int hi_a = 6500;
@@ -504,10 +504,10 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
                 pos.P, pos.O, pos.ply, ~0ULL, hi_a, hi_a + 1, 0, h_hi, &st_hi
             );
             if (empties <= 20) {
-                assert(!h_hi && st_hi == 3u && r_hi.score == full.score && r_hi.sigma == full.sigma);
+                P2C_CHECK(!h_hi && st_hi == 3u && r_hi.score == full.score && r_hi.sigma == full.sigma);
                 ++emp20_bypass;
             } else {
-                assert(h_hi && r_hi.score == hi_a);
+                P2C_CHECK(h_hi && r_hi.score == hi_a);
                 if (st_hi == 1u) ++g1_alpha;
             }
 
@@ -518,9 +518,9 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
                 pos.P, pos.O, pos.ply, ~0ULL, lo_a, lo_a + 1, 0, h_lo, &st_lo
             );
             if (empties <= 20) {
-                assert(!h_lo && st_lo == 3u && r_lo.score == full.score && r_lo.sigma == full.sigma);
+                P2C_CHECK(!h_lo && st_lo == 3u && r_lo.score == full.score && r_lo.sigma == full.sigma);
             } else {
-                assert(h_lo && r_lo.score == lo_a + 1);
+                P2C_CHECK(h_lo && r_lo.score == lo_a + 1);
                 if (st_lo == 1u) ++g1_beta;
             }
 
@@ -533,49 +533,49 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
                 const EvalOutput c0 = ev_fg.evaluate_cascade_lazy(pos.P, pos.O, pos.ply, ~0ULL, a, a + 1, 0, h0, &st0);
                 const EvalOutput c1 = ev_fg.evaluate_cascade_lazy(pos.P, pos.O, pos.ply, ~0ULL, a, a + 1, 1, h1, &st1);
                 const EvalOutput cs = ev_fg.evaluate_cascade_scalar_ref(pos.P, pos.O, pos.ply, ~0ULL, a, a + 1, 0, hs, &sts);
-                assert(c1.sigma == full.sigma);
-                assert(h0 == hs && st0 == sts && c0.score == cs.score && c0.sigma == cs.sigma);
+                P2C_CHECK(c1.sigma == full.sigma);
+                P2C_CHECK(h0 == hs && st0 == sts && c0.score == cs.score && c0.sigma == cs.sigma);
                 if (h0 && st0 == 2u && c0.score == a)     ++g2_alpha;
                 if (h0 && st0 == 2u && c0.score == a + 1) ++g2_beta;
                 if (!h0 && st0 == 3u) {
-                    assert(c0.score == full.score && c0.sigma == full.sigma);
+                    P2C_CHECK(c0.score == full.score && c0.sigma == full.sigma);
                     ++s3_miss;
                 }
                 if (h0 && !h1) ++probe_stricter;
             }
         }
-        assert(g1_alpha > 0 && g1_beta > 0 && g2_alpha > 0 && g2_beta > 0 &&
+        P2C_CHECK(g1_alpha > 0 && g1_beta > 0 && g2_alpha > 0 && g2_beta > 0 &&
                s3_miss > 0 && emp20_bypass > 0 && probe_stricter > 0);
         std::printf("[PASS] EoFmEval(50) 2-stage Cascade FastGate (G1=%d/%d, G2=%d/%d, S3_miss=%d, emp<=20_bypass=%d, mpc_probe_stricter=%d)\n",
                     g1_alpha, g1_beta, g2_alpha, g2_beta, s3_miss, emp20_bypass, probe_stricter);
 
         // CSV round-trip
         const std::string fg_csv = "/tmp/p2c_test_eofm_fg.csv";
-        assert(fgp.save_csv(fg_csv));
+        P2C_CHECK(fgp.save_csv(fg_csv));
         EoFmEval::FastGateParams fgp2;
-        assert(fgp2.load_csv(fg_csv));
-        assert(fgp == fgp2);
+        P2C_CHECK(fgp2.load_csv(fg_csv));
+        P2C_CHECK(fgp == fgp2);
         std::remove(fg_csv.c_str());
     }
 
     // 6. .p2z FNV-1a round-trip + corruption check
     {
         const std::string p2z_path = "/tmp/p2c_test_eofm_50.p2z";
-        assert(w->save_p2z(p2z_path));
+        P2C_CHECK(w->save_p2z(p2z_path));
         auto w2 = std::make_shared<EoFmEval::Weights>();
-        assert(w2->load_p2z(p2z_path));
+        P2C_CHECK(w2->load_p2z(p2z_path));
         EoFmEval ev2(w2);
         for (size_t i = 0; i < 500; ++i) {
             const auto& pos = positions[i];
             const EvalOutput a = ev.evaluate_stateless(pos.P, pos.O, pos.ply);
             const EvalOutput b = ev2.evaluate_stateless(pos.P, pos.O, pos.ply);
-            assert(a.score == b.score && a.sigma == b.sigma);
+            P2C_CHECK(a.score == b.score && a.sigma == b.sigma);
         }
 
         // Flip one byte in payload -> FNV-1a must reject
         {
             std::fstream fs(p2z_path, std::ios::in | std::ios::out | std::ios::binary);
-            assert(fs.good());
+            P2C_CHECK(fs.good());
             fs.seekg(128, std::ios::beg);
             char byte_val = 0;
             fs.read(&byte_val, 1);
@@ -584,7 +584,7 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
             fs.write(&byte_val, 1);
         }
         auto w_bad = std::make_shared<EoFmEval::Weights>();
-        assert(!w_bad->load_p2z(p2z_path));
+        P2C_CHECK(!w_bad->load_p2z(p2z_path));
         std::remove(p2z_path.c_str());
         std::printf("[PASS] EoFmEval(50) .p2z FNV-1a round-trip & corruption rejection\n");
     }
@@ -600,10 +600,10 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
             const EvalOutput eo = ev_ext.evaluate(pos.P, pos.O, pos.ply);
             const EvalOutput sr = ev_ext.evaluate_scalar_ref(pos.P, pos.O, pos.ply);
             const EvalOutput op = ev_ext.evaluate_stateless(pos.O, pos.P, pos.ply);
-            assert(eo.score == sr.score && eo.sigma == sr.sigma);
-            assert(eo.score >= -SCORE_MAX && eo.score <= SCORE_MAX);
-            assert(eo.sigma <= eofm_sqrt_lut()[255]);
-            assert(op.sigma == eo.sigma);
+            P2C_CHECK(eo.score == sr.score && eo.sigma == sr.sigma);
+            P2C_CHECK(eo.score >= -SCORE_MAX && eo.score <= SCORE_MAX);
+            P2C_CHECK(eo.sigma <= eofm_sqrt_lut()[255]);
+            P2C_CHECK(op.sigma == eo.sigma);
         }
         std::printf("[PASS] EoFmEval(50) extreme saturated weights (1,000 pos): 0 overflow / 0 UB / bit-exact\n");
     }
@@ -617,8 +617,8 @@ void test_egmo_v2(const std::vector<SamplePos>& positions) {
 
     EndgameMoEval mo;
     mo.init_v2();
-    assert(mo.is_v2());
-    assert(mo.weights_v2.byte_size() == 4u * 104976u);
+    P2C_CHECK(mo.is_v2());
+    P2C_CHECK(mo.weights_v2.byte_size() == 4u * 104976u);
 
     const auto& cmap = EndgameMoEval::tables_v2().canon_map;
     uint64_t rng = 0xE6302026ULL;
@@ -649,8 +649,8 @@ void test_egmo_v2(const std::vector<SamplePos>& positions) {
         for (int sym = 0; sym < 8; ++sym) {
             const uint64_t Ps = transform_bb(pos.P, sym);
             const uint64_t Os = transform_bb(pos.O, sym);
-            assert(mo.evaluate(Ps, Os, emp) == ref_p);
-            assert(mo.evaluate(Os, Ps, emp) == ref_o);
+            P2C_CHECK(mo.evaluate(Ps, Os, emp) == ref_p);
+            P2C_CHECK(mo.evaluate(Os, Ps, emp) == ref_o);
         }
     }
 
@@ -658,7 +658,7 @@ void test_egmo_v2(const std::vector<SamplePos>& positions) {
     for (size_t i = 0; i < 10000u; ++i) {
         const auto& pos = positions[i];
         const int emp = 60 - pos.ply;
-        assert(mo.evaluate(pos.P, pos.O, emp) == mo.evaluate_scalar_ref(pos.P, pos.O, emp));
+        P2C_CHECK(mo.evaluate(pos.P, pos.O, emp) == mo.evaluate_scalar_ref(pos.P, pos.O, emp));
     }
 
     // 3. 1-ply evaluate_d1_child + 2-ply step_d1_state vs stateless evaluate() (0 error)
@@ -678,7 +678,7 @@ void test_egmo_v2(const std::vector<SamplePos>& positions) {
             const uint64_t cO1 = pos.P ^ fl1 ^ (1ULL << sq1);
             const int32_t got1 = mo.evaluate_d1_child(st1, sq1, fl1, emp - 1);
             const int32_t ref1 = mo.evaluate(cP1, cO1, emp - 1);
-            assert(got1 == ref1);
+            P2C_CHECK(got1 == ref1);
             ++d1_checked;
 
             if (d1_checked % 4u == 0u && cP1 != 0ULL) {
@@ -693,27 +693,27 @@ void test_egmo_v2(const std::vector<SamplePos>& positions) {
                     const uint64_t cO2 = cP1 ^ fl2 ^ (1ULL << sq2);
                     const int32_t got2 = mo.evaluate_d1_child(st2, sq2, fl2, emp - 2);
                     const int32_t ref2 = mo.evaluate(cP2, cO2, emp - 2);
-                    assert(got2 == ref2);
+                    P2C_CHECK(got2 == ref2);
                     ++d2_checked;
                 }
             }
         }
     }
-    assert(d1_checked > 5000u && d2_checked > 5000u);
+    P2C_CHECK(d1_checked > 5000u && d2_checked > 5000u);
 
     // 4. EGMO2 save/load round-trip, corruption rejection & v1 P2CEGMO backward compat
     const std::string v2_p = "/tmp/p2c_test_egmo_v2.egmo";
-    assert(mo.save(v2_p));
+    P2C_CHECK(mo.save(v2_p));
     EndgameMoEval mo_reload;
-    assert(mo_reload.load(v2_p) && mo_reload.is_v2() && mo_reload.loaded);
+    P2C_CHECK(mo_reload.load(v2_p) && mo_reload.is_v2() && mo_reload.loaded);
     for (size_t i = 0; i < 200u; ++i) {
         const auto& pos = positions[i];
         const int emp = 60 - pos.ply;
-        assert(mo_reload.evaluate(pos.P, pos.O, emp) == mo.evaluate(pos.P, pos.O, emp));
+        P2C_CHECK(mo_reload.evaluate(pos.P, pos.O, emp) == mo.evaluate(pos.P, pos.O, emp));
     }
     {
         std::fstream fs(v2_p, std::ios::in | std::ios::out | std::ios::binary);
-        assert(static_cast<bool>(fs));
+        P2C_CHECK(static_cast<bool>(fs));
         fs.seekg(64);
         char c = 0;
         fs.read(&c, 1);
@@ -723,7 +723,7 @@ void test_egmo_v2(const std::vector<SamplePos>& positions) {
         fs.flush();
     }
     EndgameMoEval mo_bad;
-    assert(!mo_bad.load(v2_p));
+    P2C_CHECK(!mo_bad.load(v2_p));
     std::remove(v2_p.c_str());
 
     {
@@ -735,10 +735,10 @@ void test_egmo_v2(const std::vector<SamplePos>& positions) {
         mo_v1->symmetrize();
         mo_v1->loaded = true;
         const std::string v1_p = "/tmp/p2c_test_egmo_v1.egmo";
-        assert(mo_v1->save(v1_p));
+        P2C_CHECK(mo_v1->save(v1_p));
         auto mo_v1_rel = std::make_unique<EndgameMoEval>();
-        assert(mo_v1_rel->load(v1_p) && !mo_v1_rel->is_v2() && mo_v1_rel->loaded);
-        assert(mo_v1_rel->evaluate(positions[0].P, positions[0].O, 20) ==
+        P2C_CHECK(mo_v1_rel->load(v1_p) && !mo_v1_rel->is_v2() && mo_v1_rel->loaded);
+        P2C_CHECK(mo_v1_rel->evaluate(positions[0].P, positions[0].O, 20) ==
                mo_v1->evaluate(positions[0].P, positions[0].O, 20));
         std::remove(v1_p.c_str());
     }
@@ -766,11 +766,11 @@ static void test_mid_mo_v1(const std::vector<SamplePos>& positions) {
     }
     mo.symmetrize();
     mo.loaded = true;
-    assert(mo.is_valid());
+    P2C_CHECK(mo.is_valid());
 
     // 1. 2,000 random boards across all 6 stages (ply=0..59): evaluate_state(init_state_v3) == evaluate_scalar_ref
     const size_t n_chk = std::min<size_t>(2000u, positions.size());
-    assert(n_chk >= 2000u);
+    P2C_CHECK(n_chk >= 2000u);
     size_t inc_checks = 0;
     for (size_t i = 0; i < n_chk; ++i) {
         const auto& pos = positions[i];
@@ -779,12 +779,12 @@ static void test_mid_mo_v1(const std::vector<SamplePos>& positions) {
         const int32_t s_fast = mo.evaluate_state(st0, test_ply);
         const int32_t s_eval = mo.evaluate(pos.P, pos.O, test_ply);
         const int32_t s_ref  = mo.evaluate_scalar_ref(pos.P, pos.O, test_ply);
-        assert(s_fast == s_ref);
-        assert(s_eval == s_ref);
+        P2C_CHECK(s_fast == s_ref);
+        P2C_CHECK(s_eval == s_ref);
 
         // 2. invert_v3 (pass) + step_from_inv_v3 (1-ply & 2-ply) incremental bit-exact match
         const auto inv0 = EndgameMoEval::invert_v3(st0);
-        assert(mo.evaluate_state(inv0, test_ply) == mo.evaluate_scalar_ref(pos.O, pos.P, test_ply));
+        P2C_CHECK(mo.evaluate_state(inv0, test_ply) == mo.evaluate_scalar_ref(pos.O, pos.P, test_ply));
         ++inc_checks;
 
         if (i < 400u) {
@@ -799,7 +799,7 @@ static void test_mid_mo_v1(const std::vector<SamplePos>& positions) {
                 const uint64_t cO = pos.P ^ fl1 ^ (1ULL << sq1);
                 const int ply1 = std::min(59, test_ply + 1);
                 const auto st1 = EndgameMoEval::step_from_inv_v3(inv0, sq1, fl1);
-                assert(mo.evaluate_state(st1, ply1) == mo.evaluate_scalar_ref(cP, cO, ply1));
+                P2C_CHECK(mo.evaluate_state(st1, ply1) == mo.evaluate_scalar_ref(cP, cO, ply1));
                 ++inc_checks;
 
                 const auto inv1 = EndgameMoEval::invert_v3(st1);
@@ -811,7 +811,7 @@ static void test_mid_mo_v1(const std::vector<SamplePos>& positions) {
                     const uint64_t gcO = cP ^ fl2 ^ (1ULL << sq2);
                     const int ply2 = std::min(59, ply1 + 1);
                     const auto st2 = EndgameMoEval::step_from_inv_v3(inv1, sq2, fl2);
-                    assert(mo.evaluate_state(st2, ply2) == mo.evaluate_scalar_ref(gcP, gcO, ply2));
+                    P2C_CHECK(mo.evaluate_state(st2, ply2) == mo.evaluate_scalar_ref(gcP, gcO, ply2));
                     ++inc_checks;
                 }
                 ++lim1;
@@ -827,25 +827,25 @@ static void test_mid_mo_v1(const std::vector<SamplePos>& positions) {
         for (int sym = 1; sym < 8; ++sym) {
             const uint64_t sP = transform_bb(pos.P, sym);
             const uint64_t sO = transform_bb(pos.O, sym);
-            assert(mo.evaluate(sP, sO, test_ply) == ref0);
+            P2C_CHECK(mo.evaluate(sP, sO, test_ply) == ref0);
         }
     }
 
     // 4. save() / load() round-trip + corrupted checksum & bad magic rejection
     const std::string p_ok = "/tmp/p2c_test_midmo_v1.midmo";
-    assert(mo.save(p_ok));
+    P2C_CHECK(mo.save(p_ok));
     MidMoEval mo_rel;
-    assert(mo_rel.load(p_ok));
-    assert(mo_rel.is_valid());
+    P2C_CHECK(mo_rel.load(p_ok));
+    P2C_CHECK(mo_rel.is_valid());
     for (size_t i = 0; i < 200u; ++i) {
         const auto& pos = positions[i];
         const int test_ply = static_cast<int>(i % 60u);
-        assert(mo_rel.evaluate(pos.P, pos.O, test_ply) == mo.evaluate(pos.P, pos.O, test_ply));
+        P2C_CHECK(mo_rel.evaluate(pos.P, pos.O, test_ply) == mo.evaluate(pos.P, pos.O, test_ply));
     }
     // Corrupt one payload byte -> load must reject
     {
         std::fstream fs(p_ok, std::ios::in | std::ios::out | std::ios::binary);
-        assert(static_cast<bool>(fs));
+        P2C_CHECK(static_cast<bool>(fs));
         fs.seekg(64);
         char c = 0;
         fs.get(c);
@@ -856,19 +856,19 @@ static void test_mid_mo_v1(const std::vector<SamplePos>& positions) {
     }
     {
         MidMoEval mo_bad;
-        assert(!mo_bad.load(p_ok));
+        P2C_CHECK(!mo_bad.load(p_ok));
     }
     // Corrupt magic -> load must reject
     {
         std::fstream fs(p_ok, std::ios::in | std::ios::out | std::ios::binary);
-        assert(static_cast<bool>(fs));
+        P2C_CHECK(static_cast<bool>(fs));
         fs.seekp(0);
         fs.write("BADMAGIC", 8);
         fs.flush();
     }
     {
         MidMoEval mo_bad2;
-        assert(!mo_bad2.load(p_ok));
+        P2C_CHECK(!mo_bad2.load(p_ok));
     }
     std::remove(p_ok.c_str());
 
@@ -896,9 +896,9 @@ void test_egmo_v3(const std::vector<SamplePos>& positions) {
     for (int stages : {1, 2}) {
         EndgameMoEval mo;
         mo.init_v3(stages);
-        assert(mo.is_v3() && !mo.is_v2());
-        assert(mo.num_stages_v3 == stages);
-        assert(mo.weights_v3.byte_size() == static_cast<size_t>(stages) * 91854u);
+        P2C_CHECK(mo.is_v3() && !mo.is_v2());
+        P2C_CHECK(mo.num_stages_v3 == stages);
+        P2C_CHECK(mo.weights_v3.byte_size() == static_cast<size_t>(stages) * 91854u);
 
         mo.bias_v3[0] = static_cast<int32_t>(next_u64() % 25u) - 12;
         mo.bias_v3[1] = static_cast<int32_t>(next_u64() % 25u) - 12;
@@ -922,8 +922,8 @@ void test_egmo_v3(const std::vector<SamplePos>& positions) {
             for (int sym = 0; sym < 8; ++sym) {
                 const uint64_t Ps = transform_bb(pos.P, sym);
                 const uint64_t Os = transform_bb(pos.O, sym);
-                assert(mo.evaluate(Ps, Os, emp) == ref_p);
-                assert(mo.evaluate(Os, Ps, emp) == ref_o);
+                P2C_CHECK(mo.evaluate(Ps, Os, emp) == ref_p);
+                P2C_CHECK(mo.evaluate(Os, Ps, emp) == ref_o);
             }
         }
 
@@ -931,7 +931,7 @@ void test_egmo_v3(const std::vector<SamplePos>& positions) {
         for (size_t i = 0; i < 10000u; ++i) {
             const auto& pos = positions[i];
             const int emp = 60 - pos.ply;
-            assert(mo.evaluate(pos.P, pos.O, emp) == mo.evaluate_scalar_ref(pos.P, pos.O, emp));
+            P2C_CHECK(mo.evaluate(pos.P, pos.O, emp) == mo.evaluate_scalar_ref(pos.P, pos.O, emp));
         }
 
         // 3. 2-Q tree-incremental init_state_v3 / invert_v3 / step_from_inv_v3 (1-ply, 2-ply, pass) vs stateless
@@ -940,9 +940,9 @@ void test_egmo_v3(const std::vector<SamplePos>& positions) {
             const int emp = 60 - pos.ply;
             if (emp < 3) continue;
             const auto st0 = EndgameMoEval::init_state_v3(pos.P, pos.O);
-            assert(mo.evaluate_state_v3(st0, emp) == mo.evaluate(pos.P, pos.O, emp));
+            P2C_CHECK(mo.evaluate_state_v3(st0, emp) == mo.evaluate(pos.P, pos.O, emp));
             const auto inv0 = EndgameMoEval::invert_v3(st0);
-            assert(mo.evaluate_state_v3(inv0, emp) == mo.evaluate(pos.O, pos.P, emp));
+            P2C_CHECK(mo.evaluate_state_v3(inv0, emp) == mo.evaluate(pos.O, pos.P, emp));
             ++pass_tot;
 
             uint64_t m1 = bb::get_moves(pos.P, pos.O);
@@ -953,7 +953,7 @@ void test_egmo_v3(const std::vector<SamplePos>& positions) {
                 const uint64_t cP1 = pos.O ^ fl1;
                 const uint64_t cO1 = pos.P ^ fl1 ^ (1ULL << sq1);
                 const auto st1 = EndgameMoEval::step_from_inv_v3(inv0, sq1, fl1);
-                assert(mo.evaluate_state_v3(st1, emp - 1) == mo.evaluate(cP1, cO1, emp - 1));
+                P2C_CHECK(mo.evaluate_state_v3(st1, emp - 1) == mo.evaluate(cP1, cO1, emp - 1));
                 ++d1_tot;
 
                 if (d1_tot % 4u == 0u && cP1 != 0ULL) {
@@ -966,7 +966,7 @@ void test_egmo_v3(const std::vector<SamplePos>& positions) {
                         const uint64_t cP2 = cO1 ^ fl2;
                         const uint64_t cO2 = cP1 ^ fl2 ^ (1ULL << sq2);
                         const auto st2 = EndgameMoEval::step_from_inv_v3(inv1, sq2, fl2);
-                        assert(mo.evaluate_state_v3(st2, emp - 2) == mo.evaluate(cP2, cO2, emp - 2));
+                        P2C_CHECK(mo.evaluate_state_v3(st2, emp - 2) == mo.evaluate(cP2, cO2, emp - 2));
                         ++d2_tot;
                     }
                 }
@@ -975,18 +975,18 @@ void test_egmo_v3(const std::vector<SamplePos>& positions) {
 
         // 4. EGMO3 save/load round-trip (auto-detect stages) & FNV-1a corruption rejection
         const std::string v3_p = (stages == 1) ? "/tmp/p2c_test_egmo_v3_1s.egmo" : "/tmp/p2c_test_egmo_v3_2s.egmo";
-        assert(mo.save(v3_p));
+        P2C_CHECK(mo.save(v3_p));
         EndgameMoEval mo_reload;
-        assert(mo_reload.load(v3_p) && mo_reload.is_v3() && mo_reload.num_stages_v3 == stages && mo_reload.loaded);
-        assert(mo_reload.bias_v3[0] == mo.bias_v3[0] && mo_reload.bias_v3[1] == mo.bias_v3[1]);
+        P2C_CHECK(mo_reload.load(v3_p) && mo_reload.is_v3() && mo_reload.num_stages_v3 == stages && mo_reload.loaded);
+        P2C_CHECK(mo_reload.bias_v3[0] == mo.bias_v3[0] && mo_reload.bias_v3[1] == mo.bias_v3[1]);
         for (size_t i = 0; i < 200u; ++i) {
             const auto& pos = positions[i];
             const int emp = 60 - pos.ply;
-            assert(mo_reload.evaluate(pos.P, pos.O, emp) == mo.evaluate(pos.P, pos.O, emp));
+            P2C_CHECK(mo_reload.evaluate(pos.P, pos.O, emp) == mo.evaluate(pos.P, pos.O, emp));
         }
         {
             std::fstream fs(v3_p, std::ios::in | std::ios::out | std::ios::binary);
-            assert(static_cast<bool>(fs));
+            P2C_CHECK(static_cast<bool>(fs));
             fs.seekg(64);
             char c = 0;
             fs.read(&c, 1);
@@ -996,10 +996,10 @@ void test_egmo_v3(const std::vector<SamplePos>& positions) {
             fs.flush();
         }
         EndgameMoEval mo_bad;
-        assert(!mo_bad.load(v3_p));
+        P2C_CHECK(!mo_bad.load(v3_p));
         std::remove(v3_p.c_str());
     }
-    assert(d1_tot > 5000u && d2_tot > 5000u && pass_tot > 3000u);
+    P2C_CHECK(d1_tot > 5000u && d2_tot > 5000u && pass_tot > 3000u);
     std::printf("[PASS] EndgameMoEval v3 (EGMO3 1-stage 89.7 KiB + 2-parity 179.4 KiB, 16-sym, 2-Q tree delta 1p=%zu 2p=%zu, FNV-1a)\n",
                 d1_tot, d2_tot);
 }
@@ -1041,11 +1041,24 @@ static void test_p2core_eval(const std::vector<SamplePos>& positions) {
     }
     w->symmetrize();
 
-    // Save / load round-trip with FNV-1a64 checksum verification
-    const std::string tmp_path = "/tmp/test_p2core_weights.p2z";
-    assert(w->save(tmp_path));
+    // Save / load round-trip with FNV-1a64 checksum verification + 1-byte corruption rejection
+    const std::string tmp_path = p2c_test_tmp_path("p2core_v1.p2z");
+    P2C_CHECK(w->save(tmp_path));
     auto w2 = std::make_shared<P2CoreEval::Weights>();
-    assert(w2->load(tmp_path));
+    P2C_CHECK(w2->load(tmp_path));
+    {
+        std::fstream fs(tmp_path, std::ios::in | std::ios::out | std::ios::binary);
+        P2C_CHECK(static_cast<bool>(fs));
+        fs.seekg(128);
+        char c = 0;
+        fs.read(&c, 1);
+        c ^= 0x5Au;
+        fs.seekp(128);
+        fs.write(&c, 1);
+        fs.flush();
+    }
+    auto w_bad = std::make_shared<P2CoreEval::Weights>();
+    P2C_CHECK(!w_bad->load(tmp_path));
     std::remove(tmp_path.c_str());
 
     P2CoreEval ev_full(w2, true, true);
@@ -1073,13 +1086,13 @@ static void test_p2core_eval(const std::vector<SamplePos>& positions) {
 
             const EvalOutput e_full = ev_full.evaluate(pos.P, pos.O, pos.ply);
             const EvalOutput e_stat = ev_full.evaluate_stateless(pos.P, pos.O, pos.ply);
-            assert(e_full.score == e_stat.score && e_full.sigma == e_stat.sigma);
+            P2C_CHECK(e_full.score == e_stat.score && e_full.sigma == e_stat.sigma);
             if (e_full.sigma > 0u) ++sig_nz_cnt;
 
             const EvalOutput e_lin = ev_lin.evaluate(pos.P, pos.O, pos.ply);
             const EvalOutput e_lin_fast = ev_lin.evaluate_stateless_fast(pos.P, pos.O, pos.ply);
-            assert(e_lin.score == e_lin_fast.score);
-            assert(e_lin.sigma == 0u);
+            P2C_CHECK(e_lin.score == e_lin_fast.score);
+            P2C_CHECK(e_lin.sigma == 0u);
             if (e_full.score != e_lin.score) ++nl_diff_cnt;
 
             P2CoreEval::PreInvertedState d1_st{};
@@ -1107,7 +1120,7 @@ static void test_p2core_eval(const std::vector<SamplePos>& positions) {
             P2CoreEval::PreInvertedState d1_from_d2{};
             ev_full.prepare_d2_state(e2_st);
             ev_full.compute_d2_to_d1_state(e2_st, sq, fl, d1_from_d2);
-            assert(std::memcmp(&d1_from_d2, &d1_after_make, sizeof(d1_from_d2)) == 0);
+            P2C_CHECK(std::memcmp(&d1_from_d2, &d1_after_make, sizeof(d1_from_d2)) == 0);
 
             ev_lin.make_move(pos.P, pos.O, sq, fl);
             const EvalOutput e_child_lin = ev_lin.evaluate(cP, cO, cply);
@@ -1116,20 +1129,59 @@ static void test_p2core_eval(const std::vector<SamplePos>& positions) {
             const EvalOutput e_d1_lin = ev_lin.evaluate_d1_child(
                 d1_st, sq, fl, cP, cO, cply, -p2c::SCORE_MAX, p2c::SCORE_MAX, 0, false, ~0ULL
             );
-            assert(e_d1_lin.score == e_child_lin.score && e_d1_lin.sigma == 0u);
-            assert(e_d1.score == e_child_inc.score);
-            assert(e_d1.sigma == 0u); // d=1 leaf MUST NOT touch cold var[]
-            assert(mo_sc == e_child_lin.score);
+            P2C_CHECK(e_d1_lin.score == e_child_lin.score && e_d1_lin.sigma == 0u);
+            P2C_CHECK(e_d1.score == e_child_inc.score);
+            P2C_CHECK(e_d1.sigma == 0u); // d=1 leaf MUST NOT touch cold var[]
+            P2C_CHECK(mo_sc == e_child_lin.score);
 
             // Verify unmake restored exact parent evaluation
             const EvalOutput e_after = ev_full.evaluate(pos.P, pos.O, pos.ply);
-            assert(e_after.score == e_full.score && e_after.sigma == e_full.sigma);
+            P2C_CHECK(e_after.score == e_full.score && e_after.sigma == e_full.sigma);
             ++checked;
         }
     }
-    assert(checked > 400);
-    assert(nl_diff_cnt > 0);
-    assert(sig_nz_cnt == checked);
+    P2C_CHECK(checked > 400);
+    P2C_CHECK(nl_diff_cnt > 0);
+    P2C_CHECK(sig_nz_cnt == checked);
+
+    // 8-way D4 symmetry + 10,000-position pure-scalar reference bit-exactness for P2CoreEval v1
+    {
+        for (size_t i = 0; i < 200u && i < positions.size(); ++i) {
+            const auto& pos = positions[i];
+            const EvalOutput rf = ev_full.evaluate_stateless(pos.P, pos.O, pos.ply);
+            const EvalOutput rl = ev_lin.evaluate_stateless(pos.P, pos.O, pos.ply);
+            for (int sym = 1; sym < 8; ++sym) {
+                const uint64_t sP = transform_bb(pos.P, sym);
+                const uint64_t sO = transform_bb(pos.O, sym);
+                const EvalOutput ef = ev_full.evaluate_stateless(sP, sO, pos.ply);
+                const EvalOutput el = ev_lin.evaluate_stateless(sP, sO, pos.ply);
+                P2C_CHECK(ef.score == rf.score && ef.sigma == rf.sigma);
+                P2C_CHECK(el.score == rl.score && el.sigma == rl.sigma);
+            }
+        }
+        uint64_t srng = 0x51A10001ULL;
+        for (size_t i = 0; i < 10000u; ++i) {
+            uint64_t bP = 0ULL, bO = 0ULL;
+            int ply = 0;
+            if (i < positions.size()) {
+                bP = positions[i].P; bO = positions[i].O; ply = positions[i].ply;
+            } else {
+                srng = srng * 6364136223846793005ULL + 1442695040888963407ULL;
+                const uint64_t r1 = srng;
+                srng = srng * 6364136223846793005ULL + 1442695040888963407ULL;
+                const uint64_t r2 = srng;
+                bP = r1 & r2;
+                bO = (~r1) & r2;
+                ply = std::clamp(60 - (64 - bb::popcount(bP | bO)), 0, 59);
+            }
+            const EvalOutput ef = ev_full.evaluate_stateless(bP, bO, ply);
+            const EvalOutput sf = ev_full.evaluate_scalar_ref(bP, bO, ply);
+            P2C_CHECK(ef.score == sf.score && ef.sigma == sf.sigma);
+            const EvalOutput el = ev_lin.evaluate_stateless(bP, bO, ply);
+            const EvalOutput sl = ev_lin.evaluate_scalar_ref(bP, bO, ply);
+            P2C_CHECK(el.score == sl.score && el.sigma == sl.sigma);
+        }
+    }
     std::printf("[PASS] P2CoreEval L2-resident (%.1f KiB/stage, hot=%.1f KiB): inc/d1/MO/NL/sigma/save-load exact (%zu checks)\n",
                 static_cast<double>(sizeof(P2CoreEval::StageTable)) / 1024.0,
                 static_cast<double>(offsetof(P2CoreEval::StageTable, var)) / 1024.0,
@@ -1160,8 +1212,8 @@ int main() {
     std::printf("Info: Candidate B (32->16) Weights = %zu B (%.2f KiB)\n",
                 L2HybridEval<16>::Weights::memory_bytes(),
                 static_cast<double>(L2HybridEval<16>::Weights::memory_bytes()) / 1024.0);
-    assert(L2HybridEval<8>::Weights::memory_bytes()  < 512u * 1024u);
-    assert(L2HybridEval<16>::Weights::memory_bytes() < 512u * 1024u);
+    P2C_CHECK(L2HybridEval<8>::Weights::memory_bytes()  < 512u * 1024u);
+    P2C_CHECK(L2HybridEval<16>::Weights::memory_bytes() < 512u * 1024u);
 
     const auto positions = generate_positions(100000, 0xE7A12026ULL);
 
@@ -1194,17 +1246,17 @@ int main() {
 
         // .p2z round-trip check
         const std::string p2z_a = "/tmp/p2c_test_cand_a.p2z";
-        assert(w_a->save_p2z(p2z_a, true));
+        P2C_CHECK(w_a->save_p2z(p2z_a, true));
         auto w_a2 = std::make_shared<FusedNTupleEval::Weights>();
         bool nonlin_loaded = false;
-        assert(w_a2->load_p2z(p2z_a, &nonlin_loaded));
+        P2C_CHECK(w_a2->load_p2z(p2z_a, &nonlin_loaded));
         std::remove(p2z_a.c_str());
-        assert(nonlin_loaded == true);
+        P2C_CHECK(nonlin_loaded == true);
         FusedNTupleEval ca_loaded(w_a2, true);
         for (int i = 0; i < 100; ++i) {
             auto e1 = ca_full.evaluate_stateless(positions[i].P, positions[i].O, positions[i].ply);
             auto e2 = ca_loaded.evaluate_stateless(positions[i].P, positions[i].O, positions[i].ply);
-            assert(e1.score == e2.score && e1.sigma == e2.sigma);
+            P2C_CHECK(e1.score == e2.score && e1.sigma == e2.sigma);
         }
         std::printf("[PASS] CandA .p2z save/load round-trip (FNV-1a verified)\n");
 
@@ -1219,27 +1271,27 @@ int main() {
     // E0-1: HugePageBuffer alignment / fallback & PRFM bit-exact parity
     {
         HugePageBuffer<int16_t> big(1u << 20); // 2 MiB exact
-        assert(big.size() == (1u << 20));
-        assert((reinterpret_cast<uintptr_t>(big.data()) & ((2u << 20) - 1u)) == 0u);
+        P2C_CHECK(big.size() == (1u << 20));
+        P2C_CHECK((reinterpret_cast<uintptr_t>(big.data()) & ((2u << 20) - 1u)) == 0u);
 #ifdef __linux__
-        assert(big.is_hugepage());
+        P2C_CHECK(big.is_hugepage());
 #endif
         HugePageBuffer<int16_t> big_copy(big);
-        assert(big_copy.size() == big.size());
+        P2C_CHECK(big_copy.size() == big.size());
         HugePageBuffer<int16_t> big_moved(std::move(big_copy));
-        assert(big_moved.size() == (1u << 20) && big_copy.empty());
+        P2C_CHECK(big_moved.size() == (1u << 20) && big_copy.empty());
 
         HugePageBuffer<int16_t> small(1024); // < 2 MiB -> 64B cacheline fallback
-        assert((reinterpret_cast<uintptr_t>(small.data()) & 63u) == 0u);
-        assert(!small.is_hugepage());
+        P2C_CHECK((reinterpret_cast<uintptr_t>(small.data()) & 63u) == 0u);
+        P2C_CHECK(!small.is_hugepage());
         small.assign(512, 42);
-        assert(small.size() == 512 && small[0] == 42 && small[511] == 42);
+        P2C_CHECK(small.size() == 512 && small[0] == 42 && small[511] == 42);
         small.resize(2048);
-        assert(small.size() == 2048 && small[0] == 42 && small[1024] == 0);
+        P2C_CHECK(small.size() == 2048 && small[0] == 42 && small[1024] == 0);
         // P1-6: self-reference assign() safety & strong exception safety
         small.assign(8, small[0]);
-        assert(small.size() == 8);
-        for (size_t i = 0; i < 8; ++i) assert(small[i] == 42);
+        P2C_CHECK(small.size() == 8);
+        for (size_t i = 0; i < 8; ++i) P2C_CHECK(small[i] == 42);
 
         static int g_live_cnt = 0;
         static int g_countdown = -1;
@@ -1268,7 +1320,7 @@ int main() {
         const int live_before = g_live_cnt;
         {
             HugePageBuffer<ThrowOnNth> hb(4);
-            assert(hb.size() == 4 && g_live_cnt == live_before + 4);
+            P2C_CHECK(hb.size() == 4 && g_live_cnt == live_before + 4);
             g_countdown = 2;
             bool threw = false;
             try {
@@ -1276,7 +1328,7 @@ int main() {
             } catch (const std::runtime_error&) {
                 threw = true;
             }
-            assert(threw && g_live_cnt == live_before + 4);
+            P2C_CHECK(threw && g_live_cnt == live_before + 4);
             g_countdown = -1;
 
             ThrowOnNth seed(99);
@@ -1287,7 +1339,7 @@ int main() {
             } catch (const std::runtime_error&) {
                 threw = true;
             }
-            assert(threw && hb.size() == 4 && hb[0].val == 7 && hb[3].val == 7);
+            P2C_CHECK(threw && hb.size() == 4 && hb[0].val == 7 && hb[3].val == 7);
             g_countdown = -1;
 
             g_countdown = 2;
@@ -1297,25 +1349,25 @@ int main() {
             } catch (const std::runtime_error&) {
                 threw = true;
             }
-            assert(threw && hb.size() == 4 && hb[0].val == 7 && hb[3].val == 7);
+            P2C_CHECK(threw && hb.size() == 4 && hb[0].val == 7 && hb[3].val == 7);
             g_countdown = -1;
         }
-        assert(g_live_cnt == live_before);
+        P2C_CHECK(g_live_cnt == live_before);
 
         auto w_hp = std::make_shared<FusedNTupleEval::Weights>();
-        assert(w_hp->fused.byte_size() >= (2u << 20));
-        assert(w_hp->rest.byte_size()  >= (2u << 20));
-        assert((reinterpret_cast<uintptr_t>(w_hp->fused.data()) & ((2u << 20) - 1u)) == 0u);
-        assert((reinterpret_cast<uintptr_t>(w_hp->rest.data())  & ((2u << 20) - 1u)) == 0u);
+        P2C_CHECK(w_hp->fused.byte_size() >= (2u << 20));
+        P2C_CHECK(w_hp->rest.byte_size()  >= (2u << 20));
+        P2C_CHECK((reinterpret_cast<uintptr_t>(w_hp->fused.data()) & ((2u << 20) - 1u)) == 0u);
+        P2C_CHECK((reinterpret_cast<uintptr_t>(w_hp->rest.data())  & ((2u << 20) - 1u)) == 0u);
         std::printf("[PASS] E0-1 HugePageBuffer 2 MiB align + 64B fallback + move/copy semantics\n");
     }
 
     // E0-2: PwlCalTable odd symmetry, monotonicity, CSV round-trip, NEON/Scalar & D4xZ2 invariance
     {
         PwlCalTable off_cal{};
-        assert(!off_cal.enabled);
+        P2C_CHECK(!off_cal.enabled);
         for (int v : {-SCORE_MAX, -1500, -1280, -1, 0, 1, 1280, 1500, SCORE_MAX}) {
-            assert(apply_pwl_exact(v, 25, off_cal) == v);
+            P2C_CHECK(apply_pwl_exact(v, 25, off_cal) == v);
         }
 
         PwlCalTable cal{};
@@ -1328,24 +1380,24 @@ int main() {
         }
 
         for (int ply : {0, 15, 30, 59}) {
-            assert(apply_pwl_exact(0, ply, cal) == 0);
+            P2C_CHECK(apply_pwl_exact(0, ply, cal) == 0);
             int32_t prev = 0;
             for (int32_t v = 1; v <= SCORE_MAX; ++v) {
                 const int32_t fp = apply_pwl_exact(+v, ply, cal);
                 const int32_t fn = apply_pwl_exact(-v, ply, cal);
-                assert(fn == -fp);
-                assert(fp >= prev);
-                assert(fp >= 0 && fp <= SCORE_MAX);
+                P2C_CHECK(fn == -fp);
+                P2C_CHECK(fp >= prev);
+                P2C_CHECK(fp >= 0 && fp <= SCORE_MAX);
                 prev = fp;
             }
         }
 
         const std::string csv_p = "/tmp/p2c_test_pwl.csv";
-        assert(cal.save_csv(csv_p));
+        P2C_CHECK(cal.save_csv(csv_p));
         PwlCalTable cal2{};
-        assert(cal2.load_csv(csv_p));
+        P2C_CHECK(cal2.load_csv(csv_p));
         std::remove(csv_p.c_str());
-        assert(cal2.enabled && cal2.m1 == cal.m1 && cal2.m2 == cal.m2);
+        P2C_CHECK(cal2.enabled && cal2.m1 == cal.m1 && cal2.m2 == cal.m2);
 
         auto w_pwl = std::make_shared<FusedNTupleEval::Weights>();
         w_pwl->randomize(0x9A170001ULL, false);
@@ -1359,8 +1411,8 @@ int main() {
             const EvalOutput ep = ev_pwl.evaluate_stateless(pos.P, pos.O, pos.ply);
             const EvalOutput es = ev_pwl.evaluate_stateless_scalar_ref(pos.P, pos.O, pos.ply);
             const int32_t expected = apply_pwl_exact(er.score, pos.ply, cal2);
-            assert(ep.score == expected && ep.sigma == er.sigma);
-            assert(es.score == ep.score && es.sigma == ep.sigma);
+            P2C_CHECK(ep.score == expected && ep.sigma == er.sigma);
+            P2C_CHECK(es.score == ep.score && es.sigma == ep.sigma);
         }
         test_16_symmetries(ev_pwl, positions, "CandA-FullSDOT+PWL");
         std::printf("[PASS] E0-2 PwlCalTable exact odd-symmetry f(-v)==-f(v), monotonicity & CSV round-trip\n");
@@ -1375,15 +1427,15 @@ int main() {
         test_neon_vs_scalar(cb8, positions, "CandB-32to8");
 
         const std::string p2z_b8 = "/tmp/p2c_test_cand_b8.p2z";
-        assert(w_b8->save_p2z(p2z_b8));
+        P2C_CHECK(w_b8->save_p2z(p2z_b8));
         auto w_b8_2 = std::make_shared<L2HybridEval<8>::Weights>();
-        assert(w_b8_2->load_p2z(p2z_b8));
+        P2C_CHECK(w_b8_2->load_p2z(p2z_b8));
         std::remove(p2z_b8.c_str());
         L2HybridEval<8> cb8_loaded(w_b8_2);
         for (int i = 0; i < 100; ++i) {
             auto e1 = cb8.evaluate(positions[i].P, positions[i].O, positions[i].ply);
             auto e2 = cb8_loaded.evaluate(positions[i].P, positions[i].O, positions[i].ply);
-            assert(e1.score == e2.score && e1.sigma == e2.sigma);
+            P2C_CHECK(e1.score == e2.score && e1.sigma == e2.sigma);
         }
         std::printf("[PASS] CandB-32to8 .p2z save/load round-trip (FNV-1a verified)\n");
 
@@ -1399,15 +1451,15 @@ int main() {
         test_neon_vs_scalar(cb16, positions, "CandB-32to16");
 
         const std::string p2z_b16 = "/tmp/p2c_test_cand_b16.p2z";
-        assert(w_b16->save_p2z(p2z_b16));
+        P2C_CHECK(w_b16->save_p2z(p2z_b16));
         auto w_b16_2 = std::make_shared<L2HybridEval<16>::Weights>();
-        assert(w_b16_2->load_p2z(p2z_b16));
+        P2C_CHECK(w_b16_2->load_p2z(p2z_b16));
         std::remove(p2z_b16.c_str());
         L2HybridEval<16> cb16_loaded(w_b16_2);
         for (int i = 0; i < 100; ++i) {
             auto e1 = cb16.evaluate(positions[i].P, positions[i].O, positions[i].ply);
             auto e2 = cb16_loaded.evaluate(positions[i].P, positions[i].O, positions[i].ply);
-            assert(e1.score == e2.score && e1.sigma == e2.sigma);
+            P2C_CHECK(e1.score == e2.score && e1.sigma == e2.sigma);
         }
         std::printf("[PASS] CandB-32to16 .p2z save/load round-trip (FNV-1a verified)\n");
 
@@ -1437,7 +1489,7 @@ int main() {
             for (int p = 0; p < FusedNTupleEval::kNumPatterns; ++p) {
                 const uint16_t ref = stm ? static_cast<uint16_t>(tbl.pats[p].max_idx - exp_idx[p])
                                          : exp_idx[p];
-                assert(got[p] == ref);
+                P2C_CHECK(got[p] == ref);
             }
         };
 
@@ -1519,14 +1571,14 @@ int main() {
             const EvalOutput full = ev.evaluate(pos.P, pos.O, pos.ply);
             const int16_t f_inc   = ev.evaluate_fast_score(pos.P, pos.O, pos.ply);
             const EvalOutput f_st = ev.evaluate_stateless_fast(pos.P, pos.O, pos.ply);
-            assert(f_inc == f_st.score && f_st.sigma == 0);
+            P2C_CHECK(f_inc == f_st.score && f_st.sigma == 0);
             ++fast_eq;
 
             // 1. Wide window -> guaranteed miss, must be bit-exact with evaluate()
             bool lazy_hit = true;
             const EvalOutput miss = ev.evaluate_lazy(pos.P, pos.O, pos.ply, -SCORE_MAX, SCORE_MAX, 384, lazy_hit);
-            assert(!lazy_hit);
-            assert(miss.score == full.score && miss.sigma == full.sigma);
+            P2C_CHECK(!lazy_hit);
+            P2C_CHECK(miss.score == full.score && miss.sigma == full.sigma);
             ++miss_checked;
 
             // 2. Alpha cut when alpha >= v_fast + margin
@@ -1535,9 +1587,9 @@ int main() {
                 const int alpha = static_cast<int>(f_inc) + margin;
                 bool hit = false;
                 const EvalOutput acut = ev.evaluate_lazy(pos.P, pos.O, pos.ply, alpha, alpha + 1, margin, hit);
-                assert(hit);
-                assert(acut.score <= alpha);
-                assert(acut.score == std::clamp(static_cast<int>(f_inc) + margin, -SCORE_MAX, SCORE_MAX));
+                P2C_CHECK(hit);
+                P2C_CHECK(acut.score <= alpha);
+                P2C_CHECK(acut.score == std::clamp(static_cast<int>(f_inc) + margin, -SCORE_MAX, SCORE_MAX));
                 ++alpha_cuts;
             }
 
@@ -1546,13 +1598,13 @@ int main() {
                 const int beta = static_cast<int>(f_inc) - margin;
                 bool hit = false;
                 const EvalOutput bcut = ev.evaluate_lazy(pos.P, pos.O, pos.ply, beta - 1, beta, margin, hit);
-                assert(hit);
-                assert(bcut.score >= beta);
-                assert(bcut.score == std::clamp(static_cast<int>(f_inc) - margin, -SCORE_MAX, SCORE_MAX));
+                P2C_CHECK(hit);
+                P2C_CHECK(bcut.score >= beta);
+                P2C_CHECK(bcut.score == std::clamp(static_cast<int>(f_inc) - margin, -SCORE_MAX, SCORE_MAX));
                 ++beta_cuts;
             }
         }
-        assert(miss_checked == 200 && alpha_cuts > 150 && beta_cuts > 150 && fast_eq == 200);
+        P2C_CHECK(miss_checked == 200 && alpha_cuts > 150 && beta_cuts > 150 && fast_eq == 200);
         std::printf("[PASS] E1-3B evaluate_lazy (miss=200 bit-exact, alpha_cuts=%d, beta_cuts=%d) & fast_score==stateless_fast\n",
                     alpha_cuts, beta_cuts);
     }
@@ -1576,8 +1628,8 @@ int main() {
             extract_mobility_features_16_neon(pos.P, pos.O, f_auto);
             extract_mobility_features_16_scalar(pos.P, pos.O, f_ref);
             for (int k = 0; k < 16; ++k) {
-                assert(f_known[k] == f_ref[k]);
-                assert(f_auto[k]  == f_ref[k]);
+                P2C_CHECK(f_known[k] == f_ref[k]);
+                P2C_CHECK(f_auto[k]  == f_ref[k]);
             }
         }
 
@@ -1601,8 +1653,8 @@ int main() {
             const EvalOutput e_base = ev_e5.evaluate(pos.P, pos.O, pos.ply);
             const EvalOutput e_mP   = ev_e5.evaluate_with_moves(pos.P, pos.O, pos.ply, mP);
             const EvalOutput e_ref  = ev_e5.evaluate_scalar_ref(pos.P, pos.O, pos.ply);
-            assert(e_base.score == e_ref.score && e_base.sigma == e_ref.sigma);
-            assert(e_mP.score   == e_ref.score && e_mP.sigma   == e_ref.sigma);
+            P2C_CHECK(e_base.score == e_ref.score && e_base.sigma == e_ref.sigma);
+            P2C_CHECK(e_mP.score   == e_ref.score && e_mP.sigma   == e_ref.sigma);
 
             if (mP != 0ULL) {
                 FusedNTupleEval::PreInvertedState d1_st{};
@@ -1632,14 +1684,14 @@ int main() {
                 const EvalOutput e_lin_ref = ev_e5_lin.evaluate_scalar_ref(cP, cO, cply);
                 ev_e5_lin.unmake_move(pos.P, pos.O, sq, fl);
 
-                assert(e_d1.score == e_inc.score && e_d1.sigma == e_inc.sigma);
-                assert(lin64 == e_lin_ref.score);
-                assert(ev_e5.stm() == saved_stm);
-                assert(std::memcmp(ev_e5.raw_indices(), saved_idx, sizeof(saved_idx)) == 0);
+                P2C_CHECK(e_d1.score == e_inc.score && e_d1.sigma == e_inc.sigma);
+                P2C_CHECK(lin64 == e_lin_ref.score);
+                P2C_CHECK(ev_e5.stm() == saved_stm);
+                P2C_CHECK(std::memcmp(ev_e5.raw_indices(), saved_idx, sizeof(saved_idx)) == 0);
                 ++checked_d1;
             }
         }
-        assert(checked_d1 > 40000);
+        P2C_CHECK(checked_d1 > 40000);
         std::printf("[PASS] Phase E5-A mob16 (%zu pos) + chunked-PRFM eval, d1 pre-inv & linear64 delta MO (%zu children, stm=0/1 exact)\n",
                     n_mob, checked_d1);
     }
@@ -1653,7 +1705,7 @@ int main() {
     // P2Core-60 (60-stage) init, symmetrize, save/load, NEON vs scalar, and d=2->d=1 exact match
     {
         auto w60 = std::make_shared<P2CoreEval::Weights>(P2CoreEval::kMaxStages);
-        assert(w60->num_stages() == 60);
+        P2C_CHECK(w60->num_stages() == 60);
         Rng64 rng60(0x6060C0DEULL);
         for (int st = 0; st < 60; ++st) {
             auto& tab = w60->stages[static_cast<size_t>(st)];
@@ -1665,9 +1717,9 @@ int main() {
         }
         w60->symmetrize();
         const std::string p60 = "/tmp/p2c_test_p2core60.p2z";
-        assert(w60->save(p60));
+        P2C_CHECK(w60->save(p60));
         auto w60_rel = std::make_shared<P2CoreEval::Weights>();
-        assert(w60_rel->load(p60) && w60_rel->num_stages() == 60);
+        P2C_CHECK(w60_rel->load(p60) && w60_rel->num_stages() == 60);
         std::remove(p60.c_str());
 
         P2CoreEval ev60(w60_rel, false, false);
@@ -1677,7 +1729,7 @@ int main() {
             ev60.reset(pos.P, pos.O);
             const EvalOutput eo_inc = ev60.evaluate(pos.P, pos.O, pos.ply);
             const EvalOutput eo_ref = ev60_ref.evaluate_stateless_fast(pos.P, pos.O, pos.ply);
-            assert(eo_inc.score == eo_ref.score);
+            P2C_CHECK(eo_inc.score == eo_ref.score);
 
             const uint64_t mP = bb::get_moves(pos.P, pos.O);
             if (mP != 0ULL) {
@@ -1701,7 +1753,7 @@ int main() {
                         d1_st, sq2, fl2, gcP, gcO, gcply, -SCORE_MAX, SCORE_MAX, 0, false
                     ).score;
                     const int16_t ref_sc = ev60_ref.evaluate_stateless_fast(gcP, gcO, gcply).score;
-                    assert(d1_sc == ref_sc);
+                    P2C_CHECK(d1_sc == ref_sc);
                 }
             }
         }
@@ -1717,8 +1769,8 @@ int main() {
         static_assert(sizeof(P2CoreV2Eval::VarStageTable) % 64u == 0u, "P2CoreV2 VarStageTable 64B align");
 
         auto wv2 = std::make_shared<P2CoreV2Eval::Weights>(P2CoreV2Eval::kMaxStages);
-        assert(wv2->num_stages() == 60);
-        assert(wv2->var_stages.size() == 60u);
+        P2C_CHECK(wv2->num_stages() == 60);
+        P2C_CHECK(wv2->var_stages.size() == 60u);
         Rng64 rngv2(0xE14A0002ULL);
         for (int st = 0; st < 60; ++st) {
             auto& tab = wv2->stages[static_cast<size_t>(st)];
@@ -1749,17 +1801,17 @@ int main() {
         // Save/load version=2 round-trip + cross-version rejection (v1 <-> v2)
         const std::string pv2 = "/tmp/p2c_test_p2core_v2_60.p2z";
         const std::string pv1 = "/tmp/p2c_test_p2core_v1_tmp.p2z";
-        assert(wv2->save(pv2));
+        P2C_CHECK(wv2->save(pv2));
         auto wv2_rel = std::make_shared<P2CoreV2Eval::Weights>();
-        assert(wv2_rel->load(pv2) && wv2_rel->num_stages() == 60);
+        P2C_CHECK(wv2_rel->load(pv2) && wv2_rel->num_stages() == 60);
         // v1 must reject v2 file
         {
             auto wv1_bad = std::make_shared<P2CoreEval::Weights>();
-            assert(!wv1_bad->load(pv2));
+            P2C_CHECK(!wv1_bad->load(pv2));
             auto wv1_ok = std::make_shared<P2CoreEval::Weights>();
-            assert(wv1_ok->save(pv1));
+            P2C_CHECK(wv1_ok->save(pv1));
             auto wv2_bad = std::make_shared<P2CoreV2Eval::Weights>();
-            assert(!wv2_bad->load(pv1));
+            P2C_CHECK(!wv2_bad->load(pv1));
         }
         std::remove(pv2.c_str());
         std::remove(pv1.c_str());
@@ -1774,7 +1826,7 @@ int main() {
                 const uint64_t sP = transform_bb(pos.P, sym);
                 const uint64_t sO = transform_bb(pos.O, sym);
                 const EvalOutput eo = ev_full.evaluate_stateless(sP, sO, pos.ply);
-                assert(eo.score == ref0.score && eo.sigma == ref0.sigma);
+                P2C_CHECK(eo.score == ref0.score && eo.sigma == ref0.sigma);
             }
         }
 
@@ -1790,17 +1842,17 @@ int main() {
             const EvalOutput eo_f_stat = ev_full.evaluate_stateless(pos.P, pos.O, pos.ply);
             const EvalOutput eo_l_inc  = ev_lin.evaluate(pos.P, pos.O, pos.ply);
             const EvalOutput eo_l_fast = ev_lin.evaluate_stateless_fast(pos.P, pos.O, pos.ply);
-            assert(eo_f_inc.score == eo_f_stat.score && eo_f_inc.sigma == eo_f_stat.sigma);
-            assert(eo_l_inc.score == eo_l_fast.score);
+            P2C_CHECK(eo_f_inc.score == eo_f_stat.score && eo_f_inc.sigma == eo_f_stat.sigma);
+            P2C_CHECK(eo_l_inc.score == eo_l_fast.score);
             ++v2_checks;
 
             // Pass / unmake_pass exactness
             ev_full.make_pass();
             const EvalOutput eo_pass = ev_full.evaluate(pos.O, pos.P, pos.ply);
             const EvalOutput eo_pass_ref = ev_full.evaluate_stateless(pos.O, pos.P, pos.ply);
-            assert(eo_pass.score == eo_pass_ref.score && eo_pass.sigma == eo_pass_ref.sigma);
+            P2C_CHECK(eo_pass.score == eo_pass_ref.score && eo_pass.sigma == eo_pass_ref.sigma);
             ev_full.unmake_pass();
-            assert(ev_full.evaluate(pos.P, pos.O, pos.ply).score == eo_f_inc.score);
+            P2C_CHECK(ev_full.evaluate(pos.P, pos.O, pos.ply).score == eo_f_inc.score);
 
             // All legal moves: d1_child, eval_mo_delta_neon, make_move/unmake_move, and d2->d1 chain
             const uint64_t mP = bb::get_moves(pos.P, pos.O);
@@ -1822,18 +1874,18 @@ int main() {
 
                     const int16_t d1_sc_f = ev_full.evaluate_d1_child(d1_f, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false).score;
                     const int16_t ref_f   = ev_full.evaluate_stateless(cP, cO, cply).score;
-                    assert(d1_sc_f == ref_f);
+                    P2C_CHECK(d1_sc_f == ref_f);
 
                     const int16_t d1_sc_l = ev_lin.evaluate_d1_child(d1_l, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false).score;
                     const int16_t mo_sc   = ev_lin.eval_mo_delta_neon(d1_l, sq, fl, cply);
                     const int16_t ref_l   = ev_lin.evaluate_stateless_fast(cP, cO, cply).score;
-                    assert(d1_sc_l == ref_l);
-                    assert(mo_sc   == ref_l);
+                    P2C_CHECK(d1_sc_l == ref_l);
+                    P2C_CHECK(mo_sc   == ref_l);
 
                     ev_full.make_move(pos.P, pos.O, sq, fl);
                     const EvalOutput inc_c = ev_full.evaluate(cP, cO, cply);
                     const EvalOutput ref_c = ev_full.evaluate_stateless(cP, cO, cply);
-                    assert(inc_c.score == ref_c.score && inc_c.sigma == ref_c.sigma);
+                    P2C_CHECK(inc_c.score == ref_c.score && inc_c.sigma == ref_c.sigma);
                     ev_full.unmake_move(pos.P, pos.O, sq, fl);
                     ++v2_checks;
 
@@ -1850,16 +1902,40 @@ int main() {
                             const int gcply = std::min(cply + 1, 59);
                             const int16_t d2d1_sc = ev_lin.evaluate_d1_child(d1_from_d2, sq2, fl2, gcP, gcO, gcply, -SCORE_MAX, SCORE_MAX, 0, false).score;
                             const int16_t gc_ref  = ev_lin.evaluate_stateless_fast(gcP, gcO, gcply).score;
-                            assert(d2d1_sc == gc_ref);
+                            P2C_CHECK(d2d1_sc == gc_ref);
                             ++v2_checks;
                         }
                     }
                 }
-                assert(ev_full.evaluate(pos.P, pos.O, pos.ply).score == eo_f_inc.score);
+                P2C_CHECK(ev_full.evaluate(pos.P, pos.O, pos.ply).score == eo_f_inc.score);
             }
         }
         std::printf("[PASS] P2CoreV2-60 (%.2f KiB/stage hot, split var, CornerCross10+MidWedge10+Surplus[65], D4/save-load/d1/d2->d1/MO exact, %zu checks)\n",
                     static_cast<double>(sizeof(P2CoreV2Eval::StageTable)) / 1024.0, v2_checks);
+        {
+            uint64_t srng2 = 0x51A20002ULL;
+            for (size_t i = 0; i < 10000u; ++i) {
+                uint64_t bP = 0ULL, bO = 0ULL;
+                int ply = 0;
+                if (i < positions.size()) {
+                    bP = positions[i].P; bO = positions[i].O; ply = positions[i].ply;
+                } else {
+                    srng2 = srng2 * 6364136223846793005ULL + 1442695040888963407ULL;
+                    const uint64_t r1 = srng2;
+                    srng2 = srng2 * 6364136223846793005ULL + 1442695040888963407ULL;
+                    const uint64_t r2 = srng2;
+                    bP = r1 & r2;
+                    bO = (~r1) & r2;
+                    ply = std::clamp(60 - (64 - bb::popcount(bP | bO)), 0, 59);
+                }
+                const EvalOutput ef = ev_full.evaluate_stateless(bP, bO, ply);
+                const EvalOutput sf = ev_full.evaluate_scalar_ref(bP, bO, ply);
+                P2C_CHECK(ef.score == sf.score && ef.sigma == sf.sigma);
+                const EvalOutput el = ev_lin.evaluate_stateless(bP, bO, ply);
+                const EvalOutput sl = ev_lin.evaluate_scalar_ref(bP, bO, ply);
+                P2C_CHECK(el.score == sl.score && el.sigma == sl.sigma);
+            }
+        }
     }
 
     // Phase E18-A: Copy-on-Make 8-Q ply stack (6-ply make/pass/unmake), fused out_nf,
@@ -1916,10 +1992,10 @@ int main() {
             const auto& pos = positions[i];
             // popcount_corners & get_weighted_potential_mobility bit-exact
             constexpr uint64_t kC = 0x8100000000000081ULL;
-            assert(bb::popcount_corners(pos.P) == __builtin_popcountll(pos.P & kC));
-            assert(bb::popcount_corners(pos.O) == __builtin_popcountll(pos.O & kC));
+            P2C_CHECK(bb::popcount_corners(pos.P) == __builtin_popcountll(pos.P & kC));
+            P2C_CHECK(bb::popcount_corners(pos.O) == __builtin_popcountll(pos.O & kC));
             const uint64_t pot = bb::get_potential_mobility_bb(pos.P, pos.O);
-            assert(bb::get_weighted_potential_mobility(pos.P, pos.O) ==
+            P2C_CHECK(bb::get_weighted_potential_mobility(pos.P, pos.O) ==
                    __builtin_popcountll(pot) + __builtin_popcountll(pot & kC));
 
             ev_sig.reset(pos.P, pos.O);
@@ -1928,14 +2004,14 @@ int main() {
 
             const EvalOutput ref_sig = ev_sig.evaluate_stateless(pos.P, pos.O, pos.ply);
             const EvalOutput ref_nos = ev_nosig.evaluate_stateless(pos.P, pos.O, pos.ply);
-            assert(ref_sig.score == ref_nos.score);
-            assert(ev_sig.evaluate_score_only(pos.ply) == ref_sig.score);
-            assert(ev_nosig.evaluate(pos.P, pos.O, pos.ply).score == ref_nos.score);
-            assert(ev_nosig.evaluate(pos.P, pos.O, pos.ply).sigma == 0u);
+            P2C_CHECK(ref_sig.score == ref_nos.score);
+            P2C_CHECK(ev_sig.evaluate_score_only(pos.ply) == ref_sig.score);
+            P2C_CHECK(ev_nosig.evaluate(pos.P, pos.O, pos.ply).score == ref_nos.score);
+            P2C_CHECK(ev_nosig.evaluate(pos.P, pos.O, pos.ply).sigma == 0u);
 
             P2CoreV2Eval::PreInvertedState d2_st{};
             ev_sig.prepare_d2_state(d2_st);
-            assert(ev_sig.eval_score_from_d2_state(pos.ply, d2_st) == ref_sig.score);
+            P2C_CHECK(ev_sig.eval_score_from_d2_state(pos.ply, d2_st) == ref_sig.score);
             ++e18a_checks;
 
             // 6-ply make_move / make_pass / unmake_pass / unmake_move stack round-trip
@@ -1965,8 +2041,8 @@ int main() {
                 }
                 const EvalOutput inc_s = ev_sig.evaluate(curP, curO, cur_ply);
                 const EvalOutput ref_s = ev_sig.evaluate_stateless(curP, curO, cur_ply);
-                assert(inc_s.score == ref_s.score && inc_s.sigma == ref_s.sigma);
-                assert(ev_nosig.evaluate_score_only(cur_ply) == ref_s.score);
+                P2C_CHECK(inc_s.score == ref_s.score && inc_s.sigma == ref_s.sigma);
+                P2C_CHECK(ev_nosig.evaluate_score_only(cur_ply) == ref_s.score);
                 ++e18a_checks;
             }
             for (auto it = path.rbegin(); it != path.rend(); ++it) {
@@ -1979,8 +2055,8 @@ int main() {
                 }
             }
             const EvalOutput unwound = ev_sig.evaluate(pos.P, pos.O, pos.ply);
-            assert(unwound.score == ref_sig.score && unwound.sigma == ref_sig.sigma);
-            assert(ev_nosig.evaluate_score_only(pos.ply) == ref_sig.score);
+            P2C_CHECK(unwound.score == ref_sig.score && unwound.sigma == ref_sig.sigma);
+            P2C_CHECK(ev_nosig.evaluate_score_only(pos.ply) == ref_sig.score);
 
             // EGMO v2 & v3 direct register extraction bit-exact check
             const uint64_t mP = bb::get_moves(pos.P, pos.O);
@@ -1997,9 +2073,9 @@ int main() {
                     const uint64_t cP = pos.O ^ fl;
                     const uint64_t cO = pos.P ^ fl ^ (1ULL << sq);
                     const int cemp = emp - 1;
-                    assert(mo_v2.evaluate_d1_child(v2_st, sq, fl, cemp) == mo_v2.evaluate(cP, cO, cemp));
+                    P2C_CHECK(mo_v2.evaluate_d1_child(v2_st, sq, fl, cemp) == mo_v2.evaluate(cP, cO, cemp));
                     const auto c_v3 = EndgameMoEval::step_from_inv_v3(v3_inv, sq, fl);
-                    assert(mo_v3.evaluate_state_v3(c_v3, cemp) == mo_v3.evaluate(cP, cO, cemp));
+                    P2C_CHECK(mo_v3.evaluate_state_v3(c_v3, cemp) == mo_v3.evaluate(cP, cO, cemp));
                     ++e18a_checks;
                 }
             }
@@ -2047,7 +2123,7 @@ int main() {
             }
             tab.qb_enabled = 1u;
             for (int k = 0; k < P2CoreV3Eval::kQuadBilinearDim; ++k) {
-                tab.qb_w[k] = static_cast<int16_t>(static_cast<int64_t>(mrng.next() % 601ULL) - 300);
+                tab.qb_w[k] = static_cast<float>(static_cast<int64_t>(mrng.next() % 81ULL) - 40) * 0.001f;
             }
             auto& vtab = w3->var_stages[static_cast<size_t>(st)];
             for (int k = 0; k < 512; ++k) {
@@ -2059,19 +2135,19 @@ int main() {
 
         // Save / load round-trip + FNV-1a corruption rejection
         const std::string p2z_v3 = "/tmp/p2c_test_p2core_v3.p2z";
-        assert(w3->save(p2z_v3));
+        P2C_CHECK(w3->save(p2z_v3));
         auto w3_rel = std::make_shared<P2CoreV3Eval::Weights>();
-        assert(w3_rel->load(p2z_v3));
-        assert(w3_rel->num_stages() == P2CoreV3Eval::kMaxStages);
+        P2C_CHECK(w3_rel->load(p2z_v3));
+        P2C_CHECK(w3_rel->num_stages() == P2CoreV3Eval::kMaxStages);
         for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
-            assert(std::memcmp(&w3->stages[static_cast<size_t>(st)],
+            P2C_CHECK(std::memcmp(&w3->stages[static_cast<size_t>(st)],
                                &w3_rel->stages[static_cast<size_t>(st)],
                                sizeof(P2CoreV3Eval::StageTable)) == 0);
-            assert(std::memcmp(w3->var_ptr(st), w3_rel->var_ptr(st), P2CoreV3Eval::kVarStates) == 0);
+            P2C_CHECK(std::memcmp(w3->var_ptr(st), w3_rel->var_ptr(st), P2CoreV3Eval::kVarStates) == 0);
         }
         {
             std::fstream fs(p2z_v3, std::ios::in | std::ios::out | std::ios::binary);
-            assert(static_cast<bool>(fs));
+            P2C_CHECK(static_cast<bool>(fs));
             fs.seekg(128);
             char c = 0;
             fs.read(&c, 1);
@@ -2081,7 +2157,7 @@ int main() {
             fs.flush();
         }
         auto w3_bad = std::make_shared<P2CoreV3Eval::Weights>();
-        assert(!w3_bad->load(p2z_v3));
+        P2C_CHECK(!w3_bad->load(p2z_v3));
         std::remove(p2z_v3.c_str());
 
         P2CoreV3Eval ev_full(w3_rel, true, false);
@@ -2097,8 +2173,8 @@ int main() {
             const EvalOutput ref_l    = ev_lin.evaluate_stateless(pos.P, pos.O, pos.ply);
             const EvalOutput ref_fast = ev_lin.evaluate_stateless_fast(pos.P, pos.O, pos.ply);
             const EvalOutput ref_s    = ev_sig.evaluate_stateless(pos.P, pos.O, pos.ply);
-            assert(ref_f.score == ref_s.score);
-            assert(ref_f.sigma == 0u);
+            P2C_CHECK(ref_f.score == ref_s.score);
+            P2C_CHECK(ref_f.sigma == 0u);
             if (ref_f.score != ref_l.score) ++qb_diff_cnt;
 
             // Exact 8-way D4 invariance (linear + global features + 4-quadrant bilinear + sigma)
@@ -2109,10 +2185,10 @@ int main() {
                 const EvalOutput el    = ev_lin.evaluate_stateless(Ps, Os, pos.ply);
                 const EvalOutput efast = ev_lin.evaluate_stateless_fast(Ps, Os, pos.ply);
                 const EvalOutput es    = ev_sig.evaluate_stateless(Ps, Os, pos.ply);
-                assert(ef.score == ref_f.score && ef.sigma == 0u);
-                assert(el.score == ref_l.score && el.sigma == 0u);
-                assert(efast.score == ref_fast.score && efast.sigma == 0u);
-                assert(es.score == ref_s.score && es.sigma == ref_s.sigma);
+                P2C_CHECK(ef.score == ref_f.score && ef.sigma == 0u);
+                P2C_CHECK(el.score == ref_l.score && el.sigma == 0u);
+                P2C_CHECK(efast.score == ref_fast.score && efast.sigma == 0u);
+                P2C_CHECK(es.score == ref_s.score && es.sigma == ref_s.sigma);
                 ++v3_checks;
             }
 
@@ -2120,15 +2196,15 @@ int main() {
             ev_full.reset(pos.P, pos.O);
             ev_lin.reset(pos.P, pos.O);
             ev_sig.reset(pos.P, pos.O);
-            assert(ev_full.evaluate(pos.P, pos.O, pos.ply).score == ref_f.score);
-            assert(ev_full.evaluate_score_only(pos.ply) == ref_f.score);
-            assert(ev_lin.evaluate(pos.P, pos.O, pos.ply).score == ref_l.score);
-            assert(ev_sig.evaluate(pos.P, pos.O, pos.ply).score == ref_s.score);
-            assert(ev_sig.evaluate(pos.P, pos.O, pos.ply).sigma == ref_s.sigma);
+            P2C_CHECK(ev_full.evaluate(pos.P, pos.O, pos.ply).score == ref_f.score);
+            P2C_CHECK(ev_full.evaluate_score_only(pos.ply) == ref_f.score);
+            P2C_CHECK(ev_lin.evaluate(pos.P, pos.O, pos.ply).score == ref_l.score);
+            P2C_CHECK(ev_sig.evaluate(pos.P, pos.O, pos.ply).score == ref_s.score);
+            P2C_CHECK(ev_sig.evaluate(pos.P, pos.O, pos.ply).sigma == ref_s.sigma);
 
             P2CoreV3Eval::PreInvertedState d2_st{};
             ev_full.prepare_d2_state(d2_st);
-            assert(ev_full.eval_score_from_d2_state(pos.ply, d2_st) == ref_f.score);
+            P2C_CHECK(ev_full.eval_score_from_d2_state(pos.ply, d2_st) == ref_f.score);
 
             const uint64_t mP = bb::get_moves(pos.P, pos.O);
             if (mP != 0ULL) {
@@ -2143,9 +2219,9 @@ int main() {
                 const EvalOutput e_d1_f = ev_full.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false);
                 const EvalOutput e_d1_l = ev_lin.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false);
                 const int16_t mo_sc = ev_full.eval_mo_delta_neon(d1_st, sq, fl, cply);
-                assert(e_d1_f.score == ev_full.evaluate_stateless(cP, cO, cply).score && e_d1_f.sigma == 0u);
-                assert(e_d1_l.score == ev_lin.evaluate_stateless(cP, cO, cply).score && e_d1_l.sigma == 0u);
-                assert(mo_sc == ev_full.evaluate_stateless_fast(cP, cO, cply).score);
+                P2C_CHECK(e_d1_f.score == ev_full.evaluate_stateless(cP, cO, cply).score && e_d1_f.sigma == 0u);
+                P2C_CHECK(e_d1_l.score == ev_lin.evaluate_stateless(cP, cO, cply).score && e_d1_l.sigma == 0u);
+                P2C_CHECK(mo_sc == ev_full.evaluate_stateless_fast(cP, cO, cply).score);
 
                 P2CoreV3Eval::PreInvertedState d1_from_d2{};
                 ev_full.compute_d2_to_d1_state(d2_st, sq, fl, d1_from_d2);
@@ -2157,7 +2233,7 @@ int main() {
                     const uint64_t gcO = cP ^ fl2 ^ (1ULL << sq2);
                     const int gcply = std::min(59, cply + 1);
                     const EvalOutput e_gc = ev_full.evaluate_d1_child(d1_from_d2, sq2, fl2, gcP, gcO, gcply, -SCORE_MAX, SCORE_MAX, 0, false);
-                    assert(e_gc.score == ev_full.evaluate_stateless(gcP, gcO, gcply).score);
+                    P2C_CHECK(e_gc.score == ev_full.evaluate_stateless(gcP, gcO, gcply).score);
                     ++v3_checks;
                 }
             }
@@ -2191,19 +2267,59 @@ int main() {
                 const EvalOutput st_f  = ev_full.evaluate_stateless(curP, curO, cur_ply);
                 const EvalOutput inc_s = ev_sig.evaluate(curP, curO, cur_ply);
                 const EvalOutput st_s  = ev_sig.evaluate_stateless(curP, curO, cur_ply);
-                assert(inc_f.score == st_f.score && ev_full.evaluate_score_only(cur_ply) == st_f.score);
-                assert(inc_s.score == st_s.score && inc_s.sigma == st_s.sigma);
+                P2C_CHECK(inc_f.score == st_f.score && ev_full.evaluate_score_only(cur_ply) == st_f.score);
+                P2C_CHECK(inc_s.score == st_s.score && inc_s.sigma == st_s.sigma);
                 ++v3_checks;
             }
             for (auto it = path.rbegin(); it != path.rend(); ++it) {
                 if (it->is_pass) { ev_full.unmake_pass(); ev_sig.unmake_pass(); }
                 else { ev_full.unmake_move(it->P, it->O, it->sq, it->fl); ev_sig.unmake_move(it->P, it->O, it->sq, it->fl); }
             }
-            assert(ev_full.evaluate_score_only(pos.ply) == ref_f.score);
+            P2C_CHECK(ev_full.evaluate_score_only(pos.ply) == ref_f.score);
             const EvalOutput unw = ev_sig.evaluate(pos.P, pos.O, pos.ply);
-            assert(unw.score == ref_s.score && unw.sigma == ref_s.sigma);
+            P2C_CHECK(unw.score == ref_s.score && unw.sigma == ref_s.sigma);
         }
-        assert(qb_diff_cnt > 100u);
+        P2C_CHECK(qb_diff_cnt > 100u);
+
+        // 10,000-position pure-scalar reference bit-exactness + unsaturated QB verification for P2CoreV3Eval
+        {
+            uint64_t srng3 = 0x51A30003ULL;
+            size_t unsat_qb = 0u, diff_fl = 0u;
+            for (size_t i = 0; i < 10000u; ++i) {
+                uint64_t bP = 0ULL, bO = 0ULL;
+                int ply = 0;
+                if (i < positions.size()) {
+                    bP = positions[i].P; bO = positions[i].O; ply = positions[i].ply;
+                } else {
+                    srng3 = srng3 * 6364136223846793005ULL + 1442695040888963407ULL;
+                    const uint64_t r1 = srng3;
+                    srng3 = srng3 * 6364136223846793005ULL + 1442695040888963407ULL;
+                    const uint64_t r2 = srng3;
+                    bP = r1 & r2;
+                    bO = (~r1) & r2;
+                    ply = std::clamp(60 - (64 - bb::popcount(bP | bO)), 0, 59);
+                }
+                const EvalOutput ef = ev_full.evaluate_stateless(bP, bO, ply);
+                const EvalOutput sf = ev_full.evaluate_scalar_ref(bP, bO, ply);
+                P2C_CHECK(ef.score == sf.score && ef.sigma == sf.sigma);
+                const EvalOutput el = ev_lin.evaluate_stateless(bP, bO, ply);
+                const EvalOutput sl = ev_lin.evaluate_scalar_ref(bP, bO, ply);
+                P2C_CHECK(el.score == sl.score && el.sigma == sl.sigma);
+                const EvalOutput es = ev_sig.evaluate_stateless(bP, bO, ply);
+                const EvalOutput ss = ev_sig.evaluate_scalar_ref(bP, bO, ply);
+                P2C_CHECK(es.score == ss.score && es.sigma == ss.sigma);
+                if (ef.score != el.score) ++diff_fl;
+                uint16_t eff3[P2CoreV3Eval::kNumPatterns];
+                P2CoreV3Eval::extract_indices(bP, bO, eff3);
+                const auto& t3 = w3_rel->stages[static_cast<size_t>(ev_full.stage_idx(ply))];
+                const int32_t qb_q3 = P2CoreV3Eval::eval_quad_bilinear_q3(
+                    t3, eff3, P2CoreV3Eval::quad_parity_mask(bP, bO),
+                    static_cast<uint8_t>(bb::popcount(bP)), static_cast<uint8_t>(bb::popcount(bO)));
+                if (std::abs(qb_q3) < 12 * 1024) ++unsat_qb;
+            }
+            P2C_CHECK(unsat_qb > 5000u);
+            P2C_CHECK(diff_fl > 1000u);
+        }
 
         // Phase E22-B: 50,000 random non-overlapping boards exactness verification
         // for 9-op GPR quad_parity_mask, separable potmob_diff_idx, and 1 KiB LUT / NEON edge_stab_diff_idx
@@ -2268,10 +2384,10 @@ int main() {
                 const uint64_t b = gnext();
                 const uint64_t P = a & b;
                 const uint64_t O = (~a) & gnext();
-                assert((P & O) == 0ULL);
-                assert(P2CoreV3Eval::quad_parity_mask(P, O) == ref_quad_parity(P, O));
-                assert(P2CoreV3Eval::potmob_diff_idx(P, O) == ref_potmob_diff(P, O));
-                assert(P2CoreV3Eval::edge_stab_diff_idx(P, O) == ref_edge_stab_diff(P, O));
+                P2C_CHECK((P & O) == 0ULL);
+                P2C_CHECK(P2CoreV3Eval::quad_parity_mask(P, O) == ref_quad_parity(P, O));
+                P2C_CHECK(P2CoreV3Eval::potmob_diff_idx(P, O) == ref_potmob_diff(P, O));
+                P2C_CHECK(P2CoreV3Eval::edge_stab_diff_idx(P, O) == ref_edge_stab_diff(P, O));
             }
             // Edge cases: empty, full-P, full-O, full edges mixed
             const uint64_t edges_cases[][2] = {
@@ -2283,9 +2399,9 @@ int main() {
                 {0x01010101010101FFULL, 0xFE80808080808000ULL}
             };
             for (const auto& ec : edges_cases) {
-                assert(P2CoreV3Eval::quad_parity_mask(ec[0], ec[1]) == ref_quad_parity(ec[0], ec[1]));
-                assert(P2CoreV3Eval::potmob_diff_idx(ec[0], ec[1]) == ref_potmob_diff(ec[0], ec[1]));
-                assert(P2CoreV3Eval::edge_stab_diff_idx(ec[0], ec[1]) == ref_edge_stab_diff(ec[0], ec[1]));
+                P2C_CHECK(P2CoreV3Eval::quad_parity_mask(ec[0], ec[1]) == ref_quad_parity(ec[0], ec[1]));
+                P2C_CHECK(P2CoreV3Eval::potmob_diff_idx(ec[0], ec[1]) == ref_potmob_diff(ec[0], ec[1]));
+                P2C_CHECK(P2CoreV3Eval::edge_stab_diff_idx(ec[0], ec[1]) == ref_edge_stab_diff(ec[0], ec[1]));
             }
         }
 
@@ -2307,13 +2423,13 @@ int main() {
 
             // Save / Load round-trip with kV3FlagStageShifts
             const std::string p_sh = "/tmp/p2c_test_e22a_shifts.p2z";
-            assert(ws->save(p_sh));
+            P2C_CHECK(ws->save(p_sh));
             auto ws_rel = std::make_shared<P2CoreV3Eval::Weights>();
-            assert(ws_rel->load(p_sh) && ws_rel->num_stages() == 60);
+            P2C_CHECK(ws_rel->load(p_sh) && ws_rel->num_stages() == 60);
             for (int st = 0; st < 60; ++st) {
-                assert(ws_rel->stages[static_cast<size_t>(st)].stage_shift_a == shift_triples[st % 3][0]);
-                assert(ws_rel->stages[static_cast<size_t>(st)].stage_shift_b == shift_triples[st % 3][1]);
-                assert(ws_rel->stages[static_cast<size_t>(st)].stage_shift_c == shift_triples[st % 3][2]);
+                P2C_CHECK(ws_rel->stages[static_cast<size_t>(st)].stage_shift_a == shift_triples[st % 3][0]);
+                P2C_CHECK(ws_rel->stages[static_cast<size_t>(st)].stage_shift_b == shift_triples[st % 3][1]);
+                P2C_CHECK(ws_rel->stages[static_cast<size_t>(st)].stage_shift_c == shift_triples[st % 3][2]);
             }
 
             // Bit-exact across evaluate_stateless, evaluate, evaluate_d1_child, eval_score_from_d2_state (nl=true & false)
@@ -2328,8 +2444,8 @@ int main() {
                 const EvalOutput f_inc = ev_sh_f.evaluate(pos.P, pos.O, pos.ply);
                 const EvalOutput l_st  = ev_sh_l.evaluate_stateless(pos.P, pos.O, pos.ply);
                 const EvalOutput l_inc = ev_sh_l.evaluate(pos.P, pos.O, pos.ply);
-                assert(f_st.score == f_inc.score && f_st.sigma == f_inc.sigma);
-                assert(l_st.score == l_inc.score);
+                P2C_CHECK(f_st.score == f_inc.score && f_st.sigma == f_inc.sigma);
+                P2C_CHECK(l_st.score == l_inc.score);
 
                 const uint64_t mP = bb::get_moves(pos.P, pos.O);
                 if (mP != 0ULL) {
@@ -2338,8 +2454,8 @@ int main() {
                     ev_sh_l.prepare_d1_state(d1_l);
                     ev_sh_f.prepare_d2_state(e2_f);
                     ev_sh_l.prepare_d2_state(e2_l);
-                    assert(ev_sh_f.eval_score_from_d2_state(pos.ply, e2_f) == f_st.score);
-                    assert(ev_sh_l.eval_score_from_d2_state(pos.ply, e2_l) == l_st.score);
+                    P2C_CHECK(ev_sh_f.eval_score_from_d2_state(pos.ply, e2_f) == f_st.score);
+                    P2C_CHECK(ev_sh_l.eval_score_from_d2_state(pos.ply, e2_l) == l_st.score);
                     uint64_t mm = mP;
                     while (mm) {
                         const int sq = bb::ctz(mm);
@@ -2348,9 +2464,9 @@ int main() {
                         const uint64_t cP = pos.O ^ fl;
                         const uint64_t cO = pos.P ^ fl ^ (1ULL << sq);
                         const int cply = std::min(pos.ply + 1, 59);
-                        assert(ev_sh_f.evaluate_d1_child(d1_f, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false).score
+                        P2C_CHECK(ev_sh_f.evaluate_d1_child(d1_f, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false).score
                                == ev_sh_f.evaluate_stateless(cP, cO, cply).score);
-                        assert(ev_sh_l.evaluate_d1_child(d1_l, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false).score
+                        P2C_CHECK(ev_sh_l.evaluate_d1_child(d1_l, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false).score
                                == ev_sh_l.evaluate_stateless(cP, cO, cply).score);
                     }
                 }
@@ -2361,13 +2477,13 @@ int main() {
                 std::vector<uint8_t> raw;
                 {
                     FILE* fp = std::fopen(p_sh.c_str(), "rb");
-                    assert(fp != nullptr);
+                    P2C_CHECK(fp != nullptr);
                     std::fseek(fp, 0, SEEK_END);
                     const long sz = std::ftell(fp);
-                    assert(sz > 64);
+                    P2C_CHECK(sz > 64);
                     std::fseek(fp, 0, SEEK_SET);
                     raw.resize(static_cast<size_t>(sz));
-                    assert(std::fread(raw.data(), 1, raw.size(), fp) == raw.size());
+                    P2C_CHECK(std::fread(raw.data(), 1, raw.size(), fp) == raw.size());
                     std::fclose(fp);
                 }
                 auto write_rehashed = [](const std::string& path, std::vector<uint8_t> buf) {
@@ -2381,8 +2497,8 @@ int main() {
                     hdr.checksum_fnv1a64 = csum;
                     std::memcpy(buf.data(), &hdr, sizeof(hdr));
                     FILE* fp = std::fopen(path.c_str(), "wb");
-                    assert(fp != nullptr);
-                    assert(std::fwrite(buf.data(), 1, buf.size(), fp) == buf.size());
+                    P2C_CHECK(fp != nullptr);
+                    P2C_CHECK(std::fwrite(buf.data(), 1, buf.size(), fp) == buf.size());
                     std::fclose(fp);
                 };
 
@@ -2402,11 +2518,11 @@ int main() {
                 const std::string p_leg = "/tmp/p2c_test_e22a_legacy.p2z";
                 write_rehashed(p_leg, leg);
                 auto w_leg = std::make_shared<P2CoreV3Eval::Weights>();
-                assert(w_leg->load(p_leg));
+                P2C_CHECK(w_leg->load(p_leg));
                 for (int st = 0; st < 60; ++st) {
-                    assert(w_leg->stages[static_cast<size_t>(st)].stage_shift_a == 7u);
-                    assert(w_leg->stages[static_cast<size_t>(st)].stage_shift_b == 6u);
-                    assert(w_leg->stages[static_cast<size_t>(st)].stage_shift_c == 6u);
+                    P2C_CHECK(w_leg->stages[static_cast<size_t>(st)].stage_shift_a == 7u);
+                    P2C_CHECK(w_leg->stages[static_cast<size_t>(st)].stage_shift_b == 6u);
+                    P2C_CHECK(w_leg->stages[static_cast<size_t>(st)].stage_shift_c == 6u);
                 }
                 std::remove(p_leg.c_str());
 
@@ -2418,7 +2534,7 @@ int main() {
                     bad[base + off_a + 1] = bad_val;
                     write_rehashed(p_bad, bad);
                     auto w_bad = std::make_shared<P2CoreV3Eval::Weights>();
-                    assert(!w_bad->load(p_bad));
+                    P2C_CHECK(!w_bad->load(p_bad));
                 }
                 std::remove(p_bad.c_str());
             }

@@ -85,7 +85,7 @@ all: $(TEST_BINS) $(BENCH_BINS) $(CLI_BIN)
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/test_core: tests/test_core.cpp $(CORE_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_core: tests/test_core.cpp tests/test_common.hpp $(CORE_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/test_tt: tests/test_tt.cpp $(CORE_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
@@ -100,13 +100,13 @@ $(BUILD_DIR)/test_layer2: tests/test_layer2.cpp $(CORE_HDRS) $(SEARCH_HDRS) | $(
 $(BUILD_DIR)/test_layer3_ffo: tests/test_layer3_ffo.cpp $(CORE_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_layer4_fuzz: tests/test_layer4_fuzz.cpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_layer4_fuzz: tests/test_layer4_fuzz.cpp tests/test_common.hpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_eval: tests/test_eval.cpp $(CORE_HDRS) $(EVAL_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_eval: tests/test_eval.cpp tests/test_common.hpp $(CORE_HDRS) $(EVAL_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_train: tests/test_train.cpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH_HDRS) $(TRAIN_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_train: tests/test_train.cpp tests/test_common.hpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH_HDRS) $(TRAIN_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/test_arena: tests/test_arena.cpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH_HDRS) $(TRAIN_HDRS) $(ARENA_HDRS) | $(BUILD_DIR)

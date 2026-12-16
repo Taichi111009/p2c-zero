@@ -1333,6 +1333,97 @@ public:
         return eval_full_with_sigma(ply, eff, p_cnt, o_cnt, P, O, pmask);
     }
 
+    // Pure-scalar (zero-NEON) reference evaluation for bit-exactness verification.
+    EvalOutput evaluate_scalar_ref(uint64_t P, uint64_t O, int ply) const noexcept {
+        uint8_t trit[64]{};
+        for (int sq = 0; sq < 64; ++sq) {
+            if ((P >> sq) & 1ULL)      trit[sq] = 0u;
+            else if ((O >> sq) & 1ULL) trit[sq] = 2u;
+            else                       trit[sq] = 1u;
+        }
+        const auto& tbl = tables();
+        uint16_t eff[kNumPatterns]{};
+        for (int p = 0; p < kNumPatterns; ++p) {
+            const auto& pd = tbl.pats[static_cast<size_t>(p)];
+            uint32_t idx = 0u;
+            uint32_t pw  = 1u;
+            for (int c = 0; c < static_cast<int>(pd.num_cells); ++c) {
+                idx += static_cast<uint32_t>(trit[pd.cells[c]]) * pw;
+                pw *= 3u;
+            }
+            eff[p] = static_cast<uint16_t>(idx);
+        }
+
+        const uint8_t disc_p = kHasSurplus ? static_cast<uint8_t>(bb::popcount(P)) : 0u;
+        const uint8_t disc_o = kHasGlobalFeats ? static_cast<uint8_t>(bb::popcount(O)) : 0u;
+        const uint8_t pmask  = kHasGlobalFeats ? quad_parity_mask(P, O) : 0u;
+        const auto&   tab    = weights_->stages[static_cast<size_t>(stage_idx(ply))];
+
+        int16_t sc = 0;
+        if constexpr (PatternVer == 3) {
+            int32_t total_q3 = v3_linear_q3_from_eff(tab, eff, disc_p);
+            const uint8_t pot_idx  = potmob_diff_idx(P, O);
+            const uint8_t stab_idx = edge_stab_diff_idx(P, O);
+            total_q3 += static_cast<int32_t>(tab.parity_lut[pmask])
+                      + static_cast<int32_t>(tab.potmob_diff[pot_idx])
+                      + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
+            if (use_nl_head_ && tab.qb_enabled) {
+                total_q3 += eval_quad_bilinear_q3(tab, eff, pmask, disc_p, disc_o);
+            }
+            sc = static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
+        } else {
+            const int16_t*  wp = tab.w;
+            const uint32_t* wo = tbl.w_off.data();
+            int32_t g[kNumGroups]{};
+            int32_t total_q3 = tab.linear_bias;
+            if constexpr (kHasSurplus) {
+                total_q3 += static_cast<int32_t>(tab.surplus[disc_p]);
+            }
+            for (int grp = 0; grp < kNumGroups; ++grp) {
+                const int base = grp * kGroupSize;
+                int32_t gs = 0;
+                for (int k = 0; k < kGroupSize; ++k) {
+                    gs += static_cast<int32_t>(wp[wo[base + k] + eff[base + k]]);
+                }
+                g[grp] = gs;
+                total_q3 += gs;
+            }
+            if (use_nl_head_ && tab.nl_enabled) {
+                int16_t x[kNumGroups]{};
+                for (int k = 0; k < kNumGroups; ++k) {
+                    x[k] = static_cast<int16_t>(std::clamp<int32_t>(asr32<7>(g[k] + 64), -255, 255));
+                }
+                int32_t nl_q3 = 0;
+                for (int j = 0; j < kNlHidden; ++j) {
+                    int32_t z = tab.nl_b1[j];
+                    for (int k = 0; k < kNumGroups; ++k) {
+                        z += static_cast<int32_t>(tab.nl_w1[j][k]) * static_cast<int32_t>(x[k]);
+                    }
+                    const int32_t a = std::clamp<int32_t>(asr32<8>(z), 0, 127);
+                    const int32_t s = (a * a) >> 3;
+                    nl_q3 += static_cast<int32_t>(tab.nl_w2[j]) * s;
+                }
+                total_q3 += asr32<4>(nl_q3 + 8);
+            }
+            sc = static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
+        }
+
+        uint16_t sig = 0u;
+        if (use_sigma_) {
+            const uint8_t* vp = weights_->var_ptr(stage_idx(ply));
+            uint32_t var_sum = 0u;
+            for (int i = 0; i < kVarInsts; ++i) {
+                const uint8_t p = tbl.var_pat_idx[static_cast<size_t>(i)];
+                var_sum += static_cast<uint32_t>(vp[tbl.var_off[static_cast<size_t>(i)] + eff[p]]);
+            }
+            if (var_sum > 0u) {
+                const uint32_t lut_i = std::clamp<uint32_t>((var_sum + 4u) >> 3, 1u, 255u);
+                sig = p2core_sqrt_lut()[lut_i];
+            }
+        }
+        return EvalOutput{sc, sig};
+    }
+
     EvalOutput evaluate_stateless_fast(uint64_t P, uint64_t O, int ply) const noexcept {
         alignas(16) uint16_t eff[kNumPatterns];
         extract_indices(P, O, eff);

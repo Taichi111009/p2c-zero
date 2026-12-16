@@ -1,4 +1,4 @@
-#include <cassert>
+#include "test_common.hpp"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -111,7 +111,7 @@ static void test_ring_buffer() {
     constexpr uint64_t kCap = 64;
     {
         MmapRingBuffer rb;
-        assert(rb.open(path, kCap, true));
+        P2C_CHECK(rb.open(path, kCap, true));
         rb.set_current_gen(3u);
 
         // Write 5 games of 20 samples = 100 samples (> kCap = 64 -> wraps around!)
@@ -131,28 +131,28 @@ static void test_ring_buffer() {
             }
             rb.append_game(game, (g == 4) ? 7 : -1);
         }
-        assert(rb.total_written() == 100ULL);
-        assert(rb.size() == kCap);
-        assert(rb.write_pos() == 36ULL);
+        P2C_CHECK(rb.total_written() == 100ULL);
+        P2C_CHECK(rb.size() == kCap);
+        P2C_CHECK(rb.write_pos() == 36ULL);
         // Verify last game's off-policy truncation & game end flags
-        assert((rb.at(23).flags & FLAG_OFFPOLICY_TRUNCATE) != 0u); // index 7 of game 4 (pos 16+7=23)
-        assert((rb.at(24).flags & FLAG_OFFPOLICY_TRUNCATE) == 0u);
-        assert((rb.at(35).flags & FLAG_GAME_END) != 0u);
-        assert(!rb.has_next_in_game(35));
-        assert(rb.has_next_in_game(34));
-        assert(!rb.has_next_in_game(15)); // boundary of game 3 (ended at 15)
+        P2C_CHECK((rb.at(23).flags & FLAG_OFFPOLICY_TRUNCATE) != 0u); // index 7 of game 4 (pos 16+7=23)
+        P2C_CHECK((rb.at(24).flags & FLAG_OFFPOLICY_TRUNCATE) == 0u);
+        P2C_CHECK((rb.at(35).flags & FLAG_GAME_END) != 0u);
+        P2C_CHECK(!rb.has_next_in_game(35));
+        P2C_CHECK(rb.has_next_in_game(34));
+        P2C_CHECK(!rb.has_next_in_game(15)); // boundary of game 3 (ended at 15)
         rb.sync();
     }
 
     // Reopen existing file and verify full persistence
     {
         MmapRingBuffer rb2;
-        assert(rb2.open(path, kCap, false));
-        assert(rb2.total_written() == 100ULL);
-        assert(rb2.write_pos() == 36ULL);
-        assert(rb2.current_gen() == 3u);
-        assert(rb2.at(35).P == 100ULL);
-        assert((rb2.at(35).flags & FLAG_GAME_END) != 0u);
+        P2C_CHECK(rb2.open(path, kCap, false));
+        P2C_CHECK(rb2.total_written() == 100ULL);
+        P2C_CHECK(rb2.write_pos() == 36ULL);
+        P2C_CHECK(rb2.current_gen() == 3u);
+        P2C_CHECK(rb2.at(35).P == 100ULL);
+        P2C_CHECK((rb2.at(35).flags & FLAG_GAME_END) != 0u);
     }
 
     std::remove(path.c_str());
@@ -212,7 +212,7 @@ static void test_numerical_gradients() {
                     ++checked;
                 }
             }
-            assert(checked > 0);
+            P2C_CHECK(checked > 0);
         };
         check_nz("CandA-Lin/fused_w", tr.mut_fused_w(), g.fused_w);
         check_nz("CandA-Lin/rest_w",  tr.mut_rest_w(),  g.rest_w);
@@ -239,7 +239,7 @@ static void test_numerical_gradients() {
                     ++checked;
                 }
             }
-            assert(checked > 0);
+            P2C_CHECK(checked > 0);
         };
         check_range("CandA/fused_w", tr.mut_fused_w(), g.fused_w, 0, tr.fused_w().size());
         check_range("CandA/fused_h", tr.mut_fused_h(), g.fused_h, 0, tr.fused_h().size());
@@ -285,12 +285,12 @@ static void test_numerical_gradients() {
         auto g_nosig = tr.compute_analytical_gradients(sg_batch, c0);
         auto g_hisig = tr.compute_analytical_gradients(sg_batch, c1);
         for (size_t i = 0; i < FusedNTupleTrainer::kOffW2; ++i) {
-            assert(std::abs(g_hisig.dense[i] - g_nosig.dense[i]) < 1e-12);
+            P2C_CHECK(std::abs(g_hisig.dense[i] - g_nosig.dense[i]) < 1e-12);
         }
         const int p0 = std::clamp<int>(sg_batch[0].sample.ply, 0, FusedNTupleTrainer::kNumPlies - 1);
-        assert(std::abs(g_hisig.dense[FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p0) * 4u + 0u]
+        P2C_CHECK(std::abs(g_hisig.dense[FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p0) * 4u + 0u]
                       - g_nosig.dense[FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p0) * 4u + 0u]) < 1e-12);
-        assert(std::abs(g_hisig.dense[FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p0) * 4u + 1u]) > 1e-6);
+        P2C_CHECK(std::abs(g_hisig.dense[FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p0) * 4u + 1u]) > 1e-6);
     }
 
     auto test_cand_b_grad = [&](auto tag, double& max_rel_out) {
@@ -312,7 +312,7 @@ static void test_numerical_gradients() {
                     ++checked;
                 }
             }
-            assert(checked > 0);
+            P2C_CHECK(checked > 0);
         };
         using Tr = L2HybridTrainer<D>;
         check_range("CandB/corner6",     Tr::kOffCorner6,    Tr::kOffEdgeOut6);
@@ -370,12 +370,12 @@ static void test_numerical_gradients() {
         auto g0 = tr.compute_analytical_gradients(sg_batch, c0);
         auto g1 = tr.compute_analytical_gradients(sg_batch, c1);
         for (size_t i = 0; i < Tr::kOffWH3; ++i) {
-            assert(std::abs(g1[i] - g0[i]) < 1e-12);
+            P2C_CHECK(std::abs(g1[i] - g0[i]) < 1e-12);
         }
         const int p = std::clamp<int>(sg_batch[0].sample.ply, 0, Tr::kNumPlies - 1);
-        assert(std::abs(g1[Tr::kOffBH3 + static_cast<size_t>(p) * 4u + 0u]
+        P2C_CHECK(std::abs(g1[Tr::kOffBH3 + static_cast<size_t>(p) * 4u + 0u]
                       - g0[Tr::kOffBH3 + static_cast<size_t>(p) * 4u + 0u]) < 1e-12);
-        assert(std::abs(g1[Tr::kOffBH3 + static_cast<size_t>(p) * 4u + 1u]) > 1e-6);
+        P2C_CHECK(std::abs(g1[Tr::kOffBH3 + static_cast<size_t>(p) * 4u + 1u]) > 1e-6);
     };
 
     double max_rel_b8 = 0.0, max_rel_b16 = 0.0;
@@ -405,7 +405,7 @@ static void test_dead_zero_and_overfit() {
 
         // Check step-0 exact zero output
         const auto s0 = tr.forward_fp32(batch[0].sample.P, batch[0].sample.O, batch[0].sample.ply, false);
-        assert(s0.pred_discs == 0.0f && s0.u_sigma == 0.0f);
+        P2C_CHECK(s0.pred_discs == 0.0f && s0.u_sigma == 0.0f);
 
         BatchMetrics first{}, last{};
         for (int step = 0; step < 120; ++step) {
@@ -413,8 +413,8 @@ static void test_dead_zero_and_overfit() {
             if (step == 0) first = m;
             last = m;
         }
-        assert(last.rmse_discs < 0.5);
-        assert(last.total_loss < first.total_loss);
+        P2C_CHECK(last.rmse_discs < 0.5);
+        P2C_CHECK(last.total_loss < first.total_loss);
         std::printf("[PASS] %-16s overfit (64 pos): RMSE %.2f -> %.3f discs (loss %.2f -> %.3f)\n",
                     name, first.rmse_discs, last.rmse_discs, first.total_loss, last.total_loss);
     };
@@ -426,7 +426,7 @@ static void test_dead_zero_and_overfit() {
         constexpr int D = decltype(tag)::value;
         L2HybridTrainer<D> tr(0x2222ULL + D);
         const auto s0 = tr.forward_fp32(batch[0].sample.P, batch[0].sample.O, batch[0].sample.ply, false);
-        assert(s0.pred_discs == 0.0f && s0.u_sigma == 0.0f);
+        P2C_CHECK(s0.pred_discs == 0.0f && s0.u_sigma == 0.0f);
 
         BatchMetrics first{}, last{};
         for (int step = 0; step < 160; ++step) {
@@ -434,8 +434,8 @@ static void test_dead_zero_and_overfit() {
             if (step == 0) first = m;
             last = m;
         }
-        assert(last.rmse_discs < 0.5);
-        assert(last.total_loss < first.total_loss);
+        P2C_CHECK(last.rmse_discs < 0.5);
+        P2C_CHECK(last.total_loss < first.total_loss);
         std::printf("[PASS] %-16s overfit (64 pos): RMSE %.2f -> %.3f discs (loss %.2f -> %.3f)\n",
                     name, first.rmse_discs, last.rmse_discs, first.total_loss, last.total_loss);
     };
@@ -470,7 +470,7 @@ static void test_4t_determinism() {
             max_diff = std::max<double>(max_diff, std::abs(tr1.fused_h()[i] - tr4.fused_h()[i]));
         for (size_t i = 0; i < tr1.rest_w().size(); ++i)
             max_diff = std::max<double>(max_diff, std::abs(tr1.rest_w()[i] - tr4.rest_w()[i]));
-        assert(max_diff < 1e-6);
+        P2C_CHECK(max_diff < 1e-6);
         std::printf("[PASS] CandA-Full 1T vs 4T deterministic gradient merge: max_diff=%.2e\n", max_diff);
     }
 
@@ -494,7 +494,7 @@ static void test_4t_determinism() {
             max_diff = std::max<double>(max_diff, std::abs(tr1.fused_h()[i] - tr4.fused_h()[i]));
         for (size_t i = 0; i < tr1.rest_w().size(); ++i)
             max_diff = std::max<double>(max_diff, std::abs(tr1.rest_w()[i] - tr4.rest_w()[i]));
-        assert(max_diff < 1e-6);
+        P2C_CHECK(max_diff < 1e-6);
         std::printf("[PASS] CandA-Full ply_smooth_lambda=0.01 1T vs 4T race-free parity: max_diff=%.2e\n", max_diff);
     }
 
@@ -511,8 +511,8 @@ static void test_4t_determinism() {
             max_1_4 = std::max<double>(max_1_4, std::abs(tr1.params()[i] - tr4a.params()[i]));
             max_4_4 = std::max<double>(max_4_4, std::abs(tr4a.params()[i] - tr4b.params()[i]));
         }
-        assert(max_1_4 < 1e-6);
-        assert(max_4_4 == 0.0);
+        P2C_CHECK(max_1_4 < 1e-6);
+        P2C_CHECK(max_4_4 == 0.0);
         std::printf("[PASS] %-12s 1T vs 4T max_diff=%.2e | 4T repeatability=%.2e\n",
                     name, max_1_4, max_4_4);
     };
@@ -540,11 +540,11 @@ static void test_checkpoints_and_quant_gate() {
 
         const std::string ck_path  = "/tmp/p2c_test_ca.p2zfp";
         const std::string p2z_path = "/tmp/p2c_test_ca_gate.p2z";
-        assert(save_checkpoint_cand_a(tr, ck_path));
+        P2C_CHECK(save_checkpoint_cand_a(tr, ck_path));
         FusedNTupleTrainer tr2(false);
-        assert(load_checkpoint_cand_a(tr2, ck_path));
-        assert(tr2.step_count() == tr.step_count() && tr2.use_nonlinear() == true);
-        assert(tr2.dense() == tr.dense());
+        P2C_CHECK(load_checkpoint_cand_a(tr2, ck_path));
+        P2C_CHECK(tr2.step_count() == tr.step_count() && tr2.use_nonlinear() == true);
+        P2C_CHECK(tr2.dense() == tr.dense());
 
         auto rep = verify_quantization_gate_cand_a(tr2, val_samples, p2z_path, 0.25, 1.50);
         std::remove(ck_path.c_str());
@@ -552,7 +552,7 @@ static void test_checkpoints_and_quant_gate() {
         std::printf("[%s] CandA-Full .p2zfp + 10k Quant Gate: FP32_RMS=%.4f (Max=%.4f) | QAT_RMS=%.4f (Max=%.4f)\n",
                     rep.passed ? "PASS" : "FAIL", rep.rms_err_discs, rep.max_err_discs,
                     rep.qat_rms_discs, rep.qat_max_discs);
-        assert(rep.passed);
+        P2C_CHECK(rep.passed);
     }
 
     auto test_b_gate = [&](auto tag, const char* name) {
@@ -562,10 +562,10 @@ static void test_checkpoints_and_quant_gate() {
 
         const std::string ck_path  = "/tmp/p2c_test_cb.p2zfp";
         const std::string p2z_path = "/tmp/p2c_test_cb_gate.p2z";
-        assert(save_checkpoint_cand_b(tr, ck_path));
+        P2C_CHECK(save_checkpoint_cand_b(tr, ck_path));
         L2HybridTrainer<D> tr2(1);
-        assert(load_checkpoint_cand_b(tr2, ck_path));
-        assert(tr2.step_count() == tr.step_count() && tr2.params() == tr.params());
+        P2C_CHECK(load_checkpoint_cand_b(tr2, ck_path));
+        P2C_CHECK(tr2.step_count() == tr.step_count() && tr2.params() == tr.params());
 
         auto rep = verify_quantization_gate_cand_b(tr2, val_samples, p2z_path, 0.75, 2.50);
         std::remove(ck_path.c_str());
@@ -573,7 +573,7 @@ static void test_checkpoints_and_quant_gate() {
         std::printf("[%s] %-10s .p2zfp + 10k Quant Gate: FP32_RMS=%.4f (Max=%.4f) | QAT_RMS=%.4f (Max=%.4f)\n",
                     rep.passed ? "PASS" : "FAIL", name, rep.rms_err_discs, rep.max_err_discs,
                     rep.qat_rms_discs, rep.qat_max_discs);
-        assert(rep.passed);
+        P2C_CHECK(rep.passed);
     };
     test_b_gate(std::integral_constant<int, 8>{},  "CandB-8");
     test_b_gate(std::integral_constant<int, 16>{}, "CandB-16");
@@ -584,7 +584,7 @@ static void test_selfplay_and_throughput() {
     std::remove(ring_path.c_str());
 
     MmapRingBuffer ring;
-    assert(ring.open(ring_path, 200000, true));
+    P2C_CHECK(ring.open(ring_path, 200000, true));
 
     // 1. 4-Core Gen 0 Bootstrap Self-Play Smoke (200 games, empties=12)
     SelfPlayConfig sp_gen0{};
@@ -597,25 +597,25 @@ static void test_selfplay_and_throughput() {
 
     eval::NullEval null_eval;
     const auto st0 = run_selfplay(null_eval, nullptr, ring, sp_gen0);
-    assert(st0.games_completed == 200);
-    assert(st0.samples_written > 10000);
-    assert(st0.exact_samples > 0);
+    P2C_CHECK(st0.games_completed == 200);
+    P2C_CHECK(st0.samples_written > 10000);
+    P2C_CHECK(st0.exact_samples > 0);
 
     uint64_t end_cnt = 0;
     for (uint64_t i = 0; i < ring.size(); ++i) {
         const auto& s = ring.at(i);
         // Never record 0-mobility forced pass positions
-        assert(bb::get_moves(s.P, s.O) != 0ULL);
+        P2C_CHECK(bb::get_moves(s.P, s.O) != 0ULL);
         if (s.flags & FLAG_GAME_END) ++end_cnt;
         if (s.flags & FLAG_AFTER_PASS) {
-            assert(i > 0);
+            P2C_CHECK(i > 0);
             const auto& prev = ring.at(i - 1);
             if (!(prev.flags & FLAG_GAME_END)) {
-                assert(s.final_diff == prev.final_diff); // Same side -> same final_diff sign!
+                P2C_CHECK(s.final_diff == prev.final_diff); // Same side -> same final_diff sign!
             }
         }
     }
-    assert(end_cnt == 200);
+    P2C_CHECK(end_cnt == 200);
     std::printf("[PASS] Gen0 4-core selfplay (200 games, %llu samples, passes=%llu): %.1f games/s, %.0f samples/s\n",
                 static_cast<unsigned long long>(st0.samples_written),
                 static_cast<unsigned long long>(st0.pass_samples),
@@ -636,8 +636,8 @@ static void test_selfplay_and_throughput() {
         const uint64_t before = ring.total_written();
         eval::MobilityEval mob_ev;
         const auto st_off = run_selfplay(mob_ev, nullptr, ring, sp_off);
-        assert(st_off.games_completed == 16);
-        assert(st_off.offpolicy_samples > 0);
+        P2C_CHECK(st_off.games_completed == 16);
+        P2C_CHECK(st_off.offpolicy_samples > 0);
         // Check target formula for FLAG_OFFPOLICY_TRUNCATE uses pure search_score (lambda=1.0)
         bool checked_off = false;
         for (uint64_t i = before; i < ring.total_written(); ++i) {
@@ -645,12 +645,12 @@ static void test_selfplay_and_throughput() {
             if ((s.flags & FLAG_OFFPOLICY_TRUNCATE) && !(s.flags & FLAG_ENDGAME_EXACT)) {
                 const float t0 = train::detail::compute_target_discs(s, 0.0f);
                 const float t1 = train::detail::compute_target_discs(s, 0.5f);
-                assert(std::abs(t0 - t1) < 1e-6f);
+                P2C_CHECK(std::abs(t0 - t1) < 1e-6f);
                 checked_off = true;
                 break;
             }
         }
-        assert(checked_off);
+        P2C_CHECK(checked_off);
         std::printf("[PASS] Off-policy truncation (FLAG_OFFPOLICY_TRUNCATE forces lambda=1.0, count=%llu)\n",
                     static_cast<unsigned long long>(st_off.offpolicy_samples));
     }
@@ -700,11 +700,11 @@ static void test_selfplay_and_throughput() {
             const bool accepted = engine.prove_move_ge(it.sample.P, it.sample.O, bad_sq,
                                                        scfg.max_depth, it.sample.ply,
                                                        res.score - 64, scfg, nodes);
-            assert(!accepted);
+            P2C_CHECK(!accepted);
             tested = true;
             break;
         }
-        assert(tested);
+        P2C_CHECK(tested);
         std::printf("[PASS] Tie-break TT bound regression: deceptive score_hi=+SCORE_INF blunder rejected\n");
     }
 
@@ -768,27 +768,27 @@ static void test_sliding_window_sampling() {
     // 1. Non-wrapped ring: 120 samples in cap=500, last 30 have gen_id=77
     {
         MmapRingBuffer ring;
-        assert(ring.open(ring_path, 500, true));
+        P2C_CHECK(ring.open(ring_path, 500, true));
         for (uint64_t i = 0; i < 90; ++i)  push_sample(ring, 1, i);
         for (uint64_t i = 0; i < 30; ++i)  push_sample(ring, 77, 1000 + i);
-        assert(ring.size() == 120 && ring.write_pos() == 120);
+        P2C_CHECK(ring.size() == 120 && ring.write_pos() == 120);
 
         auto pure_win = train::detail::sample_batch_from_ring(ring, 2000, 0x1111ULL, 30, 1.0);
         int cnt77 = 0;
         for (const auto& it : pure_win) {
             if (it.sample.gen_id == 77) ++cnt77;
         }
-        assert(cnt77 == 2000);
+        P2C_CHECK(cnt77 == 2000);
         ring.close();
     }
 
     // 2. Wrapped ring: cap=200, 350 writes -> write_pos=150, last 50 (indices 100..149) have gen_id=99
     {
         MmapRingBuffer ring;
-        assert(ring.open(ring_path, 200, true));
+        P2C_CHECK(ring.open(ring_path, 200, true));
         for (uint64_t i = 0; i < 300; ++i) push_sample(ring, 1, i);
         for (uint64_t i = 0; i < 50; ++i)  push_sample(ring, 99, 5000 + i);
-        assert(ring.size() == 200 && ring.write_pos() == 150);
+        P2C_CHECK(ring.size() == 200 && ring.write_pos() == 150);
 
         // 100% from recent window=50 (including across/before write_pos wrap)
         auto b100 = train::detail::sample_batch_from_ring(ring, 2000, 0x2222ULL, 50, 1.0);
@@ -796,7 +796,7 @@ static void test_sliding_window_sampling() {
         for (const auto& it : b100) {
             if (it.sample.gen_id == 99) ++c100;
         }
-        assert(c100 == 2000);
+        P2C_CHECK(c100 == 2000);
 
         // 80% recent + 20% uniform: expected P(gen 99) = 0.80 + 0.20 * (50/200) = 0.85
         auto bmix = train::detail::sample_batch_from_ring(ring, 4000, 0x3333ULL, 50, 0.80);
@@ -805,8 +805,8 @@ static void test_sliding_window_sampling() {
             if (it.sample.gen_id == 99) ++cmix;
         }
         const double ratio_mix = static_cast<double>(cmix) / 4000.0;
-        assert(ratio_mix >= 0.80 && ratio_mix <= 0.90);
-        assert(cmix < 4000);
+        P2C_CHECK(ratio_mix >= 0.80 && ratio_mix <= 0.90);
+        P2C_CHECK(cmix < 4000);
 
         // window_size = 0 (full buffer uniform): expected P(gen 99) = 50/200 = 0.25
         auto ball = train::detail::sample_batch_from_ring(ring, 4000, 0x4444ULL, 0, 0.80);
@@ -815,7 +815,7 @@ static void test_sliding_window_sampling() {
             if (it.sample.gen_id == 99) ++call;
         }
         const double ratio_all = static_cast<double>(call) / 4000.0;
-        assert(ratio_all >= 0.18 && ratio_all <= 0.32);
+        P2C_CHECK(ratio_all >= 0.18 && ratio_all <= 0.32);
 
         std::printf("[PASS] Sliding-window wrap-around sampling: win100=%d/2000 mix=%.3f full=%.3f\n",
                     c100, ratio_mix, ratio_all);
@@ -849,11 +849,11 @@ static void test_cand_a_phase2_merge_quant_gate() {
         tr.train_step(train_b, cfg);
     }
     const auto rep1 = verify_quantization_gate_cand_a(tr, val_samples, p2z_lin);
-    assert(rep1.passed && rep1.qat_rms_discs <= 0.02);
+    P2C_CHECK(rep1.passed && rep1.qat_rms_discs <= 0.02);
     {
         eval::FusedNTupleEval::Weights w;
         bool nonlin = true;
-        assert(w.load_p2z(p2z_lin, &nonlin) && nonlin == false);
+        P2C_CHECK(w.load_p2z(p2z_lin, &nonlin) && nonlin == false);
     }
 
     // Merge linear -> Zero-Init Nonlinear (preserving linear weights) + QAT training
@@ -865,12 +865,12 @@ static void test_cand_a_phase2_merge_quant_gate() {
         tr.train_step(train_b, cfg);
     }
     const auto rep2 = verify_quantization_gate_cand_a(tr, val_samples, p2z_nl);
-    assert(rep2.passed);
-    assert(rep2.qat_rms_discs <= 0.02 && rep2.qat_max_discs <= 0.05);
+    P2C_CHECK(rep2.passed);
+    P2C_CHECK(rep2.qat_rms_discs <= 0.02 && rep2.qat_max_discs <= 0.05);
     {
         eval::FusedNTupleEval::Weights w;
         bool nonlin = false;
-        assert(w.load_p2z(p2z_nl, &nonlin) && nonlin == true);
+        P2C_CHECK(w.load_p2z(p2z_nl, &nonlin) && nonlin == true);
     }
 
     std::remove(p2z_lin.c_str());
@@ -898,12 +898,12 @@ static void test_adamw_rollback_step_bound() {
 
         const std::string ck = "/tmp/p2c_test_rollback_a.p2zfp";
         std::remove(ck.c_str());
-        assert(save_checkpoint_cand_a(tr, ck));
+        P2C_CHECK(save_checkpoint_cand_a(tr, ck));
 
         FusedNTupleTrainer tr2(false);
-        assert(load_checkpoint_cand_a(tr2, ck));
+        P2C_CHECK(load_checkpoint_cand_a(tr2, ck));
         std::remove(ck.c_str());
-        assert(tr2.step_count() == 10000);
+        P2C_CHECK(tr2.step_count() == 10000);
 
         const auto fw_before = tr2.fused_w();
         const auto fh_before = tr2.fused_h();
@@ -933,13 +933,13 @@ static void test_adamw_rollback_step_bound() {
             else if (i < FusedNTupleTrainer::kOffW2) sc = 8.0f;
             else if (i < FusedNTupleTrainer::kOffB2) sc = 1.0f;
             const double d = std::abs(tr2.dense()[i] - dn_before[i]);
-            assert(d <= cfg.lr * sc * tol + 1e-4);
+            P2C_CHECK(d <= cfg.lr * sc * tol + 1e-4);
             max_dn = std::max(max_dn, d / (cfg.lr * sc));
         }
-        assert(max_fw <= cfg.lr * 16.0 * tol + 1e-4);
-        assert(max_fh <= cfg.lr *  1.0 * tol + 1e-4);
-        assert(max_rw <= cfg.lr * 16.0 * tol + 1e-4);
-        assert(max_dn <= tol + 1e-4);
+        P2C_CHECK(max_fw <= cfg.lr * 16.0 * tol + 1e-4);
+        P2C_CHECK(max_fh <= cfg.lr *  1.0 * tol + 1e-4);
+        P2C_CHECK(max_rw <= cfg.lr * 16.0 * tol + 1e-4);
+        P2C_CHECK(max_dn <= tol + 1e-4);
 
         std::printf("[PASS] CandA AdamW rollback & per-param sparse bound: fw=%.3f (<=%.2f) fh=%.3f (<=%.2f) rw=%.3f dense_norm=%.3fx\n",
                     max_fw, cfg.lr * 16.0 * tol, max_fh, cfg.lr * tol, max_rw, max_dn);
@@ -953,12 +953,12 @@ static void test_adamw_rollback_step_bound() {
 
         const std::string ck = "/tmp/p2c_test_rollback_b.p2zfp";
         std::remove(ck.c_str());
-        assert(save_checkpoint_cand_b(tr, ck));
+        P2C_CHECK(save_checkpoint_cand_b(tr, ck));
 
         L2HybridTrainer<8> tr2(1);
-        assert(load_checkpoint_cand_b(tr2, ck));
+        P2C_CHECK(load_checkpoint_cand_b(tr2, ck));
         std::remove(ck.c_str());
-        assert(tr2.step_count() == 10000);
+        P2C_CHECK(tr2.step_count() == 10000);
 
         const auto p_before = tr2.params();
         tr2.train_step(b2, cfg);
@@ -980,7 +980,7 @@ static void test_adamw_rollback_step_bound() {
             else sc = 16.0f;
             const double d = std::abs(tr2.params()[i] - p_before[i]);
             const double ratio = d / (cfg.lr * sc);
-            assert(ratio <= 1.05 + 1e-4);
+            P2C_CHECK(ratio <= 1.05 + 1e-4);
             max_ratio = std::max(max_ratio, ratio);
         }
         std::printf("[PASS] CandB-8 AdamW rollback bound: max_step_ratio=%.3fx (<= 1.05x)\n", max_ratio);
@@ -1027,14 +1027,14 @@ static void test_treestrap_gradients() {
 
             auto g = tr.compute_analytical_gradients(one, cfg);
             if (!pt.expect_active) {
-                assert(tr.eval_sample_loss(it, cfg) == 0.0);
-                for (double v : g.fused_w) assert(v == 0.0);
-                for (double v : g.fused_h) assert(v == 0.0);
-                for (double v : g.rest_w)  assert(v == 0.0);
-                for (double v : g.dense)   assert(v == 0.0);
+                P2C_CHECK(tr.eval_sample_loss(it, cfg) == 0.0);
+                for (double v : g.fused_w) P2C_CHECK(v == 0.0);
+                for (double v : g.fused_h) P2C_CHECK(v == 0.0);
+                for (double v : g.rest_w)  P2C_CHECK(v == 0.0);
+                for (double v : g.dense)   P2C_CHECK(v == 0.0);
                 continue;
             }
-            assert(tr.eval_sample_loss(it, cfg) > 0.0);
+            P2C_CHECK(tr.eval_sample_loss(it, cfg) > 0.0);
 
             TrainConfig val_cfg = cfg;
             val_cfg.sigma_loss_weight = 0.0f;
@@ -1050,13 +1050,13 @@ static void test_treestrap_gradients() {
                     ++checked_fw;
                 }
             }
-            assert(checked_fw > 0);
+            P2C_CHECK(checked_fw > 0);
 
             if (pt.expect_sigma) {
                 auto loss_full = [&]() { return tr.eval_sample_loss(it, cfg); };
                 check_rel_err("Exact/CandA-b2_sig", g.dense[b2_1], finite_diff(tr.mut_dense()[b2_1], loss_full, 1e-2), max_rel);
             } else {
-                assert(g.dense[b2_1] == 0.0);
+                P2C_CHECK(g.dense[b2_1] == 0.0);
             }
         }
         return max_rel;
@@ -1089,11 +1089,11 @@ static void test_treestrap_gradients() {
 
             auto g = tr.compute_analytical_gradients(one, cfg);
             if (!pt.expect_active) {
-                assert(tr.eval_sample_loss(it, cfg) == 0.0);
-                for (double v : g) assert(v == 0.0);
+                P2C_CHECK(tr.eval_sample_loss(it, cfg) == 0.0);
+                for (double v : g) P2C_CHECK(v == 0.0);
                 continue;
             }
-            assert(tr.eval_sample_loss(it, cfg) > 0.0);
+            P2C_CHECK(tr.eval_sample_loss(it, cfg) > 0.0);
 
             TrainConfig val_cfg = cfg;
             val_cfg.sigma_loss_weight = 0.0f;
@@ -1106,7 +1106,7 @@ static void test_treestrap_gradients() {
                 auto loss_full = [&]() { return tr.eval_sample_loss(it, cfg); };
                 check_rel_err("Exact/CandB-bh3_sig", g[bh3_1], finite_diff(tr.mut_params()[bh3_1], loss_full, 1e-2), max_rel);
             } else {
-                assert(g[bh3_1] == 0.0);
+                P2C_CHECK(g[bh3_1] == 0.0);
             }
         }
         return max_rel;
@@ -1124,7 +1124,7 @@ static void test_treestrap_selfplay_smoke() {
     std::remove(path.c_str());
 
     MmapRingBuffer ring;
-    assert(ring.open(path, 65536ULL, true));
+    P2C_CHECK(ring.open(path, 65536ULL, true));
 
     SelfPlayConfig sp{};
     sp.num_threads              = 4;
@@ -1142,11 +1142,11 @@ static void test_treestrap_selfplay_smoke() {
     sp.seed                     = 0x72EE5940ULL;
 
     const auto st = run_selfplay(eval::MobilityEval{}, nullptr, ring, sp);
-    assert(st.games_completed == 40);
-    assert(st.samples_written == ring.size());
+    P2C_CHECK(st.games_completed == 40);
+    P2C_CHECK(st.samples_written == ring.size());
     const uint64_t root_samples = st.samples_written - st.treestrap_samples;
-    assert(root_samples > 0);
-    assert(st.treestrap_samples > root_samples * 2);
+    P2C_CHECK(root_samples > 0);
+    P2C_CHECK(st.treestrap_samples > root_samples * 2);
 
     uint64_t cnt_ts = 0;
     int min_start_ply = 999;
@@ -1156,11 +1156,11 @@ static void test_treestrap_selfplay_smoke() {
         const TrainingSample& s = ring.at(i);
         if ((s.flags & FLAG_TREESTRAP_NODE) != 0u) {
             ++cnt_ts;
-            assert((s.flags & FLAG_GAME_END) != 0u);
-            assert(!ring.has_next_in_game(i));
-            assert(s.final_diff == 0);
-            assert(s.search_depth >= 2);
-            assert((s.flags & (FLAG_BOUND_LOWER | FLAG_BOUND_UPPER)) != 0u);
+            P2C_CHECK((s.flags & FLAG_GAME_END) != 0u);
+            P2C_CHECK(!ring.has_next_in_game(i));
+            P2C_CHECK(s.final_diff == 0);
+            P2C_CHECK(s.search_depth >= 2);
+            P2C_CHECK((s.flags & (FLAG_BOUND_LOWER | FLAG_BOUND_UPPER)) != 0u);
             at_game_start = true;
         } else {
             if (at_game_start) {
@@ -1170,8 +1170,8 @@ static void test_treestrap_selfplay_smoke() {
             at_game_start = ((s.flags & FLAG_GAME_END) != 0u);
         }
     }
-    assert(cnt_ts == st.treestrap_samples);
-    assert(min_start_ply >= 4 && max_start_ply <= 18 && min_start_ply < max_start_ply);
+    P2C_CHECK(cnt_ts == st.treestrap_samples);
+    P2C_CHECK(min_start_ply >= 4 && max_start_ply <= 18 && min_start_ply < max_start_ply);
 
     ring.close();
     std::remove(path.c_str());
@@ -1185,10 +1185,10 @@ static void test_treestrap_selfplay_smoke() {
 
 static void test_root_rmse_and_ts_viol_metrics() {
     SelfPlayConfig sp_def{};
-    assert(sp_def.treestrap_min_depth == 4);
-    assert(sp_def.treestrap_max_per_game == 50);
+    P2C_CHECK(sp_def.treestrap_min_depth == 4);
+    P2C_CHECK(sp_def.treestrap_max_per_game == 50);
     TrainConfig tr_def{};
-    assert(std::abs(tr_def.treestrap_weight - 0.25f) < 1e-6f);
+    P2C_CHECK(std::abs(tr_def.treestrap_weight - 0.25f) < 1e-6f);
 
     auto batch = generate_synthetic_batch(8, 0xA11CE555ULL);
     TrainConfig cfg{};
@@ -1230,11 +1230,11 @@ static void test_root_rmse_and_ts_viol_metrics() {
         }
 
         const auto m = tr.train_step(batch, cfg);
-        assert(m.root_count == 4);
-        assert(m.ts_count == 4);
-        assert(m.ts_viol_count == 2);
-        assert(std::abs(m.ts_viol_rate - 0.5) < 1e-9);
-        assert(std::abs(m.root_rmse_discs - expected_root_rmse) < 1e-6);
+        P2C_CHECK(m.root_count == 4);
+        P2C_CHECK(m.ts_count == 4);
+        P2C_CHECK(m.ts_viol_count == 2);
+        P2C_CHECK(std::abs(m.ts_viol_rate - 0.5) < 1e-9);
+        P2C_CHECK(std::abs(m.root_rmse_discs - expected_root_rmse) < 1e-6);
     };
 
     FusedNTupleTrainer tr_a(true);
@@ -1268,14 +1268,14 @@ static void test_p2_hpf_lossless_and_4t_determinism() {
         std::vector<TrainBatchItem> sub(synth.begin() + (s * 64), synth.begin() + ((s + 1) * 64));
         tr_v1.train_step(sub, tcfg);
     }
-    assert(save_checkpoint_cand_a(tr_v1, v1_path));
+    P2C_CHECK(save_checkpoint_cand_a(tr_v1, v1_path));
     auto w_base = export_weights_cand_a(tr_v1);
     eval::FusedNTupleEval ev_base(w_base, true);
 
     FusedNTupleTrainer tr_hpf(false);
     tr_hpf.set_p2_hpf_enabled(true);
-    assert(load_checkpoint_cand_a(tr_hpf, v1_path));
-    assert(tr_hpf.p2_hpf_enabled() && tr_hpf.use_nonlinear());
+    P2C_CHECK(load_checkpoint_cand_a(tr_hpf, v1_path));
+    P2C_CHECK(tr_hpf.p2_hpf_enabled() && tr_hpf.use_nonlinear());
 
     double max_fp_diff = 0.0;
     double max_q_diff  = 0.0;
@@ -1294,26 +1294,26 @@ static void test_p2_hpf_lossless_and_4t_determinism() {
         max_q_diff = std::max(max_q_diff, static_cast<double>(std::abs(s1 - s2)) / SCORE_UNIT);
     }
     const auto qrep = verify_quantization_gate_cand_a(tr_hpf, vals, p2z_path);
-    assert(max_fp_diff < 1e-4);
-    assert(max_q_diff < 1e-4);
-    assert(qrep.passed && qrep.qat_rms_discs == 0.0);
+    P2C_CHECK(max_fp_diff < 1e-4);
+    P2C_CHECK(max_q_diff < 1e-4);
+    P2C_CHECK(qrep.passed && qrep.qat_rms_discs == 0.0);
 
     // Save v2 checkpoint & reload round-trip
-    assert(save_checkpoint_cand_a(tr_hpf, v2_path));
+    P2C_CHECK(save_checkpoint_cand_a(tr_hpf, v2_path));
     FusedNTupleTrainer tr_v2_rel(false);
-    assert(load_checkpoint_cand_a(tr_v2_rel, v2_path));
-    assert(tr_v2_rel.p2_hpf_enabled());
-    assert(tr_v2_rel.fw_glob()  == tr_hpf.fw_glob());
-    assert(tr_v2_rel.fw_stage() == tr_hpf.fw_stage());
-    assert(tr_v2_rel.rw_glob()  == tr_hpf.rw_glob());
-    assert(tr_v2_rel.rw_stage() == tr_hpf.rw_stage());
+    P2C_CHECK(load_checkpoint_cand_a(tr_v2_rel, v2_path));
+    P2C_CHECK(tr_v2_rel.p2_hpf_enabled());
+    P2C_CHECK(tr_v2_rel.fw_glob()  == tr_hpf.fw_glob());
+    P2C_CHECK(tr_v2_rel.fw_stage() == tr_hpf.fw_stage());
+    P2C_CHECK(tr_v2_rel.rw_glob()  == tr_hpf.rw_glob());
+    P2C_CHECK(tr_v2_rel.rw_stage() == tr_hpf.rw_stage());
 
     // 1T vs 4T deterministic bit-exact parity with P2-HPF + CalRankWdl
     FusedNTupleTrainer tr_1t(false), tr_4t(false);
     tr_1t.set_p2_hpf_enabled(true);
     tr_4t.set_p2_hpf_enabled(true);
-    assert(load_checkpoint_cand_a(tr_1t, v2_path));
-    assert(load_checkpoint_cand_a(tr_4t, v2_path));
+    P2C_CHECK(load_checkpoint_cand_a(tr_1t, v2_path));
+    P2C_CHECK(load_checkpoint_cand_a(tr_4t, v2_path));
 
     TrainConfig pcfg{};
     pcfg.lr                = 0.05f;
@@ -1327,7 +1327,7 @@ static void test_p2_hpf_lossless_and_4t_determinism() {
         tr_4t.train_step(sub, pcfg);
     }
     auto max_vec_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
-        assert(a.size() == b.size());
+        P2C_CHECK(a.size() == b.size());
         double md = 0.0;
         for (size_t i = 0; i < a.size(); ++i) md = std::max<double>(md, std::abs(a[i] - b[i]));
         return md;
@@ -1342,7 +1342,7 @@ static void test_p2_hpf_lossless_and_4t_determinism() {
         max_vec_diff(tr_1t.rw_stage(), tr_4t.rw_stage()),
         max_vec_diff(tr_1t.dense(),    tr_4t.dense())
     });
-    assert(det_diff == 0.0);
+    P2C_CHECK(det_diff == 0.0);
 
     std::remove(v1_path.c_str());
     std::remove(v2_path.c_str());
@@ -1402,7 +1402,7 @@ static void test_lazy_exact_ema() {
 
     tr.sync_ema_all(kEma);
     auto max_ema_err = [](const std::vector<float>& got, const std::vector<double>& ref) {
-        assert(got.size() == ref.size());
+        P2C_CHECK(got.size() == ref.size());
         double md = 0.0;
         for (size_t i = 0; i < got.size(); ++i) {
             const double scale = std::max(1.0, std::abs(ref[i]));
@@ -1423,12 +1423,12 @@ static void test_lazy_exact_ema() {
         std::fprintf(stderr, "EMA err breakdown: fw=%.3e fwg=%.3e fws=%.3e fh=%.3e rw=%.3e rwg=%.3e rws=%.3e dn=%.3e\n",
                      e_fw, e_fwg, e_fws, e_fh, e_rw, e_rwg, e_rws, e_dn);
     }
-    assert(max_err < 1e-5);
+    P2C_CHECK(max_err < 1e-5);
 
     std::vector<TrainingSample> vals;
     for (size_t i = 0; i < 256; ++i) vals.push_back(synth[i].sample);
     const auto qrep = verify_quantization_gate_cand_a(tr, vals, p2z_path, 3.0, 12.0, true);
-    assert(qrep.passed && qrep.qat_rms_discs == 0.0 && qrep.qat_max_discs == 0.0);
+    P2C_CHECK(qrep.passed && qrep.qat_rms_discs == 0.0 && qrep.qat_max_discs == 0.0);
 
     std::remove(p2z_path.c_str());
     std::printf("[PASS] Lazy Exact EMA vs dense ref max_err=%.2e (< 1e-5) & EMA QuantGate QAT_RMS=%.4f\n",
@@ -1472,7 +1472,7 @@ static void test_calrank_wdl_gradients() {
                     ++checked;
                 }
             }
-            assert(checked > 0);
+            P2C_CHECK(checked > 0);
         };
         check_range("CalRank/fw_glob",  tr.mut_fw_glob(),  g.fw_glob,  0, tr.fw_glob().size());
         check_range("CalRank/fw_stage", tr.mut_fw_stage(), g.fw_stage, 0, tr.fw_stage().size());
@@ -1498,7 +1498,7 @@ static void test_calrank_wdl_gradients() {
         auto g_sig = tr.compute_analytical_gradients(one, scfg);
         const int p0 = std::clamp<int>(one[0].sample.ply, 0, FusedNTupleTrainer::kNumPlies - 1);
         const size_t b2_sig = FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p0) * 4u + 1u;
-        assert(g_sig.dense[b2_sig] == 0.0);
+        P2C_CHECK(g_sig.dense[b2_sig] == 0.0);
 
         auto loss_sig = [&]() { return tr.eval_sample_loss(one[0], scfg); };
         const size_t b2_val = FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p0) * 4u + 0u;
@@ -1532,13 +1532,13 @@ static void test_count_damped_sparse_adamw() {
     tr.train_step(one, cfg);
     const double mag1 = max_abs_fw();
     const double expected_1 = 0.1 * 16.0 * std::sqrt(1.0 / 8.0); // ~0.5657
-    assert(mag1 > 0.45 && mag1 < 0.65 && std::abs(mag1 - expected_1) < 0.03);
+    P2C_CHECK(mag1 > 0.45 && mag1 < 0.65 && std::abs(mag1 - expected_1) < 0.03);
 
     double prev_mag = mag1;
     for (int s = 2; s <= 8; ++s) {
         tr.train_step(one, cfg);
         const double cur = max_abs_fw();
-        assert(cur > prev_mag);
+        P2C_CHECK(cur > prev_mag);
         prev_mag = cur;
     }
     std::printf("[PASS] Scale-invariant count_damp_n0=8.0: step1=%.4f (exp=%.4f) -> step8=%.4f\n",
@@ -1549,10 +1549,10 @@ static void test_sample32_ring_v2() {
     static_assert(sizeof(Sample32) == 32, "Sample32 must be 32 bytes");
     static_assert(sizeof(RingBufferHeaderV2) == 64, "RingBufferHeaderV2 must be 64 bytes");
 
-    assert(score128_to_q8(512) == 1024);
-    assert(score128_to_q8(-10000) == -16384);
-    assert(discs_to_q8(3.25) == 832);
-    assert(std::abs(q8_to_discs(832) - 3.25) < 1e-9);
+    P2C_CHECK(score128_to_q8(512) == 1024);
+    P2C_CHECK(score128_to_q8(-10000) == -16384);
+    P2C_CHECK(discs_to_q8(3.25) == 832);
+    P2C_CHECK(std::abs(q8_to_discs(832) - 3.25) < 1e-9);
 
     const std::string path = "/tmp/p2c_test_ring_v2.ring";
     std::remove(path.c_str());
@@ -1560,14 +1560,14 @@ static void test_sample32_ring_v2() {
     {
         MmapRingBufferV2 ring;
         // Odd requested capacity rounds down to even (11 -> 10)
-        assert(ring.open(path, 11ULL, true));
-        assert(ring.capacity() == 10ULL);
-        assert(ring.write_pos() == 0ULL);
+        P2C_CHECK(ring.open(path, 11ULL, true));
+        P2C_CHECK(ring.capacity() == 10ULL);
+        P2C_CHECK(ring.write_pos() == 0ULL);
 
         Sample32 s0{};
         s0.P = 1ULL; s0.O = 2ULL; s0.weight_q8 = 256u; s0.ply = 12u;
         ring.append_samples({s0}, {});
-        assert(ring.write_pos() == 1ULL);
+        P2C_CHECK(ring.write_pos() == 1ULL);
 
         // Next append has pairs only at odd write_pos=1 -> must insert 1 padding slot at 1
         Sample32 p1a{}; p1a.P = 10ULL; p1a.O = 20ULL; p1a.weight_q8 = 256u; p1a.ply = 20u;
@@ -1575,36 +1575,36 @@ static void test_sample32_ring_v2() {
         Sample32 p2a{}; p2a.P = 12ULL; p2a.O = 22ULL; p2a.weight_q8 = 256u; p2a.ply = 22u;
         Sample32 p2b{}; p2b.P = 13ULL; p2b.O = 23ULL; p2b.weight_q8 = 256u; p2b.ply = 23u;
         ring.append_samples({}, {{p1a, p1b}, {p2a, p2b}});
-        assert(ring.write_pos() == 6ULL);
-        assert(ring.at(1).weight_q8 == 0u);
-        assert((ring.at(2).flags & S32_PAIR_FIRST) != 0u);
-        assert((ring.at(3).flags & S32_PAIR_SECOND) != 0u);
-        assert(ring.at(2).pair_salt != 0u);
-        assert(ring.at(2).pair_salt == ring.at(3).pair_salt);
-        assert(ring.at(4).pair_salt != 0u);
-        assert(ring.at(4).pair_salt == ring.at(5).pair_salt);
-        assert(ring.at(2).pair_salt != ring.at(4).pair_salt);
+        P2C_CHECK(ring.write_pos() == 6ULL);
+        P2C_CHECK(ring.at(1).weight_q8 == 0u);
+        P2C_CHECK((ring.at(2).flags & S32_PAIR_FIRST) != 0u);
+        P2C_CHECK((ring.at(3).flags & S32_PAIR_SECOND) != 0u);
+        P2C_CHECK(ring.at(2).pair_salt != 0u);
+        P2C_CHECK(ring.at(2).pair_salt == ring.at(3).pair_salt);
+        P2C_CHECK(ring.at(4).pair_salt != 0u);
+        P2C_CHECK(ring.at(4).pair_salt == ring.at(5).pair_salt);
+        P2C_CHECK(ring.at(2).pair_salt != ring.at(4).pair_salt);
 
         // Wrap around capacity=10 with 1 single + 3 pairs (wp=6 is already even -> writes 3 pairs at 6,8,0 then s1 at 2)
         Sample32 s1 = s0; s1.P = 99ULL;
         ring.append_samples({s1}, {{p1a, p1b}, {p2a, p2b}, {p1a, p2b}});
-        assert(ring.total_written() == 13ULL);
-        assert(ring.write_pos() == 3ULL);
-        assert(ring.size() == 10ULL);
+        P2C_CHECK(ring.total_written() == 13ULL);
+        P2C_CHECK(ring.write_pos() == 3ULL);
+        P2C_CHECK(ring.size() == 10ULL);
 
         for (uint64_t idx = 0; idx < ring.size(); idx += 2ULL) {
             const auto& a = ring.at(idx);
             const auto& b = ring.at(idx + 1ULL);
             if ((a.flags & S32_PAIR_FIRST) != 0u) {
-                assert((b.flags & S32_PAIR_SECOND) != 0u);
-                assert(a.pair_salt != 0u && a.pair_salt == b.pair_salt);
+                P2C_CHECK((b.flags & S32_PAIR_SECOND) != 0u);
+                P2C_CHECK(a.pair_salt != 0u && a.pair_salt == b.pair_salt);
             }
         }
 
         const auto sampled = ring.sample_batch_v2(256u, 0x12345ULL);
-        assert(sampled.size() == 256u);
+        P2C_CHECK(sampled.size() == 256u);
         for (const auto& it : sampled) {
-            assert(it.weight_q8 != 0u);
+            P2C_CHECK(it.weight_q8 != 0u);
         }
         ring.sync();
     }
@@ -1612,20 +1612,20 @@ static void test_sample32_ring_v2() {
     // Verify persistence & capacity auto-detection when reopened with requested_capacity = 0
     {
         MmapRingBufferV2 ring2;
-        assert(ring2.open(path, 0ULL, false));
-        assert(ring2.capacity() == 10ULL);
-        assert(ring2.total_written() == 13ULL);
-        assert(ring2.write_pos() == 3ULL);
+        P2C_CHECK(ring2.open(path, 0ULL, false));
+        P2C_CHECK(ring2.capacity() == 10ULL);
+        P2C_CHECK(ring2.total_written() == 13ULL);
+        P2C_CHECK(ring2.write_pos() == 3ULL);
     }
     std::remove(path.c_str());
     std::printf("[PASS] Sample32 (32B) & MmapRingBufferV2 even pair alignment / salt / padding skip\n");
 }
 
 static void test_dcr_pass_aware_td_lambda() {
-    assert(dcr_root_lambda_q8(0)  == 140);
-    assert(dcr_root_lambda_q8(24) == 140);
-    assert(dcr_root_lambda_q8(41) == 38);
-    assert(dcr_root_lambda_q8(42) == 0);
+    P2C_CHECK(dcr_root_lambda_q8(0)  == 140);
+    P2C_CHECK(dcr_root_lambda_q8(24) == 140);
+    P2C_CHECK(dcr_root_lambda_q8(41) == 38);
+    P2C_CHECK(dcr_root_lambda_q8(42) == 0);
 
     std::vector<DcrTraceEntry> trace(5);
     // trace[0]: Black->White? Wait: set White (stm_is_black=false), truncated by trace[1] offpolicy
@@ -1650,19 +1650,19 @@ static void test_dcr_pass_aware_td_lambda() {
     backfill_dcr_td_lambda(trace, 10.0, false, 0.75);
 
     const double tol = (1.0 / 256.0) + 1e-6;
-    assert((trace[4].flags & S32_OFFPOLICY_TRUNC) == 0u);
-    assert(std::abs(q8_to_discs(trace[4].td_anchor_q8) - (-10.0)) <= tol);
+    P2C_CHECK((trace[4].flags & S32_OFFPOLICY_TRUNC) == 0u);
+    P2C_CHECK(std::abs(q8_to_discs(trace[4].td_anchor_q8) - (-10.0)) <= tol);
 
     // G after trace[4] = 0.25*4 + 0.75*(-10) = -6.5 (Black)
     // trace[3] (White, r=-1) passes G = +6.5
     // trace[2] (White, next=White -> r=+1!) gets +6.5
-    assert((trace[2].flags & S32_OFFPOLICY_TRUNC) == 0u);
-    assert(std::abs(q8_to_discs(trace[2].td_anchor_q8) - 6.5) <= tol);
+    P2C_CHECK((trace[2].flags & S32_OFFPOLICY_TRUNC) == 0u);
+    P2C_CHECK(std::abs(q8_to_discs(trace[2].td_anchor_q8) - 6.5) <= tol);
 
     // trace[0] sees offpolicy_after from trace[1] -> truncated to deep_score (-3.0)
-    assert((trace[0].flags & S32_OFFPOLICY_TRUNC) != 0u);
-    assert(trace[0].lambda_q8 == 255u);
-    assert(std::abs(q8_to_discs(trace[0].td_anchor_q8) - (-3.0)) <= tol);
+    P2C_CHECK((trace[0].flags & S32_OFFPOLICY_TRUNC) != 0u);
+    P2C_CHECK(trace[0].lambda_q8 == 255u);
+    P2C_CHECK(std::abs(q8_to_discs(trace[0].td_anchor_q8) - (-3.0)) <= tol);
 
     std::printf("[PASS] DCR pass-aware eg=18 backward TD(lambda) & truncation sign verification\n");
 }
@@ -1686,7 +1686,7 @@ static void test_dcr_selfplay_and_leaf_research_smoke() {
     std::remove(path.c_str());
 
     MmapRingBufferV2 ring_v2;
-    assert(ring_v2.open(path, 40000ULL, true));
+    P2C_CHECK(ring_v2.open(path, 40000ULL, true));
     ForkQueue fq;
 
     DcrSelfPlayConfig dcfg{};
@@ -1709,13 +1709,13 @@ static void test_dcr_selfplay_and_leaf_research_smoke() {
     dcfg.seed ^= 0x5555ULL;
     const auto st2 = run_selfplay_dcr(base_ev, pool_evs, nullptr, ring_v2, &fq, dcfg);
 
-    assert(st1.games_completed == 20 && st2.games_completed == 20);
-    assert(st1.exact_samples + st2.exact_samples > 0);
-    assert(st1.deep_root_samples + st2.deep_root_samples > 0);
-    assert(st1.leaf_samples + st2.leaf_samples > 0);
-    assert(st1.pair_count + st2.pair_count > 0);
-    assert(st1.fork_starts + st2.fork_starts > 0);
-    assert(st1.pool_games + st2.pool_games > 0);
+    P2C_CHECK(st1.games_completed == 20 && st2.games_completed == 20);
+    P2C_CHECK(st1.exact_samples + st2.exact_samples > 0);
+    P2C_CHECK(st1.deep_root_samples + st2.deep_root_samples > 0);
+    P2C_CHECK(st1.leaf_samples + st2.leaf_samples > 0);
+    P2C_CHECK(st1.pair_count + st2.pair_count > 0);
+    P2C_CHECK(st1.fork_starts + st2.fork_starts > 0);
+    P2C_CHECK(st1.pool_games + st2.pool_games > 0);
 
     bool seen_early_ply = false, seen_mid_ply = false;
     bool seen_leaf = false, seen_exact = false, seen_pair = false;
@@ -1727,18 +1727,18 @@ static void test_dcr_selfplay_and_leaf_research_smoke() {
         if ((s.flags & S32_IS_LEAF_RESEARCH) != 0u) seen_leaf = true;
         if ((s.flags & S32_ENDGAME_EXACT) != 0u) seen_exact = true;
         if ((s.flags & S32_PAIR_FIRST) != 0u) {
-            assert((i & 1ULL) == 0ULL);
-            assert(i + 1ULL < ring_v2.size());
+            P2C_CHECK((i & 1ULL) == 0ULL);
+            P2C_CHECK(i + 1ULL < ring_v2.size());
             const auto& b = ring_v2.at(i + 1ULL);
-            assert((b.flags & S32_PAIR_SECOND) != 0u);
-            assert(s.pair_salt != 0u && s.pair_salt == b.pair_salt);
+            P2C_CHECK((b.flags & S32_PAIR_SECOND) != 0u);
+            P2C_CHECK(s.pair_salt != 0u && s.pair_salt == b.pair_salt);
             seen_pair = true;
         }
     }
-    assert(seen_early_ply && seen_mid_ply && seen_leaf && seen_exact && seen_pair);
+    P2C_CHECK(seen_early_ply && seen_mid_ply && seen_leaf && seen_exact && seen_pair);
 
     const auto cpool = collect_calib_pool_v2(ring_v2, 5000, 0xC41B2ULL);
-    assert(!cpool.empty());
+    P2C_CHECK(!cpool.empty());
 
     // Confirm standard SearchEngine::search() output remained identical
     {
@@ -1748,9 +1748,9 @@ static void test_dcr_selfplay_and_leaf_research_smoke() {
         scfg.max_depth = 4;
         scfg.endgame_exact_empties = 10;
         const auto after_sr = eng.search(Board::initial().P, Board::initial().O, 0, scfg);
-        assert(after_sr.best_move == base_sr.best_move);
-        assert(after_sr.score == base_sr.score);
-        assert(after_sr.nodes == base_sr.nodes);
+        P2C_CHECK(after_sr.best_move == base_sr.best_move);
+        P2C_CHECK(after_sr.score == base_sr.score);
+        P2C_CHECK(after_sr.nodes == base_sr.nodes);
     }
 
     std::remove(path.c_str());
@@ -1823,12 +1823,12 @@ static void test_train_step_v2_determinism_and_phase_a_integration() {
         m4 = tr4.train_step_v2(batch, cfg);
     }
 
-    assert(m1.root_count > 0 && m1.leaf_count > 0);
-    assert(m1.root_count == m4.root_count && m1.leaf_count == m4.leaf_count);
+    P2C_CHECK(m1.root_count > 0 && m1.leaf_count > 0);
+    P2C_CHECK(m1.root_count == m4.root_count && m1.leaf_count == m4.leaf_count);
 
     double max_diff = 0.0;
     auto cmp = [&](const std::vector<float>& a, const std::vector<float>& b) {
-        assert(a.size() == b.size());
+        P2C_CHECK(a.size() == b.size());
         for (size_t i = 0; i < a.size(); ++i) {
             max_diff = std::max<double>(max_diff, std::abs(a[i] - b[i]));
         }
@@ -1851,7 +1851,7 @@ static void test_train_step_v2_determinism_and_phase_a_integration() {
     cmp(tr1.ema_fw_stage(), tr4.ema_fw_stage());
     cmp(tr1.ema_rw_glob(),  tr4.ema_rw_glob());
     cmp(tr1.ema_rw_stage(), tr4.ema_rw_stage());
-    assert(max_diff == 0.0);
+    P2C_CHECK(max_diff == 0.0);
 
     std::vector<TrainingSample> vals;
     vals.reserve(batch.size());
@@ -1863,8 +1863,8 @@ static void test_train_step_v2_determinism_and_phase_a_integration() {
     const std::string p2z_p = "/tmp/p2c_test_v2_ema.p2z";
     const auto qrep = verify_quantization_gate_cand_a(tr1, vals, p2z_p, 3.0, 12.0, true);
     std::remove(p2z_p.c_str());
-    assert(qrep.passed);
-    assert(qrep.qat_rms_discs == 0.0);
+    P2C_CHECK(qrep.passed);
+    P2C_CHECK(qrep.qat_rms_discs == 0.0);
     std::printf("[PASS] train_step_v2 1T vs 4T diff=%.2e (P2-HPF+CalRank+EMA) & QAT_RMS=%.4f\n",
                 max_diff, qrep.qat_rms_discs);
 }
@@ -1876,11 +1876,11 @@ static void test_sample_pairs_v2() {
     // 1. Empty / missing-pair ring must terminate finitely and return 0
     {
         MmapRingBufferV2 ring;
-        assert(ring.open(path, 16ULL, true));
+        P2C_CHECK(ring.open(path, 16ULL, true));
         std::vector<Sample32Pair> out;
         uint64_t rng = 0x1111222233334444ULL;
-        assert(ring.sample_pairs_v2(out, 32u, 0ULL, 0.5, 0.5, 8.0, rng) == 0u);
-        assert(out.empty());
+        P2C_CHECK(ring.sample_pairs_v2(out, 32u, 0ULL, 0.5, 0.5, 8.0, rng) == 0u);
+        P2C_CHECK(out.empty());
 
         // Add only invalid pairs: dy=0.2 (<0.5), dy=9.5 (>8.0), weight=0
         Sample32 a{}; a.P = 100ULL; a.O = 200ULL; a.ply = 20u; a.weight_q8 = 256u; a.root_q_q8 = discs_to_q8(2.0);
@@ -1889,14 +1889,14 @@ static void test_sample_pairs_v2() {
         Sample32 d = b; d.root_q_q8 = discs_to_q8(2.5);
         Sample32 e = a; e.weight_q8 = 0u;
         ring.append_samples({}, {{a, b}, {c, d}, {e, b}});
-        assert(ring.sample_pairs_v2(out, 16u, 0ULL, 0.5, 0.5, 8.0, rng) == 0u);
-        assert(out.empty());
+        P2C_CHECK(ring.sample_pairs_v2(out, 16u, 0ULL, 0.5, 0.5, 8.0, rng) == 0u);
+        P2C_CHECK(out.empty());
     }
 
     // 2. Corrupted pair_salt must be rejected, valid pairs (normal & y1 < y2 auto-swap) accepted
     {
         MmapRingBufferV2 ring;
-        assert(ring.open(path, 16ULL, true));
+        P2C_CHECK(ring.open(path, 16ULL, true));
         Sample32 p1a{}; p1a.P = 1001ULL; p1a.O = 2001ULL; p1a.ply = 22u; p1a.weight_q8 = 256u; p1a.root_q_q8 = discs_to_q8(3.0);
         Sample32 p1b{}; p1b.P = 1002ULL; p1b.O = 2002ULL; p1b.ply = 23u; p1b.weight_q8 = 256u; p1b.root_q_q8 = discs_to_q8(1.0);
         Sample32 p2a{}; p2a.P = 3001ULL; p2a.O = 4001ULL; p2a.ply = 24u; p2a.weight_q8 = 256u; p2a.root_q_q8 = discs_to_q8(-2.0);
@@ -1906,34 +1906,34 @@ static void test_sample_pairs_v2() {
         Sample32 bad2 = p1b; bad2.flags = S32_PAIR_SECOND; bad2.pair_salt = 88u;
         // Write raw corrupted pair via two singles (note append_samples clears pair flags, so write valid pairs + singles)
         ring.append_samples({}, {{p1a, p1b}, {p2a, p2b}});
-        assert(bad1.pair_salt != bad2.pair_salt);
+        P2C_CHECK(bad1.pair_salt != bad2.pair_salt);
         ring.sync();
     }
 
     // Reopen raw to inject one corrupted salt on slot 0..1 and test read_only + sample_pairs_v2
     {
         int fd = ::open(path.c_str(), O_RDWR);
-        assert(fd >= 0);
+        P2C_CHECK(fd >= 0);
         // Corrupt pair_salt of slot 0 (offset 64 + 30)
         uint16_t bad_salt = 9999u;
-        assert(::pwrite(fd, &bad_salt, sizeof(bad_salt), static_cast<off_t>(sizeof(RingBufferHeaderV2) + 30u)) == 2);
+        P2C_CHECK(::pwrite(fd, &bad_salt, sizeof(bad_salt), static_cast<off_t>(sizeof(RingBufferHeaderV2) + 30u)) == 2);
         ::close(fd);
 
         MmapRingBufferV2 r_ro;
-        assert(r_ro.open(path, 0ULL, false, true));
+        P2C_CHECK(r_ro.open(path, 0ULL, false, true));
         std::vector<Sample32Pair> out;
         uint64_t rng = 0x5555666677778888ULL;
         const size_t got = r_ro.sample_pairs_v2(out, 64u, 0ULL, 0.5, 0.5, 8.0, rng);
-        assert(got == 64u);
+        P2C_CHECK(got == 64u);
         for (const auto& pr : out) {
             // Slots 0..1 had P=1001/1002 and corrupted salt -> must NEVER be sampled
-            assert(pr.first.P != 1001ULL && pr.second.P != 1001ULL);
-            assert(pr.first.pair_salt != 0u && pr.first.pair_salt == pr.second.pair_salt);
-            assert(pr.first.weight_q8 > 0u && pr.second.weight_q8 > 0u);
+            P2C_CHECK(pr.first.P != 1001ULL && pr.second.P != 1001ULL);
+            P2C_CHECK(pr.first.pair_salt != 0u && pr.first.pair_salt == pr.second.pair_salt);
+            P2C_CHECK(pr.first.weight_q8 > 0u && pr.second.weight_q8 > 0u);
             // Auto-swapped so P=3002 (y=+2.5) is first and P=3001 (y=-2.0) is second
-            assert(pr.first.P == 3002ULL && pr.second.P == 3001ULL);
+            P2C_CHECK(pr.first.P == 3002ULL && pr.second.P == 3001ULL);
             const double dy = q8_to_discs(pr.first.root_q_q8) - q8_to_discs(pr.second.root_q_q8);
-            assert(dy >= 0.5 && dy <= 8.0);
+            P2C_CHECK(dy >= 0.5 && dy <= 8.0);
         }
     }
 
@@ -1943,7 +1943,7 @@ static void test_sample_pairs_v2() {
 
 static void test_pair_rank_numerical_gradients() {
     auto synth = generate_synthetic_batch(8, 0x9A179A17ULL);
-    assert(synth.size() >= 8u);
+    P2C_CHECK(synth.size() >= 8u);
 
     std::vector<Sample32Pair> pairs(4);
     const std::array<std::pair<int, int>, 4> sign_cases = {
@@ -2004,7 +2004,7 @@ static void test_pair_rank_numerical_gradients() {
                 ++checked;
             }
         }
-        assert(checked > 0);
+        P2C_CHECK(checked > 0);
     };
     check_range("Lpair/fw_glob",  tr.mut_fw_glob(),  g.fw_glob,  0, tr.fw_glob().size(),  0.0625);
     check_range("Lpair/fw_stage", tr.mut_fw_stage(), g.fw_stage, 0, tr.fw_stage().size(), 0.0625);
@@ -2021,10 +2021,10 @@ static void test_pair_rank_numerical_gradients() {
     // Strictly zero sigma head gradient across all plies
     for (int p = 0; p < FusedNTupleTrainer::kNumPlies; ++p) {
         const size_t b2_sig = FusedNTupleTrainer::kOffB2 + static_cast<size_t>(p) * 4u + 1u;
-        assert(g.dense[b2_sig] == 0.0);
+        P2C_CHECK(g.dense[b2_sig] == 0.0);
         const size_t w2_off = FusedNTupleTrainer::kOffW2 + static_cast<size_t>(p) * 64u;
         for (int j = 0; j < 16; ++j) {
-            assert(g.dense[w2_off + eval::sdot_weight_offset(16, 1, j)] == 0.0);
+            P2C_CHECK(g.dense[w2_off + eval::sdot_weight_offset(16, 1, j)] == 0.0);
         }
     }
 
@@ -2033,14 +2033,14 @@ static void test_pair_rank_numerical_gradients() {
     oor[0] = pairs[0]; oor[0].second.root_q_q8 = discs_to_q8(3.3);  // dy = 0.2 < 0.5
     oor[1] = pairs[1]; oor[1].first.root_q_q8  = discs_to_q8(10.0); oor[1].second.root_q_q8 = discs_to_q8(0.5); // dy = 9.5 > 8.0
     const auto g_oor = tr.compute_analytical_gradients_pair(oor, cfg);
-    for (double v : g_oor.dense)    assert(v == 0.0);
-    for (double v : g_oor.fused_w)  assert(v == 0.0);
-    for (double v : g_oor.fused_h)  assert(v == 0.0);
-    for (double v : g_oor.rest_w)   assert(v == 0.0);
-    for (double v : g_oor.fw_glob)  assert(v == 0.0);
-    for (double v : g_oor.fw_stage) assert(v == 0.0);
-    for (double v : g_oor.rw_glob)  assert(v == 0.0);
-    for (double v : g_oor.rw_stage) assert(v == 0.0);
+    for (double v : g_oor.dense)    P2C_CHECK(v == 0.0);
+    for (double v : g_oor.fused_w)  P2C_CHECK(v == 0.0);
+    for (double v : g_oor.fused_h)  P2C_CHECK(v == 0.0);
+    for (double v : g_oor.rest_w)   P2C_CHECK(v == 0.0);
+    for (double v : g_oor.fw_glob)  P2C_CHECK(v == 0.0);
+    for (double v : g_oor.fw_stage) P2C_CHECK(v == 0.0);
+    for (double v : g_oor.rw_glob)  P2C_CHECK(v == 0.0);
+    for (double v : g_oor.rw_stage) P2C_CHECK(v == 0.0);
 
     std::printf("[PASS] L_pair finite-diff check (all 4 pass-sign combos, P2-HPF, zero sigma/OOR grad): max_rel=%.2e < 1e-3\n",
                 max_rel);
@@ -2104,12 +2104,12 @@ static void test_train_step_v2_pair_determinism() {
         m4 = tr4.train_step_v2(batch, cfg, &pairs);
     }
 
-    assert(m1.pair_count == pairs.size() && m4.pair_count == pairs.size());
-    assert(m1.pair_loss > 0.0 && std::abs(m1.pair_loss - m4.pair_loss) < 1e-12);
+    P2C_CHECK(m1.pair_count == pairs.size() && m4.pair_count == pairs.size());
+    P2C_CHECK(m1.pair_loss > 0.0 && std::abs(m1.pair_loss - m4.pair_loss) < 1e-12);
 
     double max_diff = 0.0;
     auto cmp = [&](const std::vector<float>& a, const std::vector<float>& b) {
-        assert(a.size() == b.size());
+        P2C_CHECK(a.size() == b.size());
         for (size_t i = 0; i < a.size(); ++i) {
             max_diff = std::max<double>(max_diff, std::abs(a[i] - b[i]));
         }
@@ -2132,7 +2132,7 @@ static void test_train_step_v2_pair_determinism() {
     cmp(tr1.ema_fw_stage(), tr4.ema_fw_stage());
     cmp(tr1.ema_rw_glob(),  tr4.ema_rw_glob());
     cmp(tr1.ema_rw_stage(), tr4.ema_rw_stage());
-    assert(max_diff == 0.0);
+    P2C_CHECK(max_diff == 0.0);
 
     std::vector<TrainingSample> vals;
     vals.reserve(batch.size());
@@ -2144,15 +2144,15 @@ static void test_train_step_v2_pair_determinism() {
     const std::string p2z_p = "/tmp/p2c_test_pair_ema.p2z";
     const auto qrep = verify_quantization_gate_cand_a(tr1, vals, p2z_p, 3.0, 12.0, true);
     std::remove(p2z_p.c_str());
-    assert(qrep.passed);
-    assert(qrep.qat_rms_discs == 0.0);
+    P2C_CHECK(qrep.passed);
+    P2C_CHECK(qrep.qat_rms_discs == 0.0);
     std::printf("[PASS] train_step_v2+L_pair 1T vs 4T diff=%.2e (PairLoss=%.3f Acc=%.1f%%) & QAT_RMS=%.4f\n",
                 max_diff, m1.pair_loss, m1.pair_rank_acc * 100.0, qrep.qat_rms_discs);
 }
 
 static void test_e1_1_alpha_ldiff_slope_reg_gradients() {
     const auto v1_batch = generate_synthetic_batch(40, 0xE110A1FAULL);
-    assert(v1_batch.size() == 40u);
+    P2C_CHECK(v1_batch.size() == 40u);
 
     std::vector<TrainBatchItemV2> batch;
     batch.reserve(40u);
@@ -2225,7 +2225,7 @@ static void test_e1_1_alpha_ldiff_slope_reg_gradients() {
                 ++checked;
             }
         }
-        assert(checked > 0);
+        P2C_CHECK(checked > 0);
     };
 
     check_range("E1-1/fw_glob",  tr.mut_fw_glob(),  g.fw_glob,  0, tr.fw_glob().size(),  0.0625);
@@ -2250,7 +2250,7 @@ static void test_e1_1_alpha_ldiff_slope_reg_gradients() {
             ++th_checked;
         }
     }
-    assert(th_checked >= 6);
+    P2C_CHECK(th_checked >= 6);
 
     // Boundary check: analytical gradient stays non-zero at +/-1.0, outward AdamW steps are clamped/skipped,
     // and inward gradients recover theta_rank_ strictly inside (-1.0, +1.0) without deadlocking.
@@ -2267,7 +2267,7 @@ static void test_e1_1_alpha_ldiff_slope_reg_gradients() {
         tr.mut_theta_rank()[static_cast<size_t>(blk0)] = 1.0f;
         const double g_a_pos = tr.compute_analytical_gradients_v2(one_a, nullptr, cfg).theta_rank[static_cast<size_t>(blk0)];
         const double g_b_pos = tr.compute_analytical_gradients_v2(one_b, nullptr, cfg).theta_rank[static_cast<size_t>(blk0)];
-        assert(g_a_pos != 0.0 && g_b_pos != 0.0 && (g_a_pos * g_b_pos < 0.0));
+        P2C_CHECK(g_a_pos != 0.0 && g_b_pos != 0.0 && (g_a_pos * g_b_pos < 0.0));
         const auto& one_out_pos = (g_a_pos < 0.0) ? one_a : one_b;
         const auto& one_in_pos  = (g_a_pos > 0.0) ? one_a : one_b;
 
@@ -2284,10 +2284,10 @@ static void test_e1_1_alpha_ldiff_slope_reg_gradients() {
             tr_p.mut_theta_rank() = tr.mut_theta_rank();
             tr_p.mut_theta_rank()[static_cast<size_t>(blk0)] = 1.0f;
             tr_p.train_step_v2(one_out_pos, cfg_step, nullptr);
-            assert(tr_p.mut_theta_rank()[static_cast<size_t>(blk0)] == 1.0f);
+            P2C_CHECK(tr_p.mut_theta_rank()[static_cast<size_t>(blk0)] == 1.0f);
             tr_p.train_step_v2(one_in_pos, cfg_step, nullptr);
             const float th_after = tr_p.mut_theta_rank()[static_cast<size_t>(blk0)];
-            assert(th_after < 1.0f && th_after > -1.0f);
+            P2C_CHECK(th_after < 1.0f && th_after > -1.0f);
         }
 
         // Fresh trainer for -1.0 boundary test
@@ -2300,18 +2300,18 @@ static void test_e1_1_alpha_ldiff_slope_reg_gradients() {
             tr_n.mut_theta_rank()[static_cast<size_t>(blk0)] = -1.0f;
             const double g_a_neg = tr_n.compute_analytical_gradients_v2(one_a, nullptr, cfg).theta_rank[static_cast<size_t>(blk0)];
             const double g_b_neg = tr_n.compute_analytical_gradients_v2(one_b, nullptr, cfg).theta_rank[static_cast<size_t>(blk0)];
-            assert(g_a_neg != 0.0 && g_b_neg != 0.0 && (g_a_neg * g_b_neg < 0.0));
+            P2C_CHECK(g_a_neg != 0.0 && g_b_neg != 0.0 && (g_a_neg * g_b_neg < 0.0));
             const auto& one_out_neg = (g_a_neg > 0.0) ? one_a : one_b;
             const auto& one_in_neg  = (g_a_neg < 0.0) ? one_a : one_b;
             tr_n.train_step_v2(one_out_neg, cfg_step, nullptr);
-            assert(tr_n.mut_theta_rank()[static_cast<size_t>(blk0)] == -1.0f);
+            P2C_CHECK(tr_n.mut_theta_rank()[static_cast<size_t>(blk0)] == -1.0f);
             tr_n.train_step_v2(one_in_neg, cfg_step, nullptr);
             const float th_after = tr_n.mut_theta_rank()[static_cast<size_t>(blk0)];
-            assert(th_after > -1.0f && th_after < 1.0f);
+            P2C_CHECK(th_after > -1.0f && th_after < 1.0f);
         }
     }
 
-    assert(max_rel < 1e-3);
+    P2C_CHECK(max_rel < 1e-3);
     std::printf("[PASS] E1-1 alpha_rank[16] + sub_w + L_diff + slope_reg=0.10 finite-diff: max_rel=%.2e < 1e-3 (th=%d)\n",
                 max_rel, th_checked);
 }
@@ -2328,9 +2328,9 @@ static void test_e1_2_spatial_sub_eb_v3_and_4t_determinism() {
     int32_t max_flat = -1;
     for (int tid : kSubTypes) {
         const auto& ts = tbl.types[tid];
-        assert(cmap.sub_flat_idx[tid].size() == ts.state_count);
+        P2C_CHECK(cmap.sub_flat_idx[tid].size() == ts.state_count);
         for (int32_t f : cmap.sub_flat_idx[tid]) {
-            assert(f >= 0 && f < static_cast<int32_t>(FusedNTupleTrainer::kSubStates));
+            P2C_CHECK(f >= 0 && f < static_cast<int32_t>(FusedNTupleTrainer::kSubStates));
             max_flat = std::max(max_flat, f);
         }
         if (ts.num_stab > 1) {
@@ -2348,12 +2348,12 @@ static void test_e1_2_spatial_sub_eb_v3_and_4t_determinism() {
                     for (int i = 0; i < ts.num_cells; ++i) {
                         ps += static_cast<uint32_t>(digits[ts.stab_perms[si][i]]) * pow3_arr[i];
                     }
-                    assert(cmap.sub_flat_idx[tid][ps] == ref_f);
+                    P2C_CHECK(cmap.sub_flat_idx[tid][ps] == ref_f);
                 }
             }
         }
     }
-    assert(max_flat == static_cast<int32_t>(FusedNTupleTrainer::kSubStates) - 1);
+    P2C_CHECK(max_flat == static_cast<int32_t>(FusedNTupleTrainer::kSubStates) - 1);
 
     // Build synthetic V2 batch (>= 40 roots) + 16 pairs for all-ON training & QuantGate
     const auto v1_batch = generate_synthetic_batch(64, 0xE1200001ULL);
@@ -2416,10 +2416,10 @@ static void test_e1_2_spatial_sub_eb_v3_and_4t_determinism() {
         cfg.num_threads = 4;
         m4 = tr4.train_step_v2(batch, cfg, &pairs);
     }
-    assert(m1.slope_loss >= 0.0 && std::abs(m1.slope_loss - m4.slope_loss) < 1e-12);
+    P2C_CHECK(m1.slope_loss >= 0.0 && std::abs(m1.slope_loss - m4.slope_loss) < 1e-12);
 
     auto max_vec_diff = [](const auto& a, const auto& b) {
-        assert(a.size() == b.size());
+        P2C_CHECK(a.size() == b.size());
         double md = 0.0;
         for (size_t i = 0; i < a.size(); ++i) md = std::max<double>(md, std::abs(a[i] - b[i]));
         return md;
@@ -2447,12 +2447,12 @@ static void test_e1_2_spatial_sub_eb_v3_and_4t_determinism() {
         max_vec_diff(tr1.ema_rw_stage(), tr4.ema_rw_stage()),
         max_vec_diff(tr1.ema_sub_w(),    tr4.ema_sub_w())
     });
-    assert(det_diff == 0.0);
+    P2C_CHECK(det_diff == 0.0);
 
     // Verify sub_w_ actually became non-zero and QAT_RMS == 0.0 (with & without EB shrinkage)
     double max_sub_abs = 0.0;
     for (float sw : tr1.sub_w()) max_sub_abs = std::max<double>(max_sub_abs, std::abs(sw));
-    assert(max_sub_abs > 1e-4);
+    P2C_CHECK(max_sub_abs > 1e-4);
 
     std::vector<TrainingSample> vals;
     vals.reserve(batch.size());
@@ -2465,14 +2465,14 @@ static void test_e1_2_spatial_sub_eb_v3_and_4t_determinism() {
     const std::string p2z_eb   = "/tmp/p2c_test_e12_eb.p2z";
     const auto q_noeb = verify_quantization_gate_cand_a(tr1, vals, p2z_noeb, 3.0, 12.0, true, 0.0f, 0.0f);
     const auto q_eb   = verify_quantization_gate_cand_a(tr1, vals, p2z_eb,   3.0, 12.0, true, 8.0f, 2.0f);
-    assert(q_noeb.passed && q_noeb.qat_rms_discs == 0.0);
-    assert(q_eb.passed   && q_eb.qat_rms_discs   == 0.0);
+    P2C_CHECK(q_noeb.passed && q_noeb.qat_rms_discs == 0.0);
+    P2C_CHECK(q_eb.passed   && q_eb.qat_rms_discs   == 0.0);
 
     // 16-symmetry invariance check on exported .p2z with folded sub_w_ & EB shrinkage
     {
         auto w_eb = std::make_shared<eval::FusedNTupleEval::Weights>();
         bool nonlin = false;
-        assert(w_eb->load_p2z(p2z_eb, &nonlin));
+        P2C_CHECK(w_eb->load_p2z(p2z_eb, &nonlin));
         eval::FusedNTupleEval ev(w_eb, nonlin);
         for (size_t i = 0; i < 32; ++i) {
             const auto& b = batch[i].sample;
@@ -2481,31 +2481,31 @@ static void test_e1_2_spatial_sub_eb_v3_and_4t_determinism() {
                 const uint64_t Ps = eval::transform_bb(b.P, sym);
                 const uint64_t Os = eval::transform_bb(b.O, sym);
                 const auto eo = ev.evaluate_stateless(Ps, Os, b.ply);
-                assert(eo.score == ref.score && eo.sigma == ref.sigma);
+                P2C_CHECK(eo.score == ref.score && eo.sigma == ref.sigma);
             }
         }
     }
 
     // 3. .p2zfp v3 save/load round-trip preserves sub_w_, theta_rank_, and EB counts + safe resumed step
     const std::string v3_ck = "/tmp/p2c_test_e12_v3.p2zfp";
-    assert(save_checkpoint_cand_a(tr1, v3_ck));
+    P2C_CHECK(save_checkpoint_cand_a(tr1, v3_ck));
     FusedNTupleTrainer tr_rel(false);
-    assert(load_checkpoint_cand_a(tr_rel, v3_ck));
-    assert(tr_rel.p2_hpf_enabled() && tr_rel.spatial_sub_enabled() && tr_rel.use_nonlinear());
-    assert(max_vec_diff(tr_rel.sub_w(), tr1.sub_w()) == 0.0);
-    assert(max_vec_diff(tr_rel.theta_rank(), tr1.theta_rank()) == 0.0);
+    P2C_CHECK(load_checkpoint_cand_a(tr_rel, v3_ck));
+    P2C_CHECK(tr_rel.p2_hpf_enabled() && tr_rel.spatial_sub_enabled() && tr_rel.use_nonlinear());
+    P2C_CHECK(max_vec_diff(tr_rel.sub_w(), tr1.sub_w()) == 0.0);
+    P2C_CHECK(max_vec_diff(tr_rel.theta_rank(), tr1.theta_rank()) == 0.0);
     for (size_t i = 0; i < 64u; ++i) {
         const auto& b = batch[i].sample;
         const double d_orig = tr1.forward_fp32(b.P, b.O, b.ply, true, false, 8.0f, 2.0f).pred_discs;
         const double d_rel  = tr_rel.forward_fp32(b.P, b.O, b.ply, true, false, 8.0f, 2.0f).pred_discs;
-        assert(std::abs(d_orig - d_rel) == 0.0);
+        P2C_CHECK(std::abs(d_orig - d_rel) == 0.0);
     }
     const auto q_rel_eb = verify_quantization_gate_cand_a(tr_rel, vals, p2z_eb, 3.0, 12.0, false, 8.0f, 2.0f);
-    assert(q_rel_eb.passed && q_rel_eb.qat_rms_discs == 0.0);
+    P2C_CHECK(q_rel_eb.passed && q_rel_eb.qat_rms_discs == 0.0);
 
     // Resumed step after v3 load must stay bounded (AdamW t_* reset cleanly despite persisted EB counts)
     tr_rel.train_step_v2(batch, cfg, &pairs);
-    assert(tr_rel.eb_count_fw(0) >= tr1.eb_count_fw(0));
+    P2C_CHECK(tr_rel.eb_count_fw(0) >= tr1.eb_count_fw(0));
 
     std::remove(p2z_noeb.c_str());
     std::remove(p2z_eb.c_str());
@@ -2565,14 +2565,14 @@ static void test_e1_3_l_fast_aux_loss() {
             for (size_t i = beg; i < end; ++i) s += std::abs(v[i]);
             return s;
         };
-        assert(sum_abs(gi.fw_glob,  0, gi.fw_glob.size())  > 0.0);
-        assert(sum_abs(gi.fused_w,  0, gi.fused_w.size())  > 0.0);
-        assert(sum_abs(gi.dense,    FusedNTupleTrainer::kOffLinearBias, FusedNTupleTrainer::kOffBeta) > 0.0);
-        assert(sum_abs(gi.rw_glob,  0, gi.rw_glob.size())  == 0.0);
-        assert(sum_abs(gi.rw_stage, 0, gi.rw_stage.size()) == 0.0);
-        assert(sum_abs(gi.rest_w,   0, gi.rest_w.size())   == 0.0);
-        assert(sum_abs(gi.fused_h,  0, gi.fused_h.size())  == 0.0);
-        assert(sum_abs(gi.dense,    FusedNTupleTrainer::kOffBeta, FusedNTupleTrainer::kDenseParams) == 0.0);
+        P2C_CHECK(sum_abs(gi.fw_glob,  0, gi.fw_glob.size())  > 0.0);
+        P2C_CHECK(sum_abs(gi.fused_w,  0, gi.fused_w.size())  > 0.0);
+        P2C_CHECK(sum_abs(gi.dense,    FusedNTupleTrainer::kOffLinearBias, FusedNTupleTrainer::kOffBeta) > 0.0);
+        P2C_CHECK(sum_abs(gi.rw_glob,  0, gi.rw_glob.size())  == 0.0);
+        P2C_CHECK(sum_abs(gi.rw_stage, 0, gi.rw_stage.size()) == 0.0);
+        P2C_CHECK(sum_abs(gi.rest_w,   0, gi.rest_w.size())   == 0.0);
+        P2C_CHECK(sum_abs(gi.fused_h,  0, gi.fused_h.size())  == 0.0);
+        P2C_CHECK(sum_abs(gi.dense,    FusedNTupleTrainer::kOffBeta, FusedNTupleTrainer::kDenseParams) == 0.0);
     }
 
     // 2. Full finite-diff check with P2-HPF + spatial-sub + learn-alpha + L_pair + slope_reg + fast_loss_weight=0.25
@@ -2604,7 +2604,7 @@ static void test_e1_3_l_fast_aux_loss() {
                 ++checked;
             }
         }
-        assert(checked > 0);
+        P2C_CHECK(checked > 0);
     };
     check_range("E1-3/lin_bias", tr.mut_dense(),    g.dense,    FusedNTupleTrainer::kOffLinearBias, FusedNTupleTrainer::kOffBeta, 0.25);
     check_range("E1-3/fw_glob",  tr.mut_fw_glob(),  g.fw_glob,  0, tr.fw_glob().size(),  0.0625);
@@ -2618,7 +2618,7 @@ static void test_e1_3_l_fast_aux_loss() {
     check_range("E1-3/beta",     tr.mut_dense(),    g.dense,    FusedNTupleTrainer::kOffBeta, FusedNTupleTrainer::kOffW1);
     check_range("E1-3/w1",       tr.mut_dense(),    g.dense,    FusedNTupleTrainer::kOffW1,   FusedNTupleTrainer::kOffB1);
     check_range("E1-3/w2",       tr.mut_dense(),    g.dense,    FusedNTupleTrainer::kOffW2,   FusedNTupleTrainer::kOffB2);
-    assert(max_rel < 1e-3);
+    P2C_CHECK(max_rel < 1e-3);
 
     // 3. 1T vs 4T deterministic bit-exactness + QAT gate (full & fast_discs exact match)
     FusedNTupleTrainer tr1(true), tr4(true);
@@ -2626,8 +2626,8 @@ static void test_e1_3_l_fast_aux_loss() {
     tr1.set_spatial_sub_enabled(true);
     tr1.randomize_all_for_grad_check(0xE13444ULL);
     const std::string ck = "/tmp/p2c_test_e13_det.p2zfp";
-    assert(save_checkpoint_cand_a(tr1, ck));
-    assert(load_checkpoint_cand_a(tr4, ck));
+    P2C_CHECK(save_checkpoint_cand_a(tr1, ck));
+    P2C_CHECK(load_checkpoint_cand_a(tr4, ck));
     std::remove(ck.c_str());
 
     cfg.lr = 0.01f;
@@ -2636,7 +2636,7 @@ static void test_e1_3_l_fast_aux_loss() {
     const auto m1 = tr1.train_step_v2(batch, cfg, &pairs);
     cfg.num_threads = 4;
     const auto m4 = tr4.train_step_v2(batch, cfg, &pairs);
-    assert(m1.fast_loss > 0.0 && std::abs(m1.fast_loss - m4.fast_loss) < 1e-12);
+    P2C_CHECK(m1.fast_loss > 0.0 && std::abs(m1.fast_loss - m4.fast_loss) < 1e-12);
 
     double det_diff = 0.0;
     auto max_vec_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
@@ -2654,7 +2654,7 @@ static void test_e1_3_l_fast_aux_loss() {
     cmp_v(tr1.rest_w(),  tr4.rest_w());
     cmp_v(tr1.sub_w(),   tr4.sub_w());
     cmp_v(tr1.dense(),   tr4.dense());
-    assert(det_diff == 0.0);
+    P2C_CHECK(det_diff == 0.0);
 
     std::vector<TrainingSample> vals;
     vals.reserve(batch.size());
@@ -2665,10 +2665,10 @@ static void test_e1_3_l_fast_aux_loss() {
     }
     const std::string p2z_p = "/tmp/p2c_test_e13.p2z";
     const auto qrep = verify_quantization_gate_cand_a(tr1, vals, p2z_p);
-    assert(qrep.passed && qrep.qat_rms_discs == 0.0);
+    P2C_CHECK(qrep.passed && qrep.qat_rms_discs == 0.0);
 
     auto w_load = std::make_shared<eval::FusedNTupleEval::Weights>();
-    assert(w_load->load_p2z(p2z_p));
+    P2C_CHECK(w_load->load_p2z(p2z_p));
     std::remove(p2z_p.c_str());
     eval::FusedNTupleEval ev(w_load, true);
     for (const auto& ts : vals) {
@@ -2676,14 +2676,14 @@ static void test_e1_3_l_fast_aux_loss() {
         ev.reset(ts.P, ts.O);
         const int16_t inf_fast = ev.evaluate_fast_score(ts.P, ts.O, ts.ply);
         const int16_t exp_fast = static_cast<int16_t>(std::lround(fo.fast_discs * 128.0));
-        assert(inf_fast == exp_fast);
+        P2C_CHECK(inf_fast == exp_fast);
     }
     std::printf("[PASS] E1-3 L_fast finite-diff (max_rel=%.2e < 1e-3), isolation, fast_discs QAT=0.0000, 1T vs 4T=%.2e\n",
                 max_rel, det_diff);
 }
 
 static void test_eofm_trainer_all() {
-    assert(EoFmTrainer::canon_tables().num_s1_sub_gz2 == 3389u);
+    P2C_CHECK(EoFmTrainer::canon_tables().num_s1_sub_gz2 == 3389u);
     // Construct synthetic Sample32 batch + Sample32Pair spanning midgame/endgame plies
     Rng64 rng(0xE6B72A1400ULL);
     std::vector<Sample32> batch;
@@ -2788,10 +2788,10 @@ static void test_eofm_trainer_all() {
             const double num = (lp - lm) / (2.0 * eps);
             const double rel = std::abs(num - gvec[idx]) / std::max(1e-6, std::abs(num) + std::abs(gvec[idx]));
             max_rel = std::max(max_rel, rel);
-            assert(rel < 1e-3);
+            P2C_CHECK(rel < 1e-3);
             ++checked;
         }
-        assert(checked >= 2);
+        P2C_CHECK(checked >= 2);
     };
     check_fd(tr_fd.mut_w_glob(),     fg.w_glob);
     check_fd(tr_fd.mut_w_c6(),       fg.w_c6);
@@ -2841,11 +2841,11 @@ static void test_eofm_trainer_all() {
                     const uint32_t inv_s = (sc - 1u) - s;
                     const auto& a = tab.s1[ts.table_offset + s];
                     const auto& b = tab.s1[ts.table_offset + inv_s];
-                    assert(a.var > 0u);
+                    P2C_CHECK(a.var > 0u);
                     for (int d = 0; d < 6; ++d) {
-                        assert(a.e[d] == b.e[d]);
-                        assert(a.o[d] == -b.o[d]);
-                        if (s == inv_s) assert(a.o[d] == 0);
+                        P2C_CHECK(a.e[d] == b.e[d]);
+                        P2C_CHECK(a.o[d] == -b.o[d]);
+                        if (s == inv_s) P2C_CHECK(a.o[d] == 0);
                     }
                     uint8_t dig[10]{};
                     uint32_t tmp = s;
@@ -2857,15 +2857,15 @@ static void test_eofm_trainer_all() {
                         }
                         const auto& c = tab.s1[ts.table_offset + ps];
                         for (int d = 0; d < 6; ++d) {
-                            assert(a.e[d] == c.e[d] && a.o[d] == c.o[d]);
+                            P2C_CHECK(a.e[d] == c.e[d] && a.o[d] == c.o[d]);
                         }
-                        assert(a.var == c.var);
+                        P2C_CHECK(a.var == c.var);
                     }
                 }
             }
         }
         // Verify unseen n==0 var > 0 explicitly
-        assert(qw_sym->stages[0].s1[0].var > 0u);
+        P2C_CHECK(qw_sym->stages[0].s1[0].var > 0u);
     }
 
     // 3. 1T vs 4T bit-exact determinism
@@ -2892,7 +2892,7 @@ static void test_eofm_trainer_all() {
     max_d(tr1.s2_glob(), tr4.s2_glob()); max_d(tr1.s2_c6(), tr4.s2_c6()); max_d(tr1.s2_fine(), tr4.s2_fine());
     max_d(tr1.s2_sub_glob(), tr4.s2_sub_glob()); max_d(tr1.s2_sub_c6(), tr4.s2_sub_c6());
     max_d(tr1.vmob_mob(), tr4.vmob_mob()); max_d(tr1.vmob_pot(), tr4.vmob_pot()); max_d(tr1.bias(), tr4.bias());
-    assert(diff14 == 0.0);
+    P2C_CHECK(diff14 == 0.0);
 
     // 4. Small MmapRingBufferV2 E2E (3-stage curriculum + OOF Faithful sigma + Quantization Gate < 0.15 + 16-sym)
     const std::string ring_p = "/tmp/p2c_test_eofm_train.ring";
@@ -2901,7 +2901,7 @@ static void test_eofm_trainer_all() {
     std::remove(p2z_p.c_str());
     {
         MmapRingBufferV2 rv2;
-        assert(rv2.open(ring_p, 8192, true, false));
+        P2C_CHECK(rv2.open(ring_p, 8192, true, false));
         std::vector<Sample32> singles;
         singles.reserve(4096);
         for (int rep = 0; rep < 32; ++rep) {
@@ -2915,7 +2915,7 @@ static void test_eofm_trainer_all() {
         rv2.sync();
         rv2.close();
 
-        assert(rv2.open(ring_p, 0, false, true));
+        P2C_CHECK(rv2.open(ring_p, 0, false, true));
         EoFmTrainer tr_e2e(0xE6B5555ULL);
         EoFmTrainConfig ec{};
         ec.batch_size     = 256;
@@ -2928,11 +2928,11 @@ static void test_eofm_trainer_all() {
         ec.sigma_epochs   = 2;
         ec.min_fm_count   = 0;
         const auto rep = tr_e2e.train_from_ring_v2(rv2, p2z_p, ec);
-        assert(rep.saved);
-        assert(rep.quant_passed && rep.quant_rms_discs < 0.03);
+        P2C_CHECK(rep.saved);
+        P2C_CHECK(rep.quant_passed && rep.quant_rms_discs < 0.03);
 
         auto w_chk = std::make_shared<eval::EoFmEval::Weights>();
-        assert(w_chk->load_p2z(p2z_p));
+        P2C_CHECK(w_chk->load_p2z(p2z_p));
         eval::EoFmEval ev_chk(w_chk);
         for (size_t i = 0; i < 32; ++i) {
             const auto& s = batch[i];
@@ -2942,11 +2942,11 @@ static void test_eofm_trainer_all() {
                 const uint64_t Os = eval::transform_bb(s.O, sym);
                 ev_chk.reset(Ps, Os);
                 const auto e0 = ev_chk.evaluate(Ps, Os, static_cast<int>(s.ply));
-                assert(e0.score == ref.score && e0.sigma == ref.sigma);
+                P2C_CHECK(e0.score == ref.score && e0.sigma == ref.sigma);
                 ev_chk.reset(Os, Ps);
                 ev_chk.make_pass();
                 const auto e1 = ev_chk.evaluate(Ps, Os, static_cast<int>(s.ply));
-                assert(e1.score == ref.score && e1.sigma == ref.sigma);
+                P2C_CHECK(e1.score == ref.score && e1.sigma == ref.sigma);
                 ev_chk.unmake_pass();
             }
         }
@@ -2965,7 +2965,7 @@ static void test_eofm_trainer_all() {
             for (float v : tr_sig.var_fp()) {
                 if (v > 0.0006f) { any_above = true; break; }
             }
-            assert(any_above);
+            P2C_CHECK(any_above);
             const auto& ct_s = EoFmTrainer::canon_tables();
             bool sum_escaped = false;
             for (uint64_t idx : val_idx) {
@@ -2978,7 +2978,7 @@ static void test_eofm_trainer_all() {
                 }
                 if (s2v > 0.04) { sum_escaped = true; break; }
             }
-            assert(sum_escaped);
+            P2C_CHECK(sum_escaped);
         }
 
         rv2.close();
@@ -3015,11 +3015,11 @@ static void test_eofm_trainer_all() {
             }
             if (k_rare != SIZE_MAX) break;
         }
-        assert(k_rare != SIZE_MAX);
+        P2C_CHECK(k_rare != SIZE_MAX);
         std::vector<Sample32> b_rare(1, s_rare);
         (void)tr_rare.train_step(b_rare, rc, nullptr, 0x400ULL);
         const float dw = std::abs(tr_rare.w_fine()[k_rare]);
-        assert(dw > 0.0f && dw <= rc.lr * 1.05f);
+        P2C_CHECK(dw > 0.0f && dw <= rc.lr * 1.05f);
     }
 
     std::printf("[PASS] Phase E8-A P2-HPF-EOFM (5-level FD max_rel=%.2e < 1e-3, GxZ2+D4 sym==0, var>0, 1T==4T=%.1e, QuantGate PASS)\n",
@@ -3051,22 +3051,22 @@ static void test_eofm_trainer_all() {
         scfg.seed                = 0xE8B12345ULL;
 
         MmapRingBufferV2 r1, r2;
-        assert(r1.open(sp1_p, 4096, true, false));
-        assert(r2.open(sp2_p, 4096, true, false));
+        P2C_CHECK(r1.open(sp1_p, 4096, true, false));
+        P2C_CHECK(r2.open(sp2_p, 4096, true, false));
         ForkQueue fq1, fq2;
         const auto st1 = run_selfplay_dcr(ev_sp, empty_pool, nullptr, r1, &fq1, scfg);
         const auto st2 = run_selfplay_dcr(ev_sp, empty_pool, nullptr, r2, &fq2, scfg);
-        assert(st1.games_completed == 8 && st2.games_completed == 8);
-        assert(st1.ood_leaf_samples > 0 && st1.ood_leaf_samples == st2.ood_leaf_samples);
-        assert(r1.size() == r2.size());
+        P2C_CHECK(st1.games_completed == 8 && st2.games_completed == 8);
+        P2C_CHECK(st1.ood_leaf_samples > 0 && st1.ood_leaf_samples == st2.ood_leaf_samples);
+        P2C_CHECK(r1.size() == r2.size());
         uint64_t d4_leaf_cnt = 0;
         for (uint64_t i = 0; i < r1.size(); ++i) {
             const Sample32& a = r1.at(i);
             const Sample32& b = r2.at(i);
-            assert(std::memcmp(&a, &b, sizeof(Sample32)) == 0);
+            P2C_CHECK(std::memcmp(&a, &b, sizeof(Sample32)) == 0);
             if ((a.flags & S32_IS_LEAF_RESEARCH) != 0u && a.depth_eff == 4u) ++d4_leaf_cnt;
         }
-        assert(d4_leaf_cnt >= st1.ood_leaf_samples);
+        P2C_CHECK(d4_leaf_cnt >= st1.ood_leaf_samples);
         r1.close();
         r2.close();
         std::remove(sp1_p.c_str());
@@ -3084,7 +3084,7 @@ static void test_p2core_trainer() {
 
     {
         MmapRingBufferV2 ring;
-        assert(ring.open(ring_p, 512, true, false));
+        P2C_CHECK(ring.open(ring_p, 512, true, false));
         Rng64 rng(0x92C04E77ULL);
         std::vector<Sample32> singles;
         for (int g = 0; g < 12; ++g) {
@@ -3119,7 +3119,7 @@ static void test_p2core_trainer() {
     }
 
     MmapRingBufferV2 ring_ro;
-    assert(ring_ro.open(ring_p, 0, false, true));
+    P2C_CHECK(ring_ro.open(ring_p, 0, false, true));
     P2CoreTrainer trainer(0xC02E1234ULL);
     P2CoreTrainConfig cfg{};
     cfg.num_threads   = 2;
@@ -3130,20 +3130,20 @@ static void test_p2core_trainer() {
     cfg.recent_ratio  = 0.40f;
     cfg.recent_window = 128ULL;
     const auto rep = trainer.train_from_ring_v2(ring_ro, out_p, cfg);
-    assert(rep.saved);
-    assert(rep.quant_passed);
+    P2C_CHECK(rep.saved);
+    P2C_CHECK(rep.quant_passed);
     ring_ro.close();
 
     auto w1 = std::make_shared<eval::P2CoreEval::Weights>();
-    assert(w1->load(out_p));
+    P2C_CHECK(w1->load(out_p));
     auto w2 = std::make_shared<eval::P2CoreEval::Weights>(*w1);
     w2->symmetrize();
     for (int st = 0; st < eval::P2CoreEval::kNumStages; ++st) {
         const auto& t1 = w1->stages[static_cast<size_t>(st)];
         const auto& t2 = w2->stages[static_cast<size_t>(st)];
-        assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+        P2C_CHECK(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
         for (int i = 0; i < eval::P2CoreEval::kVarStates; ++i) {
-            assert(t1.var[i] >= 1u);
+            P2C_CHECK(t1.var[i] >= 1u);
         }
     }
     std::remove(ring_p.c_str());
@@ -3159,7 +3159,7 @@ static void test_p2core_trainer() {
         std::remove(out60_p.c_str());
         {
             MmapRingBufferV2 ring;
-            assert(ring.open(ring60_p, 512, true, false));
+            P2C_CHECK(ring.open(ring60_p, 512, true, false));
             Rng64 rng(0x60C04E77ULL);
             std::vector<Sample32> singles;
             for (int g = 0; g < 8; ++g) {
@@ -3192,7 +3192,7 @@ static void test_p2core_trainer() {
             ring.close();
         }
         MmapRingBufferV2 ring_ro60;
-        assert(ring_ro60.open(ring60_p, 0, false, true));
+        P2C_CHECK(ring_ro60.open(ring60_p, 0, false, true));
         P2CoreTrainer tr60(0x602E1234ULL);
         P2CoreTrainConfig cfg60{};
         cfg60.num_threads   = 2;
@@ -3203,20 +3203,20 @@ static void test_p2core_trainer() {
         cfg60.train_sigma   = true;
         cfg60.sigma_epochs  = 1;
         const auto rep60 = tr60.train_from_ring_v2(ring_ro60, out60_p, cfg60);
-        assert(rep60.saved);
-        assert(rep60.quant_rms_discs < 0.05);
+        P2C_CHECK(rep60.saved);
+        P2C_CHECK(rep60.quant_rms_discs < 0.05);
         ring_ro60.close();
 
         auto w60 = std::make_shared<eval::P2CoreEval::Weights>();
-        assert(w60->load(out60_p) && w60->num_stages() == 60);
+        P2C_CHECK(w60->load(out60_p) && w60->num_stages() == 60);
         auto w60_sym = std::make_shared<eval::P2CoreEval::Weights>(*w60);
         w60_sym->symmetrize();
         for (int st = 0; st < 60; ++st) {
             const auto& t1 = w60->stages[static_cast<size_t>(st)];
             const auto& t2 = w60_sym->stages[static_cast<size_t>(st)];
-            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            P2C_CHECK(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
             for (int i = 0; i < eval::P2CoreEval::kVarStates; ++i) {
-                assert(t1.var[i] >= 1u);
+                P2C_CHECK(t1.var[i] >= 1u);
             }
         }
         std::remove(ring60_p.c_str());
@@ -3233,7 +3233,7 @@ static void test_p2core_trainer() {
         std::remove(out_pcg_p.c_str());
         {
             MmapRingBufferV2 ring;
-            assert(ring.open(ring_pcg_p, 1024, true, false));
+            P2C_CHECK(ring.open(ring_pcg_p, 1024, true, false));
             Rng64 rng(0xE12A0060ULL);
             std::vector<Sample32> singles;
             for (int g = 0; g < 16; ++g) {
@@ -3272,7 +3272,7 @@ static void test_p2core_trainer() {
             ring.close();
         }
         MmapRingBufferV2 ring_ro_pcg;
-        assert(ring_ro_pcg.open(ring_pcg_p, 0, false, true));
+        P2C_CHECK(ring_ro_pcg.open(ring_pcg_p, 0, false, true));
         P2CoreTrainer tr_pcg(0xE12A1234ULL);
         P2CoreTrainConfig cfg_pcg{};
         cfg_pcg.num_threads    = 2;
@@ -3291,23 +3291,23 @@ static void test_p2core_trainer() {
         cfg_pcg.train_sigma    = true;
         cfg_pcg.sigma_epochs   = 1;
         const auto rep_pcg = tr_pcg.train_from_ring_v2(ring_ro_pcg, out_pcg_p, cfg_pcg);
-        assert(rep_pcg.saved);
-        assert(std::isfinite(rep_pcg.pcg_loss_initial) && std::isfinite(rep_pcg.pcg_loss_final));
-        assert(rep_pcg.pcg_loss_final < rep_pcg.pcg_loss_initial);
-        assert(std::isfinite(rep_pcg.phase1_val.overall_mae_discs));
-        assert(rep_pcg.quant_rms_discs < 0.05);
+        P2C_CHECK(rep_pcg.saved);
+        P2C_CHECK(std::isfinite(rep_pcg.pcg_loss_initial) && std::isfinite(rep_pcg.pcg_loss_final));
+        P2C_CHECK(rep_pcg.pcg_loss_final < rep_pcg.pcg_loss_initial);
+        P2C_CHECK(std::isfinite(rep_pcg.phase1_val.overall_mae_discs));
+        P2C_CHECK(rep_pcg.quant_rms_discs < 0.05);
         ring_ro_pcg.close();
 
         auto w_pcg = std::make_shared<eval::P2CoreEval::Weights>();
-        assert(w_pcg->load(out_pcg_p) && w_pcg->num_stages() == 60);
+        P2C_CHECK(w_pcg->load(out_pcg_p) && w_pcg->num_stages() == 60);
         auto w_pcg_sym = std::make_shared<eval::P2CoreEval::Weights>(*w_pcg);
         w_pcg_sym->symmetrize();
         for (int st = 0; st < 60; ++st) {
             const auto& t1 = w_pcg->stages[static_cast<size_t>(st)];
             const auto& t2 = w_pcg_sym->stages[static_cast<size_t>(st)];
-            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            P2C_CHECK(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
             for (int i = 0; i < eval::P2CoreEval::kVarStates; ++i) {
-                assert(t1.var[i] >= 1u);
+                P2C_CHECK(t1.var[i] >= 1u);
             }
         }
         std::remove(ring_pcg_p.c_str());
@@ -3327,7 +3327,7 @@ static void test_p2core_trainer() {
 
         auto fill_ring = [](const std::string& rpath, uint64_t seed, bool mark_some_d4) {
             MmapRingBufferV2 ring;
-            assert(ring.open(rpath, 1024, true, false));
+            P2C_CHECK(ring.open(rpath, 1024, true, false));
             Rng64 rng(seed);
             std::vector<Sample32> singles;
             std::vector<std::pair<Sample32, Sample32>> pairs;
@@ -3387,8 +3387,8 @@ static void test_p2core_trainer() {
         fill_ring(ring2_p, 0xE14A2222ULL, true);
 
         MmapRingBufferV2 r1_ro, r2_ro;
-        assert(r1_ro.open(ring1_p, 0, false, true));
-        assert(r2_ro.open(ring2_p, 0, false, true));
+        P2C_CHECK(r1_ro.open(ring1_p, 0, false, true));
+        P2C_CHECK(r2_ro.open(ring2_p, 0, false, true));
 
         P2CoreV2Trainer tr_v2(0xE14A3333ULL);
         P2CoreTrainConfig cfg_v2{};
@@ -3406,29 +3406,29 @@ static void test_p2core_trainer() {
         cfg_v2.no_d4_leaf_boost     = true;
 
         const auto rep_v2 = tr_v2.train_from_ring_v2(r1_ro, out_v2, cfg_v2, &r2_ro);
-        assert(rep_v2.saved);
-        assert(rep_v2.quant_rms_discs < 0.05);
+        P2C_CHECK(rep_v2.saved);
+        P2C_CHECK(rep_v2.quant_rms_discs < 0.05);
         r1_ro.close();
         r2_ro.close();
 
         auto wv2 = std::make_shared<eval::P2CoreV2Eval::Weights>();
-        assert(wv2->load(out_v2) && wv2->num_stages() == 60);
+        P2C_CHECK(wv2->load(out_v2) && wv2->num_stages() == 60);
         auto wv2_sym = std::make_shared<eval::P2CoreV2Eval::Weights>(*wv2);
         wv2_sym->symmetrize();
         bool any_surplus_nonzero = false;
         for (int st = 0; st < 60; ++st) {
             const auto& t1 = wv2->stages[static_cast<size_t>(st)];
             const auto& t2 = wv2_sym->stages[static_cast<size_t>(st)];
-            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            P2C_CHECK(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
             for (int dp = 0; dp < eval::P2CoreV2Eval::kSurplusStates; ++dp) {
                 if (t1.surplus[dp] != 0) any_surplus_nonzero = true;
             }
             const uint8_t* vp = wv2->var_ptr(st);
             for (int i = 0; i < eval::P2CoreV2Eval::kVarStates; ++i) {
-                assert(vp[i] >= 1u);
+                P2C_CHECK(vp[i] >= 1u);
             }
         }
-        assert(any_surplus_nonzero);
+        P2C_CHECK(any_surplus_nonzero);
         std::remove(ring1_p.c_str());
         std::remove(ring2_p.c_str());
         std::remove(out_v2.c_str());
@@ -3466,19 +3466,19 @@ static void test_clean_v3_selfplay() {
         scfg.seed              = 0xE12B0001ULL;
 
         MmapRingBufferV2 ring;
-        assert(ring.open(sp_4t_p, 8192, true, false));
+        P2C_CHECK(ring.open(sp_4t_p, 8192, true, false));
         ForkQueue fq;
         const auto st = run_selfplay_dcr(ev_sp, empty_pool, nullptr, ring, &fq, scfg);
-        assert(st.games_completed == 20);
-        assert(st.samples_written > 0 && ring.size() == st.samples_written);
-        assert(st.leaf_samples == 0);
-        assert(st.ood_leaf_samples == 0);
-        assert(st.pair_count == 0);
-        assert(st.fork_starts == 0);
-        assert(fq.size() == 0);
+        P2C_CHECK(st.games_completed == 20);
+        P2C_CHECK(st.samples_written > 0 && ring.size() == st.samples_written);
+        P2C_CHECK(st.leaf_samples == 0);
+        P2C_CHECK(st.ood_leaf_samples == 0);
+        P2C_CHECK(st.pair_count == 0);
+        P2C_CHECK(st.fork_starts == 0);
+        P2C_CHECK(fq.size() == 0);
         for (uint64_t i = 0; i < ring.size(); ++i) {
             const Sample32& s = ring.at(i);
-            assert((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
+            P2C_CHECK((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
         }
         ring.close();
         std::remove(sp_4t_p.c_str());
@@ -3500,19 +3500,19 @@ static void test_clean_v3_selfplay() {
         scfg.seed              = 0xE12B0002ULL;
 
         MmapRingBufferV2 r1, r2;
-        assert(r1.open(sp_1a_p, 4096, true, false));
-        assert(r2.open(sp_1b_p, 4096, true, false));
+        P2C_CHECK(r1.open(sp_1a_p, 4096, true, false));
+        P2C_CHECK(r2.open(sp_1b_p, 4096, true, false));
         ForkQueue fq1, fq2;
         const auto st1 = run_selfplay_dcr(ev_sp, empty_pool, nullptr, r1, &fq1, scfg);
         const auto st2 = run_selfplay_dcr(ev_sp, empty_pool, nullptr, r2, &fq2, scfg);
-        assert(st1.games_completed == 8 && st2.games_completed == 8);
-        assert(st1.leaf_samples == 0 && st1.ood_leaf_samples == 0);
-        assert(r1.size() > 0 && r1.size() == r2.size());
+        P2C_CHECK(st1.games_completed == 8 && st2.games_completed == 8);
+        P2C_CHECK(st1.leaf_samples == 0 && st1.ood_leaf_samples == 0);
+        P2C_CHECK(r1.size() > 0 && r1.size() == r2.size());
         for (uint64_t i = 0; i < r1.size(); ++i) {
             const Sample32& a = r1.at(i);
             const Sample32& b = r2.at(i);
-            assert(std::memcmp(&a, &b, sizeof(Sample32)) == 0);
-            assert((a.flags & S32_IS_LEAF_RESEARCH) == 0u);
+            P2C_CHECK(std::memcmp(&a, &b, sizeof(Sample32)) == 0);
+            P2C_CHECK((a.flags & S32_IS_LEAF_RESEARCH) == 0u);
         }
         r1.close();
         r2.close();
@@ -3569,37 +3569,37 @@ static void test_clean_v4_selfplay() {
         scfg.seed                 = 0xE14B0001ULL;
 
         MmapRingBufferV2 ring;
-        assert(ring.open(sp_4t_p, 16384, true, false));
+        P2C_CHECK(ring.open(sp_4t_p, 16384, true, false));
         ForkQueue fq;
         const auto st = run_selfplay_dcr(ev_sp, empty_pool, nullptr, ring, &fq, scfg);
-        assert(st.games_completed == 30);
-        assert(st.samples_written > 0 && ring.size() >= st.samples_written);
-        assert(st.leaf_samples == 0);
-        assert(st.ood_leaf_samples == 0);
-        assert(st.pair_count > 0);
-        assert(st.fork_starts == 0);
-        assert(fq.size() == 0);
+        P2C_CHECK(st.games_completed == 30);
+        P2C_CHECK(st.samples_written > 0 && ring.size() >= st.samples_written);
+        P2C_CHECK(st.leaf_samples == 0);
+        P2C_CHECK(st.ood_leaf_samples == 0);
+        P2C_CHECK(st.pair_count > 0);
+        P2C_CHECK(st.fork_starts == 0);
+        P2C_CHECK(fq.size() == 0);
 
         uint64_t verified_pairs = 0;
         for (uint64_t i = 0; i < ring.size(); ++i) {
             const Sample32& s = ring.at(i);
-            assert((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
+            P2C_CHECK((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
             if ((i & 1ULL) == 0ULL && (i + 1ULL) < ring.size() && s.pair_salt != 0u) {
                 const Sample32& s2 = ring.at(i + 1ULL);
-                assert(s.ply == s2.ply);
-                assert(s.pair_salt == s2.pair_salt);
-                assert(s.pair_salt != 0u);
-                assert(std::abs(static_cast<int>(s.root_q_q8) - static_cast<int>(s2.root_q_q8)) >= 256);
-                assert((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
-                assert((s2.flags & S32_IS_LEAF_RESEARCH) == 0u);
-                assert((s.flags & S32_ROOT_SIGN_NEG) != 0u);
-                assert((s2.flags & S32_ROOT_SIGN_NEG) != 0u);
-                assert((s.flags & S32_PAIR_FIRST) != 0u);
-                assert((s2.flags & S32_PAIR_SECOND) != 0u);
+                P2C_CHECK(s.ply == s2.ply);
+                P2C_CHECK(s.pair_salt == s2.pair_salt);
+                P2C_CHECK(s.pair_salt != 0u);
+                P2C_CHECK(std::abs(static_cast<int>(s.root_q_q8) - static_cast<int>(s2.root_q_q8)) >= 256);
+                P2C_CHECK((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
+                P2C_CHECK((s2.flags & S32_IS_LEAF_RESEARCH) == 0u);
+                P2C_CHECK((s.flags & S32_ROOT_SIGN_NEG) != 0u);
+                P2C_CHECK((s2.flags & S32_ROOT_SIGN_NEG) != 0u);
+                P2C_CHECK((s.flags & S32_PAIR_FIRST) != 0u);
+                P2C_CHECK((s2.flags & S32_PAIR_SECOND) != 0u);
                 ++verified_pairs;
             }
         }
-        assert(verified_pairs == st.pair_count);
+        P2C_CHECK(verified_pairs == st.pair_count);
         smoke_pairs = verified_pairs;
         ring.close();
         std::remove(sp_4t_p.c_str());
@@ -3624,19 +3624,19 @@ static void test_clean_v4_selfplay() {
         scfg.seed                 = 0xE14B0002ULL;
 
         MmapRingBufferV2 r1, r2;
-        assert(r1.open(sp_1a_p, 8192, true, false));
-        assert(r2.open(sp_1b_p, 8192, true, false));
+        P2C_CHECK(r1.open(sp_1a_p, 8192, true, false));
+        P2C_CHECK(r2.open(sp_1b_p, 8192, true, false));
         ForkQueue fq1, fq2;
         const auto st1 = run_selfplay_dcr(ev_sp, empty_pool, nullptr, r1, &fq1, scfg);
         const auto st2 = run_selfplay_dcr(ev_sp, empty_pool, nullptr, r2, &fq2, scfg);
-        assert(st1.games_completed == 8 && st2.games_completed == 8);
-        assert(st1.leaf_samples == 0 && st1.ood_leaf_samples == 0);
-        assert(r1.size() > 0 && r1.size() == r2.size());
+        P2C_CHECK(st1.games_completed == 8 && st2.games_completed == 8);
+        P2C_CHECK(st1.leaf_samples == 0 && st1.ood_leaf_samples == 0);
+        P2C_CHECK(r1.size() > 0 && r1.size() == r2.size());
         for (uint64_t i = 0; i < r1.size(); ++i) {
             const Sample32& a = r1.at(i);
             const Sample32& b = r2.at(i);
-            assert(std::memcmp(&a, &b, sizeof(Sample32)) == 0);
-            assert((a.flags & S32_IS_LEAF_RESEARCH) == 0u);
+            P2C_CHECK(std::memcmp(&a, &b, sizeof(Sample32)) == 0);
+            P2C_CHECK((a.flags & S32_IS_LEAF_RESEARCH) == 0u);
         }
         r1.close();
         r2.close();
@@ -3651,10 +3651,10 @@ static void test_clean_v4_selfplay() {
 template <typename TrainerT, typename EvalT>
 static void verify_hier_map_e15a(int exp_ptypes, uint32_t exp_cp, uint32_t exp_cc, size_t exp_apats) {
         const auto hm = TrainerT::build_hier_parent_map();
-        assert(hm.num_parent_types == exp_ptypes);
-        assert(hm.C_p == exp_cp);
-        assert(hm.C_c == exp_cc);
-        assert(hm.active_parent_pats.size() == exp_apats);
+        P2C_CHECK(hm.num_parent_types == exp_ptypes);
+        P2C_CHECK(hm.C_p == exp_cp);
+        P2C_CHECK(hm.C_c == exp_cc);
+        P2C_CHECK(hm.active_parent_pats.size() == exp_apats);
 
         const auto& tbl = EvalT::tables();
         std::mt19937_64 rng(0xE15A0001ULL + exp_cp);
@@ -3690,7 +3690,7 @@ static void verify_hier_map_e15a(int exp_ptypes, uint32_t exp_cp, uint32_t exp_c
                 for (int si = 1; si < ts.num_stab; ++si) {
                     uint32_t ps = 0u;
                     for (int i = 0; i < ts.num_cells; ++i) ps += static_cast<uint32_t>(d[ts.stab_perms[si][i]]) * pow3[i];
-                    assert(std::abs(w_raw[ts.w_offset + ps] - v0) < 1e-6f);
+                    P2C_CHECK(std::abs(w_raw[ts.w_offset + ps] - v0) < 1e-6f);
                 }
             }
         }
@@ -3727,7 +3727,7 @@ static void verify_hier_map_e15a(int exp_ptypes, uint32_t exp_cp, uint32_t exp_c
             }
             max_err = std::max(max_err, std::abs(pred_pre - pred_post));
         }
-        assert(max_err < 1.0e-5);
+        P2C_CHECK(max_err < 1.0e-5);
 }
 
 static void test_p2core_v2_hier_pcg() {
@@ -3745,14 +3745,14 @@ static void test_p2core_v2_hier_pcg() {
             s.ply = static_cast<uint8_t>(ply);
             double tgt = -999.0;
             (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt, false);
-            assert(std::abs(tgt - 0.0) < 1e-12);
+            P2C_CHECK(std::abs(tgt - 0.0) < 1e-12);
         }
         double prev = 0.0;
         for (int ply = 24; ply <= 41; ++ply) {
             s.ply = static_cast<uint8_t>(ply);
             double tgt = -999.0;
             (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt, false);
-            assert(tgt > prev && tgt < 10.0);
+            P2C_CHECK(tgt > prev && tgt < 10.0);
             prev = tgt;
         }
         // E19-A continuous w_fin mode (default = true): ply < 8 -> 0, ply 8..39 strictly increasing, ply >= 40 -> 1.0
@@ -3760,40 +3760,40 @@ static void test_p2core_v2_hier_pcg() {
             s.ply = static_cast<uint8_t>(ply);
             double tgt = -999.0;
             (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt, true);
-            assert(std::abs(tgt - 0.0) < 1e-12);
+            P2C_CHECK(std::abs(tgt - 0.0) < 1e-12);
         }
         double prev_c = 0.0;
         for (int ply = 8; ply <= 39; ++ply) {
             s.ply = static_cast<uint8_t>(ply);
             double tgt = -999.0;
             (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt, true);
-            assert(tgt > prev_c && tgt < 10.0);
+            P2C_CHECK(tgt > prev_c && tgt < 10.0);
             prev_c = tgt;
         }
         s.ply = 40u;
         double tgt40 = -999.0;
         (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt40, true);
-        assert(std::abs(tgt40 - 10.0) < 1e-12);
+        P2C_CHECK(std::abs(tgt40 - 10.0) < 1e-12);
         s.ply = 42u;
         double tgt42 = -999.0;
         const double w42 = P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt42);
-        assert(std::abs(tgt42 - 10.0) < 1e-12);
+        P2C_CHECK(std::abs(tgt42 - 10.0) < 1e-12);
         s.ply = 54u;
         double tgt54 = -999.0;
         const double w54 = P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt54);
-        assert(std::abs(tgt54 - 10.0) < 1e-12);
-        assert(w42 > w54); // 1.45 vs 1.25 endgame ply weight
+        P2C_CHECK(std::abs(tgt54 - 10.0) < 1e-12);
+        P2C_CHECK(w42 > w54); // 1.45 vs 1.25 endgame ply weight
 
         // Exact & truncated overrides
         s.ply = 30u;
         s.flags = S32_OFFPOLICY_TRUNC;
         double tgt_tr = -999.0;
         (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt_tr);
-        assert(std::abs(tgt_tr - 0.0) < 1e-12);
+        P2C_CHECK(std::abs(tgt_tr - 0.0) < 1e-12);
         s.flags = S32_ENDGAME_EXACT;
         double tgt_ex = -999.0;
         (void)P2CoreV2Trainer::compute_p2core_sample_weight_and_target(s, tgt_ex);
-        assert(std::abs(tgt_ex - 10.0) < 1e-12);
+        P2C_CHECK(std::abs(tgt_ex - 10.0) < 1e-12);
     }
 
     // 2. HierParentMap verification for both v1 and v2: counts, D4 symmetry, lossless fold-back (<1e-5)
@@ -3853,9 +3853,9 @@ static void test_p2core_v2_hier_pcg() {
             xMx += static_cast<double>(x[i]) * static_cast<double>(Mx[i]);
             yMy += static_cast<double>(y[i]) * static_cast<double>(My[i]);
         }
-        assert(xMx > 0.0 && yMy > 0.0);
+        P2C_CHECK(xMx > 0.0 && yMy > 0.0);
         const double sym_rel = std::abs(xMy - yMx) / std::max(1.0, std::abs(xMy));
-        assert(sym_rel < 1.0e-5);
+        P2C_CHECK(sym_rel < 1.0e-5);
     }
 
     // 4. 60-stage P2CoreV2 Hierarchical IRLS-PCG + convex PairRank end-to-end test
@@ -3866,7 +3866,7 @@ static void test_p2core_v2_hier_pcg() {
         std::remove(out_p.c_str());
 
         MmapRingBufferV2 ring;
-        assert(ring.open(ring_p, 4096, true, false));
+        P2C_CHECK(ring.open(ring_p, 4096, true, false));
         std::mt19937_64 rng(0xE15A0003ULL);
         constexpr uint64_t kCorners = 0x8100000000000081ULL;
         auto synth_val = [&](uint64_t P, uint64_t O) -> double {
@@ -3954,22 +3954,22 @@ static void test_p2core_v2_hier_pcg() {
 
         P2CoreV2Trainer tr(hcfg.seed);
         const auto rep = tr.train_from_ring_v2(ring, out_p, hcfg);
-        assert(rep.saved);
-        assert(rep.pcg_loss_initial > 0.0 && rep.pcg_loss_final < rep.pcg_loss_initial);
-        assert(rep.quant_passed && rep.quant_rms_discs < 0.05);
-        assert(rep.phase1_val.pair_acc >= 0.60);
+        P2C_CHECK(rep.saved);
+        P2C_CHECK(rep.pcg_loss_initial > 0.0 && rep.pcg_loss_final < rep.pcg_loss_initial);
+        P2C_CHECK(rep.quant_passed && rep.quant_rms_discs < 0.05);
+        P2C_CHECK(rep.phase1_val.pair_acc >= 0.60);
 
         auto w = std::make_shared<eval::P2CoreV2Eval::Weights>();
-        assert(w->load(out_p) && w->num_stages() == 60);
+        P2C_CHECK(w->load(out_p) && w->num_stages() == 60);
         auto w_sym = std::make_shared<eval::P2CoreV2Eval::Weights>(*w);
         w_sym->symmetrize();
         for (int st = 0; st < 60; ++st) {
             const auto& t1 = w->stages[static_cast<size_t>(st)];
             const auto& t2 = w_sym->stages[static_cast<size_t>(st)];
-            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            P2C_CHECK(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
             const uint8_t* vp = w->var_ptr(st);
             for (int i = 0; i < eval::P2CoreV2Eval::kVarStates; ++i) {
-                assert(vp[i] >= 1u);
+                P2C_CHECK(vp[i] >= 1u);
             }
         }
         ring.close();
@@ -3998,18 +3998,18 @@ static void test_p2core_v2_mlp_complete() {
         std::vector<float> scratch_bt;
         mlp_gemm::gemm_nt_add_bias_scalar(M, N, K, A.data(), B_nt.data(), bias.data(), C_ref.data());
         mlp_gemm::gemm_nt_add_bias(M, N, K, A.data(), B_nt.data(), bias.data(), C_got.data(), scratch_bt);
-        for (size_t i = 0u; i < C_ref.size(); ++i) assert(std::abs(C_ref[i] - C_got[i]) < 1.0e-4f);
+        for (size_t i = 0u; i < C_ref.size(); ++i) P2C_CHECK(std::abs(C_ref[i] - C_got[i]) < 1.0e-4f);
 
         mlp_gemm::gemm_nn_scalar(M, N, K, A.data(), B_nn.data(), C_ref.data());
         mlp_gemm::gemm_nn(M, N, K, A.data(), B_nn.data(), C_got.data());
-        for (size_t i = 0u; i < C_ref.size(); ++i) assert(std::abs(C_ref[i] - C_got[i]) < 1.0e-4f);
+        for (size_t i = 0u; i < C_ref.size(); ++i) P2C_CHECK(std::abs(C_ref[i] - C_got[i]) < 1.0e-4f);
 
         std::vector<float> At(static_cast<size_t>(K) * M), C_tn_ref(static_cast<size_t>(M) * N, 0.25f);
         std::vector<float> C_tn_got = C_tn_ref;
         for (float& v : At) v = dist(rng);
         mlp_gemm::gemm_tn_accum_scalar(M, N, K, At.data(), B_nn.data(), C_tn_ref.data());
         mlp_gemm::gemm_tn_accum(M, N, K, At.data(), B_nn.data(), C_tn_got.data());
-        for (size_t i = 0u; i < C_tn_ref.size(); ++i) assert(std::abs(C_tn_ref[i] - C_tn_got[i]) < 1.0e-4f);
+        for (size_t i = 0u; i < C_tn_ref.size(); ++i) P2C_CHECK(std::abs(C_tn_ref[i] - C_tn_got[i]) < 1.0e-4f);
 
         // Finite-difference gradient check on PatternCompletionMLP (H = 16, B = 8)
         PatternCompletionMLP mlp{};
@@ -4057,7 +4057,7 @@ static void test_p2core_v2_mlp_complete() {
             const double denom = std::max(5.0e-2, std::abs(g_num) + std::abs(static_cast<double>(g_an)));
             const double rel = std::abs(g_num - static_cast<double>(g_an)) / denom;
             if (rel > max_rel) max_rel = rel;
-            assert(rel < 1.0e-3);
+            P2C_CHECK(rel < 1.0e-3);
         };
         for (size_t i = 0u; i < mlp.W1.size(); i += 17u) check_param(mlp.W1[i], gW1_an[i]);
         for (size_t i = 0u; i < mlp.b1.size(); i += 3u)  check_param(mlp.b1[i], gb1_an[i]);
@@ -4085,7 +4085,7 @@ static void test_p2core_v2_mlp_complete() {
         }
         const auto res = train_and_bake_table_mlps<eval::P2CoreV2Eval>(
             hmap, w_folded, obs, ns, 16, 2, 5, 32u, 2, 0xE15B2002ULL);
-        assert(res.train_rows > 0u && res.baked_rows > 0u);
+        P2C_CHECK(res.train_rows > 0u && res.baked_rows > 0u);
 
         std::array<uint32_t, 11> pow3{};
         pow3[0] = 1u;
@@ -4106,7 +4106,7 @@ static void test_p2core_v2_mlp_complete() {
                 for (int st = 0; st < ns; ++st) {
                     const float v0 = res.w_mlp[static_cast<size_t>(st) * C_c + cid0];
                     const float v1 = res.w_mlp[static_cast<size_t>(st) * C_c + cid1];
-                    assert(std::abs(v0 - v1) < 1.0e-6f);
+                    P2C_CHECK(std::abs(v0 - v1) < 1.0e-6f);
                 }
             }
         }
@@ -4120,25 +4120,25 @@ static void test_p2core_v2_mlp_complete() {
         const float kappa    = 12.0f;
         // n == 0: exact 100% MLP output (even when neighbor stage-smoothness makes w_folded != p_prior)
         const float v0 = P2CoreV2Trainer::tapered_deshrunk_eb(p_prior, p_prior, w_mlp, 0u, lc, true, kappa);
-        assert(std::abs(v0 - w_mlp) < 1.0e-6f);
+        P2C_CHECK(std::abs(v0 - w_mlp) < 1.0e-6f);
         const float v0_sm = P2CoreV2Trainer::tapered_deshrunk_eb(p_prior + 1.5f, p_prior, w_mlp, 0u, lc, true, 4.0f);
-        assert(std::abs(v0_sm - w_mlp) < 1.0e-6f);
+        P2C_CHECK(std::abs(v0_sm - w_mlp) < 1.0e-6f);
         // n > 32: bit-identical to w_folded
         const float w_freq = 3.1415926f;
         const float v33 = P2CoreV2Trainer::tapered_deshrunk_eb(w_freq, p_prior, w_mlp, 33u, lc, true, kappa);
-        assert(std::memcmp(&v33, &w_freq, sizeof(float)) == 0);
+        P2C_CHECK(std::memcmp(&v33, &w_freq, sizeof(float)) == 0);
         // small type: bit-identical to w_folded
         const float v_sm = P2CoreV2Trainer::tapered_deshrunk_eb(w_freq, p_prior, w_mlp, 0u, lc, false, kappa);
-        assert(std::memcmp(&v_sm, &w_freq, sizeof(float)) == 0);
+        P2C_CHECK(std::memcmp(&v_sm, &w_freq, sizeof(float)) == 0);
         // kappa == 0: bit-identical to w_folded
         const float v_k0 = P2CoreV2Trainer::tapered_deshrunk_eb(w_freq, p_prior, w_mlp, 0u, lc, true, 0.0f);
-        assert(std::memcmp(&v_k0, &w_freq, sizeof(float)) == 0);
+        P2C_CHECK(std::memcmp(&v_k0, &w_freq, sizeof(float)) == 0);
         // n == 21 (midpoint taper = 0.5)
         const float w_mid = 2.0f;
         const float v21 = P2CoreV2Trainer::tapered_deshrunk_eb(w_mid, p_prior, w_mlp, 21u, lc, true, kappa);
         const float exp_deshrunk = ((21.0f + lc) * w_mid - lc * p_prior + kappa * w_mlp) / (21.0f + kappa);
         const float exp21 = 0.5f * w_mid + 0.5f * exp_deshrunk;
-        assert(std::abs(v21 - exp21) < 1.0e-5f);
+        P2C_CHECK(std::abs(v21 - exp21) < 1.0e-5f);
     }
 
     // 4. 60-stage P2CoreV2 Hier-IRLS-PCG + --mlp-complete + 1-pass MAP PCG E2E smoke
@@ -4149,7 +4149,7 @@ static void test_p2core_v2_mlp_complete() {
         std::remove(out_p.c_str());
 
         MmapRingBufferV2 ring;
-        assert(ring.open(ring_p, 4096, true, false));
+        P2C_CHECK(ring.open(ring_p, 4096, true, false));
         std::mt19937_64 rng(0xE15B3001ULL);
         constexpr uint64_t kCorners = 0x8100000000000081ULL;
         auto synth_val = [&](uint64_t P, uint64_t O) -> double {
@@ -4212,20 +4212,20 @@ static void test_p2core_v2_mlp_complete() {
 
         P2CoreV2Trainer tr(mcfg.seed);
         const auto rep = tr.train_from_ring_v2(ring, out_p, mcfg);
-        assert(rep.saved);
-        assert(rep.quant_passed && rep.quant_rms_discs < 0.05);
+        P2C_CHECK(rep.saved);
+        P2C_CHECK(rep.quant_passed && rep.quant_rms_discs < 0.05);
 
         auto w = std::make_shared<eval::P2CoreV2Eval::Weights>();
-        assert(w->load(out_p) && w->num_stages() == 60);
+        P2C_CHECK(w->load(out_p) && w->num_stages() == 60);
         auto w_sym = std::make_shared<eval::P2CoreV2Eval::Weights>(*w);
         w_sym->symmetrize();
         for (int st = 0; st < 60; ++st) {
             const auto& t1 = w->stages[static_cast<size_t>(st)];
             const auto& t2 = w_sym->stages[static_cast<size_t>(st)];
-            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            P2C_CHECK(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
             const uint8_t* vp = w->var_ptr(st);
             for (int i = 0; i < eval::P2CoreV2Eval::kVarStates; ++i) {
-                assert(vp[i] >= 1u);
+                P2C_CHECK(vp[i] >= 1u);
             }
         }
         ring.close();
@@ -4242,13 +4242,13 @@ static void test_phase_e17_open_dag_and_clean_v5() {
     {
         const OpenDag dag6 = build_open_dag(6);
         const std::array<size_t, 7> exp_counts = {1u, 1u, 3u, 14u, 60u, 322u, 1773u};
-        assert(dag6.layers.size() == 7u);
+        P2C_CHECK(dag6.layers.size() == 7u);
         for (size_t d = 0; d < exp_counts.size(); ++d) {
-            assert(dag6.layers[d].size() == exp_counts[d]);
+            P2C_CHECK(dag6.layers[d].size() == exp_counts[d]);
         }
-        assert(dag6.total_nodes() == 2174ULL);
-        assert(dag6.leaf_nodes() == 1773ULL);
-        assert(dag6.internal_nodes() == 401ULL);
+        P2C_CHECK(dag6.total_nodes() == 2174ULL);
+        P2C_CHECK(dag6.leaf_nodes() == 1773ULL);
+        P2C_CHECK(dag6.internal_nodes() == 401ULL);
     }
 
     // Create a small randomized D4-symmetric P2CoreV2Eval for DAG labeling & clean_v5
@@ -4273,7 +4273,7 @@ static void test_phase_e17_open_dag_and_clean_v5() {
     std::remove(dag_ring_p.c_str());
     {
         MmapRingBufferV2 dag_ring;
-        assert(dag_ring.open(dag_ring_p, 8192ULL, true, false));
+        P2C_CHECK(dag_ring.open(dag_ring_p, 8192ULL, true, false));
         OpenDagConfig dcfg{};
         dcfg.max_ply          = 4;
         dcfg.leaf_depth       = 4;
@@ -4285,10 +4285,10 @@ static void test_phase_e17_open_dag_and_clean_v5() {
 
         OpenDag dag4{};
         const auto dst = generate_open_dag_ring(p2v2_ev, nullptr, dag_ring, dcfg, &dag4);
-        assert(dst.total_nodes == 79ULL);
-        assert(dst.internal_nodes == 19ULL);
-        assert(dst.leaf_nodes == 60ULL);
-        assert(dag_ring.size() >= 79ULL);
+        P2C_CHECK(dst.total_nodes == 79ULL);
+        P2C_CHECK(dst.internal_nodes == 19ULL);
+        P2C_CHECK(dst.leaf_nodes == 60ULL);
+        P2C_CHECK(dag_ring.size() >= 79ULL);
 
         // Verify exact negamax invariant val[u] == max(-val[c]) for every internal node
         for (int d = 0; d < dag4.max_ply; ++d) {
@@ -4296,13 +4296,13 @@ static void test_phase_e17_open_dag_and_clean_v5() {
             const auto& nxt_layer = dag4.layers[static_cast<size_t>(d + 1)];
             const auto& cur_edges = dag4.layer_edges[static_cast<size_t>(d)];
             for (const auto& u : cur_layer) {
-                assert(!u.is_terminal && u.edge_begin < u.edge_end);
+                P2C_CHECK(!u.is_terminal && u.edge_begin < u.edge_end);
                 int32_t expected_max = -SCORE_INF;
                 for (uint32_t ei = u.edge_begin; ei < u.edge_end; ++ei) {
                     const int32_t sc = std::clamp(-nxt_layer[cur_edges[ei].child_idx].val_score128, -SCORE_MAX, SCORE_MAX);
                     if (sc > expected_max) expected_max = sc;
                 }
-                assert(u.val_score128 == expected_max);
+                P2C_CHECK(u.val_score128 == expected_max);
             }
         }
         dag_ring.close();
@@ -4323,7 +4323,7 @@ static void test_phase_e17_open_dag_and_clean_v5() {
     DcrSelfPlayStats v5_st{};
     {
         MmapRingBufferV2 v5_ring;
-        assert(v5_ring.open(v5_ring_p, 65536ULL, true, false));
+        P2C_CHECK(v5_ring.open(v5_ring_p, 65536ULL, true, false));
         DcrSelfPlayConfig scfg{};
         scfg.num_threads          = 4;
         scfg.num_games            = 30;
@@ -4344,16 +4344,16 @@ static void test_phase_e17_open_dag_and_clean_v5() {
 
         std::vector<eval::P2CoreV2Eval> empty_pool;
         v5_st = run_selfplay_dcr(p2v2_ev, empty_pool, nullptr, v5_ring, nullptr, scfg);
-        assert(v5_st.games_completed == 30ULL);
-        assert(v5_st.leaf_samples == 0ULL && v5_st.ood_leaf_samples == 0ULL);
-        assert(v5_st.eg_ood_samples > 0ULL);
-        assert(v5_st.pair_count > 0ULL);
-        assert(v5_ring.size() > 0ULL);
+        P2C_CHECK(v5_st.games_completed == 30ULL);
+        P2C_CHECK(v5_st.leaf_samples == 0ULL && v5_st.ood_leaf_samples == 0ULL);
+        P2C_CHECK(v5_st.eg_ood_samples > 0ULL);
+        P2C_CHECK(v5_st.pair_count > 0ULL);
+        P2C_CHECK(v5_ring.size() > 0ULL);
 
         for (uint64_t i = 0; i < v5_ring.size(); ++i) {
             const Sample32& s = v5_ring.at(i);
             if (s.weight_q8 == 0u || (s.P == 0ULL && s.O == 0ULL)) continue;
-            assert(static_cast<int>(s.ply) >= 9);
+            P2C_CHECK(static_cast<int>(s.ply) >= 9);
         }
         v5_ring.close();
     }
@@ -4361,8 +4361,8 @@ static void test_phase_e17_open_dag_and_clean_v5() {
     // 1T 8-game byte-exact determinism for clean_v5
     {
         MmapRingBufferV2 r1, r2;
-        assert(r1.open(v5_det1_p, 16384ULL, true, false));
-        assert(r2.open(v5_det2_p, 16384ULL, true, false));
+        P2C_CHECK(r1.open(v5_det1_p, 16384ULL, true, false));
+        P2C_CHECK(r2.open(v5_det2_p, 16384ULL, true, false));
         DcrSelfPlayConfig dcfg{};
         dcfg.num_threads          = 1;
         dcfg.num_games            = 8;
@@ -4384,10 +4384,10 @@ static void test_phase_e17_open_dag_and_clean_v5() {
         std::vector<eval::P2CoreV2Eval> empty_pool;
         const auto s1 = run_selfplay_dcr(p2v2_ev, empty_pool, nullptr, r1, nullptr, dcfg);
         const auto s2 = run_selfplay_dcr(p2v2_ev, empty_pool, nullptr, r2, nullptr, dcfg);
-        assert(s1.samples_written == s2.samples_written);
-        assert(r1.size() == r2.size() && r1.size() > 0ULL);
+        P2C_CHECK(s1.samples_written == s2.samples_written);
+        P2C_CHECK(r1.size() == r2.size() && r1.size() > 0ULL);
         for (uint64_t i = 0; i < r1.size(); ++i) {
-            assert(std::memcmp(&r1.at(i), &r2.at(i), sizeof(Sample32)) == 0);
+            P2C_CHECK(std::memcmp(&r1.at(i), &r2.at(i), sizeof(Sample32)) == 0);
         }
         r1.close();
         r2.close();
@@ -4397,7 +4397,7 @@ static void test_phase_e17_open_dag_and_clean_v5() {
     {
         // Build a small extra ring with opening + midgame samples (including ply < 9 to exercise dag_replace_ply)
         MmapRingBufferV2 extra_ring;
-        assert(extra_ring.open(extra_ring_p, 8192ULL, true, false));
+        P2C_CHECK(extra_ring.open(extra_ring_p, 8192ULL, true, false));
         {
             std::vector<Sample32> singles;
             std::vector<std::pair<Sample32, Sample32>> pairs;
@@ -4433,8 +4433,8 @@ static void test_phase_e17_open_dag_and_clean_v5() {
         }
 
         MmapRingBufferV2 primary_ring, dag_ring;
-        assert(primary_ring.open(v5_ring_p, 0ULL, false, true));
-        assert(dag_ring.open(dag_ring_p, 0ULL, false, true));
+        P2C_CHECK(primary_ring.open(v5_ring_p, 0ULL, false, true));
+        P2C_CHECK(dag_ring.open(dag_ring_p, 0ULL, false, true));
 
         P2CoreTrainConfig tcfg{};
         tcfg.num_threads     = 2;
@@ -4453,20 +4453,20 @@ static void test_phase_e17_open_dag_and_clean_v5() {
 
         P2CoreV2Trainer tr(tcfg.seed);
         const auto rep = tr.train_from_ring_v2(primary_ring, out_p2z_p, tcfg, &extra_ring, &dag_ring);
-        assert(rep.saved);
-        assert(rep.quant_passed && rep.quant_rms_discs < 0.05);
+        P2C_CHECK(rep.saved);
+        P2C_CHECK(rep.quant_passed && rep.quant_rms_discs < 0.05);
 
         auto w = std::make_shared<eval::P2CoreV2Eval::Weights>();
-        assert(w->load(out_p2z_p) && w->num_stages() == 60);
+        P2C_CHECK(w->load(out_p2z_p) && w->num_stages() == 60);
         auto w_sym = std::make_shared<eval::P2CoreV2Eval::Weights>(*w);
         w_sym->symmetrize();
         for (int st = 0; st < 60; ++st) {
             const auto& t1 = w->stages[static_cast<size_t>(st)];
             const auto& t2 = w_sym->stages[static_cast<size_t>(st)];
-            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            P2C_CHECK(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
             const uint8_t* vp = w->var_ptr(st);
             for (int i = 0; i < eval::P2CoreV2Eval::kVarStates; ++i) {
-                assert(vp[i] >= 1u);
+                P2C_CHECK(vp[i] >= 1u);
             }
         }
         primary_ring.close();
@@ -4552,7 +4552,7 @@ static void test_phase_e19a_multiscale_pcg_and_bounded_pair() {
         for (int blk = ns; blk < total_blocks; ++blk) {
             const float* mxb = Mx.data() + static_cast<size_t>(blk) * stride;
             for (size_t j = active_len; j < stride; ++j) {
-                assert(mxb[j] == 0.0f);
+                P2C_CHECK(mxb[j] == 0.0f);
             }
         }
 
@@ -4563,9 +4563,9 @@ static void test_phase_e19a_multiscale_pcg_and_bounded_pair() {
             xMx += static_cast<double>(x[i]) * static_cast<double>(Mx[i]);
             yMy += static_cast<double>(y[i]) * static_cast<double>(My[i]);
         }
-        assert(xMx > 0.0 && yMy > 0.0);
+        P2C_CHECK(xMx > 0.0 && yMy > 0.0);
         const double sym_rel = std::abs(xMy - yMx) / std::max(1.0, std::abs(xMy));
-        assert(sym_rel < 1.0e-5);
+        P2C_CHECK(sym_rel < 1.0e-5);
     }
 
     // 2. Target-Calibrated Bounded PairRank gradient & boundary check
@@ -4577,7 +4577,7 @@ static void test_phase_e19a_multiscale_pcg_and_bounded_pair() {
 
         float l0 = 0.0f, g0 = 0.0f, h0 = 0.0f;
         P2CoreV2Trainer::eval_bounded_pair_loss(dy_t, dy_t, pw, delta, over_eps, l0, g0, h0);
-        assert(std::abs(l0) < 1.0e-7f && std::abs(g0) < 1.0e-7f && h0 > 0.0f);
+        P2C_CHECK(std::abs(l0) < 1.0e-7f && std::abs(g0) < 1.0e-7f && h0 > 0.0f);
 
         const float test_diffs[4] = {-5.0f, -1.0f, 0.75f, 4.5f};
         const float eps = 1.0e-3f;
@@ -4585,15 +4585,15 @@ static void test_phase_e19a_multiscale_pcg_and_bounded_pair() {
             const float m = dy_t + diff;
             float lc = 0.0f, gc = 0.0f, hc = 0.0f;
             P2CoreV2Trainer::eval_bounded_pair_loss(m, dy_t, pw, delta, over_eps, lc, gc, hc);
-            assert(hc > 0.0f);
-            if (diff < 0.0f) assert(gc < 0.0f);
-            if (diff > 0.0f) assert(gc > 0.0f && gc < pw * delta);
+            P2C_CHECK(hc > 0.0f);
+            if (diff < 0.0f) P2C_CHECK(gc < 0.0f);
+            if (diff > 0.0f) P2C_CHECK(gc > 0.0f && gc < pw * delta);
             float lp = 0.0f, gp = 0.0f, hp = 0.0f;
             float lm = 0.0f, gm = 0.0f, hm_v = 0.0f;
             P2CoreV2Trainer::eval_bounded_pair_loss(m + eps, dy_t, pw, delta, over_eps, lp, gp, hp);
             P2CoreV2Trainer::eval_bounded_pair_loss(m - eps, dy_t, pw, delta, over_eps, lm, gm, hm_v);
             const float num_g = (lp - lm) / (2.0f * eps);
-            assert(std::abs(num_g - gc) < 2.0e-3f);
+            P2C_CHECK(std::abs(num_g - gc) < 2.0e-3f);
         }
     }
 
@@ -4619,7 +4619,7 @@ static void test_phase_e19a_multiscale_pcg_and_bounded_pair() {
 
         auto fill_ring = [&](const std::string& path, uint64_t seed, int n_games, int min_ply, int max_ply, bool with_pairs) {
             MmapRingBufferV2 r;
-            assert(r.open(path, 8192, true, false));
+            P2C_CHECK(r.open(path, 8192, true, false));
             Rng64 rng(seed);
             std::vector<Sample32> singles;
             std::vector<std::pair<Sample32, Sample32>> pairs;
@@ -4684,10 +4684,10 @@ static void test_phase_e19a_multiscale_pcg_and_bounded_pair() {
         fill_ring(rd_p,  0xE19A0004ULL, 12, 0, 9,  true);
 
         MmapRingBufferV2 r1, r2, r2b, rd;
-        assert(r1.open(r1_p, 0ULL, false, true));
-        assert(r2.open(r2_p, 0ULL, false, true));
-        assert(r2b.open(r2b_p, 0ULL, false, true));
-        assert(rd.open(rd_p, 0ULL, false, true));
+        P2C_CHECK(r1.open(r1_p, 0ULL, false, true));
+        P2C_CHECK(r2.open(r2_p, 0ULL, false, true));
+        P2C_CHECK(r2b.open(r2b_p, 0ULL, false, true));
+        P2C_CHECK(rd.open(rd_p, 0ULL, false, true));
 
         P2CoreTrainConfig tcfg{};
         tcfg.num_threads       = 2;
@@ -4711,20 +4711,20 @@ static void test_phase_e19a_multiscale_pcg_and_bounded_pair() {
 
         P2CoreV2Trainer tr(tcfg.seed);
         const auto rep = tr.train_from_ring_v2(r1, out_p, tcfg, &r2, &rd, &r2b);
-        assert(rep.saved);
-        assert(rep.quant_passed && rep.quant_rms_discs < 0.05);
+        P2C_CHECK(rep.saved);
+        P2C_CHECK(rep.quant_passed && rep.quant_rms_discs < 0.05);
 
         auto w = std::make_shared<eval::P2CoreV2Eval::Weights>();
-        assert(w->load(out_p) && w->num_stages() == 60);
+        P2C_CHECK(w->load(out_p) && w->num_stages() == 60);
         auto w_sym = std::make_shared<eval::P2CoreV2Eval::Weights>(*w);
         w_sym->symmetrize();
         for (int st = 0; st < 60; ++st) {
             const auto& t1 = w->stages[static_cast<size_t>(st)];
             const auto& t2 = w_sym->stages[static_cast<size_t>(st)];
-            assert(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
+            P2C_CHECK(std::memcmp(t1.w, t2.w, sizeof(t1.w)) == 0);
             const uint8_t* vp = w->var_ptr(st);
             for (int i = 0; i < eval::P2CoreV2Eval::kVarStates; ++i) {
-                assert(vp[i] >= 1u);
+                P2C_CHECK(vp[i] >= 1u);
             }
         }
 
@@ -4765,7 +4765,7 @@ void test_phase_e19b_clean_v6_tabularasa() {
     // 1. 4T 40-game clean_v6 test: pool + fork + mid_ood + pv_leaf + eg_ood(even/odd) + pair
     {
         MmapRingBufferV2 ring;
-        assert(ring.open(ring_4t_p, 65536ULL, true, false));
+        P2C_CHECK(ring.open(ring_4t_p, 65536ULL, true, false));
 
         DcrSelfPlayConfig dcfg{};
         dcfg.num_threads          = 4;
@@ -4795,26 +4795,26 @@ void test_phase_e19b_clean_v6_tabularasa() {
 
         ForkQueue fork_q;
         const auto st = run_selfplay_dcr(champ_ev, pool, nullptr, ring, &fork_q, dcfg);
-        assert(st.games_completed == 40ULL);
-        assert(st.samples_written > 0ULL);
-        assert(st.pool_games > 0ULL);
-        assert(st.fork_starts > 0ULL);
-        assert(st.ood_leaf_samples > 0ULL);
-        assert(st.leaf_samples > 0ULL);
-        assert(st.eg_ood_samples > 0ULL);
-        assert(st.pair_count > 0ULL);
+        P2C_CHECK(st.games_completed == 40ULL);
+        P2C_CHECK(st.samples_written > 0ULL);
+        P2C_CHECK(st.pool_games > 0ULL);
+        P2C_CHECK(st.fork_starts > 0ULL);
+        P2C_CHECK(st.ood_leaf_samples > 0ULL);
+        P2C_CHECK(st.leaf_samples > 0ULL);
+        P2C_CHECK(st.eg_ood_samples > 0ULL);
+        P2C_CHECK(st.pair_count > 0ULL);
 
         uint64_t eg_ood_even = 0, eg_ood_odd = 0;
         for (uint64_t i = 0; i < ring.size(); ++i) {
             const Sample32& s = ring.at(i);
-            assert(s.ply >= 9u);
-            assert((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
+            P2C_CHECK(s.ply >= 9u);
+            P2C_CHECK((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
             if ((s.flags & (S32_ENDGAME_EXACT | S32_IS_FORK)) == (S32_ENDGAME_EXACT | S32_IS_FORK)) {
                 if ((s.ply & 1u) == 0u) ++eg_ood_even;
                 else ++eg_ood_odd;
             }
         }
-        assert(eg_ood_even > 0ULL && eg_ood_odd > 0ULL);
+        P2C_CHECK(eg_ood_even > 0ULL && eg_ood_odd > 0ULL);
         ring.close();
         std::remove(ring_4t_p.c_str());
 
@@ -4834,8 +4834,8 @@ void test_phase_e19b_clean_v6_tabularasa() {
     // 2. 1T 8-game byte-exact determinism with pool + fork queue
     {
         MmapRingBufferV2 r1, r2;
-        assert(r1.open(ring_1a_p, 16384ULL, true, false));
-        assert(r2.open(ring_1b_p, 16384ULL, true, false));
+        P2C_CHECK(r1.open(ring_1a_p, 16384ULL, true, false));
+        P2C_CHECK(r2.open(ring_1b_p, 16384ULL, true, false));
 
         DcrSelfPlayConfig dcfg{};
         dcfg.num_threads          = 1;
@@ -4866,12 +4866,12 @@ void test_phase_e19b_clean_v6_tabularasa() {
         ForkQueue fq1, fq2;
         const auto s1 = run_selfplay_dcr(champ_ev, pool, nullptr, r1, &fq1, dcfg);
         const auto s2 = run_selfplay_dcr(champ_ev, pool, nullptr, r2, &fq2, dcfg);
-        assert(s1.samples_written == s2.samples_written);
-        assert(s1.pool_games == s2.pool_games);
-        assert(s1.fork_starts == s2.fork_starts);
-        assert(r1.size() == r2.size() && r1.size() > 0ULL);
+        P2C_CHECK(s1.samples_written == s2.samples_written);
+        P2C_CHECK(s1.pool_games == s2.pool_games);
+        P2C_CHECK(s1.fork_starts == s2.fork_starts);
+        P2C_CHECK(r1.size() == r2.size() && r1.size() > 0ULL);
         for (uint64_t i = 0; i < r1.size(); ++i) {
-            assert(std::memcmp(&r1.at(i), &r2.at(i), sizeof(Sample32)) == 0);
+            P2C_CHECK(std::memcmp(&r1.at(i), &r2.at(i), sizeof(Sample32)) == 0);
         }
         r1.close();
         r2.close();
@@ -4892,7 +4892,7 @@ void test_phase_e19c_adamw_4t_determinism() {
 
     auto fill_ring = [](const std::string& path, uint64_t seed, int n_games, bool with_pairs) {
         MmapRingBufferV2 r;
-        assert(r.open(path, 16384ULL, true, false));
+        P2C_CHECK(r.open(path, 16384ULL, true, false));
         std::vector<Sample32> singles;
         std::vector<std::pair<Sample32, Sample32>> pairs;
         Rng64 rng(seed);
@@ -4957,9 +4957,9 @@ void test_phase_e19c_adamw_4t_determinism() {
     fill_ring(r2b_p, 0xE19C0003ULL, 14, true);
 
     MmapRingBufferV2 r1, r2, r2b;
-    assert(r1.open(r1_p, 0ULL, false, true));
-    assert(r2.open(r2_p, 0ULL, false, true));
-    assert(r2b.open(r2b_p, 0ULL, false, true));
+    P2C_CHECK(r1.open(r1_p, 0ULL, false, true));
+    P2C_CHECK(r2.open(r2_p, 0ULL, false, true));
+    P2C_CHECK(r2b.open(r2b_p, 0ULL, false, true));
 
     auto make_cfg = [](int nthreads, float extra2_w) {
         P2CoreTrainConfig c{};
@@ -4980,62 +4980,62 @@ void test_phase_e19c_adamw_4t_determinism() {
 
     P2CoreV2Trainer tr_1t(0xE19C6001ULL);
     const auto rep_1t = tr_1t.train_from_ring_v2(r1, out_1t, make_cfg(1, 0.55f), &r2, nullptr, &r2b);
-    assert(rep_1t.saved);
-    assert(rep_1t.quant_passed && rep_1t.quant_rms_discs < 0.05);
+    P2C_CHECK(rep_1t.saved);
+    P2C_CHECK(rep_1t.quant_passed && rep_1t.quant_rms_discs < 0.05);
 
     P2CoreV2Trainer tr_4t(0xE19C6001ULL);
     const auto rep_4t = tr_4t.train_from_ring_v2(r1, out_4t, make_cfg(4, 0.55f), &r2, nullptr, &r2b);
-    assert(rep_4t.saved);
-    assert(rep_4t.quant_passed && rep_4t.quant_rms_discs < 0.05);
+    P2C_CHECK(rep_4t.saved);
+    P2C_CHECK(rep_4t.quant_passed && rep_4t.quant_rms_discs < 0.05);
 
     const double mae_diff = std::abs(rep_1t.phase1_val.overall_mae_discs - rep_4t.phase1_val.overall_mae_discs);
-    assert(mae_diff < 1.0e-6);
+    P2C_CHECK(mae_diff < 1.0e-6);
 
     // 1. Byte-for-byte equality of exported .p2z files
     auto read_file_bytes = [](const std::string& p) {
         std::ifstream ifs(p, std::ios::binary | std::ios::ate);
-        assert(ifs.good());
+        P2C_CHECK(ifs.good());
         const auto sz = ifs.tellg();
-        assert(sz > 0);
+        P2C_CHECK(sz > 0);
         ifs.seekg(0, std::ios::beg);
         std::vector<uint8_t> buf(static_cast<size_t>(sz));
-        assert(ifs.read(reinterpret_cast<char*>(buf.data()), sz).good());
+        P2C_CHECK(ifs.read(reinterpret_cast<char*>(buf.data()), sz).good());
         return buf;
     };
     const auto bytes_1t = read_file_bytes(out_1t);
     const auto bytes_4t = read_file_bytes(out_4t);
-    assert(bytes_1t.size() == bytes_4t.size());
-    assert(std::memcmp(bytes_1t.data(), bytes_4t.data(), bytes_1t.size()) == 0);
+    P2C_CHECK(bytes_1t.size() == bytes_4t.size());
+    P2C_CHECK(std::memcmp(bytes_1t.data(), bytes_4t.data(), bytes_1t.size()) == 0);
 
     // 2. Verify every stage field (w, surplus, linear_bias, var), D4 symmetry, and var > 0
     auto w1 = std::make_shared<eval::P2CoreV2Eval::Weights>();
     auto w4 = std::make_shared<eval::P2CoreV2Eval::Weights>();
-    assert(w1->load(out_1t) && w1->num_stages() == 60);
-    assert(w4->load(out_4t) && w4->num_stages() == 60);
+    P2C_CHECK(w1->load(out_1t) && w1->num_stages() == 60);
+    P2C_CHECK(w4->load(out_4t) && w4->num_stages() == 60);
     auto w4_sym = std::make_shared<eval::P2CoreV2Eval::Weights>(*w4);
     w4_sym->symmetrize();
     for (int st = 0; st < 60; ++st) {
         const auto& s1 = w1->stages[static_cast<size_t>(st)];
         const auto& s4 = w4->stages[static_cast<size_t>(st)];
         const auto& ss = w4_sym->stages[static_cast<size_t>(st)];
-        assert(s1.linear_bias == s4.linear_bias);
-        assert(std::memcmp(s1.w, s4.w, sizeof(s1.w)) == 0);
-        assert(std::memcmp(s1.surplus, s4.surplus, sizeof(s1.surplus)) == 0);
-        assert(std::memcmp(s4.w, ss.w, sizeof(s4.w)) == 0);
+        P2C_CHECK(s1.linear_bias == s4.linear_bias);
+        P2C_CHECK(std::memcmp(s1.w, s4.w, sizeof(s1.w)) == 0);
+        P2C_CHECK(std::memcmp(s1.surplus, s4.surplus, sizeof(s1.surplus)) == 0);
+        P2C_CHECK(std::memcmp(s4.w, ss.w, sizeof(s4.w)) == 0);
         const uint8_t* v1 = w1->var_ptr(st);
         const uint8_t* v4 = w4->var_ptr(st);
-        assert(std::memcmp(v1, v4, eval::P2CoreV2Eval::kVarStates) == 0);
+        P2C_CHECK(std::memcmp(v1, v4, eval::P2CoreV2Eval::kVarStates) == 0);
         for (int i = 0; i < eval::P2CoreV2Eval::kVarStates; ++i) {
-            assert(v4[i] >= 1u);
+            P2C_CHECK(v4[i] >= 1u);
         }
     }
 
     // 3. Verify extra2_weight actually takes effect
     P2CoreV2Trainer tr_ew(0xE19C6001ULL);
     const auto rep_ew = tr_ew.train_from_ring_v2(r1, out_ew, make_cfg(4, 1.50f), &r2, nullptr, &r2b);
-    assert(rep_ew.saved);
+    P2C_CHECK(rep_ew.saved);
     const auto bytes_ew = read_file_bytes(out_ew);
-    assert(bytes_ew != bytes_4t);
+    P2C_CHECK(bytes_ew != bytes_4t);
 
     r1.close(); r2.close(); r2b.close();
     std::remove(r1_p.c_str());
@@ -5060,16 +5060,16 @@ static void test_phase_e20_p2core_v3_trainers() {
     // Verify HierParentMap v3 structural invariants
     {
         const auto hp = P2CoreV3Trainer::build_hier_parent_map();
-        assert(hp.active_parent_pats.size() == 46u);
-        assert(hp.num_parent_types == 11);
-        assert(hp.C_p == 40257u);
-        assert(hp.C_c == 423225u);
+        P2C_CHECK(hp.active_parent_pats.size() == 46u);
+        P2C_CHECK(hp.num_parent_types == 11);
+        P2C_CHECK(hp.C_p == 40257u);
+        P2C_CHECK(hp.C_c == 423225u);
     }
 
     // Build synthetic V2 ring with singles + pairs across all plies
     {
         MmapRingBufferV2 r;
-        assert(r.open(r_p, 8192ULL, true));
+        P2C_CHECK(r.open(r_p, 8192ULL, true));
         std::vector<Sample32> singles;
         std::vector<std::pair<Sample32, Sample32>> pairs;
         struct Rng {
@@ -5140,16 +5140,16 @@ static void test_phase_e20_p2core_v3_trainers() {
     }
 
     MmapRingBufferV2 ring;
-    assert(ring.open(r_p, 0ULL, false, true));
+    P2C_CHECK(ring.open(r_p, 0ULL, false, true));
 
     auto read_file_bytes = [](const std::string& p) {
         std::ifstream ifs(p, std::ios::binary | std::ios::ate);
-        assert(ifs.good());
+        P2C_CHECK(ifs.good());
         const auto sz = ifs.tellg();
-        assert(sz > 0);
+        P2C_CHECK(sz > 0);
         ifs.seekg(0, std::ios::beg);
         std::vector<uint8_t> buf(static_cast<size_t>(sz));
-        assert(ifs.read(reinterpret_cast<char*>(buf.data()), sz).good());
+        P2C_CHECK(ifs.read(reinterpret_cast<char*>(buf.data()), sz).good());
         return buf;
     };
 
@@ -5171,35 +5171,35 @@ static void test_phase_e20_p2core_v3_trainers() {
 
     P2CoreV3Trainer tr1(0xE20A0001ULL);
     const auto rep1 = tr1.train_from_ring_v2(ring, out_1t, make_adamw_cfg(1));
-    assert(rep1.saved);
-    assert(rep1.quant_passed && rep1.quant_rms_discs < 0.28);
+    P2C_CHECK(rep1.saved);
+    P2C_CHECK(rep1.quant_passed && rep1.quant_rms_discs < 0.28);
 
     P2CoreV3Trainer tr4(0xE20A0001ULL);
     const auto rep4 = tr4.train_from_ring_v2(ring, out_4t, make_adamw_cfg(4));
-    assert(rep4.saved);
-    assert(rep4.quant_passed && rep4.quant_rms_discs < 0.28);
-    assert(std::abs(rep1.phase1_val.overall_mae_discs - rep4.phase1_val.overall_mae_discs) < 1.0e-6);
-    assert(std::abs(rep1.phase2_val.overall_mae_discs - rep4.phase2_val.overall_mae_discs) < 1.0e-6);
+    P2C_CHECK(rep4.saved);
+    P2C_CHECK(rep4.quant_passed && rep4.quant_rms_discs < 0.28);
+    P2C_CHECK(std::abs(rep1.phase1_val.overall_mae_discs - rep4.phase1_val.overall_mae_discs) < 1.0e-6);
+    P2C_CHECK(std::abs(rep1.phase2_val.overall_mae_discs - rep4.phase2_val.overall_mae_discs) < 1.0e-6);
 
     const auto b1 = read_file_bytes(out_1t);
     const auto b4 = read_file_bytes(out_4t);
-    assert(b1.size() == b4.size() && std::memcmp(b1.data(), b4.data(), b1.size()) == 0);
+    P2C_CHECK(b1.size() == b4.size() && std::memcmp(b1.data(), b4.data(), b1.size()) == 0);
 
     // Reloaded weights: D4 symmetry + var >= 1
     {
         auto w = std::make_shared<P2CoreV3Eval::Weights>();
-        assert(w->load(out_4t) && w->num_stages() == 60);
+        P2C_CHECK(w->load(out_4t) && w->num_stages() == 60);
         auto w_sym = std::make_shared<P2CoreV3Eval::Weights>(*w);
         w_sym->symmetrize();
         for (int st = 0; st < 60; ++st) {
             const auto& s4 = w->stages[static_cast<size_t>(st)];
             const auto& ss = w_sym->stages[static_cast<size_t>(st)];
-            assert(std::memcmp(s4.w_i8, ss.w_i8, sizeof(s4.w_i8)) == 0);
-            assert(std::memcmp(s4.w_i16, ss.w_i16, sizeof(s4.w_i16)) == 0);
-            assert(std::memcmp(s4.parity_lut, ss.parity_lut, sizeof(s4.parity_lut)) == 0);
+            P2C_CHECK(std::memcmp(s4.w_i8, ss.w_i8, sizeof(s4.w_i8)) == 0);
+            P2C_CHECK(std::memcmp(s4.w_i16, ss.w_i16, sizeof(s4.w_i16)) == 0);
+            P2C_CHECK(std::memcmp(s4.parity_lut, ss.parity_lut, sizeof(s4.parity_lut)) == 0);
             const uint8_t* vp = w->var_ptr(st);
             for (int i = 0; i < P2CoreV3Eval::kVarStates; ++i) {
-                assert(vp[i] >= 1u);
+                P2C_CHECK(vp[i] >= 1u);
             }
         }
     }
@@ -5224,18 +5224,18 @@ static void test_phase_e20_p2core_v3_trainers() {
 
         P2CoreV3Trainer tr_pcg(c.seed);
         const auto rep_pcg = tr_pcg.train_from_ring_v2(ring, out_pcg, c);
-        assert(rep_pcg.saved);
-        assert(rep_pcg.quant_passed && rep_pcg.quant_rms_discs < 0.28);
+        P2C_CHECK(rep_pcg.saved);
+        P2C_CHECK(rep_pcg.quant_passed && rep_pcg.quant_rms_discs < 0.28);
 
         auto wp = std::make_shared<P2CoreV3Eval::Weights>();
-        assert(wp->load(out_pcg) && wp->num_stages() == 60);
+        P2C_CHECK(wp->load(out_pcg) && wp->num_stages() == 60);
         auto wp_sym = std::make_shared<P2CoreV3Eval::Weights>(*wp);
         wp_sym->symmetrize();
         for (int st = 0; st < 60; ++st) {
-            assert(std::memcmp(wp->stages[static_cast<size_t>(st)].w_i8,
+            P2C_CHECK(std::memcmp(wp->stages[static_cast<size_t>(st)].w_i8,
                                wp_sym->stages[static_cast<size_t>(st)].w_i8,
                                sizeof(wp->stages[0].w_i8)) == 0);
-            assert(std::memcmp(wp->stages[static_cast<size_t>(st)].w_i16,
+            P2C_CHECK(std::memcmp(wp->stages[static_cast<size_t>(st)].w_i16,
                                wp_sym->stages[static_cast<size_t>(st)].w_i16,
                                sizeof(wp->stages[0].w_i16)) == 0);
         }
@@ -5266,7 +5266,7 @@ static void test_phase_e22a_p2core_v3_qat_and_stage_shifts() {
 
     {
         MmapRingBufferV2 r;
-        assert(r.open(r_p, 8192ULL, true));
+        P2C_CHECK(r.open(r_p, 8192ULL, true));
         Rng64 rng(0xE22A2026ULL);
         std::vector<Sample32> singles;
         std::vector<std::pair<Sample32, Sample32>> pairs;
@@ -5339,16 +5339,16 @@ static void test_phase_e22a_p2core_v3_qat_and_stage_shifts() {
     }
 
     MmapRingBufferV2 ring;
-    assert(ring.open(r_p, 0ULL, false, true));
+    P2C_CHECK(ring.open(r_p, 0ULL, false, true));
 
     auto read_file_bytes = [](const std::string& p) {
         std::ifstream ifs(p, std::ios::binary | std::ios::ate);
-        assert(ifs.good());
+        P2C_CHECK(ifs.good());
         const auto sz = ifs.tellg();
-        assert(sz > 0);
+        P2C_CHECK(sz > 0);
         ifs.seekg(0, std::ios::beg);
         std::vector<uint8_t> buf(static_cast<size_t>(sz));
-        assert(ifs.read(reinterpret_cast<char*>(buf.data()), sz).good());
+        P2C_CHECK(ifs.read(reinterpret_cast<char*>(buf.data()), sz).good());
         return buf;
     };
 
@@ -5379,49 +5379,49 @@ static void test_phase_e22a_p2core_v3_qat_and_stage_shifts() {
     // 1. PTQ baseline (--no-qat --no-qat-stage-shifts) on PCG
     P2CoreV3Trainer tr_ptq(0xE22A0001ULL);
     const auto rep_ptq = tr_ptq.train_from_ring_v2(ring, out_ptq, make_cfg(4, true, false, false));
-    assert(rep_ptq.saved && rep_ptq.quant_passed);
-    assert(rep_ptq.avg_shift_a == 7.0 && rep_ptq.avg_shift_b == 6.0 && rep_ptq.avg_shift_c == 6.0);
-    assert(rep_ptq.quant_val.count > 0 && rep_ptq.quant_val.overall_mae_discs > 0.0);
+    P2C_CHECK(rep_ptq.saved && rep_ptq.quant_passed);
+    P2C_CHECK(rep_ptq.avg_shift_a == 7.0 && rep_ptq.avg_shift_b == 6.0 && rep_ptq.avg_shift_c == 6.0);
+    P2C_CHECK(rep_ptq.quant_val.count > 0 && rep_ptq.quant_val.overall_mae_discs > 0.0);
 
     // 2. QAT + stage shifts on PCG: lower QuantRMS, finer shifts, valid QuantVal
     P2CoreV3Trainer tr_q4(0xE22A0001ULL);
     const auto rep_q4 = tr_q4.train_from_ring_v2(ring, out_q4, make_cfg(4, true, true, true));
-    assert(rep_q4.saved && rep_q4.quant_passed);
-    assert(rep_q4.quant_rms_discs < rep_ptq.quant_rms_discs);
-    assert(rep_q4.quant_rms_discs < 0.15);
-    assert(rep_q4.avg_shift_a < 7.0 || rep_q4.avg_shift_c < 6.0);
-    assert(rep_q4.quant_val.count == rep_ptq.quant_val.count && rep_q4.quant_val.overall_mae_discs > 0.0);
+    P2C_CHECK(rep_q4.saved && rep_q4.quant_passed);
+    P2C_CHECK(rep_q4.quant_rms_discs < rep_ptq.quant_rms_discs);
+    P2C_CHECK(rep_q4.quant_rms_discs < 0.15);
+    P2C_CHECK(rep_q4.avg_shift_a < 7.0 || rep_q4.avg_shift_c < 6.0);
+    P2C_CHECK(rep_q4.quant_val.count == rep_ptq.quant_val.count && rep_q4.quant_val.overall_mae_discs > 0.0);
 
     // 3. QAT + stage shifts: 1T vs 4T byte-for-byte determinism (AdamW + Phase 1.5 QAT + shifts)
     P2CoreV3Trainer tr_a1(0xE22A0001ULL);
     const auto rep_a1 = tr_a1.train_from_ring_v2(ring, out_a1, make_cfg(1, false, true, true));
-    assert(rep_a1.saved && rep_a1.quant_passed);
+    P2C_CHECK(rep_a1.saved && rep_a1.quant_passed);
     P2CoreV3Trainer tr_a4(0xE22A0001ULL);
     const auto rep_a4 = tr_a4.train_from_ring_v2(ring, out_a4, make_cfg(4, false, true, true));
-    assert(rep_a4.saved && rep_a4.quant_passed);
-    assert(std::abs(rep_a1.quant_val.overall_mae_discs - rep_a4.quant_val.overall_mae_discs) < 1.0e-12);
-    assert(rep_a1.avg_shift_a == rep_a4.avg_shift_a && rep_a1.avg_shift_b == rep_a4.avg_shift_b && rep_a1.avg_shift_c == rep_a4.avg_shift_c);
+    P2C_CHECK(rep_a4.saved && rep_a4.quant_passed);
+    P2C_CHECK(std::abs(rep_a1.quant_val.overall_mae_discs - rep_a4.quant_val.overall_mae_discs) < 1.0e-12);
+    P2C_CHECK(rep_a1.avg_shift_a == rep_a4.avg_shift_a && rep_a1.avg_shift_b == rep_a4.avg_shift_b && rep_a1.avg_shift_c == rep_a4.avg_shift_c);
 
     const auto b1 = read_file_bytes(out_a1);
     const auto b4 = read_file_bytes(out_a4);
-    assert(b1.size() == b4.size() && std::memcmp(b1.data(), b4.data(), b1.size()) == 0);
+    P2C_CHECK(b1.size() == b4.size() && std::memcmp(b1.data(), b4.data(), b1.size()) == 0);
     (void)out_q1;
 
     // Reloaded weights: valid shift range [4, 7] and exact D4 symmetry
     {
         auto w = std::make_shared<P2CoreV3Eval::Weights>();
-        assert(w->load(out_q4) && w->num_stages() == 60);
+        P2C_CHECK(w->load(out_q4) && w->num_stages() == 60);
         auto w_sym = std::make_shared<P2CoreV3Eval::Weights>(*w);
         w_sym->symmetrize();
         for (int st = 0; st < 60; ++st) {
             const auto& s4 = w->stages[static_cast<size_t>(st)];
             const auto& ss = w_sym->stages[static_cast<size_t>(st)];
-            assert(s4.stage_shift_a >= 4u && s4.stage_shift_a <= 7u);
-            assert(s4.stage_shift_b >= 4u && s4.stage_shift_b <= 7u);
-            assert(s4.stage_shift_c >= 4u && s4.stage_shift_c <= 7u);
-            assert(std::memcmp(s4.w_i8, ss.w_i8, sizeof(s4.w_i8)) == 0);
-            assert(std::memcmp(s4.w_i16, ss.w_i16, sizeof(s4.w_i16)) == 0);
-            assert(std::memcmp(s4.parity_lut, ss.parity_lut, sizeof(s4.parity_lut)) == 0);
+            P2C_CHECK(s4.stage_shift_a >= 4u && s4.stage_shift_a <= 7u);
+            P2C_CHECK(s4.stage_shift_b >= 4u && s4.stage_shift_b <= 7u);
+            P2C_CHECK(s4.stage_shift_c >= 4u && s4.stage_shift_c <= 7u);
+            P2C_CHECK(std::memcmp(s4.w_i8, ss.w_i8, sizeof(s4.w_i8)) == 0);
+            P2C_CHECK(std::memcmp(s4.w_i16, ss.w_i16, sizeof(s4.w_i16)) == 0);
+            P2C_CHECK(std::memcmp(s4.parity_lut, ss.parity_lut, sizeof(s4.parity_lut)) == 0);
         }
     }
 
@@ -5435,6 +5435,8 @@ static void test_phase_e22a_p2core_v3_qat_and_stage_shifts() {
     std::remove(out_ptq.c_str());
     std::remove(out_q1.c_str());
     std::remove(out_q4.c_str());
+    std::remove(out_a1.c_str());
+    std::remove(out_a4.c_str());
 }
 
 static void test_p1_ring_wrap_and_eofm_p2zero() {
@@ -5445,7 +5447,7 @@ static void test_p1_ring_wrap_and_eofm_p2zero() {
         std::remove(v1_p.c_str());
         {
             MmapRingBuffer r1;
-            assert(r1.open(v1_p, 32ULL, true));
+            P2C_CHECK(r1.open(v1_p, 32ULL, true));
             std::vector<TrainingSample> gs(3);
             for (size_t i = 0; i < gs.size(); ++i) {
                 gs[i].P = 0x100ULL + i;
@@ -5457,14 +5459,14 @@ static void test_p1_ring_wrap_and_eofm_p2zero() {
         }
         {
             MmapRingBuffer r_bad;
-            assert(!r_bad.open(v1_p, 64ULL, false)); // mismatch must fail cleanly
+            P2C_CHECK(!r_bad.open(v1_p, 64ULL, false)); // mismatch must fail cleanly
         }
         {
             MmapRingBuffer r_auto;
-            assert(r_auto.open(v1_p, 0ULL, false)); // capacity auto-inference
-            assert(r_auto.capacity() == 32ULL);
-            assert(r_auto.size() == 3ULL);
-            assert(r_auto.at(0).P == 0x100ULL && r_auto.at(2).P == 0x102ULL);
+            P2C_CHECK(r_auto.open(v1_p, 0ULL, false)); // capacity auto-inference
+            P2C_CHECK(r_auto.capacity() == 32ULL);
+            P2C_CHECK(r_auto.size() == 3ULL);
+            P2C_CHECK(r_auto.at(0).P == 0x100ULL && r_auto.at(2).P == 0x102ULL);
             r_auto.close();
         }
         std::remove(v1_p.c_str());
@@ -5474,7 +5476,7 @@ static void test_p1_ring_wrap_and_eofm_p2zero() {
         std::remove(v2_p.c_str());
         {
             MmapRingBufferV2 r2;
-            assert(r2.open(v2_p, 32ULL, true, false));
+            P2C_CHECK(r2.open(v2_p, 32ULL, true, false));
             std::vector<Sample32> ss(4);
             for (size_t i = 0; i < ss.size(); ++i) {
                 ss[i].P = 0x300ULL + i;
@@ -5488,14 +5490,14 @@ static void test_p1_ring_wrap_and_eofm_p2zero() {
         }
         {
             MmapRingBufferV2 r_bad;
-            assert(!r_bad.open(v2_p, 64ULL, false, false)); // mismatch must fail cleanly
+            P2C_CHECK(!r_bad.open(v2_p, 64ULL, false, false)); // mismatch must fail cleanly
         }
         {
             MmapRingBufferV2 r_ok;
-            assert(r_ok.open(v2_p, 0ULL, false, false));
-            assert(r_ok.capacity() == 32ULL);
-            assert(r_ok.size() == 4ULL);
-            assert(r_ok.at(0).P == 0x300ULL && r_ok.at(3).P == 0x303ULL);
+            P2C_CHECK(r_ok.open(v2_p, 0ULL, false, false));
+            P2C_CHECK(r_ok.capacity() == 32ULL);
+            P2C_CHECK(r_ok.size() == 4ULL);
+            P2C_CHECK(r_ok.at(0).P == 0x300ULL && r_ok.at(3).P == 0x303ULL);
             r_ok.close();
         }
         std::remove(v2_p.c_str());
@@ -5509,7 +5511,7 @@ static void test_p1_ring_wrap_and_eofm_p2zero() {
         std::remove(out_p.c_str());
         {
             MmapRingBufferV2 rw;
-            assert(rw.open(wrap_p, 16ULL, true, false));
+            P2C_CHECK(rw.open(wrap_p, 16ULL, true, false));
             // Generate distinct boards: 1 guaranteed Val ((h % 20)==0) and 15 Train ((h % 20)!=0)
             std::vector<Board> dboards;
             Board val_b{};
@@ -5536,7 +5538,7 @@ static void test_p1_ring_wrap_and_eofm_p2zero() {
                 }
                 if (has_val_b && dboards.size() == 15u) break;
             }
-            assert(has_val_b && dboards.size() == 15u);
+            P2C_CHECK(has_val_b && dboards.size() == 15u);
             auto mk_s = [&](const Board& bd, int tag) {
                 Sample32 s{};
                 s.P = bd.P; s.O = bd.O;
@@ -5556,9 +5558,9 @@ static void test_p1_ring_wrap_and_eofm_p2zero() {
             for (int k = 0; k < 12; ++k) s2.push_back(mk_s(dboards[static_cast<size_t>(3 + k)], (k % 5) - 2));
             std::vector<std::pair<Sample32, Sample32>> empty_p;
             rw.append_samples(s2, empty_p);
-            assert(rw.is_wrapped());
-            assert((rw.write_pos() & 1ULL) == 1ULL);
-            assert(rw.at_logical(15).root_q_q8 == s2.back().root_q_q8);
+            P2C_CHECK(rw.is_wrapped());
+            P2C_CHECK((rw.write_pos() & 1ULL) == 1ULL);
+            P2C_CHECK(rw.at_logical(15).root_q_q8 == s2.back().root_q_q8);
 
             P2CoreTrainConfig tcfg{};
             tcfg.num_stages = 22;
@@ -5569,7 +5571,7 @@ static void test_p1_ring_wrap_and_eofm_p2zero() {
             tcfg.train_nl_head = false;
             P2CoreTrainer tr(0x1111ULL);
             auto rep = tr.train_from_ring_v2(rw, out_p, tcfg);
-            assert(rep.saved);
+            P2C_CHECK(rep.saved);
             rw.close();
         }
         std::remove(wrap_p.c_str());
@@ -5584,7 +5586,7 @@ static void test_p1_ring_wrap_and_eofm_p2zero() {
         std::remove(eo_p2z.c_str());
         {
             MmapRingBufferV2 rw;
-            assert(rw.open(eo_ring, 1024ULL, true, false));
+            P2C_CHECK(rw.open(eo_ring, 1024ULL, true, false));
             std::vector<Board> eboards;
             eboards.reserve(1024);
             for (uint64_t k = 0; k < 1024ULL; ++k) {
@@ -5627,17 +5629,17 @@ static void test_p1_ring_wrap_and_eofm_p2zero() {
             ecfg.num_threads   = 1;
             EoFmTrainer tr(0x2222ULL);
             auto rep = tr.train_from_ring_v2(rw, eo_p2z, ecfg);
-            assert(rep.saved);
+            P2C_CHECK(rep.saved);
             rw.close();
         }
         eval::EoFmEval::Weights w;
-        assert(w.load_p2z(eo_p2z));
+        P2C_CHECK(w.load_p2z(eo_p2z));
         for (int st = 0; st < eval::EoFmEval::kNumStages; ++st) {
             const auto& tab = w.stages[static_cast<size_t>(st)];
             for (int i = 0; i < eval::EoFmEval::kS1States; ++i) {
                 for (int d = 0; d < 6; ++d) {
-                    assert(tab.s1[i].e[d] == 0);
-                    assert(tab.s1[i].o[d] == 0);
+                    P2C_CHECK(tab.s1[i].e[d] == 0);
+                    P2C_CHECK(tab.s1[i].o[d] == 0);
                 }
             }
         }
@@ -5657,15 +5659,15 @@ static void test_p2_quantize_and_pool_regressions() {
         tr_src.set_p2_hpf_enabled(true);
         tr_src.set_spatial_sub_enabled(true);
         tr_src.set_step_count(1234ULL);
-        assert(save_checkpoint_cand_a(tr_src, ck_p));
+        P2C_CHECK(save_checkpoint_cand_a(tr_src, ck_p));
 
         // Corrupt last payload byte
         {
             std::fstream fs(ck_p, std::ios::in | std::ios::out | std::ios::binary);
-            assert(static_cast<bool>(fs));
+            P2C_CHECK(static_cast<bool>(fs));
             fs.seekg(0, std::ios::end);
             const std::streamoff sz = fs.tellg();
-            assert(sz > 64);
+            P2C_CHECK(sz > 64);
             fs.seekg(sz - 1);
             char b = 0;
             fs.read(&b, 1);
@@ -5676,20 +5678,20 @@ static void test_p2_quantize_and_pool_regressions() {
         }
         {
             FusedNTupleTrainer tr_bad(0x7028ULL);
-            assert(!tr_bad.p2_hpf_enabled());
-            assert(!tr_bad.spatial_sub_enabled());
-            assert(!load_checkpoint_cand_a(tr_bad, ck_p));
-            assert(!tr_bad.p2_hpf_enabled());
-            assert(!tr_bad.spatial_sub_enabled());
+            P2C_CHECK(!tr_bad.p2_hpf_enabled());
+            P2C_CHECK(!tr_bad.spatial_sub_enabled());
+            P2C_CHECK(!load_checkpoint_cand_a(tr_bad, ck_p));
+            P2C_CHECK(!tr_bad.p2_hpf_enabled());
+            P2C_CHECK(!tr_bad.spatial_sub_enabled());
         }
         // Re-save intact and verify step_count restoration
-        assert(save_checkpoint_cand_a(tr_src, ck_p));
+        P2C_CHECK(save_checkpoint_cand_a(tr_src, ck_p));
         {
             FusedNTupleTrainer tr_ok(0x7029ULL);
-            assert(load_checkpoint_cand_a(tr_ok, ck_p));
-            assert(tr_ok.step_count() == 1234ULL);
-            assert(tr_ok.p2_hpf_enabled());
-            assert(tr_ok.spatial_sub_enabled());
+            P2C_CHECK(load_checkpoint_cand_a(tr_ok, ck_p));
+            P2C_CHECK(tr_ok.step_count() == 1234ULL);
+            P2C_CHECK(tr_ok.p2_hpf_enabled());
+            P2C_CHECK(tr_ok.spatial_sub_enabled());
         }
         std::remove(ck_p.c_str());
     }
@@ -5705,7 +5707,7 @@ static void test_p2_quantize_and_pool_regressions() {
         } catch (const std::runtime_error& e) {
             caught0 = (std::string(e.what()) == "tid0_err");
         }
-        assert(caught0);
+        P2C_CHECK(caught0);
 
         bool caught2 = false;
         try {
@@ -5715,13 +5717,13 @@ static void test_p2_quantize_and_pool_regressions() {
         } catch (const std::runtime_error& e) {
             caught2 = (std::string(e.what()) == "tid2_err");
         }
-        assert(caught2);
+        P2C_CHECK(caught2);
 
         std::atomic<int> sum{0};
         pool.run([&](int tid) {
             sum.fetch_add(tid + 1, std::memory_order_relaxed);
         });
-        assert(sum.load() == 10);
+        P2C_CHECK(sum.load() == 10);
     }
     std::printf("[PASS] P2 regressions (CandA v3 atomic load + step_count, LocalTrainerPool exception safety)\n");
 }
@@ -5739,32 +5741,32 @@ static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
         const uint64_t o_hi = 0x0000002400000000ULL;
         fq.push_regret(p_lo, o_lo, 20, true, 1.0f);
         fq.push_regret(p_hi, o_hi, 22, false, 12.0f);
-        assert(fq.size() == 2u);
+        P2C_CHECK(fq.size() == 2u);
 
         int hi_picks = 0;
         ForkPosition fp{};
         for (int i = 0; i < 500; ++i) {
-            assert(fq.sample_regret(fp, rng, 2.0f));
+            P2C_CHECK(fq.sample_regret(fp, rng, 2.0f));
             if (fp.P == p_hi && fp.O == o_hi) ++hi_picks;
         }
-        assert(hi_picks > 320); // K=2 with replacement -> P(hi in pool)=0.75 -> E[hi_picks]~375
+        P2C_CHECK(hi_picks > 320); // K=2 with replacement -> P(hi in pool)=0.75 -> E[hi_picks]~375
 
         // Find slot_id of high-regret entry and verify EMA decay reduces its selection frequency
         ForkPosition hi_fp{};
         for (int i = 0; i < 50; ++i) {
-            assert(fq.sample_regret(hi_fp, rng, 2.0f));
+            P2C_CHECK(fq.sample_regret(hi_fp, rng, 2.0f));
             if (hi_fp.P == p_hi && hi_fp.O == o_hi) break;
         }
-        assert(hi_fp.P == p_hi);
+        P2C_CHECK(hi_fp.P == p_hi);
         for (int k = 0; k < 10; ++k) {
             fq.update_regret_ema(hi_fp.slot_id, hi_fp.key, 0.0f, 0.35f);
         }
         int hi_picks_after = 0;
         for (int i = 0; i < 500; ++i) {
-            assert(fq.sample_regret(fp, rng, 2.0f));
+            P2C_CHECK(fq.sample_regret(fp, rng, 2.0f));
             if (fp.P == p_hi && fp.O == o_hi) ++hi_picks_after;
         }
-        assert(hi_picks_after < hi_picks);
+        P2C_CHECK(hi_picks_after < hi_picks);
     }
 
     // 2. PFSP unit test: hard opponent (~20% WR) picked much more often than weak (~90% WR), floor > 0
@@ -5782,8 +5784,8 @@ static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
             if (idx == 0u) ++cnt0;
             else ++cnt1;
         }
-        assert(cnt0 > 1300); // > 65%
-        assert(cnt1 > 40);   // > 2% uniform floor
+        P2C_CHECK(cnt0 > 1300); // > 65%
+        P2C_CHECK(cnt1 > 40);   // > 2% uniform floor
     }
 
     // 3. RCR ListCE(sigma) numerical gradient verification & calibrated optimum
@@ -5815,19 +5817,19 @@ static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
                                 rcr_loss(u1 - eps, u2, y1, y2, tau, pw)) / (2.0 * eps);
             const double fd2 = (rcr_loss(u1, u2 + eps, y1, y2, tau, pw) -
                                 rcr_loss(u1, u2 - eps, y1, y2, tau, pw)) / (2.0 * eps);
-            assert(std::abs(static_cast<double>(gu1) - fd1) < 1.0e-3);
-            assert(std::abs(static_cast<double>(gu2) - fd2) < 1.0e-3);
+            P2C_CHECK(std::abs(static_cast<double>(gu1) - fd1) < 1.0e-3);
+            P2C_CHECK(std::abs(static_cast<double>(gu2) - fd2) < 1.0e-3);
 
             float o1 = 0.0f, o2 = 0.0f;
             eval_rcr_pair_grad(y1, y2, y1, y2, tau, pw, o1, o2);
-            assert(std::abs(o1) < 1.0e-6f && std::abs(o2) < 1.0e-6f);
+            P2C_CHECK(std::abs(o1) < 1.0e-6f && std::abs(o2) < 1.0e-6f);
         }
         // Same-sign (sg1 == sg2 == -1) with u1 != u2 produces non-zero gp1 + gp2 for shared features/bias
         {
             float gu1 = 0.0f, gu2 = 0.0f;
             eval_rcr_pair_grad(3.0f, -1.0f, 4.0f, -2.0f, 4.0f, 0.5f, gu1, gu2);
             const float sg1 = -1.0f, sg2 = -1.0f;
-            assert(std::abs(gu1 * sg1 + gu2 * sg2) > 1.0e-4f);
+            P2C_CHECK(std::abs(gu1 * sg1 + gu2 * sg2) > 1.0e-4f);
         }
     }
 
@@ -5859,7 +5861,7 @@ static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
         pool.push_back(make_v3_eval(0xE251003ULL));
 
         MmapRingBufferV2 ring_sp;
-        assert(ring_sp.open(sp_ring, 4096, true));
+        P2C_CHECK(ring_sp.open(sp_ring, 4096, true));
         DcrSelfPlayConfig dcfg{};
         dcfg.num_threads     = 2;
         dcfg.num_games       = 6;
@@ -5882,9 +5884,9 @@ static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
 
         ForkQueue fq;
         const auto sp_st = run_selfplay_dcr(ev, pool, nullptr, ring_sp, &fq, dcfg);
-        assert(sp_st.games_completed == 6ULL);
-        assert(sp_st.samples_written > 0ULL);
-        assert(sp_st.pfsp_snapshot.size() == 2u);
+        P2C_CHECK(sp_st.games_completed == 6ULL);
+        P2C_CHECK(sp_st.samples_written > 0ULL);
+        P2C_CHECK(sp_st.pfsp_snapshot.size() == 2u);
         ring_sp.close();
 
         // Check sample_ts_bound_kind classification and val_idx exclusion on one-sided bounds
@@ -5910,15 +5912,15 @@ static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
         const Sample32 s_lo   = mk_sample(bP, bO, 22, 512, S32_OFFPOLICY_TRUNC, S32_LAM_TS_LOWER, 0u);
         const Sample32 s_hi   = mk_sample(bP, bO, 24, -512, S32_OFFPOLICY_TRUNC, S32_LAM_TS_UPPER, 0u);
         const Sample32 s_ex   = mk_sample(bP, bO, 26, 128, S32_OFFPOLICY_TRUNC, S32_LAM_TS_EXACT, 0u);
-        assert(sample_ts_bound_kind(s_norm) == 0);
-        assert(sample_ts_bound_kind(s_lo) == 1);
-        assert(sample_ts_bound_kind(s_hi) == -1);
-        assert(sample_ts_bound_kind(s_ex) == 2);
+        P2C_CHECK(sample_ts_bound_kind(s_norm) == 0);
+        P2C_CHECK(sample_ts_bound_kind(s_lo) == 1);
+        P2C_CHECK(sample_ts_bound_kind(s_hi) == -1);
+        P2C_CHECK(sample_ts_bound_kind(s_ex) == 2);
 
         // Ring with ONLY one-sided bounds: val_count must be 0
         {
             MmapRingBufferV2 r_ts;
-            assert(r_ts.open(ts_ring, 256, true));
+            P2C_CHECK(r_ts.open(ts_ring, 256, true));
             std::vector<Sample32> singles;
             std::vector<std::pair<Sample32, Sample32>> pairs;
             for (int i = 0; i < 64; ++i) {
@@ -5936,15 +5938,15 @@ static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
             tcfg.train_sigma = false;
             P2CoreV3Trainer tr(0xE250005ULL);
             const auto rep = tr.train_from_ring_v2(r_ts, out_p2z, tcfg);
-            assert(!rep.saved);
-            assert(rep.val_count == 0ULL);
+            P2C_CHECK(!rep.saved);
+            P2C_CHECK(rep.val_count == 0ULL);
             r_ts.close();
         }
 
         // Mixed ring with normal + TS bounds + pair + ply>=42, trained with RCR + Zipf
         {
             MmapRingBufferV2 r_mix;
-            assert(r_mix.open(tr_ring, 512, true));
+            P2C_CHECK(r_mix.open(tr_ring, 512, true));
             std::vector<Sample32> singles;
             std::vector<std::pair<Sample32, Sample32>> pairs;
             for (int i = 0; i < 60; ++i) {
@@ -5981,19 +5983,19 @@ static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
             tcfg.train_sigma      = false;
             P2CoreV3Trainer tr(0xE250006ULL);
             const auto rep = tr.train_from_ring_v2(r_mix, out_p2z, tcfg);
-            assert(rep.saved);
-            assert(rep.train_count > 0ULL);
+            P2C_CHECK(rep.saved);
+            P2C_CHECK(rep.train_count > 0ULL);
             auto w_chk = std::make_shared<eval::P2CoreV3Eval::Weights>();
-            assert(w_chk->load(out_p2z) && w_chk->num_stages() == 60);
+            P2C_CHECK(w_chk->load(out_p2z) && w_chk->num_stages() == 60);
             // Verify train_sigma=false writes 0 to all var[] and evaluate_stateless returns sigma==0
             for (int st = 0; st < 60; ++st) {
                 const uint8_t* vp = w_chk->var_ptr(st);
                 for (int vi = 0; vi < eval::P2CoreV3Eval::kVarStates; ++vi) {
-                    assert(vp[vi] == 0u);
+                    P2C_CHECK(vp[vi] == 0u);
                 }
             }
             eval::P2CoreV3Eval ev_nosig(w_chk, false, true);
-            assert(ev_nosig.evaluate_stateless(bP, bO, 22).sigma == 0u);
+            P2C_CHECK(ev_nosig.evaluate_stateless(bP, bO, 22).sigma == 0u);
 
             // Verify Phase 2a QB with TreeStrap one-sided bounds present in ring
             {
@@ -6002,9 +6004,9 @@ static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
                 qb_cfg.phase2_epochs = 1;
                 P2CoreV3Trainer tr_qb(0xE250007ULL);
                 const auto rep_qb = tr_qb.train_from_ring_v2(r_mix, out_p2z, qb_cfg);
-                assert(rep_qb.saved);
+                P2C_CHECK(rep_qb.saved);
                 auto w_qb = std::make_shared<eval::P2CoreV3Eval::Weights>();
-                assert(w_qb->load(out_p2z) && w_qb->num_stages() == 60);
+                P2C_CHECK(w_qb->load(out_p2z) && w_qb->num_stages() == 60);
             }
 
             // Verify use_pcg=true + use_rcr_pair=true + enable_qat=true completes, loads, and preserves D4 symmetry
@@ -6017,15 +6019,15 @@ static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
                 pr_cfg.train_nl_head   = false;
                 P2CoreV3Trainer tr_pr(0xE250008ULL);
                 const auto rep_pr = tr_pr.train_from_ring_v2(r_mix, out_p2z, pr_cfg);
-                assert(rep_pr.saved);
+                P2C_CHECK(rep_pr.saved);
                 auto w_pr = std::make_shared<eval::P2CoreV3Eval::Weights>();
-                assert(w_pr->load(out_p2z) && w_pr->num_stages() == 60);
+                P2C_CHECK(w_pr->load(out_p2z) && w_pr->num_stages() == 60);
                 eval::P2CoreV3Eval ev_pr(w_pr, false, false);
                 const auto ref_pr = ev_pr.evaluate_stateless(bP, bO, 22);
                 for (int sym = 0; sym < 8; ++sym) {
                     const uint64_t Ps = eval::transform_bb(bP, sym);
                     const uint64_t Os = eval::transform_bb(bO, sym);
-                    assert(ev_pr.evaluate_stateless(Ps, Os, 22).score == ref_pr.score);
+                    P2C_CHECK(ev_pr.evaluate_stateless(Ps, Os, 22).score == ref_pr.score);
                 }
             }
             r_mix.close();
@@ -6036,7 +6038,7 @@ static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
             const std::string filt_ring = "/tmp/p2c_test_e25_filt_ring.bin";
             {
                 MmapRingBufferV2 r_leaf;
-                assert(r_leaf.open(filt_ring, 256, true));
+                P2C_CHECK(r_leaf.open(filt_ring, 256, true));
                 std::vector<Sample32> singles;
                 std::vector<std::pair<Sample32, Sample32>> pairs;
                 for (int i = 0; i < 64; ++i) {
@@ -6060,15 +6062,15 @@ static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
                 fcfg.train_sigma    = false;
                 P2CoreV3Trainer tr_f(0xE250009ULL);
                 const auto rep_f = tr_f.train_from_ring_v2(r_leaf, out_p2z, fcfg);
-                assert(rep_f.saved);
+                P2C_CHECK(rep_f.saved);
                 auto w_f = std::make_shared<eval::P2CoreV3Eval::Weights>();
-                assert(w_f->load(out_p2z));
-                assert(w_f->stages[22].linear_bias == 0);
+                P2C_CHECK(w_f->load(out_p2z));
+                P2C_CHECK(w_f->stages[22].linear_bias == 0);
                 r_leaf.close();
             }
             {
                 MmapRingBufferV2 r_tail;
-                assert(r_tail.open(filt_ring, 256, true));
+                P2C_CHECK(r_tail.open(filt_ring, 256, true));
                 std::vector<Sample32> singles;
                 std::vector<std::pair<Sample32, Sample32>> pairs;
                 for (int i = 0; i < 64; ++i) {
@@ -6092,11 +6094,11 @@ static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
                 fcfg.train_sigma   = false;
                 P2CoreV3Trainer tr_t(0xE25000AULL);
                 const auto rep_t = tr_t.train_from_ring_v2(r_tail, out_p2z, fcfg);
-                assert(rep_t.saved);
+                P2C_CHECK(rep_t.saved);
                 auto w_t = std::make_shared<eval::P2CoreV3Eval::Weights>();
-                assert(w_t->load(out_p2z));
-                assert(w_t->stages[20].linear_bias == 0);
-                assert(w_t->stages[22].linear_bias != 0);
+                P2C_CHECK(w_t->load(out_p2z));
+                P2C_CHECK(w_t->stages[20].linear_bias == 0);
+                P2C_CHECK(w_t->stages[22].linear_bias != 0);
                 r_tail.close();
             }
             std::remove(filt_ring.c_str());
@@ -6137,7 +6139,7 @@ static void test_d4_canonical_split_and_no_leakage() {
         for (int sym = 0; sym < 8; ++sym) {
             const uint64_t Ps = eval::transform_bb(b.P, sym);
             const uint64_t Os = eval::transform_bb(b.O, sym);
-            assert(hash_board_d4_canonical(Ps, Os) == h0);
+            P2C_CHECK(hash_board_d4_canonical(Ps, Os) == h0);
         }
         if (b.P != b.O && hash_board_d4_canonical(b.O, b.P) != h0) {
             ++color_diff_cnt;
@@ -6149,8 +6151,8 @@ static void test_d4_canonical_split_and_no_leakage() {
             tr_b = b; found_tr = true;
         }
     }
-    assert(color_diff_cnt >= 990);
-    assert(found_val && found_tr);
+    P2C_CHECK(color_diff_cnt >= 990);
+    P2C_CHECK(found_val && found_tr);
 
     // 2. D4-rotated copies of a board must NEVER split across Train and Val (P2CoreV3Trainer & EoFmTrainer)
     const std::string rp = "/tmp/p2c_test_d4_noleak.ring";
@@ -6159,7 +6161,7 @@ static void test_d4_canonical_split_and_no_leakage() {
     std::remove(rp.c_str()); std::remove(p2z.c_str()); std::remove(ep2z.c_str());
     {
         MmapRingBufferV2 rv2;
-        assert(rv2.open(rp, 2048ULL, true, false));
+        P2C_CHECK(rv2.open(rp, 2048ULL, true, false));
         std::vector<Sample32> singles;
         std::vector<std::pair<Sample32, Sample32>> empty_p;
         auto push_orbit = [&](const Board& bd, int16_t val_q8) {
@@ -6181,7 +6183,7 @@ static void test_d4_canonical_split_and_no_leakage() {
         rv2.append_samples(singles, empty_p);
         rv2.close();
 
-        assert(rv2.open(rp, 0ULL, false, true));
+        P2C_CHECK(rv2.open(rp, 0ULL, false, true));
         P2CoreTrainConfig pcfg{};
         pcfg.num_threads   = 1;
         pcfg.num_stages    = 60;
@@ -6193,8 +6195,8 @@ static void test_d4_canonical_split_and_no_leakage() {
         pcfg.train_sigma   = false;
         P2CoreV3Trainer ptr(0xD40001ULL);
         const auto prep = ptr.train_from_ring_v2(rv2, p2z, pcfg);
-        assert(prep.saved);
-        assert(prep.val_count == 16ULL && prep.train_count == 1000ULL);
+        P2C_CHECK(prep.saved);
+        P2C_CHECK(prep.val_count == 16ULL && prep.train_count == 1000ULL);
 
         EoFmTrainConfig ecfg{};
         ecfg.num_threads   = 1;
@@ -6203,8 +6205,8 @@ static void test_d4_canonical_split_and_no_leakage() {
         ecfg.batch_size    = 64;
         EoFmTrainer etr(0xD40002ULL);
         const auto erep = etr.train_from_ring_v2(rv2, ep2z, ecfg);
-        assert(erep.saved);
-        assert(erep.val_count == 16ULL && erep.train_count == 1000ULL);
+        P2C_CHECK(erep.saved);
+        P2C_CHECK(erep.val_count == 16ULL && erep.train_count == 1000ULL);
         rv2.close();
     }
     std::remove(rp.c_str()); std::remove(p2z.c_str()); std::remove(ep2z.c_str());

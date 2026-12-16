@@ -112,8 +112,10 @@ inline const char* model_kind_name(ModelKind mk) noexcept {
 struct ArgParser {
     int argc;
     char** argv;
+    mutable std::unordered_set<std::string> consumed_flags{};
 
     bool has_flag(const std::string& key) const {
+        consumed_flags.insert(key);
         for (int i = 2; i < argc; ++i) {
             if (key == argv[i]) return true;
         }
@@ -121,10 +123,36 @@ struct ArgParser {
     }
 
     std::string get_str(const std::string& key, const std::string& def = "") const {
-        for (int i = 2; i + 1 < argc; ++i) {
-            if (key == argv[i]) return std::string(argv[i + 1]);
+        consumed_flags.insert(key);
+        bool found = false;
+        std::string val;
+        for (int i = 2; i < argc; ++i) {
+            if (key == argv[i]) {
+                if (i + 1 >= argc || (argv[i + 1][0] == '-' && argv[i + 1][1] == '-')) {
+                    std::fprintf(stderr, "Warning: option '%s' missing value before '%s'; ignoring\n",
+                                 key.c_str(), (i + 1 < argc) ? argv[i + 1] : "<EOF>");
+                } else {
+                    found = true;
+                    val = argv[i + 1];
+                    ++i;
+                }
+            }
         }
-        return def;
+        return found ? val : def;
+    }
+
+    int check_unknown_flags() const {
+        int unk = 0;
+        for (int i = 2; i < argc; ++i) {
+            const char* a = argv[i];
+            if (a[0] == '-' && a[1] == '-' && a[2] != '\0') {
+                if (consumed_flags.find(a) == consumed_flags.end()) {
+                    std::fprintf(stderr, "Warning: unrecognized option '%s'\n", a);
+                    ++unk;
+                }
+            }
+        }
+        return unk;
     }
 
     int get_int(const std::string& key, int def) const {
@@ -861,7 +889,11 @@ inline int run_train_impl(TrainerT& tr, const ArgParser& ap,
         for (const auto& it : val_items) vals.push_back(it.sample);
     }
 
-    const bool use_ema = (tcfg.ema_decay > 0.0f && steps > 0);
+    bool ema_has_state = (steps > 0);
+    if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
+        ema_has_state = ema_has_state || tr.ema_ready();
+    }
+    const bool use_ema = (tcfg.ema_decay > 0.0f && ema_has_state);
     const auto rep = gate_fn(tr, vals, out_p2z, use_ema, tcfg.eb_kf, tcfg.eb_ks);
 
     double val_mae = 0.0;
@@ -1048,7 +1080,7 @@ inline int cmd_train(const ArgParser& ap) {
         );
     }
     if (mk == ModelKind::EoFm50) {
-        std::fprintf(stderr, "eofm_50 training is planned for Phase E6-B.\n");
+        std::fprintf(stderr, "Use 'train-eofm' subcommand for eofm_50 training.\n");
         return 1;
     }
     std::fprintf(stderr, "Model '%s' is not trainable.\n", model_str.c_str());
@@ -1062,6 +1094,7 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
 
     const std::string weights   = ap.get_str("--weights", "");
     const std::string pwl_csv   = ap.get_str("--pwl-csv", "");
+    const std::string fg_csv    = ap.get_str("--fg-csv", "");
     const std::string ring_path = ap.get_str("--ring", "replay.ring");
     const std::string ring_v2_p = ap.get_str("--ring-v2", "");
     const uint64_t    ring_cap  = ap.get_u64("--ring-cap", 1000000ULL);
@@ -1131,7 +1164,7 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
                         cr.fast_gate_sigma[2] / 128.0f, cr.fast_gate_sigma[3] / 128.0f,
                         cr.fast_gate_sigma[4] / 128.0f, cr.fast_gate_sigma[5] / 128.0f);
         }
-    }, pwl_csv);
+    }, pwl_csv, fg_csv);
     return (ok && saved_ok) ? 0 : 1;
 }
 
@@ -2021,7 +2054,7 @@ inline int cmd_train_mid_mo(const ArgParser& ap) {
         const auto& rsrc = ring_sources[ri];
         if (all_stages_full()) break;
 
-        const uint64_t rcap = (ri == 0 && !rsrc.is_dag) ? v2_cap : 0ULL;
+        const uint64_t rcap = (!rsrc.is_dag && rsrc.path == ring_v2_p) ? v2_cap : 0ULL;
         p2c::train::MmapRingBufferV2 ring;
         if (!ring.open(rsrc.path, rcap, false, true) || ring.size() == 0) {
             std::fprintf(stderr, "Error: v2 ring buffer '%s' missing or empty\n", rsrc.path.c_str());
@@ -3010,6 +3043,10 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.num_threads   = ap.get_int("--threads", 4);
     cfg.batch_size    = ap.get_int("--batch", 4096);
     cfg.num_stages    = ap.get_int("--num-stages", 22);
+    if (cfg.num_stages != 22 && cfg.num_stages != 60) {
+        std::fprintf(stderr, "Error: train-p2core --num-stages must be 22 or 60 (got %d)\n", cfg.num_stages);
+        return 1;
+    }
     cfg.phase1_epochs = ap.get_int("--phase1-epochs", 6);
     cfg.phase2_epochs = ap.get_int("--phase2-epochs", 4);
     cfg.sigma_epochs  = ap.get_int("--sigma-epochs", 6);
@@ -3031,7 +3068,12 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.train_nl_head  = !ap.has_flag("--no-nl-head");
     cfg.train_sigma   = !ap.has_flag("--no-sigma");
     cfg.apply_unit_slope     = ap.has_flag("--unit-slope");
-    cfg.use_pcg              = (ap.get_str("--optimizer", "adamw") == "pcg");
+    const std::string opt_str = ap.get_str("--optimizer", "adamw");
+    if (opt_str != "adamw" && opt_str != "pcg") {
+        std::fprintf(stderr, "Error: train-p2core --optimizer must be 'adamw' or 'pcg' (got '%s')\n", opt_str.c_str());
+        return 1;
+    }
+    cfg.use_pcg              = (opt_str == "pcg");
     cfg.pcg_outer            = ap.get_int("--pcg-outer", 6);
     cfg.pcg_inner            = ap.get_int("--pcg-inner", 12);
     cfg.tail_window          = ap.get_u64("--tail-window", 0ULL);
@@ -3572,7 +3614,15 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     const std::string fg_p    = ap.get_str("--fg-csv", "");
     const std::string mo_p     = ap.get_str("--eg-mo", "");
     const std::string mid_mo_p = ap.get_str("--mid-mo", "");
-    const int limit            = std::clamp(ap.get_int("--limit", 20), 1, 20);
+    const std::string params_p = ap.get_str("--params-file", "");
+    if (!params_p.empty()) {
+        p2c::search::SearchConfig probe{};
+        if (!p2c::search::load_search_params_file(params_p, probe)) {
+            std::fprintf(stderr, "Error: failed to load --params-file '%s'\n", params_p.c_str());
+            return 1;
+        }
+    }
+    const int limit            = std::max(1, ap.get_int("--limit", 20));
     const int eval_depth        = ap.get_int("--eval-depth", 10);
     const int eg_exact          = ap.get_int("--endgame", 0);
     const int eg_wld            = ap.get_int("--endgame-wld", 0);
@@ -3705,6 +3755,9 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             sc.use_local_tt           = use_local_tt;
             sc.use_corr_hist          = use_corr_hist;
             sc.corr_hist_scale        = corr_hist_scale;
+            if (!params_p.empty()) {
+                (void)p2c::search::load_search_params_file(params_p, sc);
+            }
             const auto t0 = std::chrono::steady_clock::now();
             const auto er = engine.search(b.P, b.O, ply, sc);
             const auto t1 = std::chrono::steady_clock::now();
@@ -4572,7 +4625,7 @@ inline int cmd_evolve(const ArgParser& ap) {
         );
     }
     if (mk == ModelKind::EoFm50) {
-        std::fprintf(stderr, "eofm_50 evolve loop is planned for Phase E6-B.\n");
+        std::fprintf(stderr, "Use 'train-eofm' subcommand for eofm_50 training.\n");
         return 1;
     }
     std::fprintf(stderr, "Model '%s' is not supported for evolve.\n", model_str.c_str());
@@ -4704,6 +4757,7 @@ inline void print_usage() {
         "Subcommands:\n"
         "  selfplay       Run 4-core independent self-play into mmap ring buffer (--treestrap, --opening-min/max)\n"
         "  selfplay-dcr       Run DCR deep self-play & pair generation into MmapRingBufferV2 (--model eofm_50, --ring-v2, --fast-gate)\n"
+        "  gen-open-dag       Build deduplicated opening DAG ring from self-play/XOT (--out, --max-ply)\n"
         "  train              Train FP32 master weights, run QAT, save .p2zfp & verify .p2z gate (--ring-v2, --spatial-sub, --learn-alpha, --slope-reg, --eb-kf/ks, --fast-loss-weight)\n"
         "  train-eofm         3-stage tabula-rasa trainer for eofm_50 (.p2z) with OOF Faithful sigma (--ring-v2, --out, --phase1-epochs, --phase2-epochs, --recent-ratio)\n"
         "  train-p2core       3-stage trainer for L2-resident p2core (64-pat linear + L1 NL head + split uint8 sigma) (--ring-v2, --out, --no-nl-head, --no-sigma)\n"
@@ -4731,23 +4785,29 @@ int main(int argc, char** argv) {
 
     const ArgParser ap{argc, argv};
     const std::string sub = argv[1];
-    if (sub == "selfplay")           return cmd_selfplay(ap);
-    if (sub == "selfplay-dcr")       return cmd_selfplay_dcr(ap);
-    if (sub == "gen-open-dag")       return cmd_gen_open_dag(ap);
-    if (sub == "train")              return cmd_train(ap);
-    if (sub == "train-eofm")         return cmd_train_eofm(ap);
-    if (sub == "train-p2core")       return cmd_train_p2core(ap);
-    if (sub == "convert-eofm-to-p2core") return cmd_convert_eofm_to_p2core(ap);
-    if (sub == "calibrate-mpc")      return cmd_calibrate_mpc(ap);
-    if (sub == "calibrate-fastgate") return cmd_calibrate_fastgate(ap);
-    if (sub == "calibrate-pwl") return cmd_calibrate_pwl(ap);
-    if (sub == "train-eg-mo")   return cmd_train_eg_mo(ap);
-    if (sub == "train-mid-mo")  return cmd_train_mid_mo(ap);
-    if (sub == "arena")         return cmd_arena(ap);
-    if (sub == "bench-edax")    return cmd_bench_edax(ap);
-    if (sub == "bench-ffo")     return cmd_bench_ffo(ap);
-    if (sub == "spsa-tune")     return cmd_spsa_tune(ap);
-    if (sub == "evolve")        return cmd_evolve(ap);
+    int rc = -1;
+    if      (sub == "selfplay")              rc = cmd_selfplay(ap);
+    else if (sub == "selfplay-dcr")          rc = cmd_selfplay_dcr(ap);
+    else if (sub == "gen-open-dag")          rc = cmd_gen_open_dag(ap);
+    else if (sub == "train")                 rc = cmd_train(ap);
+    else if (sub == "train-eofm")            rc = cmd_train_eofm(ap);
+    else if (sub == "train-p2core")          rc = cmd_train_p2core(ap);
+    else if (sub == "convert-eofm-to-p2core") rc = cmd_convert_eofm_to_p2core(ap);
+    else if (sub == "calibrate-mpc")         rc = cmd_calibrate_mpc(ap);
+    else if (sub == "calibrate-fastgate")    rc = cmd_calibrate_fastgate(ap);
+    else if (sub == "calibrate-pwl")         rc = cmd_calibrate_pwl(ap);
+    else if (sub == "train-eg-mo")           rc = cmd_train_eg_mo(ap);
+    else if (sub == "train-mid-mo")          rc = cmd_train_mid_mo(ap);
+    else if (sub == "arena")                 rc = cmd_arena(ap);
+    else if (sub == "bench-edax")            rc = cmd_bench_edax(ap);
+    else if (sub == "bench-ffo")             rc = cmd_bench_ffo(ap);
+    else if (sub == "spsa-tune")             rc = cmd_spsa_tune(ap);
+    else if (sub == "evolve")                rc = cmd_evolve(ap);
+
+    if (rc >= 0) {
+        if (rc == 0) (void)ap.check_unknown_flags();
+        return rc;
+    }
 
     std::fprintf(stderr, "Unknown subcommand '%s'\n", sub.c_str());
     print_usage();
