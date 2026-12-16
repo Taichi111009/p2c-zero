@@ -84,11 +84,12 @@ inline std::vector<TrainingSample> collect_calib_pool(const MmapRingBuffer& ring
 // to match internal non-PV branch variance.
 inline std::vector<TrainingSample> collect_calib_pool_v2(const MmapRingBufferV2& ring,
                                                          size_t max_scan = 50000,
-                                                         uint64_t seed = 0xCA11B002ULL) {
+                                                         uint64_t seed = 0xCA11B002ULL,
+                                                         uint64_t tail_window = 8000000ULL) {
     std::vector<TrainingSample> out;
     const uint64_t sz = ring.size();
     if (sz == 0) return out;
-    const uint64_t win_start = (sz > 8000000ULL) ? (sz - 8000000ULL) : 0ULL;
+    const uint64_t win_start = (tail_window > 0ULL && sz > tail_window) ? (sz - tail_window) : 0ULL;
     const uint64_t win_len   = sz - win_start;
     const size_t target_n    = static_cast<size_t>(std::min<uint64_t>(win_len, max_scan));
     const size_t scan_budget = static_cast<size_t>(
@@ -105,9 +106,13 @@ inline std::vector<TrainingSample> collect_calib_pool_v2(const MmapRingBufferV2&
     };
 
     for (size_t i = 0; i < scan_budget && out.size() < target_n; ++i) {
-        const Sample32& s = ring.at(win_start + (rng() % win_len));
+        const Sample32& s = ring.at_logical(win_start + (rng() % win_len));
         if (s.weight_q8 == 0u) continue;
         if ((s.flags & S32_IS_LEAF_RESEARCH) != 0u) continue;
+        if ((s.flags & S32_OFFPOLICY_TRUNC) != 0u && s.pair_salt == 0u &&
+            (s.lambda_q8 == S32_LAM_TS_UPPER || s.lambda_q8 == S32_LAM_TS_LOWER)) {
+            continue;
+        }
 
         TrainingSample ts{};
         ts.P            = s.P;
@@ -452,7 +457,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                         it.P, it.O, tt_ex, static_cast<uint8_t>((i & 63) + 1), dummy_mv, ex_nodes, 0
                     );
                     acc.nodes += ex_nodes;
-                    if (std::abs(ex_disc) > 24) continue;
+                    if (std::abs(ex_disc) >= 64) continue;
 
                     const double err_discs = static_cast<double>(ex_disc * SCORE_UNIT - x_sc) / 128.0;
                     acc.eg_errs[it.empties].push_back(err_discs);

@@ -3264,12 +3264,81 @@ static void test_phase_e24_correction_history(const std::vector<arena::XotOpenin
     std::printf("[PASS] Phase E24 4-table Multi-Correction History (unit, KV, 1T/4T SMP & exact invariance)\n");
 }
 
+static void test_mpc_calib_v2_wrapped_and_treestrap() {
+    const std::string ring_p = "/tmp/p2c_test_mpc_v2_wrap.ring";
+    std::remove(ring_p.c_str());
+
+    MmapRingBufferV2 ring;
+    CHECK(ring.open(ring_p, 64, true));
+
+    std::vector<Sample32> singles;
+    singles.reserve(96);
+    for (int i = 0; i < 96; ++i) {
+        Sample32 s{};
+        s.P = 0x0000000810000000ULL | static_cast<uint64_t>(i);
+        s.O = 0x0000001008000000ULL;
+        s.weight_q8 = 256u;
+        s.pair_salt = 0u;
+        s.depth_eff = 6u;
+        if (i < 32) {
+            s.gen_id = 0u;
+            s.ply    = 10u;
+        } else if (i < 64) {
+            s.gen_id = 1u;
+            s.ply    = 15u;
+        } else {
+            s.gen_id = 2u;
+            const int k = i - 64;
+            if (k < 8) {
+                s.flags     = S32_OFFPOLICY_TRUNC;
+                s.lambda_q8 = S32_LAM_TS_UPPER;
+                s.ply       = 21u;
+            } else if (k < 16) {
+                s.flags     = S32_OFFPOLICY_TRUNC;
+                s.lambda_q8 = S32_LAM_TS_LOWER;
+                s.ply       = 22u;
+            } else if (k < 24) {
+                s.flags     = S32_OFFPOLICY_TRUNC;
+                s.lambda_q8 = S32_LAM_TS_EXACT;
+                s.ply       = 23u;
+            } else {
+                s.flags     = S32_NONE;
+                s.lambda_q8 = 128u;
+                s.ply       = 24u;
+            }
+        }
+        singles.push_back(s);
+    }
+
+    ring.append_samples(singles, {});
+    CHECK(ring.is_wrapped());
+    CHECK(ring.size() == 64ULL);
+
+    const auto pool = collect_calib_pool_v2(ring, 100, 0xCAFE1234ULL, 32ULL);
+    CHECK(!pool.empty());
+    bool saw_exact = false;
+    bool saw_normal = false;
+    for (const auto& ts : pool) {
+        CHECK(ts.gen_id == 2u);
+        CHECK(ts.ply != 21);
+        CHECK(ts.ply != 22);
+        if (ts.ply == 23) saw_exact = true;
+        if (ts.ply == 24) saw_normal = true;
+    }
+    CHECK(saw_exact && saw_normal);
+
+    ring.close();
+    std::remove(ring_p.c_str());
+    std::printf("[PASS] collect_calib_pool_v2 wrapped at_logical & TreeStrap one-sided exclusion\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
     test_continuous_and_init_fp_cli_smoke();
     const auto openings = test_xot_openings();
     test_mpc_calib_excludes_treestrap(openings);
+    test_mpc_calib_v2_wrapped_and_treestrap();
     test_mpc_calibrator(openings);
     test_mpc_d16_and_eg_csv_roundtrip(openings);
     test_mpc_two_stage_d12_and_d15_recursive_probe(openings);

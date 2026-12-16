@@ -193,7 +193,7 @@ inline FastGateCalibResult calibrate_fastgate(const eval::EoFmEval& base_eval,
     std::array<std::array<std::vector<search::FastGateLeafSample>, 2>, kSt> buckets;
     for (int t = 0; t < nth; ++t) {
         for (const auto& s : thread_samples[static_cast<size_t>(t)]) {
-            if (s.stage < kSt && s.in_mpc_probe <= 1) {
+            if (s.stage < kSt && s.in_mpc_probe <= 1 && s.empties > 20) {
                 buckets[s.stage][s.in_mpc_probe].push_back(s);
                 ++res.total_collected;
             }
@@ -211,6 +211,9 @@ inline FastGateCalibResult calibrate_fastgate(const eval::EoFmEval& base_eval,
         out_ms = FastGateModeSummary{};
         double loss_sum = 0.0;
         for (const auto& s : pool) {
+            // Runtime (eval_eofm.hpp) bypasses both Gate-1 and Gate-2 when empties <= 20.
+            if (s.empties <= 20) continue;
+
             ++out_ms.total_leaves;
             const bool is_vq4 = (s.sigma_q >= vol_q75_sigma);
             if (is_vq4) ++out_ms.volq4_leaves;
@@ -219,9 +222,6 @@ inline FastGateCalibResult calibrate_fastgate(const eval::EoFmEval& base_eval,
             const int beta  = alpha + 1;
             const bool true_low  = (static_cast<int>(s.y_full) <= alpha);
             const bool true_high = (static_cast<int>(s.y_full) >= beta);
-
-            // Runtime (eval_eofm.hpp) bypasses both Gate-1 and Gate-2 when empties <= 20.
-            if (s.empties <= 20) continue;
 
             {
                 int m1 = ((static_cast<int>(c1_q8) * static_cast<int>(s.sigma_q)) >> 8) + static_cast<int>(b1);
