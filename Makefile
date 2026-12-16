@@ -91,7 +91,7 @@ $(BUILD_DIR)/test_core: tests/test_core.cpp $(CORE_HDRS) $(SEARCH_HDRS) | $(BUIL
 $(BUILD_DIR)/test_tt: tests/test_tt.cpp $(CORE_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_layer1: tests/test_layer1.cpp $(CORE_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_layer1: tests/test_layer1.cpp $(CORE_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/test_layer2: tests/test_layer2.cpp $(CORE_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
@@ -125,20 +125,19 @@ PGO_DIR := $(BUILD_DIR)/pgo_prof
 
 pgo: src/main.cpp tests/bench_eval.cpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH_HDRS) $(TRAIN_HDRS) $(ARENA_HDRS) | $(BUILD_DIR)
 	@rm -rf $(PGO_DIR) && mkdir -p $(PGO_DIR)
-	$(CXX) $(CXXFLAGS) -fprofile-generate=$(PGO_DIR) src/main.cpp -o $(BUILD_DIR)/p2c_zero_pgo_gen $(LDFLAGS) -fprofile-generate=$(PGO_DIR)
-	$(CXX) $(CXXFLAGS) -fprofile-generate=$(PGO_DIR) tests/bench_eval.cpp -o $(BUILD_DIR)/bench_eval_pgo_gen $(LDFLAGS) -fprofile-generate=$(PGO_DIR)
-	./$(BUILD_DIR)/bench_eval_pgo_gen
+	$(CXX) $(CXXFLAGS) -fprofile-generate=$(PGO_DIR) src/main.cpp -o $(CLI_BIN) $(LDFLAGS) -fprofile-generate=$(PGO_DIR)
+	$(CXX) $(CXXFLAGS) -fprofile-generate=$(PGO_DIR) tests/bench_eval.cpp -o $(BUILD_DIR)/bench_eval $(LDFLAGS) -fprofile-generate=$(PGO_DIR)
+	./$(BUILD_DIR)/bench_eval
 	@if [ -f runs/p2core_e9d/p2core_v3_r70.p2z ] && [ -f runs/p2core_e10b/p2core_v3_r70_mpc_e10b.csv ]; then \
-		./$(BUILD_DIR)/p2c_zero_pgo_gen bench-ffo --model p2core_lin --weights runs/p2core_e9d/p2core_v3_r70.p2z --mpc-csv runs/p2core_e10b/p2core_v3_r70_mpc_e10b.csv --limit 10 --eval-depth 14 --endgame 0 --multi-mpc --mid-mpc-rec --threads 1; \
+		./$(CLI_BIN) bench-ffo --model p2core_lin --weights runs/p2core_e9d/p2core_v3_r70.p2z --mpc-csv runs/p2core_e10b/p2core_v3_r70_mpc_e10b.csv --limit 10 --eval-depth 14 --endgame 0 --multi-mpc --mid-mpc-rec --threads 1; \
 		if [ -x /usr/local/bin/edax ] || command -v edax >/dev/null 2>&1; then \
-			./$(BUILD_DIR)/p2c_zero_pgo_gen bench-edax --model p2core_lin --weights runs/p2core_e9d/p2core_v3_r70.p2z --mpc-csv runs/p2core_e10b/p2core_v3_r70_mpc_e10b.csv --eg-mo runs/eofm_phase_e7/eg_mo_v2.egmo --xot data/xot_openings.txt --pairs 2 --equal-game-time-ms 1500 --endgame 18 --endgame-wld 0 --endgame-mpc 26 --multi-mpc --eg-ladder --mid-mpc-rec --edax-restart-per-game --threads 1 || true; \
+			./$(CLI_BIN) bench-edax --model p2core_lin --weights runs/p2core_e9d/p2core_v3_r70.p2z --mpc-csv runs/p2core_e10b/p2core_v3_r70_mpc_e10b.csv --eg-mo runs/eofm_phase_e7/eg_mo_v2.egmo --xot data/xot_openings.txt --pairs 2 --equal-game-time-ms 1500 --endgame 18 --endgame-wld 0 --endgame-mpc 26 --multi-mpc --eg-ladder --mid-mpc-rec --edax-restart-per-game --threads 1 || true; \
 		fi; \
 	else \
-		./$(BUILD_DIR)/p2c_zero_pgo_gen bench-ffo --limit 10 --eval-depth 12 --threads 1; \
+		./$(CLI_BIN) bench-ffo --limit 10 --eval-depth 12 --threads 1; \
 	fi
-	$(CXX) $(CXXFLAGS) -fprofile-use=$(PGO_DIR) -fprofile-correction -Wno-missing-profile src/main.cpp -o $(CLI_BIN) $(LDFLAGS) -fprofile-use=$(PGO_DIR) -fprofile-correction
-	$(CXX) $(CXXFLAGS) -fprofile-use=$(PGO_DIR) -fprofile-correction -Wno-missing-profile tests/bench_eval.cpp -o $(BUILD_DIR)/bench_eval $(LDFLAGS) -fprofile-use=$(PGO_DIR) -fprofile-correction
-	@rm -f $(BUILD_DIR)/p2c_zero_pgo_gen $(BUILD_DIR)/bench_eval_pgo_gen
+	$(CXX) $(CXXFLAGS) -fprofile-use=$(PGO_DIR) -fprofile-correction -Werror=missing-profile src/main.cpp -o $(CLI_BIN) $(LDFLAGS) -fprofile-use=$(PGO_DIR) -fprofile-correction
+	$(CXX) $(CXXFLAGS) -fprofile-use=$(PGO_DIR) -fprofile-correction -Werror=missing-profile tests/bench_eval.cpp -o $(BUILD_DIR)/bench_eval $(LDFLAGS) -fprofile-use=$(PGO_DIR) -fprofile-correction
 
 test: $(TEST_BINS) $(CLI_BIN)
 	./$(BUILD_DIR)/test_core
