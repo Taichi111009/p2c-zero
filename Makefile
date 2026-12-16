@@ -35,7 +35,8 @@ CORE_HDRS := \
 	src/core/types.hpp \
 	src/core/bitboard_simd.hpp \
 	src/core/board.hpp \
-	src/core/hash.hpp
+	src/core/hash.hpp \
+	src/core/thread_pool.hpp
 
 EVAL_HDRS := \
 	src/eval/eval_interface.hpp \

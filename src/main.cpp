@@ -21,6 +21,7 @@
 #include "arena/spsa.hpp"
 #include "arena/sprt.hpp"
 #include "arena/xot.hpp"
+#include "core/thread_pool.hpp"
 #include "core/types.hpp"
 #include "eval/endgame_mo.hpp"
 #include "eval/eval_baseline.hpp"
@@ -1523,6 +1524,8 @@ inline int cmd_train_eg_mo_v1(const ArgParser& ap) {
         }
     }
 
+    p2c::train::detail::LocalTrainerPool pool_v1(std::max(1, static_cast<int>(tbufs.size())));
+
     for (int st = 1; st <= steps; ++st) {
         for (int i = 0; i < batch_sz; ++i) {
             batch_idx[static_cast<size_t>(i)] = static_cast<uint32_t>(next_u64() % pool.size());
@@ -1564,15 +1567,7 @@ inline int cmd_train_eg_mo_v1(const ArgParser& ap) {
             bgrad_t[static_cast<size_t>(tid) * 2u + 1u] = gb1;
         };
 
-        if (tw <= 1) {
-            run_slice(0);
-        } else {
-            std::vector<std::thread> ths;
-            ths.reserve(static_cast<size_t>(tw - 1));
-            for (int t = 1; t < tw; ++t) ths.emplace_back(run_slice, t);
-            run_slice(0);
-            for (auto& th : ths) th.join();
-        }
+        pool_v1.run(run_slice);
 
         float bg[2]{0.0f, 0.0f};
         for (int t = 0; t < tw; ++t) {
@@ -1838,7 +1833,8 @@ inline int cmd_train_eg_mo_v3(const ArgParser& ap) {
         out_rmse = std::sqrt(sq_s * inv);
     };
 
-    const bool parallel_parity = (num_stages == 2 && nthreads >= 2);
+    const bool parallel_parity    = (num_stages == 2 && nthreads >= 2);
+    const bool parallel_minibatch = (num_stages == 1 && nthreads >= 2);
     std::vector<uint32_t> order;
     std::vector<uint32_t> order_par[2];
     if (parallel_parity) {
@@ -1848,6 +1844,28 @@ inline int cmd_train_eg_mo_v3(const ArgParser& ap) {
     } else {
         order.resize(train_samples.size());
         for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<uint32_t>(i);
+    }
+
+    struct MbGradBuf {
+        std::vector<uint32_t> idx;
+        std::vector<float>    val;
+        double                gb[2]{};
+        uint32_t              bcnt[2]{};
+    };
+    std::unique_ptr<p2c::train::detail::LocalTrainerPool> mb_pool;
+    std::vector<MbGradBuf> mb_bufs;
+    std::vector<uint32_t>  mb_stamps;
+    std::vector<double>    mb_acc;
+    std::vector<uint32_t>  mb_cnt;
+    std::vector<uint32_t>  mb_touched;
+    uint32_t               mb_gen = 0u;
+    if (parallel_minibatch) {
+        mb_pool = std::make_unique<p2c::train::detail::LocalTrainerPool>(nthreads);
+        mb_bufs.resize(static_cast<size_t>(nthreads));
+        mb_stamps.assign(static_cast<size_t>(kStates), 0u);
+        mb_acc.assign(static_cast<size_t>(kStates), 0.0);
+        mb_cnt.assign(static_cast<size_t>(kStates), 0u);
+        mb_touched.reserve(4096u);
     }
 
     auto run_order = [&](const std::vector<uint32_t>& ord_vec) {
@@ -1895,6 +1913,94 @@ inline int cmd_train_eg_mo_v3(const ArgParser& ap) {
             std::thread th1([&]() { run_order(order_par[1]); });
             run_order(order_par[0]);
             th1.join();
+        } else if (parallel_minibatch) {
+            std::mt19937_64 rng(seed);
+            std::shuffle(order.begin(), order.end(), rng);
+            constexpr size_t kMbSize = 2048u;
+            const size_t N_ord = order.size();
+            float* const w  = w_fp.data();
+            float* const g2 = g2_fp.data();
+            for (size_t b0 = 0; b0 < N_ord; b0 += kMbSize) {
+                const size_t bs = std::min(kMbSize, N_ord - b0);
+                mb_pool->run([&](int tid) {
+                    auto& tb = mb_bufs[static_cast<size_t>(tid)];
+                    tb.idx.clear();
+                    tb.val.clear();
+                    tb.gb[0] = tb.gb[1] = 0.0;
+                    tb.bcnt[0] = tb.bcnt[1] = 0u;
+                    const size_t i0 = (bs * static_cast<size_t>(tid)) / static_cast<size_t>(nthreads);
+                    const size_t i1 = (bs * static_cast<size_t>(tid + 1)) / static_cast<size_t>(nthreads);
+                    for (size_t i = i0; i < i1; ++i) {
+                        const auto& s = train_samples[order[b0 + i]];
+                        const int par = s.empties & 1;
+                        float pred = pb[par].b;
+                        uint32_t offs[kPats];
+                        for (int p = 0; p < kPats; ++p) {
+                            const uint32_t idx = po[static_cast<size_t>(p)] + s.local_c[p];
+                            offs[p] = idx;
+                            pred += w[idx];
+                        }
+                        const float y     = static_cast<float>(s.y_q2) * 0.5f;
+                        const float w_s   = static_cast<float>(s.weight_q6) * (1.0f / 64.0f);
+                        const float diff  = pred - y;
+                        const float adiff = std::abs(diff);
+                        const float h_g   = (adiff <= delta_f) ? diff : (diff > 0.0f ? delta_f : -delta_f);
+                        const float g_b   = w_s * h_g;
+                        tb.gb[par] += static_cast<double>(g_b);
+                        ++tb.bcnt[par];
+                        for (int p = 0; p < kPats; ++p) {
+                            tb.idx.push_back(offs[p]);
+                            tb.val.push_back(g_b);
+                        }
+                    }
+                });
+
+                double gbs[2]{0.0, 0.0};
+                uint32_t bcnts[2]{0u, 0u};
+                for (int t = 0; t < nthreads; ++t) {
+                    const auto& tb = mb_bufs[static_cast<size_t>(t)];
+                    gbs[0]   += tb.gb[0];
+                    gbs[1]   += tb.gb[1];
+                    bcnts[0] += tb.bcnt[0];
+                    bcnts[1] += tb.bcnt[1];
+                }
+                for (int par = 0; par < 2; ++par) {
+                    if (bcnts[par] == 0u) continue;
+                    const float g_mean = static_cast<float>(gbs[par] / static_cast<double>(bcnts[par]));
+                    const float gb2 = pb[par].g2 + g_mean * g_mean;
+                    pb[par].g2 = gb2;
+                    pb[par].b -= lr_f * g_mean / std::sqrt(gb2 + 1e-6f);
+                }
+
+                if (++mb_gen == 0u) {
+                    std::fill(mb_stamps.begin(), mb_stamps.end(), 0u);
+                    mb_gen = 1u;
+                }
+                mb_touched.clear();
+                for (int t = 0; t < nthreads; ++t) {
+                    const auto& tb = mb_bufs[static_cast<size_t>(t)];
+                    const size_t m = tb.idx.size();
+                    for (size_t k = 0; k < m; ++k) {
+                        const uint32_t idx = tb.idx[k];
+                        if (mb_stamps[idx] != mb_gen) {
+                            mb_stamps[idx] = mb_gen;
+                            mb_acc[idx]    = static_cast<double>(tb.val[k]);
+                            mb_cnt[idx]    = 1u;
+                            mb_touched.push_back(idx);
+                        } else {
+                            mb_acc[idx] += static_cast<double>(tb.val[k]);
+                            ++mb_cnt[idx];
+                        }
+                    }
+                }
+                for (uint32_t idx : mb_touched) {
+                    const float wi  = w[idx];
+                    const float gi  = static_cast<float>(mb_acc[idx] / static_cast<double>(mb_cnt[idx])) + kL2 * wi;
+                    const float acc = g2[idx] + gi * gi;
+                    g2[idx] = acc;
+                    w[idx]  = wi - lr_f * gi / std::sqrt(acc + 1e-6f);
+                }
+            }
         } else {
             std::mt19937_64 rng(seed);
             std::shuffle(order.begin(), order.end(), rng);
@@ -2672,6 +2778,8 @@ inline int cmd_train_eg_mo(const ArgParser& ap) {
         }
     }
 
+    p2c::train::detail::LocalTrainerPool pool_v2(std::max(1, static_cast<int>(tbufs.size())));
+
     for (int st = 1; st <= steps; ++st) {
         for (int i = 0; i < exact_bs; ++i) {
             exact_bidx[static_cast<size_t>(i)] = static_cast<uint32_t>(next_u64() % exact_train.size());
@@ -2787,15 +2895,7 @@ inline int cmd_train_eg_mo(const ArgParser& ap) {
             }
         };
 
-        if (tw <= 1) {
-            run_slice(0);
-        } else {
-            std::vector<std::thread> ths;
-            ths.reserve(static_cast<size_t>(tw - 1));
-            for (int t = 1; t < tw; ++t) ths.emplace_back(run_slice, t);
-            run_slice(0);
-            for (auto& th : ths) th.join();
-        }
+        pool_v2.run(run_slice);
 
         float bg[kStages]{};
         for (int t = 0; t < tw; ++t) {

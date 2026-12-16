@@ -16,6 +16,7 @@
 
 #include "core/bitboard_simd.hpp"
 #include "core/board.hpp"
+#include "core/thread_pool.hpp"
 #include "core/types.hpp"
 #include "eval/eval_common.hpp"
 #include "eval/eval_eofm.hpp"
@@ -571,12 +572,12 @@ public:
     };
 
     struct ThreadGrad {
-        std::vector<SparseKV> g_w_glob, g_w_c6, g_w_fine, g_w_sub_glob, g_w_sub_c6;
-        std::vector<SparseKV> g_e_glob, g_e_c6, g_e_fine, g_e_sub_glob, g_e_sub_c6;
-        std::vector<SparseKV> g_o_glob, g_o_c6, g_o_fine, g_o_sub_glob, g_o_sub_c6;
-        std::vector<SparseKV> g_s2_glob, g_s2_c6, g_s2_fine, g_s2_sub_glob, g_s2_sub_c6;
-        std::vector<SparseKV> g_vm_mob;
-        std::vector<SparseKV> g_vm_pot;
+        std::array<std::vector<SparseKV>, 4> g_w_glob, g_w_c6, g_w_fine, g_w_sub_glob, g_w_sub_c6;
+        std::array<std::vector<SparseKV>, 4> g_e_glob, g_e_c6, g_e_fine, g_e_sub_glob, g_e_sub_c6;
+        std::array<std::vector<SparseKV>, 4> g_o_glob, g_o_c6, g_o_fine, g_o_sub_glob, g_o_sub_c6;
+        std::array<std::vector<SparseKV>, 4> g_s2_glob, g_s2_c6, g_s2_fine, g_s2_sub_glob, g_s2_sub_c6;
+        std::array<std::vector<SparseKV>, 4> g_vm_mob;
+        std::array<std::vector<SparseKV>, 4> g_vm_pot;
         std::array<double, kNumStages> g_bias{};
         BatchMetrics metrics{};
 
@@ -593,12 +594,15 @@ public:
         std::vector<CachedItem> cache;
 
         void clear() {
-            g_w_glob.clear(); g_w_c6.clear(); g_w_fine.clear(); g_w_sub_glob.clear(); g_w_sub_c6.clear();
-            g_e_glob.clear(); g_e_c6.clear(); g_e_fine.clear(); g_e_sub_glob.clear(); g_e_sub_c6.clear();
-            g_o_glob.clear(); g_o_c6.clear(); g_o_fine.clear(); g_o_sub_glob.clear(); g_o_sub_c6.clear();
-            g_s2_glob.clear(); g_s2_c6.clear(); g_s2_fine.clear(); g_s2_sub_glob.clear(); g_s2_sub_c6.clear();
-            g_vm_mob.clear();
-            g_vm_pot.clear();
+            auto clr4 = [](std::array<std::vector<SparseKV>, 4>& a) {
+                for (auto& v : a) v.clear();
+            };
+            clr4(g_w_glob); clr4(g_w_c6); clr4(g_w_fine); clr4(g_w_sub_glob); clr4(g_w_sub_c6);
+            clr4(g_e_glob); clr4(g_e_c6); clr4(g_e_fine); clr4(g_e_sub_glob); clr4(g_e_sub_c6);
+            clr4(g_o_glob); clr4(g_o_c6); clr4(g_o_fine); clr4(g_o_sub_glob); clr4(g_o_sub_c6);
+            clr4(g_s2_glob); clr4(g_s2_c6); clr4(g_s2_fine); clr4(g_s2_sub_glob); clr4(g_s2_sub_c6);
+            clr4(g_vm_mob);
+            clr4(g_vm_pot);
             g_bias.fill(0.0);
             metrics = BatchMetrics{};
             cache.clear();
@@ -774,10 +778,8 @@ public:
         if (active_threads == 1) {
             run_fwd(0);
         } else {
-            std::vector<std::thread> ths;
-            ths.reserve(static_cast<size_t>(active_threads));
-            for (int t = 0; t < active_threads; ++t) ths.emplace_back(run_fwd, t);
-            for (auto& th : ths) th.join();
+            ensure_pool(active_threads);
+            pool_.ptr->run(run_fwd);
         }
 
         double slope_loss_sum = 0.0;
@@ -885,10 +887,8 @@ public:
         if (active_threads == 1) {
             run_bwd(0);
         } else {
-            std::vector<std::thread> ths;
-            ths.reserve(static_cast<size_t>(active_threads));
-            for (int t = 0; t < active_threads; ++t) ths.emplace_back(run_bwd, t);
-            for (auto& th : ths) th.join();
+            ensure_pool(active_threads);
+            pool_.ptr->run(run_bwd);
         }
 
         BatchMetrics metrics{};
@@ -1040,9 +1040,11 @@ public:
         }
 
         FullGrad fg;
-        auto accum = [](const std::vector<SparseKV>& src, size_t sz, std::vector<double>& dst) {
+        auto accum = [](const std::array<std::vector<SparseKV>, 4>& src, size_t sz, std::vector<double>& dst) {
             dst.assign(sz, 0.0);
-            for (const auto& kv : src) dst[kv.key] += static_cast<double>(kv.val);
+            for (int sh = 0; sh < 4; ++sh) {
+                for (const auto& kv : src[static_cast<size_t>(sh)]) dst[kv.key] += static_cast<double>(kv.val);
+            }
         };
         accum(tw.g_w_glob,     w_glob_.size(),     fg.w_glob);
         accum(tw.g_w_c6,       w_c6_.size(),       fg.w_c6);
@@ -1883,9 +1885,12 @@ public:
                     }
                 }
             };
-            std::vector<std::thread> ths;
-            for (int t = 0; t < nth; ++t) ths.emplace_back(scan_worker, t);
-            for (auto& th : ths) th.join();
+            if (nth <= 1) {
+                scan_worker(0);
+            } else {
+                ensure_pool(nth);
+                pool_.ptr->run(scan_worker);
+            }
 
             auto reduce_cnt = [&](std::vector<uint32_t>& dst, auto member) {
                 for (int t = 0; t < nth; ++t) {
@@ -2587,8 +2592,8 @@ private:
 
         if (g_vm_in != 0.0) {
             const float gf_vm = static_cast<float>(g_vm_in);
-            tw.g_vm_mob.push_back(SparseKV{vm_base + fc.vm_mob_idx, gf_vm});
-            tw.g_vm_pot.push_back(SparseKV{vm_base + fc.vm_pot_idx, gf_vm});
+            tw.g_vm_mob[fc.vm_mob_idx & 3u].push_back(SparseKV{vm_base + fc.vm_mob_idx, gf_vm});
+            tw.g_vm_pot[fc.vm_pot_idx & 3u].push_back(SparseKV{vm_base + fc.vm_pot_idx, gf_vm});
         }
 
         if (g_s2_in != 0.0) {
@@ -2596,12 +2601,14 @@ private:
             for (int p = 0; p < kNumS2Inst; ++p) {
                 const uint32_t d4c  = fc.s2_d4[p];
                 const uint32_t sd4c = fc.s2_sub_d4[p];
-                tw.g_s2_glob.push_back(SparseKV{d4c, gf_s2});
-                tw.g_s2_c6.push_back(SparseKV{s2_c6_base + d4c, gf_s2});
-                tw.g_s2_fine.push_back(SparseKV{s2_fine_base + d4c, gf_s2});
+                const uint32_t sh_d4 = d4c & 3u;
+                tw.g_s2_glob[sh_d4].push_back(SparseKV{d4c, gf_s2});
+                tw.g_s2_c6[sh_d4].push_back(SparseKV{s2_c6_base + d4c, gf_s2});
+                tw.g_s2_fine[sh_d4].push_back(SparseKV{s2_fine_base + d4c, gf_s2});
                 if (sd4c != kInvalidSub) {
-                    tw.g_s2_sub_glob.push_back(SparseKV{sd4c, gf_s2});
-                    tw.g_s2_sub_c6.push_back(SparseKV{s2s_c6_base + sd4c, gf_s2});
+                    const uint32_t sh_sd4 = sd4c & 3u;
+                    tw.g_s2_sub_glob[sh_sd4].push_back(SparseKV{sd4c, gf_s2});
+                    tw.g_s2_sub_c6[sh_sd4].push_back(SparseKV{s2s_c6_base + sd4c, gf_s2});
                 }
             }
         }
@@ -2612,12 +2619,14 @@ private:
             for (int p = 0; p < kNumS1Inst; ++p) {
                 const uint32_t d4c  = fc.s1_d4[p];
                 const uint32_t sd4c = fc.s1_sub_d4[p];
-                tw.g_w_glob.push_back(SparseKV{d4c, gf_s1});
-                tw.g_w_c6.push_back(SparseKV{w_c6_base + d4c, gf_s1});
-                tw.g_w_fine.push_back(SparseKV{w_fine_base + d4c, gf_s1});
+                const uint32_t sh_d4 = d4c & 3u;
+                tw.g_w_glob[sh_d4].push_back(SparseKV{d4c, gf_s1});
+                tw.g_w_c6[sh_d4].push_back(SparseKV{w_c6_base + d4c, gf_s1});
+                tw.g_w_fine[sh_d4].push_back(SparseKV{w_fine_base + d4c, gf_s1});
                 if (sd4c != kInvalidSub) {
-                    tw.g_w_sub_glob.push_back(SparseKV{sd4c, gf_s1});
-                    tw.g_w_sub_c6.push_back(SparseKV{ws_c6_base + sd4c, gf_s1});
+                    const uint32_t sh_sd4 = sd4c & 3u;
+                    tw.g_w_sub_glob[sh_sd4].push_back(SparseKV{sd4c, gf_s1});
+                    tw.g_w_sub_c6[sh_sd4].push_back(SparseKV{ws_c6_base + sd4c, gf_s1});
                 }
             }
 
@@ -2645,29 +2654,32 @@ private:
                         const double ge_eff = g_ch * mk_d * (fc.O[d] - mk_d * fc.o_eff[p][d]);
                         const float  ge_f   = static_cast<float>(ge_eff);
                         const uint32_t ud   = static_cast<uint32_t>(d);
+                        const uint32_t sh_e = (eg_base + ud) & 3u;
 
-                        tw.g_e_glob.push_back(SparseKV{eg_base + ud, ge_f});
-                        tw.g_e_c6.push_back(SparseKV{ec_base + ud, ge_f});
+                        tw.g_e_glob[sh_e].push_back(SparseKV{eg_base + ud, ge_f});
+                        tw.g_e_c6[sh_e].push_back(SparseKV{ec_base + ud, ge_f});
                         if (cfg.fm_fine_enabled) {
-                            tw.g_e_fine.push_back(SparseKV{ef_base + ud, ge_f});
+                            tw.g_e_fine[sh_e].push_back(SparseKV{ef_base + ud, ge_f});
                         }
                         if (has_sub) {
-                            tw.g_e_sub_glob.push_back(SparseKV{esg_base + ud, ge_f});
-                            tw.g_e_sub_c6.push_back(SparseKV{esc_base + ud, ge_f});
+                            const uint32_t sh_es = (esg_base + ud) & 3u;
+                            tw.g_e_sub_glob[sh_es].push_back(SparseKV{esg_base + ud, ge_f});
+                            tw.g_e_sub_c6[sh_es].push_back(SparseKV{esc_base + ud, ge_f});
                         }
 
                         if (sgn_p != 0.0) {
                             const double go_eff = g_ch * mk_d * (fc.E[d] - mk_d * fc.e_eff[p][d]);
                             const float  go_p   = static_cast<float>(sgn_p * go_eff);
-                            tw.g_o_glob.push_back(SparseKV{eg_base + ud, go_p});
-                            tw.g_o_c6.push_back(SparseKV{ec_base + ud, go_p});
+                            tw.g_o_glob[sh_e].push_back(SparseKV{eg_base + ud, go_p});
+                            tw.g_o_c6[sh_e].push_back(SparseKV{ec_base + ud, go_p});
                             if (cfg.fm_fine_enabled) {
-                                tw.g_o_fine.push_back(SparseKV{ef_base + ud, go_p});
+                                tw.g_o_fine[sh_e].push_back(SparseKV{ef_base + ud, go_p});
                             }
                             if (has_sub && sgn_q != 0.0) {
+                                const uint32_t sh_es = (esg_base + ud) & 3u;
                                 const float go_q = static_cast<float>(sgn_q * go_eff);
-                                tw.g_o_sub_glob.push_back(SparseKV{esg_base + ud, go_q});
-                                tw.g_o_sub_c6.push_back(SparseKV{esc_base + ud, go_q});
+                                tw.g_o_sub_glob[sh_es].push_back(SparseKV{esg_base + ud, go_q});
+                                tw.g_o_sub_c6[sh_es].push_back(SparseKV{esc_base + ud, go_q});
                             }
                         }
                     }
@@ -2714,61 +2726,92 @@ private:
 
         const int num_shards = 4;
         auto run_shard = [&](int sh) {
+            ShardReduceWork& sw = shard_work_.shards[static_cast<size_t>(sh)];
+            auto reduce_sharded_stamp = [&](auto member, size_t param_sz) -> uint32_t {
+                if (sw.stamps.size() < param_sz) {
+                    sw.stamps.assign(param_sz, 0u);
+                    sw.acc.assign(param_sz, 0.0);
+                    sw.stamp_gen = 0u;
+                }
+                if (++sw.stamp_gen == 0u) {
+                    std::fill(sw.stamps.begin(), sw.stamps.end(), 0u);
+                    sw.stamp_gen = 1u;
+                }
+                const uint32_t gen = sw.stamp_gen;
+                sw.touched.clear();
+                const size_t shu = static_cast<size_t>(sh);
+                for (int t = 0; t < active_threads; ++t) {
+                    for (const auto& kv : (work_[static_cast<size_t>(t)].*member)[shu]) {
+                        const uint32_t k = kv.key;
+                        if (sw.stamps[k] != gen) {
+                            sw.stamps[k] = gen;
+                            sw.acc[k] = static_cast<double>(kv.val);
+                            sw.touched.push_back(k);
+                        } else {
+                            sw.acc[k] += static_cast<double>(kv.val);
+                        }
+                    }
+                }
+                if (has_pairs) {
+                    for (int t = 0; t < active_threads; ++t) {
+                        for (const auto& kv : (pair_work_[static_cast<size_t>(t)].*member)[shu]) {
+                            const uint32_t k = kv.key;
+                            if (sw.stamps[k] != gen) {
+                                sw.stamps[k] = gen;
+                                sw.acc[k] = static_cast<double>(kv.val);
+                                sw.touched.push_back(k);
+                            } else {
+                                sw.acc[k] += static_cast<double>(kv.val);
+                            }
+                        }
+                    }
+                }
+                return gen;
+            };
+
+            auto precompute_nbrs = [&](uint32_t stage_N, int num_lvls, float smooth_alpha,
+                                       const std::vector<float>& param) {
+                if (smooth_alpha <= 0.0f || num_lvls <= 1) return;
+                const size_t tn = sw.touched.size();
+                if (sw.avg_nbr.size() < tn) {
+                    sw.avg_nbr.resize(tn);
+                    sw.has_nbr.resize(tn);
+                }
+                const uint32_t step_d = (num_lvls == kNumStages) ? 2u : 1u;
+                const uint32_t nl = static_cast<uint32_t>(num_lvls);
+                for (size_t i = 0; i < tn; ++i) {
+                    const uint32_t k = sw.touched[i];
+                    const uint32_t st  = k / stage_N;
+                    const uint32_t cid = k - st * stage_N;
+                    double nbr_sum = 0.0;
+                    int nbr_cnt = 0;
+                    if (st >= step_d) {
+                        nbr_sum += static_cast<double>(param[(st - step_d) * stage_N + cid]);
+                        ++nbr_cnt;
+                    }
+                    if (st + step_d < nl) {
+                        nbr_sum += static_cast<double>(param[(st + step_d) * stage_N + cid]);
+                        ++nbr_cnt;
+                    }
+                    sw.has_nbr[i] = (nbr_cnt > 0) ? 1u : 0u;
+                    sw.avg_nbr[i] = (nbr_cnt > 0)
+                        ? static_cast<float>(nbr_sum / static_cast<double>(nbr_cnt))
+                        : 0.0f;
+                }
+            };
+
             auto collect_and_update_lin = [&](auto member, uint32_t stage_N, int num_lvls,
                                               std::vector<float>& param, std::vector<float>& m_vec, std::vector<float>& v_vec,
                                               std::vector<uint16_t>& t_vec,
                                               float smooth_alpha, float max_abs, double fixed_wd) {
-                std::vector<SparseKV> grad_vec;
-                for (int t = 0; t < active_threads; ++t) {
-                    for (const auto& kv : (work_[static_cast<size_t>(t)].*member)) {
-                        const uint32_t cid = kv.key % stage_N;
-                        if (static_cast<int>(cid & 3u) == sh) grad_vec.push_back(kv);
-                    }
-                    if (has_pairs) {
-                        for (const auto& kv : (pair_work_[static_cast<size_t>(t)].*member)) {
-                            const uint32_t cid = kv.key % stage_N;
-                            if (static_cast<int>(cid & 3u) == sh) grad_vec.push_back(kv);
-                        }
-                    }
-                }
-                if (grad_vec.empty()) return;
-                std::sort(grad_vec.begin(), grad_vec.end(), [](const SparseKV& a, const SparseKV& b) {
-                    return a.key < b.key;
-                });
-
-                struct SmoothCoal { uint32_t key; float val; float avg_nbr; bool has_nbr; };
-                std::vector<SmoothCoal> coal;
-                coal.reserve(grad_vec.size());
-                size_t pos = 0;
-                while (pos < grad_vec.size()) {
-                    const uint32_t k = grad_vec[pos].key;
-                    double gs = grad_vec[pos].val;
-                    ++pos;
-                    while (pos < grad_vec.size() && grad_vec[pos].key == k) {
-                        gs += grad_vec[pos].val;
-                        ++pos;
-                    }
-                    double nbr_sum = 0.0;
-                    int nbr_cnt = 0;
-                    if (smooth_alpha > 0.0f && num_lvls > 1) {
-                        const uint32_t st  = k / stage_N;
-                        const uint32_t cid = k - st * stage_N;
-                        const uint32_t step_d = (num_lvls == kNumStages) ? 2u : 1u;
-                        if (st >= step_d) {
-                            nbr_sum += static_cast<double>(param[(st - step_d) * stage_N + cid]);
-                            ++nbr_cnt;
-                        }
-                        if (st + step_d < static_cast<uint32_t>(num_lvls)) {
-                            nbr_sum += static_cast<double>(param[(st + step_d) * stage_N + cid]);
-                            ++nbr_cnt;
-                        }
-                    }
-                    const float avg_nbr = (nbr_cnt > 0) ? static_cast<float>(nbr_sum / static_cast<double>(nbr_cnt)) : 0.0f;
-                    coal.push_back(SmoothCoal{k, static_cast<float>(gs), avg_nbr, nbr_cnt > 0});
-                }
-                for (const auto& kv : coal) {
-                    const uint32_t k = kv.key;
-                    const float g    = kv.val;
+                (void)reduce_sharded_stamp(member, param.size());
+                if (sw.touched.empty()) return;
+                const bool do_smooth = (smooth_alpha > 0.0f && num_lvls > 1);
+                if (do_smooth) precompute_nbrs(stage_N, num_lvls, smooth_alpha, param);
+                const size_t tn = sw.touched.size();
+                for (size_t idx = 0; idx < tn; ++idx) {
+                    const uint32_t k = sw.touched[idx];
+                    const float g    = static_cast<float>(sw.acc[k]);
                     if (t_vec[k] < 65535u) ++t_vec[k];
                     const uint16_t tc = t_vec[k];
                     float& mp = m_vec[k];
@@ -2779,8 +2822,8 @@ private:
                     const float vhat = vp * inv_bc2_at(tc);
                     float updated = param[k] * static_cast<float>(1.0 - static_cast<double>(lr_lin) * fixed_wd)
                                   - lr_lin * mhat / (std::sqrt(vhat) + cfg.eps);
-                    if (smooth_alpha > 0.0f && kv.has_nbr) {
-                        updated -= lr_lin * smooth_alpha * (updated - kv.avg_nbr);
+                    if (do_smooth && sw.has_nbr[idx]) {
+                        updated -= lr_lin * smooth_alpha * (updated - sw.avg_nbr[idx]);
                     }
                     param[k] = std::clamp(updated, -max_abs, max_abs);
                 }
@@ -2791,60 +2834,16 @@ private:
                                              std::vector<uint16_t>& t_vec,
                                              float smooth_alpha, double base_wd) {
                 const uint32_t stage_N = gz_N * 6u;
-                std::vector<SparseKV> grad_vec;
-                for (int t = 0; t < active_threads; ++t) {
-                    for (const auto& kv : (work_[static_cast<size_t>(t)].*member)) {
-                        const uint32_t cid = kv.key % stage_N;
-                        if (static_cast<int>(cid & 3u) == sh) grad_vec.push_back(kv);
-                    }
-                    if (has_pairs) {
-                        for (const auto& kv : (pair_work_[static_cast<size_t>(t)].*member)) {
-                            const uint32_t cid = kv.key % stage_N;
-                            if (static_cast<int>(cid & 3u) == sh) grad_vec.push_back(kv);
-                        }
-                    }
-                }
-                if (grad_vec.empty()) return;
-                std::sort(grad_vec.begin(), grad_vec.end(), [](const SparseKV& a, const SparseKV& b) {
-                    return a.key < b.key;
-                });
-
-                struct SmoothCoal { uint32_t key; float val; float avg_nbr; bool has_nbr; };
-                std::vector<SmoothCoal> coal;
-                coal.reserve(grad_vec.size());
-                size_t pos = 0;
-                while (pos < grad_vec.size()) {
-                    const uint32_t k = grad_vec[pos].key;
-                    double gs = grad_vec[pos].val;
-                    ++pos;
-                    while (pos < grad_vec.size() && grad_vec[pos].key == k) {
-                        gs += grad_vec[pos].val;
-                        ++pos;
-                    }
-                    double nbr_sum = 0.0;
-                    int nbr_cnt = 0;
-                    if (smooth_alpha > 0.0f && num_lvls > 1) {
-                        const uint32_t st  = k / stage_N;
-                        const uint32_t cid = k - st * stage_N;
-                        const uint32_t step_d = (num_lvls == kNumStages) ? 2u : 1u;
-                        if (st >= step_d) {
-                            nbr_sum += static_cast<double>(param[(st - step_d) * stage_N + cid]);
-                            ++nbr_cnt;
-                        }
-                        if (st + step_d < static_cast<uint32_t>(num_lvls)) {
-                            nbr_sum += static_cast<double>(param[(st + step_d) * stage_N + cid]);
-                            ++nbr_cnt;
-                        }
-                    }
-                    const float avg_nbr = (nbr_cnt > 0) ? static_cast<float>(nbr_sum / static_cast<double>(nbr_cnt)) : 0.0f;
-                    coal.push_back(SmoothCoal{k, static_cast<float>(gs), avg_nbr, nbr_cnt > 0});
-                }
-
+                (void)reduce_sharded_stamp(member, param.size());
+                if (sw.touched.empty()) return;
+                const bool do_smooth = (smooth_alpha > 0.0f && num_lvls > 1);
+                if (do_smooth) precompute_nbrs(stage_N, num_lvls, smooth_alpha, param);
                 constexpr double kArdMult[6] = {1.0, 1.0, 1.0, 1.5, 2.0, 2.5};
-                for (const auto& kv : coal) {
-                    const uint32_t k = kv.key;
+                const size_t tn = sw.touched.size();
+                for (size_t idx = 0; idx < tn; ++idx) {
+                    const uint32_t k = sw.touched[idx];
                     const uint32_t d = k % 6u;
-                    const float g = kv.val;
+                    const float g = static_cast<float>(sw.acc[k]);
                     if (t_vec[k] < 65535u) ++t_vec[k];
                     const uint16_t tc = t_vec[k];
                     float& mp = m_vec[k];
@@ -2856,8 +2855,8 @@ private:
                     const double wd  = base_wd * kArdMult[d];
                     float updated = param[k] * static_cast<float>(1.0 - static_cast<double>(lr_fm) * wd)
                                   - lr_fm * mhat / (std::sqrt(vhat) + cfg.eps);
-                    if (smooth_alpha > 0.0f && kv.has_nbr) {
-                        updated -= lr_fm * smooth_alpha * (updated - kv.avg_nbr);
+                    if (do_smooth && sw.has_nbr[idx]) {
+                        updated -= lr_fm * smooth_alpha * (updated - sw.avg_nbr[idx]);
                     }
                     param[k] = std::clamp(updated, -0.85f, 0.85f);
                 }
@@ -2901,10 +2900,12 @@ private:
         if (active_threads == 1) {
             for (int sh = 0; sh < num_shards; ++sh) run_shard(sh);
         } else {
-            std::vector<std::thread> ths;
-            ths.reserve(num_shards);
-            for (int sh = 0; sh < num_shards; ++sh) ths.emplace_back(run_shard, sh);
-            for (auto& th : ths) th.join();
+            ensure_pool(active_threads);
+            pool_.ptr->run([&](int tid) {
+                for (int sh = tid; sh < num_shards; sh += active_threads) {
+                    run_shard(sh);
+                }
+            });
         }
     }
 
@@ -2984,8 +2985,46 @@ private:
     std::vector<uint32_t> cnt_gz_glob_, cnt_gz_c6_, cnt_gz_fine_, cnt_gz_sub_glob_, cnt_gz_sub_c6_;
     std::vector<uint32_t> cnt_s2_glob_, cnt_s2_c6_, cnt_s2_fine_, cnt_s2_sub_glob_, cnt_s2_sub_c6_;
 
+    struct CopyResetPool {
+        std::unique_ptr<detail::LocalTrainerPool> ptr;
+        CopyResetPool() = default;
+        CopyResetPool(const CopyResetPool&) {}
+        CopyResetPool& operator=(const CopyResetPool&) { ptr.reset(); return *this; }
+        CopyResetPool(CopyResetPool&&) noexcept = default;
+        CopyResetPool& operator=(CopyResetPool&&) noexcept = default;
+    };
+
+    struct ShardReduceWork {
+        std::vector<uint32_t> stamps;
+        std::vector<double>   acc;
+        std::vector<uint32_t> touched;
+        std::vector<float>    avg_nbr;
+        std::vector<uint8_t>  has_nbr;
+        uint32_t              stamp_gen = 0u;
+    };
+
+    struct CopyResetShardWork {
+        std::array<ShardReduceWork, 4> shards;
+        CopyResetShardWork() = default;
+        CopyResetShardWork(const CopyResetShardWork&) {}
+        CopyResetShardWork& operator=(const CopyResetShardWork&) {
+            for (auto& s : shards) s = ShardReduceWork{};
+            return *this;
+        }
+        CopyResetShardWork(CopyResetShardWork&&) noexcept = default;
+        CopyResetShardWork& operator=(CopyResetShardWork&&) noexcept = default;
+    };
+
+    void ensure_pool(int active_threads) {
+        if (active_threads > 1 && (!pool_.ptr || pool_.ptr->num_threads() != active_threads)) {
+            pool_.ptr = std::make_unique<detail::LocalTrainerPool>(active_threads);
+        }
+    }
+
     std::vector<ThreadGrad> work_;
     std::vector<ThreadGrad> pair_work_;
+    CopyResetPool           pool_;
+    CopyResetShardWork      shard_work_;
 };
 
 } // namespace p2c::train

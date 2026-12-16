@@ -2868,12 +2868,13 @@ static void test_eofm_trainer_all() {
         P2C_CHECK(qw_sym->stages[0].s1[0].var > 0u);
     }
 
-    // 3. 1T vs 4T bit-exact determinism
+    // 3. 1T vs 4T bit-exact determinism (with adjacent-stage smoothing enabled)
     EoFmTrainer tr1(0xE6B3333ULL);
     tr1.set_uniform_counts(100u);
     tr1.init_fm_factors(0xE6B4444ULL, 0, 0.15, true);
     EoFmTrainer tr4 = tr1;
     EoFmTrainConfig c1 = cfg; c1.num_threads = 1; c1.lr = 0.01f; c1.lin_lr_mult = 0.50f;
+    c1.smooth_alpha_lin = 0.02f; c1.smooth_alpha_fm = 0.02f;
     EoFmTrainConfig c4 = c1;  c4.num_threads = 4;
     for (int step = 0; step < 3; ++step) {
         (void)tr1.train_step(batch, c1, &pairs, 0x100ULL + static_cast<uint64_t>(step));
