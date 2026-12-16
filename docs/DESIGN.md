@@ -34,30 +34,44 @@ p2c-zero/
 ├── Makefile                    # uname -m 自動判定 + aarch64 クロス構文チェック
 ├── src/
 │   ├── core/
-│   │   ├── types.hpp           # スコア定数・丸め関数・型定義
+│   │   ├── types.hpp           # スコア定数・丸め関数・Sample32・MAX_MOVES
 │   │   ├── board.hpp           # 盤面表現・合法手・着手・final_disc_diff
 │   │   ├── bitboard_simd.hpp   # NEON / AVX2 / スカラー 3 バックエンド抽象層
-│   │   └── hash.hpp            # テーブルレス 64-bit 盤面ハッシュ
+│   │   ├── hash.hpp            # テーブルレス 64-bit ハッシュ + D4 正規化ハッシュ
+│   │   └── thread_pool.hpp     # 常駐ワーカースレッドプール (LocalTrainerPool)
 │   ├── search/
-│   │   ├── tt.hpp              # ロックフリー 64B 4-way 置換表
+│   │   ├── tt.hpp              # ロックフリー 64B 4-way 置換表 (probe_st NEON / 並列 clear)
 │   │   ├── stability.hpp       # Sound Stability (厳密確定石下界)
-│   │   ├── mpc.hpp             # eg_d2 パリティ一致 MPC + 動的 t + CSV 読込
-│   │   ├── endgame.hpp         # 5 段構成終盤完全読みソルバー
-│   │   └── search.hpp          # SearchEngine<Eval> (PVS + B4_HYBRID + LMR + Lazy SMP)
+│   │   ├── mpc.hpp             # eg_d2 パリティ一致 MPC + パラメトリック LUT + CSV 読込
+│   │   ├── endgame.hpp         # 終盤完全読みソルバー + LocalEndgameTT + last1..4
+│   │   └── search.hpp          # SearchEngine<Eval> (PVS + EG-Ladder + LMR + CorrHist + Lazy SMP)
 │   ├── eval/
 │   │   ├── eval_interface.hpp  # ゼロコスト抽象インターフェース (CRTP/Concept)
+│   │   ├── eval_common.hpp     # D4 軌道・機動力・確定石共通プリミティブ
 │   │   ├── eval_baseline.hpp   # Milestone 1 検証用 (NullEval / MobilityEval)
 │   │   ├── eval_ntuple.hpp     # 候補 A: FusedEntry16 + SDOT 統合評価
-│   │   └── eval_l2_hybrid.hpp  # 候補 B: Quadrant-Local + Global Dyadic-FM + 4-cell LUT
+│   │   ├── eval_l2_hybrid.hpp  # 候補 B: Quadrant-Local + Global Dyadic-FM + 4-cell LUT
+│   │   ├── eval_eofm.hpp       # 階層的 EO-FM (50 パターン + Sub-Tuple + Faithful σ)
+│   │   ├── eval_p2core.hpp     # 主力 P2CoreV1/V2/V3Eval (16 型 64 パターン L2 常駐)
+│   │   ├── endgame_mo.hpp      # 終盤 Move Ordering (EGMO v1/v2/v3)
+│   │   └── midgame_mo.hpp      # 中盤 Move Ordering (MIDMO v3)
 │   ├── train/
-│   │   ├── ring_buffer.hpp     # 24B mmap リングバッファ (TrainingSample)
-│   │   ├── selfplay.hpp        # 4 コア独立自己対局ワーカー・Gen0/オフポリシー制御
-│   │   ├── trainer.hpp         # ミニバッチ勾配マージ + 分割 AdamW + 損失関数
-│   │   └── quantize.hpp        # 軽量 QAT + .p2z 出力 + FP32/INT8 誤差ゲート
+│   │   ├── ring_buffer.hpp     # V1 (24B) / V2 (32B Sample32) mmap リングバッファ
+│   │   ├── selfplay.hpp        # DCR 自己対局 + RGSC (PRB) + PFSP + TreeStrap 回収
+│   │   ├── trainer.hpp         # FusedNTupleTrainer / 共通損失・AdamW 基盤
+│   │   ├── trainer_eofm.hpp    # P2-HPF-EOFM 学習器 (O(M) シャードスタンプ集約)
+│   │   ├── trainer_p2core.hpp  # P2CoreV1/V2/V3 学習器 (Hier-IRLS-PCG + QAT + RCR)
+│   │   ├── mlp_complete.hpp    # 終盤完全 MLP/QAT 補助
+│   │   ├── open_dag.hpp        # 序盤 DAG 拡張リング構築
+│   │   ├── fastgate_calibrator.hpp # FastGate しきい値自動校正
+│   │   ├── mpc_calibrator.hpp  # 非循環 1 段 MPC・パラメトリック σ 校正器
+│   │   └── quantize.hpp        # QAT + .p2z 出力 + FP32/INT8 誤差ゲート
 │   ├── arena/
 │   │   ├── xot.hpp             # XOT 開始局面ローダ・先後ペア対戦管理
 │   │   ├── sprt.hpp            # Pentanomial SPRT 昇格判定
-│   │   └── edax_driver.hpp     # Edax 4.6 固定深さ定点観測ドライバ
+│   │   ├── arena.hpp           # XOT 自己対戦アリーナ
+│   │   ├── spsa.hpp            # 20 変数 SPSA 探索パラメータチューナー
+│   │   └── edax_driver.hpp     # Edax 4.7 GTP ベンチマーク・トレースドライバ
 │   └── main.cpp
 ├── tests/                      # Layer 1〜4 CI テスト群
 └── data/                       # ffo40_59.pos, xot_openings.txt, mpc_default.csv 等
@@ -106,18 +120,18 @@ inline constexpr int ceil_div128(int x) noexcept {
 - **構造**: 16B エントリ × 4-way = 64B バケット（`alignas(64)`）。
 - **Torn Read 排除**: Bob Hyatt 式 XOR チェックサム（`std::atomic<uint64_t> key_xor_data`, `std::atomic<uint64_t> data`）。ARM64 では重たい 128-bit `CASP` を使わず、`memory_order_relaxed` の 64-bit atomic load/store のみで構成する。探索側では子ノードのハッシュ計算直後に `__builtin_prefetch(&tt[idx], 0, 1)` を発行してレイテンシを隠蔽する。
 
-#### `data` 64-bit レイアウト（全 64 bit・余りなし）
+#### `data` 64-bit レイアウト（初期設計案 → 現行は 6.1 節参照）
 | ビット範囲 | 幅 | フィールド名 | 内容・制約 |
 | :--- | :---: | :--- | :--- |
 | `[0..15]` | 16b | `score_lo` | `int16_t` 下界（`[-SCORE_INF, SCORE_MAX]`） |
 | `[16..31]` | 16b | `score_hi` | `int16_t` 上界（`[-SCORE_MAX, SCORE_INF]`） |
 | `[32..37]` | 6b | `depth` | 残り探索深さ（`0..63`） |
-| `[38]` | 1b | `is_exact` | `1`: 終盤完全読み結果（`[-64, +64]` の純粋石差をそのまま格納し終盤ホットパスの変換を回避、中盤側ヒット時のみ `× 128` して使用）、`0`: 評価関数葉に基づく探索（`1 石 = 128` スケール） |
+| `[38]` | 1b | `is_exact` | `1`: 終盤完全読み結果（`[-64, +64]`）、`0`: 中盤評価値（`1 石 = 128`） |
 | `[39..41]` | 3b | `mpc_level` | `0`: 全幅探索、`1..7`: MPC カットレベル |
-| `[42..48]` | 7b | `best_move` | 最善手スクエア（`0..63`, `64` = なし） |
-| `[49..55]` | 7b | `second_move` | 第 2 候補手スクエア（`0..63`, `64` = なし。1 手目 fail-low 時の手順生成回避用） |
-| `[56..62]` | 7b | `gen` | 探索世代 ID（`0..127`） |
-| `[63]` | 1b | `reserved` | 有効/予約フラグ |
+| `[42..48]` | 7b | `best_move` | 最善手スクエア（`0..63`, `64` = `MOVE_NONE`） |
+| `[49..55]` | 7b | `second_move` | 第 2 候補手スクエア（`0..63`, `64` = `MOVE_NONE`） |
+| `[56..62]` | 7b | `gen` | 探索世代 ID（現行実装は `gen` 4b + `cost` 5b、6.1 節参照） |
+| `[63]` | 1b | `valid` | 有効フラグ（`1` = 占有、`0` = 空スロット） |
 
 #### 境界汚染・タイムアウト安全規則
 1. **異条件マージ禁止**: 既存エントリへ書込む際、`(depth, is_exact, mpc_level)` の 3 つ組が完全一致する場合のみ既存の `[score_lo, score_hi]` を維持して狭める（fail-high なら `score_lo` 更新、fail-low なら `score_hi` 更新、exact なら両方更新）。**1 ビットでも条件が異なる場合は、未更新側の境界を必ず `-SCORE_INF` または `+SCORE_INF` にリセット**し、MPC 選択探索の上下界が完全読みや深探索へ混入するバグを構造的に遮断する。
@@ -365,3 +379,58 @@ static_assert(sizeof(TrainingSample) == 24, "TrainingSample must be exactly 24 b
 - **外部ベンチマーク定点観測（ARM64 ビルド Edax 4.6）**:
   - クラウド共有 CPU のジッタによる測定ブレを排するため、時間制限ではなく **Edax 固定深さ（`-l 1` → `-l 5` → `-l 10` → `-l 15`）** との XOT 200 局（100 ペア）を自動実行する。
   - 勝率・平均石差・Elo 推定値を CSV へ継続記録し、勝率しきい値達成で観測レベルを自動昇格する。
+
+---
+
+## 6. 現行主力アーキテクチャ・実装仕様（Phase E1〜E25 同期版）
+
+### 6.1 置換表（TT）64-bit 現行レイアウトと高速化（`src/search/tt.hpp`）
+- **現行 `data` 64-bit ビットレイアウト（15-bit 2 の補数スコア＋`cost` 5b＋`gen` 4b）**:
+  | ビット範囲 | 幅 | フィールド名 | 内容・制約 |
+  | :--- | :---: | :--- | :--- |
+  | `[0..14]` | 15b | `score_lo` | 15-bit 符号付き下界（`[-SCORE_INF, +SCORE_INF]`、`SCORE_INF = 16000 <= 16383`） |
+  | `[15..29]` | 15b | `score_hi` | 15-bit 符号付き上界（`[-SCORE_INF, +SCORE_INF]`） |
+  | `[30..35]` | 6b | `depth` | 残り探索深さ（`0..63`） |
+  | `[36]` | 1b | `is_exact` | `1`: 終盤完全読み、`0`: 中盤評価値 |
+  | `[37..39]` | 3b | `mpc_level` | `0`: 全幅、`1..7`: MPC カットレベル |
+  | `[40..46]` | 7b | `best_move` | 最善手スクエア（`0..63`, `64` = `MOVE_NONE`） |
+  | `[47..53]` | 7b | `second_move` | 第 2 候補手（`0..63`, `64` = `MOVE_NONE`） |
+  | `[54..57]` | 4b | `gen` | 探索世代 ID（`0..15`） |
+  | `[58..62]` | 5b | `cost` | サブツリーコスト `floor(log2(delta_nodes | 1))`（`0..31`） |
+  | `[63]` | 1b | `valid` | `1` = 有効エントリ、`0` = 空スロット |
+- **置換保護・高速経路**:
+  - **3+1 Exact 保護・世代減衰**: 4-way バケット内で Exact エントリと高コスト・新世代エントリを保護し、浅い低コスト探索による深い既存エントリの追い出しを防止。
+  - **1T 非 atomic NEON 経路（`probe_st` / `store_st`）**: `num_threads <= 1` 時は 4-way 鍵比較を NEON レジスタで一括判定し、LSE/atomic オーバーヘッドを排除。
+  - **高速 `clear()`**: 探索間静止時の全消去は `std::memset` を使用し、65,536 バケット以上では `clear(num_threads)` で並列ゼロクリアを行う。
+
+### 6.2 探索エンジン現行仕様（`src/search/mpc.hpp`, `src/search/search.hpp`, `src/search/endgame.hpp`）
+- **パリティ一致 `eg_d2` スケジュール（現行 14 ペア `d = 3..16`）**:
+  - `eg_d2_shallow_depth(d)` を非後退の半深さ式 $d_s = 2 \cdot \lfloor d / 4 \rfloor + (d \mathbin{\&} 1)$ に改定（`d=3→1, 4→2, 5→3, 6→2, 7→3, 8→4, 9→5, 10→4, 11→5, 12→6, 13→7, 14→6, 15→7, 16→8`）。
+  - **パラメトリック MPC LUT（`MpcTable`）**: 非循環 1 段（$a = 1, b = 0$）校正により導出した連続進行度モデル $\sigma_{\text{mid}}(p, d, d_s)$ およびパリティ分離・PAVA 単調回帰 $\sigma_{\text{eg}}(e, d_s)$ を `mid_sigma_lut_` / `mid_sigma_ds0_lut_` / `mid_sigma_rec_lut_` へ事前展開し、`inv_a` による乗算化でホットパスの除算・超越関数を排除。
+- **中盤・終盤統合探索**:
+  - **TT 先行プローブ化**: `pvs()` 内部ノードおよび `pvs_depth2_nws()` で `bb::get_moves(P, O)` より先に TT プローブを実行し、TT カットオフ時は合法手生成を遅延・回避。
+  - **飛び級終盤ラダー＋空き別借用予算**: 残時間・推定到達可能深さに応じた飛び級終盤ステージ進行と、`exact_borrow_budget_ms()` / `can_borrow_exact()`（`<=17e` 無条件許可、`18e >= 25ms` 等）による時間切れ防止。
+  - **4-Table Multi-Correction History（Phase E24）**: 探索内オンライン残差校正テーブル（`corner_cx_[2][2048]`, `edge_[2][2048]`, `center_[2][2048]`, `cont_[2][8][65]`、約 26.1 KiB L1D 常駐）。
+  - **終盤ソルバー（`endgame.hpp`）**: `LocalEndgameTT`（5..6 空き専用 L1D テーブル＋7..10 空きテーブル）、`last1..4`、Sound Stability Cutoff（伝播ゼロ時は 2 回目 `popcount` 回避）、`MAX_MOVES = 40` 静的配列上限。
+
+### 6.3 主力評価器 `P2CoreV3Eval` と Move Ordering（`src/eval/eval_p2core.hpp`, `src/eval/endgame_mo.hpp`, `src/eval/midgame_mo.hpp`）
+- **`P2CoreV3Eval`（16 型 64 パターン・800,442 状態・Private L2 常駐）**:
+  - **混合量子化テーブル**: 13 型（10 セル系・767,637 B）を `int8_t`、3 型（8–9 セル系・65,610 B）を `int16_t` に保持し、ステージ別 3 群シフト（`stage_shift_a/b/c`）でスケーリング。1 ステージあたり **`833,664 B`（`814.125 KiB < 1 MiB Private L2`）**。
+  - **グローバル特徴・非線形ヘッド**: `surplus[65]`、`parity_lut[16]`、`potmob_diff[65]`、`edge_stab_diff[33]` に加え、D4 同変 4 象限 Bilinear ヘッド（`qb_w[8]`）を統合。
+  - **不確実性テーブル分離**: 不確実性 `var[]` は `VarStageTable` へ分離し、通常推論の L2 キャッシュフットプリントから隔離（`var_sum == 0` は Sigma 未使用センチネル）。
+  - **NEON ゼロスタック最適化**: `delta_pow3_x2` 事前 2 倍化、`compute_d1_regs()` / `eval_score_from_regs()` によるレジスタ完結計算、`apply_move_delta_copy()` の 1–2 枚返し特殊化。
+- **Move Ordering**: `EGMO3`（終盤 16 型）および `MIDMO3`（中盤手並替え）を `SearchEngine` に統合。
+
+### 6.4 現行学習パイプライン・チューナー（`src/train/`, `src/arena/`）
+- **V2 リングバッファ（`Sample32`, 32B）とデータ分割**:
+  - `ring_buffer.hpp` の `MmapRingBufferV2`（32B `Sample32`、TreeStrap 片側境界センチネル `S32_LAM_TS_EXACT/UPPER/LOWER` 対応）。
+  - `hash_board_d4_canonical(P, O)` によるアーキテクチャ非依存の D4 正規化盤面ハッシュを用い、Train/Val 95/5 分割の軌道リークを構造的に遮断。
+- **タブラ・ラサ自己対局（`selfplay.hpp`）**:
+  - DCR Clean v6 に加え、軽量 RGSC（`ForkPosition` リプレイバッファ）、PFSP（相手プール勝率連動選択）、および TreeStrap(αβ) 片側境界サンプル回収を搭載。
+- **学習器（`trainer_p2core.hpp`, `trainer_eofm.hpp`, `core/thread_pool.hpp`）**:
+  - 共通常駐スレッドプール `LocalTrainerPool`（`core/thread_pool.hpp`）により毎ステップのスレッド再生成を排除。
+  - `P2CoreV3` 向け **Multi-Scale Hier-IRLS-PCG v2** ＋ **Fine-60 STE QAT** ＋ **RCR `ListCE(σ)`**（`AdamScratch` と 2 レーン偶奇インプレース平滑化で 60-stage RAM を ~0.9 GiB 削減、1T == 4T ビット一致維持）。
+  - `EoFmTrainer` のシャード事前振り分け＋$O(M)$ スタンプ配列集約化。
+- **ハイパーパラメータ最適化・ビルド**:
+  - `spsa.hpp`: 20 変数 SPSA 探索パラメータチューナー（G1/G2 4T インプロセス対戦＋D4 隔離検証）。
+  - `Makefile`: `make pgo` にて出力バイナリパス統一＋`-Werror=missing-profile` によるプロファイル適用保証を実装。

@@ -8,3 +8,8 @@ build/
 *.tmp
 .DS_Store
 data/book.dat
+*.p2zfp
+*.ring
+*.egmo
+*.midmo
+runs/

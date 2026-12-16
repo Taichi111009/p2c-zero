@@ -44,6 +44,35 @@ namespace fs = std::filesystem;
 
 namespace {
 
+static bool safe_create_directories(const fs::path& dir) noexcept {
+    if (dir.empty()) return true;
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) {
+        std::fprintf(stderr, "Error: failed to create directory '%s': %s\n",
+                     dir.c_str(), ec.message().c_str());
+        return false;
+    }
+    return true;
+}
+
+static bool safe_create_parent_dir(const std::string& file_path) noexcept {
+    const fs::path p(file_path);
+    if (!p.has_parent_path()) return true;
+    return safe_create_directories(p.parent_path());
+}
+
+static bool safe_copy_file(const fs::path& src, const fs::path& dst) noexcept {
+    std::error_code ec;
+    fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+    if (ec) {
+        std::fprintf(stderr, "Error: failed to copy '%s' -> '%s': %s\n",
+                     src.c_str(), dst.c_str(), ec.message().c_str());
+        return false;
+    }
+    return true;
+}
+
 inline bool is_existing_nonempty_file(const std::string& p) {
     std::error_code ec;
     return fs::exists(p, ec) && !ec && fs::file_size(p, ec) > 0 && !ec;
@@ -529,9 +558,7 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
     auto mid_mo_eval = load_mid_mo_file(mid_mo_p, mid_mo_ok);
     if (!mo_ok || !mid_mo_ok) return 1;
 
-    if (fs::path(ring_v2_path).has_parent_path()) {
-        fs::create_directories(fs::path(ring_v2_path).parent_path());
-    }
+    if (!safe_create_parent_dir(ring_v2_path)) return 1;
     const uint64_t open_cap = (is_existing_nonempty_file(ring_v2_path) && !truncate) ? 0ULL : ring_cap;
     p2c::train::MmapRingBufferV2 ring_v2;
     if (!ring_v2.open(ring_v2_path, open_cap, truncate, false)) {
@@ -690,9 +717,7 @@ inline int cmd_gen_open_dag(const ArgParser& ap) {
     const std::string pwl_csv      = ap.get_str("--pwl-csv", "");
     const std::string fg_csv       = ap.get_str("--fg-csv", "");
 
-    if (fs::path(ring_v2_path).has_parent_path()) {
-        fs::create_directories(fs::path(ring_v2_path).parent_path());
-    }
+    if (!safe_create_parent_dir(ring_v2_path)) return 1;
     const uint64_t open_cap = (is_existing_nonempty_file(ring_v2_path) && !truncate) ? 0ULL : ring_cap;
     p2c::train::MmapRingBufferV2 ring_v2;
     if (!ring_v2.open(ring_v2_path, open_cap, truncate, false)) {
@@ -1651,9 +1676,7 @@ inline int cmd_train_eg_mo_v1(const ArgParser& ap) {
     }
     const double q_mae = val.empty() ? 0.0 : (q_abs / static_cast<double>(val.size()));
 
-    if (fs::path(out_path).has_parent_path()) {
-        fs::create_directories(fs::path(out_path).parent_path());
-    }
+    if (!safe_create_parent_dir(out_path)) return 1;
     if (!mo->save(out_path)) {
         std::fprintf(stderr, "Error: failed to save EndgameMoEval to '%s'\n", out_path.c_str());
         return 1;
@@ -1681,9 +1704,7 @@ inline int cmd_train_eg_mo_v3(const ArgParser& ap) {
         std::fprintf(stderr, "Error: train-eg-mo --v3 requires --ring-v2 <path>\n");
         return 1;
     }
-    if (fs::path(out_path).has_parent_path()) {
-        fs::create_directories(fs::path(out_path).parent_path());
-    }
+    if (!safe_create_parent_dir(out_path)) return 1;
 
     const uint64_t v2_cap = ap.has_flag("--ring-cap") ? ring_cap : 0ULL;
     std::vector<std::string> ring_paths;
@@ -2062,9 +2083,7 @@ inline int cmd_train_eg_mo_v3(const ArgParser& ap) {
         qg_rms = std::sqrt(qdiff_sq * inv);
     }
 
-    if (fs::path(out_path).has_parent_path()) {
-        fs::create_directories(fs::path(out_path).parent_path());
-    }
+    if (!safe_create_parent_dir(out_path)) return 1;
     if (!mo.save(out_path)) {
         std::fprintf(stderr, "Error: failed to save EGMO3 to '%s'\n", out_path.c_str());
         return 1;
@@ -2094,9 +2113,7 @@ inline int cmd_train_mid_mo(const ArgParser& ap) {
         std::fprintf(stderr, "Error: train-mid-mo requires --ring-v2 <path>\n");
         return 1;
     }
-    if (fs::path(out_path).has_parent_path()) {
-        fs::create_directories(fs::path(out_path).parent_path());
-    }
+    if (!safe_create_parent_dir(out_path)) return 1;
 
     const uint64_t v2_cap = ap.has_flag("--ring-cap") ? ring_cap : 0ULL;
     struct RingSource {
@@ -2382,9 +2399,7 @@ inline int cmd_train_mid_mo(const ArgParser& ap) {
     mo.symmetrize();
     mo.loaded = true;
 
-    if (fs::path(out_path).has_parent_path()) {
-        fs::create_directories(fs::path(out_path).parent_path());
-    }
+    if (!safe_create_parent_dir(out_path)) return 1;
     if (!mo.save(out_path)) {
         std::fprintf(stderr, "Error: failed to save MidMoEval to '%s'\n", out_path.c_str());
         return 1;
@@ -3015,9 +3030,7 @@ inline int cmd_train_eg_mo(const ArgParser& ap) {
         q_sib_conc = (pair_tot > 0) ? (static_cast<double>(pair_ok) / static_cast<double>(pair_tot)) : 1.0;
     }
 
-    if (fs::path(out_path).has_parent_path()) {
-        fs::create_directories(fs::path(out_path).parent_path());
-    }
+    if (!safe_create_parent_dir(out_path)) return 1;
     if (!mo->save(out_path)) {
         std::fprintf(stderr, "Error: failed to save EndgameMoEval v2 to '%s'\n", out_path.c_str());
         return 1;
@@ -3046,9 +3059,7 @@ inline int cmd_train_eofm(const ArgParser& ap) {
         std::fprintf(stderr, "Error: failed to open v2 ring buffer '%s'\n", ring_v2_p.c_str());
         return 1;
     }
-    if (fs::path(out_p2z).has_parent_path()) {
-        fs::create_directories(fs::path(out_p2z).parent_path());
-    }
+    if (!safe_create_parent_dir(out_p2z)) return 1;
 
     p2c::train::EoFmTrainConfig cfg{};
     cfg.num_threads     = ap.get_int("--threads", 4);
@@ -3135,9 +3146,7 @@ inline int cmd_train_p2core(const ArgParser& ap) {
         }
         dag_ptr = &ring_v2_dag;
     }
-    if (fs::path(out_p2z).has_parent_path()) {
-        fs::create_directories(fs::path(out_p2z).parent_path());
-    }
+    if (!safe_create_parent_dir(out_p2z)) return 1;
 
     p2c::train::P2CoreTrainConfig cfg{};
     cfg.num_threads   = ap.get_int("--threads", 4);
@@ -3282,9 +3291,7 @@ inline int cmd_convert_eofm_to_p2core(const ArgParser& ap) {
         return 1;
     }
     auto dst = p2c::eval::P2CoreEval::convert_from_eofm(*src);
-    if (fs::path(out_p2z).has_parent_path()) {
-        fs::create_directories(fs::path(out_p2z).parent_path());
-    }
+    if (!safe_create_parent_dir(out_p2z)) return 1;
     if (!dst->save(out_p2z)) {
         std::fprintf(stderr, "Error: failed to save P2Core weights to '%s'\n", out_p2z.c_str());
         return 1;
@@ -3323,9 +3330,7 @@ inline int cmd_calibrate_fastgate(const ArgParser& ap) {
     auto openings = p2c::arena::load_xot_openings(xot_p);
     if (openings.empty()) openings = p2c::arena::generate_xot_openings(300);
 
-    if (fs::path(out_fg).has_parent_path()) {
-        fs::create_directories(fs::path(out_fg).parent_path());
-    }
+    if (!safe_create_parent_dir(out_fg)) return 1;
 
     p2c::train::FastGateCalibConfig cfg{};
     cfg.depth          = ap.get_int("--depth", 8);
@@ -3378,6 +3383,69 @@ inline std::shared_ptr<const p2c::eval::MidMoEval> load_mid_mo_file(const std::s
         return nullptr;
     }
     return mo;
+}
+
+struct CommonSearchCliOpts {
+    int   endgame_empties        = 12;
+    int   endgame_wld_empties    = 0;
+    int   endgame_mpc_empties    = 0;
+    float endgame_mpc_t          = 1.85f;
+    int   endgame_mpc_leaf_exact = 12;
+    float mpc_t_base             = 1.55f;
+    bool  multi_stage_mpc        = false;
+    bool  static_mpc             = false;
+    bool  fast_gate              = false;
+    float fast_gate_mult         = 2.5f;
+    bool  fast_move_order        = false;
+    bool  midgame_lmr_v2         = false;
+    bool  endgame_ladder         = false;
+    bool  raw_enable_lmr         = false;
+    bool  raw_no_lmr             = false;
+    bool  disable_lmr            = true;
+    bool  mpc_no_recursive       = false;
+    bool  mid_mpc_recursive      = false;
+    int   d1_skip_moves_empties  = 20;
+    bool  d2_tt_probe            = true;
+    float static_mpc_d2_t_offset = 0.35f;
+    bool  mid_mpc_d3             = true;
+    int   mo_1ply_top_k          = 5;
+    int   etc_min_depth          = 6;
+    bool  use_corr_hist          = false;
+    float corr_hist_scale        = 1.0f;
+};
+
+static CommonSearchCliOpts parse_common_search_cli(const ArgParser& ap,
+                                                   bool spsa_defaults = false,
+                                                   int default_endgame = -1) {
+    CommonSearchCliOpts o{};
+    const int def_eg = (default_endgame >= 0) ? default_endgame : (spsa_defaults ? 18 : 12);
+    o.endgame_empties        = ap.get_int("--endgame", def_eg);
+    o.endgame_wld_empties    = ap.get_int("--endgame-wld", 0);
+    o.endgame_mpc_empties    = ap.get_int("--endgame-mpc", spsa_defaults ? 26 : 0);
+    o.endgame_mpc_t          = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
+    o.endgame_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", spsa_defaults ? 14 : 12);
+    o.mpc_t_base             = static_cast<float>(ap.get_double("--mpc-t-base", spsa_defaults ? 0.95 : 1.55));
+    o.multi_stage_mpc        = spsa_defaults ? !ap.has_flag("--no-multi-mpc") : ap.has_flag("--multi-mpc");
+    o.static_mpc             = spsa_defaults ? !ap.has_flag("--no-static-mpc") : ap.has_flag("--static-mpc");
+    o.fast_gate              = ap.has_flag("--fast-gate");
+    o.fast_gate_mult         = static_cast<float>(ap.get_double("--fast-gate-mult", 2.5));
+    o.fast_move_order        = ap.has_flag("--fast-mo");
+    o.midgame_lmr_v2         = ap.has_flag("--mid-lmr");
+    o.endgame_ladder         = spsa_defaults ? !ap.has_flag("--no-eg-ladder") : ap.has_flag("--eg-ladder");
+    o.raw_enable_lmr         = o.midgame_lmr_v2 || ap.has_flag("--enable-lmr");
+    o.raw_no_lmr             = ap.has_flag("--no-lmr");
+    o.disable_lmr            = o.raw_no_lmr ? true : !o.raw_enable_lmr;
+    o.mpc_no_recursive       = ap.has_flag("--mpc-no-rec");
+    o.mid_mpc_recursive      = ap.has_flag("--mid-mpc-rec");
+    o.d1_skip_moves_empties  = ap.get_int("--d1-skip-moves-emp", 20);
+    o.d2_tt_probe            = !ap.has_flag("--no-d2-tt-probe");
+    o.static_mpc_d2_t_offset = static_cast<float>(ap.get_double("--d2-mpc-offset", 0.35));
+    o.mid_mpc_d3             = !ap.has_flag("--no-mid-mpc-d3");
+    o.mo_1ply_top_k          = ap.get_int("--mo-1ply-top-k", 5);
+    o.etc_min_depth          = ap.get_int("--etc-min-depth", 6);
+    o.use_corr_hist          = ap.has_flag("--corr-hist");
+    o.corr_hist_scale        = static_cast<float>(ap.get_double("--corr-hist-scale", 1.0));
+    return o;
 }
 
 inline int cmd_arena(const ArgParser& ap) {
@@ -3444,59 +3512,48 @@ inline int cmd_arena(const ArgParser& ap) {
         base_mpc_ptr = &base_mpc;
     }
 
-    const int shared_wld   = ap.get_int("--endgame-wld", 0);
-    const bool shared_mmpc = ap.has_flag("--multi-mpc");
-    const bool shared_smpc = ap.has_flag("--static-mpc");
-    const bool shared_fg   = ap.has_flag("--fast-gate");
-    const bool shared_fmo  = ap.has_flag("--fast-mo");
-    const bool shared_lmr  = ap.has_flag("--mid-lmr");
+    const auto scli = parse_common_search_cli(ap, false);
 
     p2c::arena::ArenaConfig cfg{};
     cfg.depth               = ap.get_int("--depth", 4);
     cfg.time_limit_ms       = ap.get_int("--time-ms", 0);
     cfg.game_time_ms        = ap.get_int("--game-time-ms", 0);
-    cfg.endgame_empties          = ap.get_int("--endgame", 12);
-    cfg.endgame_mpc_empties      = ap.get_int("--endgame-mpc", 0);
-    cfg.endgame_mpc_t            = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
-    cfg.endgame_mpc_leaf_exact   = ap.get_int("--endgame-mpc-leaf", 12);
-    cfg.cand_endgame_wld_empties = ap.get_int("--cand-endgame-wld", shared_wld);
-    cfg.base_endgame_wld_empties = ap.get_int("--base-endgame-wld", shared_wld);
-    cfg.cand_multi_stage_mpc     = shared_mmpc || ap.has_flag("--cand-multi-mpc");
-    cfg.base_multi_stage_mpc     = shared_mmpc || ap.has_flag("--base-multi-mpc");
-    cfg.cand_static_mpc          = shared_smpc || ap.has_flag("--cand-static-mpc");
-    cfg.base_static_mpc          = shared_smpc || ap.has_flag("--base-static-mpc");
-    cfg.cand_fast_gate           = shared_fg || ap.has_flag("--cand-fast-gate");
-    cfg.base_fast_gate           = shared_fg || ap.has_flag("--base-fast-gate");
-    cfg.fast_gate_mult           = static_cast<float>(ap.get_double("--fast-gate-mult", 2.5));
-    cfg.cand_fast_move_order     = shared_fmo || ap.has_flag("--cand-fast-mo");
-    cfg.base_fast_move_order     = shared_fmo || ap.has_flag("--base-fast-mo");
-    const bool shared_en_lmr     = shared_lmr || ap.has_flag("--enable-lmr");
-    const bool cand_en_lmr       = shared_en_lmr || ap.has_flag("--cand-mid-lmr") || ap.has_flag("--cand-enable-lmr");
-    const bool base_en_lmr       = shared_en_lmr || ap.has_flag("--base-mid-lmr") || ap.has_flag("--base-enable-lmr");
-    cfg.cand_midgame_lmr_v2      = shared_lmr || ap.has_flag("--cand-mid-lmr");
-    cfg.base_midgame_lmr_v2      = shared_lmr || ap.has_flag("--base-mid-lmr");
-    const bool shared_eg_lad     = ap.has_flag("--eg-ladder");
-    const bool shared_no_lmr     = ap.has_flag("--no-lmr");
-    const bool shared_no_rec     = ap.has_flag("--mpc-no-rec");
-    cfg.cand_endgame_ladder      = shared_eg_lad || ap.has_flag("--cand-eg-ladder");
-    cfg.base_endgame_ladder      = shared_eg_lad || ap.has_flag("--base-eg-ladder");
-    cfg.cand_disable_lmr         = (shared_no_lmr || ap.has_flag("--cand-no-lmr")) ? true : !cand_en_lmr;
-    cfg.base_disable_lmr         = (shared_no_lmr || ap.has_flag("--base-no-lmr")) ? true : !base_en_lmr;
-    cfg.cand_mpc_no_recursive    = shared_no_rec || ap.has_flag("--cand-mpc-no-rec");
-    cfg.base_mpc_no_recursive    = shared_no_rec || ap.has_flag("--base-mpc-no-rec");
-    const bool shared_mid_rec    = ap.has_flag("--mid-mpc-rec");
-    cfg.cand_mid_mpc_recursive   = shared_mid_rec || ap.has_flag("--cand-mid-mpc-rec");
-    cfg.base_mid_mpc_recursive   = shared_mid_rec || ap.has_flag("--base-mid-mpc-rec");
-    cfg.d1_skip_moves_empties    = ap.get_int("--d1-skip-moves-emp", 20);
-    cfg.d2_tt_probe              = !ap.has_flag("--no-d2-tt-probe");
-    cfg.static_mpc_d2_t_offset   = static_cast<float>(ap.get_double("--d2-mpc-offset", 0.35));
-    cfg.mid_mpc_d3               = !ap.has_flag("--no-mid-mpc-d3");
-    cfg.mo_1ply_top_k            = ap.get_int("--mo-1ply-top-k", 5);
-    cfg.etc_min_depth            = ap.get_int("--etc-min-depth", 6);
-    const bool shared_corr_hist  = ap.has_flag("--corr-hist");
-    cfg.cand_use_corr_hist       = shared_corr_hist || ap.has_flag("--cand-corr-hist");
-    cfg.base_use_corr_hist       = shared_corr_hist || ap.has_flag("--base-corr-hist");
-    cfg.corr_hist_scale          = static_cast<float>(ap.get_double("--corr-hist-scale", 1.0));
+    cfg.endgame_empties          = scli.endgame_empties;
+    cfg.endgame_mpc_empties      = scli.endgame_mpc_empties;
+    cfg.endgame_mpc_t            = scli.endgame_mpc_t;
+    cfg.endgame_mpc_leaf_exact   = scli.endgame_mpc_leaf_exact;
+    cfg.cand_endgame_wld_empties = ap.get_int("--cand-endgame-wld", scli.endgame_wld_empties);
+    cfg.base_endgame_wld_empties = ap.get_int("--base-endgame-wld", scli.endgame_wld_empties);
+    cfg.cand_multi_stage_mpc     = scli.multi_stage_mpc || ap.has_flag("--cand-multi-mpc");
+    cfg.base_multi_stage_mpc     = scli.multi_stage_mpc || ap.has_flag("--base-multi-mpc");
+    cfg.cand_static_mpc          = scli.static_mpc || ap.has_flag("--cand-static-mpc");
+    cfg.base_static_mpc          = scli.static_mpc || ap.has_flag("--base-static-mpc");
+    cfg.cand_fast_gate           = scli.fast_gate || ap.has_flag("--cand-fast-gate");
+    cfg.base_fast_gate           = scli.fast_gate || ap.has_flag("--base-fast-gate");
+    cfg.fast_gate_mult           = scli.fast_gate_mult;
+    cfg.cand_fast_move_order     = scli.fast_move_order || ap.has_flag("--cand-fast-mo");
+    cfg.base_fast_move_order     = scli.fast_move_order || ap.has_flag("--base-fast-mo");
+    const bool cand_en_lmr       = scli.raw_enable_lmr || ap.has_flag("--cand-mid-lmr") || ap.has_flag("--cand-enable-lmr");
+    const bool base_en_lmr       = scli.raw_enable_lmr || ap.has_flag("--base-mid-lmr") || ap.has_flag("--base-enable-lmr");
+    cfg.cand_midgame_lmr_v2      = scli.midgame_lmr_v2 || ap.has_flag("--cand-mid-lmr");
+    cfg.base_midgame_lmr_v2      = scli.midgame_lmr_v2 || ap.has_flag("--base-mid-lmr");
+    cfg.cand_endgame_ladder      = scli.endgame_ladder || ap.has_flag("--cand-eg-ladder");
+    cfg.base_endgame_ladder      = scli.endgame_ladder || ap.has_flag("--base-eg-ladder");
+    cfg.cand_disable_lmr         = (scli.raw_no_lmr || ap.has_flag("--cand-no-lmr")) ? true : !cand_en_lmr;
+    cfg.base_disable_lmr         = (scli.raw_no_lmr || ap.has_flag("--base-no-lmr")) ? true : !base_en_lmr;
+    cfg.cand_mpc_no_recursive    = scli.mpc_no_recursive || ap.has_flag("--cand-mpc-no-rec");
+    cfg.base_mpc_no_recursive    = scli.mpc_no_recursive || ap.has_flag("--base-mpc-no-rec");
+    cfg.cand_mid_mpc_recursive   = scli.mid_mpc_recursive || ap.has_flag("--cand-mid-mpc-rec");
+    cfg.base_mid_mpc_recursive   = scli.mid_mpc_recursive || ap.has_flag("--base-mid-mpc-rec");
+    cfg.d1_skip_moves_empties    = scli.d1_skip_moves_empties;
+    cfg.d2_tt_probe              = scli.d2_tt_probe;
+    cfg.static_mpc_d2_t_offset   = scli.static_mpc_d2_t_offset;
+    cfg.mid_mpc_d3               = scli.mid_mpc_d3;
+    cfg.mo_1ply_top_k            = scli.mo_1ply_top_k;
+    cfg.etc_min_depth            = scli.etc_min_depth;
+    cfg.cand_use_corr_hist       = scli.use_corr_hist || ap.has_flag("--cand-corr-hist");
+    cfg.base_use_corr_hist       = scli.use_corr_hist || ap.has_flag("--base-corr-hist");
+    cfg.corr_hist_scale          = scli.corr_hist_scale;
     cfg.cand_mo_eval             = cand_mo;
     cfg.base_mo_eval             = base_mo;
     cfg.cand_mid_mo_eval         = cand_mid_mo;
@@ -3505,7 +3562,7 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.tt_mb               = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 32)));
     cfg.smp                 = ap.has_flag("--smp");
     cfg.mpc_enabled         = (cand_mpc_ptr != nullptr || base_mpc_ptr != nullptr);
-    cfg.mpc_t_base          = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
+    cfg.mpc_t_base          = scli.mpc_t_base;
     const std::string shared_params_p = ap.get_str("--params-file", "");
     cfg.cand_params_file    = ap.get_str("--cand-params-file", shared_params_p);
     cfg.base_params_file    = ap.get_str("--base-params-file", shared_params_p);
@@ -3614,34 +3671,34 @@ inline int cmd_bench_edax(const ArgParser& ap) {
         cfg.engine_game_time_ms = 0;
         cfg.edax_game_time_ms   = 0;
     }
-    cfg.endgame_empties        = ap.get_int("--endgame", 12);
-    cfg.endgame_wld_empties    = ap.get_int("--endgame-wld", 0);
-    cfg.endgame_mpc_empties    = ap.get_int("--endgame-mpc", 0);
-    cfg.endgame_mpc_t          = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
-    cfg.endgame_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", 12);
+    const auto scli = parse_common_search_cli(ap, false);
+    cfg.endgame_empties        = scli.endgame_empties;
+    cfg.endgame_wld_empties    = scli.endgame_wld_empties;
+    cfg.endgame_mpc_empties    = scli.endgame_mpc_empties;
+    cfg.endgame_mpc_t          = scli.endgame_mpc_t;
+    cfg.endgame_mpc_leaf_exact = scli.endgame_mpc_leaf_exact;
     cfg.num_threads            = std::max(1, ap.get_int("--threads", 4));
     cfg.tt_mb               = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 32)));
     cfg.mpc_enabled         = (mpc_ptr != nullptr);
-    cfg.mpc_t_base          = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
-    cfg.multi_stage_mpc     = ap.has_flag("--multi-mpc");
-    cfg.static_mpc          = ap.has_flag("--static-mpc");
-    cfg.fast_gate           = ap.has_flag("--fast-gate");
-    cfg.fast_gate_mult      = static_cast<float>(ap.get_double("--fast-gate-mult", 2.5));
-    cfg.fast_move_order     = ap.has_flag("--fast-mo");
-    cfg.midgame_lmr_v2      = ap.has_flag("--mid-lmr");
-    cfg.endgame_ladder      = ap.has_flag("--eg-ladder");
-    const bool enable_lmr   = cfg.midgame_lmr_v2 || ap.has_flag("--enable-lmr");
-    cfg.disable_lmr         = ap.has_flag("--no-lmr") ? true : !enable_lmr;
-    cfg.mpc_no_recursive      = ap.has_flag("--mpc-no-rec");
-    cfg.mid_mpc_recursive      = ap.has_flag("--mid-mpc-rec");
-    cfg.d1_skip_moves_empties  = ap.get_int("--d1-skip-moves-emp", 20);
-    cfg.d2_tt_probe            = !ap.has_flag("--no-d2-tt-probe");
-    cfg.static_mpc_d2_t_offset = static_cast<float>(ap.get_double("--d2-mpc-offset", 0.35));
-    cfg.mid_mpc_d3             = !ap.has_flag("--no-mid-mpc-d3");
-    cfg.mo_1ply_top_k          = ap.get_int("--mo-1ply-top-k", 5);
-    cfg.etc_min_depth          = ap.get_int("--etc-min-depth", 6);
-    cfg.use_corr_hist          = ap.has_flag("--corr-hist");
-    cfg.corr_hist_scale        = static_cast<float>(ap.get_double("--corr-hist-scale", 1.0));
+    cfg.mpc_t_base          = scli.mpc_t_base;
+    cfg.multi_stage_mpc     = scli.multi_stage_mpc;
+    cfg.static_mpc          = scli.static_mpc;
+    cfg.fast_gate           = scli.fast_gate;
+    cfg.fast_gate_mult      = scli.fast_gate_mult;
+    cfg.fast_move_order     = scli.fast_move_order;
+    cfg.midgame_lmr_v2      = scli.midgame_lmr_v2;
+    cfg.endgame_ladder      = scli.endgame_ladder;
+    cfg.disable_lmr         = scli.disable_lmr;
+    cfg.mpc_no_recursive       = scli.mpc_no_recursive;
+    cfg.mid_mpc_recursive      = scli.mid_mpc_recursive;
+    cfg.d1_skip_moves_empties  = scli.d1_skip_moves_empties;
+    cfg.d2_tt_probe            = scli.d2_tt_probe;
+    cfg.static_mpc_d2_t_offset = scli.static_mpc_d2_t_offset;
+    cfg.mid_mpc_d3             = scli.mid_mpc_d3;
+    cfg.mo_1ply_top_k          = scli.mo_1ply_top_k;
+    cfg.etc_min_depth          = scli.etc_min_depth;
+    cfg.use_corr_hist          = scli.use_corr_hist;
+    cfg.corr_hist_scale        = scli.corr_hist_scale;
     cfg.edax_restart_per_game  = ap.has_flag("--edax-restart-per-game");
     cfg.mo_eval                = mo_eval;
     cfg.mid_mo_eval            = mid_mo_eval;
@@ -3722,37 +3779,13 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             return 1;
         }
     }
-    const int limit            = std::max(1, ap.get_int("--limit", 20));
+    const auto scli = parse_common_search_cli(ap, false, 0);
+    const int limit             = std::max(1, ap.get_int("--limit", 20));
     const int eval_depth        = ap.get_int("--eval-depth", 10);
-    const int eg_exact          = ap.get_int("--endgame", 0);
-    const int eg_wld            = ap.get_int("--endgame-wld", 0);
-    const int eg_mpc_empties    = ap.get_int("--endgame-mpc", 0);
-    const float eg_mpc_t        = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
-    const int eg_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", 12);
     const int threads           = std::max(1, ap.get_int("--threads", 4));
     const size_t tt_mb          = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 256)));
     const bool run_exact        = ap.has_flag("--exact");
     const bool use_local_tt     = !ap.has_flag("--no-local-tt");
-    const bool multi_mpc        = ap.has_flag("--multi-mpc");
-    const bool static_mpc       = ap.has_flag("--static-mpc");
-    const bool fast_gate        = ap.has_flag("--fast-gate");
-    const float fast_gate_mult  = static_cast<float>(ap.get_double("--fast-gate-mult", 2.5));
-    const bool fast_mo          = ap.has_flag("--fast-mo");
-    const bool mid_lmr          = ap.has_flag("--mid-lmr");
-    const bool eg_ladder        = ap.has_flag("--eg-ladder");
-    const bool enable_lmr       = mid_lmr || ap.has_flag("--enable-lmr");
-    const bool no_lmr           = ap.has_flag("--no-lmr") ? true : !enable_lmr;
-    const bool mpc_no_rec       = ap.has_flag("--mpc-no-rec");
-    const bool mid_mpc_rec      = ap.has_flag("--mid-mpc-rec");
-    const float mpc_t_base      = static_cast<float>(ap.get_double("--mpc-t-base", 1.55));
-    const int d1_skip_moves_emp = ap.get_int("--d1-skip-moves-emp", 20);
-    const bool d2_tt_probe      = !ap.has_flag("--no-d2-tt-probe");
-    const float d2_mpc_offset   = static_cast<float>(ap.get_double("--d2-mpc-offset", 0.35));
-    const bool mid_mpc_d3       = !ap.has_flag("--no-mid-mpc-d3");
-    const int mo_1ply_top_k     = ap.get_int("--mo-1ply-top-k", 5);
-    const int etc_min_depth     = ap.get_int("--etc-min-depth", 6);
-    const bool use_corr_hist    = ap.has_flag("--corr-hist");
-    const float corr_hist_scale = static_cast<float>(ap.get_double("--corr-hist-scale", 1.0));
 
     bool mo_ok = true, mid_mo_ok = true;
     auto mo_eval     = load_eg_mo_file(mo_p, mo_ok);
@@ -3827,34 +3860,34 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             tt.clear();
             engine.clear_aux_tt();
             p2c::search::SearchConfig sc{};
-            sc.max_depth             = eval_depth;
-            sc.endgame_exact_empties  = eg_exact;
-            sc.endgame_wld_empties    = eg_wld;
-            sc.endgame_mpc_empties    = eg_mpc_empties;
-            sc.endgame_mpc_t          = eg_mpc_t;
-            sc.endgame_mpc_leaf_exact = eg_mpc_leaf_exact;
+            sc.max_depth              = eval_depth;
+            sc.endgame_exact_empties  = scli.endgame_empties;
+            sc.endgame_wld_empties    = scli.endgame_wld_empties;
+            sc.endgame_mpc_empties    = scli.endgame_mpc_empties;
+            sc.endgame_mpc_t          = scli.endgame_mpc_t;
+            sc.endgame_mpc_leaf_exact = scli.endgame_mpc_leaf_exact;
             sc.num_threads            = threads;
-            sc.mpc_enabled           = (mpc_ptr != nullptr);
-            sc.mpc_t_base            = mpc_t_base;
-            sc.multi_stage_mpc       = multi_mpc;
-            sc.static_mpc            = static_mpc;
-            sc.fast_gate             = fast_gate;
-            sc.fast_gate_mult        = fast_gate_mult;
-            sc.fast_move_order       = fast_mo;
-            sc.midgame_lmr_v2        = mid_lmr;
-            sc.endgame_ladder        = eg_ladder;
-            sc.disable_lmr           = no_lmr;
-            sc.mpc_no_recursive      = mpc_no_rec;
-            sc.mid_mpc_recursive      = mid_mpc_rec;
-            sc.d1_skip_moves_empties  = d1_skip_moves_emp;
-            sc.d2_tt_probe            = d2_tt_probe;
-            sc.static_mpc_d2_t_offset = d2_mpc_offset;
-            sc.mid_mpc_d3             = mid_mpc_d3;
-            sc.mo_1ply_top_k          = mo_1ply_top_k;
-            sc.etc_min_depth          = etc_min_depth;
+            sc.mpc_enabled            = (mpc_ptr != nullptr);
+            sc.mpc_t_base             = scli.mpc_t_base;
+            sc.multi_stage_mpc        = scli.multi_stage_mpc;
+            sc.static_mpc             = scli.static_mpc;
+            sc.fast_gate              = scli.fast_gate;
+            sc.fast_gate_mult         = scli.fast_gate_mult;
+            sc.fast_move_order        = scli.fast_move_order;
+            sc.midgame_lmr_v2         = scli.midgame_lmr_v2;
+            sc.endgame_ladder         = scli.endgame_ladder;
+            sc.disable_lmr            = scli.disable_lmr;
+            sc.mpc_no_recursive       = scli.mpc_no_recursive;
+            sc.mid_mpc_recursive      = scli.mid_mpc_recursive;
+            sc.d1_skip_moves_empties  = scli.d1_skip_moves_empties;
+            sc.d2_tt_probe            = scli.d2_tt_probe;
+            sc.static_mpc_d2_t_offset = scli.static_mpc_d2_t_offset;
+            sc.mid_mpc_d3             = scli.mid_mpc_d3;
+            sc.mo_1ply_top_k          = scli.mo_1ply_top_k;
+            sc.etc_min_depth          = scli.etc_min_depth;
             sc.use_local_tt           = use_local_tt;
-            sc.use_corr_hist          = use_corr_hist;
-            sc.corr_hist_scale        = corr_hist_scale;
+            sc.use_corr_hist          = scli.use_corr_hist;
+            sc.corr_hist_scale        = scli.corr_hist_scale;
             if (!params_p.empty()) {
                 (void)p2c::search::load_search_params_file(params_p, sc);
             }
@@ -4076,9 +4109,9 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         return 1;
     }
 
-    fs::create_directories(workdir);
+    if (!safe_create_directories(workdir)) return 1;
     const std::string pool_dir = workdir + "/pool";
-    if (dcr_mode) fs::create_directories(pool_dir);
+    if (dcr_mode && !safe_create_directories(pool_dir)) return 1;
     auto openings = p2c::arena::load_xot_openings(xot_p);
     if (openings.empty()) openings = p2c::arena::generate_xot_openings(300);
 
@@ -4157,10 +4190,10 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         if (dcr_mode && fs::exists(champ_p2z)) {
             char pbuf[128];
             std::snprintf(pbuf, sizeof(pbuf), "/pool_gen_%06d.p2z", start_gen);
-            fs::copy_file(champ_p2z, pool_dir + pbuf, fs::copy_options::overwrite_existing);
+            if (!safe_copy_file(champ_p2z, pool_dir + pbuf)) return 1;
         }
         if (!init_mpc.empty() && fs::exists(init_mpc)) {
-            fs::copy_file(init_mpc, mpc_path, fs::copy_options::overwrite_existing);
+            if (!safe_copy_file(init_mpc, mpc_path)) return 1;
         }
         std::printf("Initialized '%s' from --init-fp '%s' (gen=%d edax_lvl=%d nonlin=%d)\n",
                     workdir.c_str(), init_fp.c_str(), start_gen, edax_lvl, cur_nonlin ? 1 : 0);
@@ -4513,8 +4546,8 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         }
 
         if (promoted) {
-            fs::copy_file(cand_p2z, champ_p2z, fs::copy_options::overwrite_existing);
-            fs::copy_file(cand_fp,  champ_fp,  fs::copy_options::overwrite_existing);
+            if (!safe_copy_file(cand_p2z, champ_p2z)) return 1;
+            if (!safe_copy_file(cand_fp,  champ_fp))  return 1;
             champ_gen = gen + 1;
             if (merged_phase2_this_gen) force_mpc_next = true;
         } else if (fs::exists(champ_fp)) {
@@ -4526,7 +4559,7 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
         if (dcr_mode && (((gen + 1) % pool_interval) == 0) && fs::exists(champ_p2z)) {
             char pbuf[128];
             std::snprintf(pbuf, sizeof(pbuf), "/pool_gen_%06d.p2z", gen + 1);
-            fs::copy_file(champ_p2z, pool_dir + pbuf, fs::copy_options::overwrite_existing);
+            if (!safe_copy_file(champ_p2z, pool_dir + pbuf)) return 1;
             prune_pool_files(pool_dir, 6u);
         }
         if constexpr (std::is_same_v<TrainerT, p2c::train::FusedNTupleTrainer>) {
@@ -4559,8 +4592,8 @@ inline int run_evolve_loop(const ArgParser& ap, TrainerT& tr,
                         (tested_edax_lvl == best_edax_lvl && edax_wr > best_edax_wr)) {
                         best_edax_lvl = tested_edax_lvl;
                         best_edax_wr  = edax_wr;
-                        if (fs::exists(champ_p2z)) fs::copy_file(champ_p2z, best_p2z, fs::copy_options::overwrite_existing);
-                        if (fs::exists(champ_fp))  fs::copy_file(champ_fp,  best_fp,  fs::copy_options::overwrite_existing);
+                        if (fs::exists(champ_p2z) && !safe_copy_file(champ_p2z, best_p2z)) return 1;
+                        if (fs::exists(champ_fp)  && !safe_copy_file(champ_fp,  best_fp))  return 1;
                     }
                     if (edax_wr >= 0.70) {
                         if (edax_lvl == 1) edax_lvl = 5;
@@ -4769,6 +4802,8 @@ inline int cmd_spsa_tune(const ArgParser& ap) {
         mpc_ptr = &mpc;
     }
 
+    const auto scli = parse_common_search_cli(ap, true);
+
     p2c::arena::SpsaConfig cfg{};
     cfg.iters                  = ap.get_int("--iters", 100);
     cfg.pairs_per_iter         = ap.get_int("--pairs-per-iter", ap.get_int("--pairs", 8));
@@ -4777,25 +4812,31 @@ inline int cmd_spsa_tune(const ArgParser& ap) {
     cfg.game_time_ms           = ap.get_int("--game-time-ms", 500);
     cfg.time_limit_ms          = ap.get_int("--time-ms", 0);
     cfg.depth                  = ap.get_int("--depth", 60);
-    cfg.endgame_empties        = ap.get_int("--endgame", 18);
-    cfg.endgame_wld_empties    = ap.get_int("--endgame-wld", 0);
-    cfg.endgame_mpc_empties    = ap.get_int("--endgame-mpc", 26);
-    cfg.endgame_mpc_t          = static_cast<float>(ap.get_double("--endgame-mpc-t", 1.85));
-    cfg.endgame_mpc_leaf_exact = ap.get_int("--endgame-mpc-leaf", 14);
+    cfg.endgame_empties        = scli.endgame_empties;
+    cfg.endgame_wld_empties    = scli.endgame_wld_empties;
+    cfg.endgame_mpc_empties    = scli.endgame_mpc_empties;
+    cfg.endgame_mpc_t          = scli.endgame_mpc_t;
+    cfg.endgame_mpc_leaf_exact = scli.endgame_mpc_leaf_exact;
     cfg.mpc_enabled            = (mpc_ptr != nullptr);
-    cfg.mpc_t_base             = static_cast<float>(ap.get_double("--mpc-t-base", 0.95));
-    cfg.multi_stage_mpc        = !ap.has_flag("--no-multi-mpc");
-    cfg.static_mpc             = !ap.has_flag("--no-static-mpc");
-    cfg.fast_gate              = ap.has_flag("--fast-gate");
-    cfg.fast_gate_mult         = static_cast<float>(ap.get_double("--fast-gate-mult", 2.5));
-    cfg.fast_move_order        = ap.has_flag("--fast-mo");
-    cfg.midgame_lmr_v2         = ap.has_flag("--mid-lmr");
-    cfg.endgame_ladder         = !ap.has_flag("--no-eg-ladder");
-    cfg.disable_lmr            = !cfg.midgame_lmr_v2;
-    cfg.mpc_no_recursive       = ap.has_flag("--mpc-no-rec");
-    cfg.mid_mpc_recursive      = ap.has_flag("--mid-mpc-rec");
-    cfg.d2_tt_probe            = !ap.has_flag("--no-d2-tt-probe");
-    cfg.mid_mpc_d3             = !ap.has_flag("--no-mid-mpc-d3");
+    cfg.mpc_t_base             = scli.mpc_t_base;
+    cfg.multi_stage_mpc        = scli.multi_stage_mpc;
+    cfg.static_mpc             = scli.static_mpc;
+    cfg.fast_gate              = scli.fast_gate;
+    cfg.fast_gate_mult         = scli.fast_gate_mult;
+    cfg.fast_move_order        = scli.fast_move_order;
+    cfg.midgame_lmr_v2         = scli.midgame_lmr_v2;
+    cfg.endgame_ladder         = scli.endgame_ladder;
+    cfg.disable_lmr            = scli.disable_lmr;
+    cfg.mpc_no_recursive       = scli.mpc_no_recursive;
+    cfg.mid_mpc_recursive      = scli.mid_mpc_recursive;
+    cfg.d1_skip_moves_empties  = scli.d1_skip_moves_empties;
+    cfg.d2_tt_probe            = scli.d2_tt_probe;
+    cfg.static_mpc_d2_t_offset = scli.static_mpc_d2_t_offset;
+    cfg.mid_mpc_d3             = scli.mid_mpc_d3;
+    cfg.mo_1ply_top_k          = scli.mo_1ply_top_k;
+    cfg.etc_min_depth          = scli.etc_min_depth;
+    cfg.use_corr_hist          = scli.use_corr_hist;
+    cfg.corr_hist_scale        = scli.corr_hist_scale;
     cfg.mo_eval                = mo_eval;
     cfg.mid_mo_eval            = mid_mo_eval;
     cfg.w_wdl                  = ap.get_double("--w-wdl", 0.85);
