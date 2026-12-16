@@ -463,6 +463,15 @@ static void test_eofm_all(const std::vector<SamplePos>& positions) {
                 const int16_t mo_sc  = ev.eval_mo_delta_neon(d1_st, sq, fl, cply);
                 const int16_t mo_ref = eval_linear50_scalar_ref(cP, cO, cply);
                 P2C_CHECK(mo_sc == mo_ref);
+                if ((checked_d1 & 63u) == 0u) {
+                    const EvalOutput fast_eo = ev.evaluate_stateless_fast(cP, cO, cply);
+                    int16_t y_s1 = 0, y_g2 = 0, y_full = 0;
+                    uint16_t sig_q = 0;
+                    ev.make_move(pos.P, pos.O, sq, fl);
+                    ev.evaluate_components(cP, cO, cply, c_moves, y_s1, y_g2, y_full, sig_q);
+                    ev.unmake_move(pos.P, pos.O, sq, fl);
+                    P2C_CHECK(fast_eo.score == y_s1 && fast_eo.sigma == sig_q);
+                }
                 ++checked_d1;
             }
         }

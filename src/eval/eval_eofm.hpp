@@ -780,7 +780,7 @@ public:
         prfm_s1(0);
         prfm_s1(1);
         for (int blk = 0; blk < 6; ++blk) {
-            prfm_s1(blk + 2);
+            if (blk < 5) prfm_s1(blk + 2);
             const uint32_t* cur = bo_ring[blk % 3];
             lin_sum_q4 += static_cast<int32_t>(reinterpret_cast<const FmEntry16_EO12_Sigma*>(s1b + cur[0])->w_tilde);
             lin_sum_q4 += static_cast<int32_t>(reinterpret_cast<const FmEntry16_EO12_Sigma*>(s1b + cur[1])->w_tilde);
@@ -1111,7 +1111,7 @@ private:
         };
 
         for (int blk = 0; blk < 6; ++blk) {
-            prfm_s1(blk + 2);
+            if (blk < 5) prfm_s1(blk + 2);
             const uint32_t* cur = bo_ring[blk % 3];
             accum_entry(cur[0]);
             accum_entry(cur[1]);

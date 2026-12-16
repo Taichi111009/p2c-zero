@@ -2351,7 +2351,7 @@ inline int solve_local_endgame_7_10_impl(uint64_t P, uint64_t O, int alpha, int 
                 lone_q_bb = bb::lone_empties_gpr(~(P | O));
             }
 
-            Entry710 list[12];
+            Entry710 list[MAX_MOVES];
             int n = 0;
             const bb::FlipContextHybrid fctx(P, O);
             uint64_t m = moves;
@@ -2423,7 +2423,7 @@ inline int solve_local_endgame_7_10_impl(uint64_t P, uint64_t O, int alpha, int 
             }
 
             if (!cutoff) {
-                uint8_t ord[12];
+                uint8_t ord[MAX_MOVES];
                 for (int i = 0; i < n; ++i) ord[i] = static_cast<uint8_t>(i);
                 for (int i = 0; i < n; ++i) {
                     int best_idx = i;

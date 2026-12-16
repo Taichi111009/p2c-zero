@@ -112,7 +112,7 @@ public:
     bool probe(uint64_t key, TTData& out) const noexcept {
         const TTBucket& b = buckets_[bucket_index(key)];
         for (int w = 0; w < 4; ++w) {
-            const uint64_t d = __atomic_load_n(&b.data[w], __ATOMIC_RELAXED);
+            const uint64_t d = __atomic_load_n(&b.data[w], __ATOMIC_ACQUIRE);
             const uint64_t k = __atomic_load_n(&b.key_xor_data[w], __ATOMIC_RELAXED);
             if (((k ^ d) == key) && ((d >> 63) != 0ULL)) {
                 out = unpack(d);
@@ -184,19 +184,19 @@ private:
         clear();
     }
 
-    template <bool Atomic>
+    template <bool Atomic, int MemOrder = __ATOMIC_RELAXED>
     static uint64_t load_u64(const uint64_t* ptr) noexcept {
         if constexpr (Atomic) {
-            return __atomic_load_n(ptr, __ATOMIC_RELAXED);
+            return __atomic_load_n(ptr, MemOrder);
         } else {
             return *ptr;
         }
     }
 
-    template <bool Atomic>
+    template <bool Atomic, int MemOrder = __ATOMIC_RELAXED>
     static void store_u64(uint64_t* ptr, uint64_t val) noexcept {
         if constexpr (Atomic) {
-            __atomic_store_n(ptr, val, __ATOMIC_RELAXED);
+            __atomic_store_n(ptr, val, MemOrder);
         } else {
             *ptr = val;
         }
@@ -208,8 +208,8 @@ private:
                     uint8_t cost) noexcept {
         TTBucket& b = buckets_[bucket_index(key)];
         const uint8_t g            = static_cast<uint8_t>(gen & 0x0FU);
-        const uint8_t d_clamped    = static_cast<uint8_t>(depth & 0x3FU);
-        const uint8_t mpc_clamped  = static_cast<uint8_t>(mpc_level & 0x7U);
+        const uint8_t d_clamped    = std::min<uint8_t>(depth, 63u);
+        const uint8_t mpc_clamped  = std::min<uint8_t>(mpc_level, 7u);
         const uint8_t cost_clamped = static_cast<uint8_t>(std::min<uint8_t>(cost, 31u));
         const bool is_lower_proved = (lo > -SCORE_INF);
 
@@ -218,7 +218,7 @@ private:
         int victim = 0;
         bool has_empty = false;
         for (int w = 0; w < 4; ++w) {
-            const uint64_t raw_d = load_u64<Atomic>(&b.data[w]);
+            const uint64_t raw_d = load_u64<Atomic, __ATOMIC_ACQUIRE>(&b.data[w]);
             raw_ways[w] = raw_d;
             if ((raw_d >> 63) == 0ULL) {
                 if (!has_empty) {
@@ -367,8 +367,8 @@ private:
         const uint8_t new_best = (move < 64) ? move : MOVE_NONE;
         const uint64_t packed = pack(lo, hi, d_clamped, is_exact,
                                      mpc_clamped, new_best, MOVE_NONE, g, cost_clamped);
-        store_u64<Atomic>(&b.data[victim], packed);
-        store_u64<Atomic>(&b.key_xor_data[victim], key ^ packed);
+        store_u64<Atomic, __ATOMIC_RELAXED>(&b.key_xor_data[victim], key ^ packed);
+        store_u64<Atomic, __ATOMIC_RELEASE>(&b.data[victim], packed);
     }
 
     static_assert(SCORE_INF <= 16383, "SCORE_INF must fit in 15-bit signed");
@@ -389,9 +389,9 @@ private:
                          uint8_t gen, uint8_t cost) noexcept {
         return encode_score15(lo) |
                (encode_score15(hi) << 15) |
-               (static_cast<uint64_t>(depth & 0x3FU) << 30) |
+               (static_cast<uint64_t>(std::min<uint8_t>(depth, 63u)) << 30) |
                (static_cast<uint64_t>(is_exact ? 1ULL : 0ULL) << 36) |
-               (static_cast<uint64_t>(mpc_level & 0x7U) << 37) |
+               (static_cast<uint64_t>(std::min<uint8_t>(mpc_level, 7u)) << 37) |
                (static_cast<uint64_t>(best_move & 0x7FU) << 40) |
                (static_cast<uint64_t>(second_move & 0x7FU) << 47) |
                (static_cast<uint64_t>(gen & 0x0FU) << 54) |

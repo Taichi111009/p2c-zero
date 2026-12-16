@@ -995,9 +995,188 @@ static void test_e16b_egmo3_endgame_exact() {
                 checked_pos);
 }
 
+static void test_pre_e26_search_regressions() {
+    // 1. MPC rounding-boundary condition: sc < probe_b must NOT beta-cutoff even if predict_score(me, sc) >= bound_b
+    {
+        MpcEntry me{};
+        me.valid = true;
+        me.a     = 1.0f;
+        me.b     = 0.6f;
+        me.inv_a = 1.0f;
+        me.sigma = 10.0f;
+        const int bound_b = 100;
+        const int probe_b = static_cast<int>(std::ceil((static_cast<float>(bound_b) - me.b) * me.inv_a));
+        const int sc_fl   = probe_b - 1; // fail-low on shallow search
+        P2C_CHECK(MpcTable::predict_score(me, sc_fl) >= bound_b);
+        P2C_CHECK(!(sc_fl >= probe_b && MpcTable::predict_score(me, sc_fl) >= bound_b));
+
+        me.b = -0.6f;
+        const int bound_a = -100;
+        const int probe_a = static_cast<int>(std::floor((static_cast<float>(bound_a) - me.b) * me.inv_a));
+        const int sc_fh   = probe_a + 1; // fail-high on shallow search
+        P2C_CHECK(MpcTable::predict_score(me, sc_fh) <= bound_a);
+        P2C_CHECK(!(sc_fh <= probe_a && MpcTable::predict_score(me, sc_fh) <= bound_a));
+    }
+
+    // 2. pvs_depth1_nws forced pass at empties 21..30 must evaluate -eval(cO, cP)
+    {
+        auto w_v3 = std::make_shared<p2c::eval::P2CoreV3Eval::Weights>(60);
+        SplitMix64 vrng(0xE2600001ULL);
+        for (int st = 0; st < 60; ++st) {
+            auto& tab = w_v3->stages[static_cast<size_t>(st)];
+            for (int i = 0; i < p2c::eval::P2CoreV3Eval::kV3NumI8States; ++i) {
+                tab.w_i8[i] = static_cast<int8_t>(static_cast<int64_t>(vrng.next() % 33ULL) - 16);
+            }
+            for (int i = 0; i < p2c::eval::P2CoreV3Eval::kV3NumI16States; ++i) {
+                tab.w_i16[i] = static_cast<int16_t>(static_cast<int64_t>(vrng.next() % 257ULL) - 128);
+            }
+        }
+        w_v3->symmetrize();
+        p2c::eval::P2CoreV3Eval ev_v3(w_v3, false, false);
+
+        Board fp_board{};
+        int fp_ply = 0;
+        bool found_fp = false;
+        SplitMix64 brng(0xF02CED01ULL);
+        for (int g = 0; g < 5000 && !found_fp; ++g) {
+            Board b = Board::initial();
+            int ply = 0, consec = 0;
+            while (consec < 2) {
+                const uint64_t mv = bb::get_moves(b.P, b.O);
+                if (!mv) {
+                    if (!bb::get_moves(b.O, b.P)) break;
+                    b = apply_pass(b);
+                    ++consec;
+                    continue;
+                }
+                consec = 0;
+                const int emp = b.empties();
+                if (emp >= 21 && emp <= 30) {
+                    uint64_t tmp = mv;
+                    while (tmp) {
+                        const int sq = bb::ctz(tmp);
+                        tmp &= (tmp - 1);
+                        const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+                        const uint64_t cP = b.O ^ fl;
+                        const uint64_t cO = b.P ^ fl ^ (1ULL << sq);
+                        if (cP != 0ULL && bb::get_moves(cP, cO) == 0ULL && bb::get_moves(cO, cP) != 0ULL) {
+                            fp_board = b;
+                            fp_ply = ply;
+                            found_fp = true;
+                            break;
+                        }
+                    }
+                    if (found_fp) break;
+                }
+                const int cnt = bb::popcount(mv);
+                int pick = static_cast<int>(brng.next() % static_cast<uint64_t>(cnt));
+                uint64_t m = mv;
+                for (int k = 0; k < pick; ++k) m &= (m - 1);
+                const int sq = bb::ctz(m);
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                ++ply;
+            }
+        }
+        P2C_CHECK(found_fp);
+
+        // Brute-force 1-ply minimax reference with forced pass / double-pass terminal
+        int ref_best = -SCORE_INF;
+        uint64_t mv = bb::get_moves(fp_board.P, fp_board.O);
+        while (mv) {
+            const int sq = bb::ctz(mv);
+            mv &= (mv - 1);
+            const uint64_t fl = bb::calc_flip(fp_board.P, fp_board.O, sq);
+            const uint64_t cP = fp_board.O ^ fl;
+            int sc = 0;
+            if (cP == 0ULL) {
+                sc = SCORE_MAX;
+            } else {
+                const uint64_t cO = fp_board.P ^ fl ^ (1ULL << sq);
+                const uint64_t cm = bb::get_moves(cP, cO);
+                if (cm == 0ULL) {
+                    const uint64_t bm = bb::get_moves(cO, cP);
+                    sc = (bm == 0ULL)
+                        ? (final_disc_diff(cP, cO) * SCORE_UNIT)
+                        : -static_cast<int>(ev_v3.evaluate_stateless(cO, cP, fp_ply + 1).score);
+                } else {
+                    sc = -static_cast<int>(ev_v3.evaluate_stateless(cP, cO, fp_ply + 1).score);
+                }
+            }
+            if (sc > ref_best) ref_best = sc;
+        }
+
+        TranspositionTable tt = TranspositionTable::with_buckets(1024);
+        SearchEngine<p2c::eval::P2CoreV3Eval> eng(tt, nullptr, ev_v3);
+        SearchConfig cfg{};
+        cfg.max_depth = 1;
+        cfg.num_threads = 1;
+        cfg.endgame_exact_empties = 0;
+        cfg.d1_skip_moves_empties = 20; // even with 20, empties <= 40 guard must handle forced pass
+        const auto sr = eng.search(fp_board.P, fp_board.O, fp_ply, cfg);
+        P2C_CHECK(sr.score == ref_best);
+    }
+
+    // 3. History gravity malus: negative update works and prevents +96 monotonic saturation
+    {
+        p2c::search::detail::ThreadState ts{};
+        ts.update_history(0, 19, 8, false);
+        P2C_CHECK(ts.history[0][19] < 0);
+        for (int i = 0; i < 20; ++i) ts.update_history(0, 19, 12, true);
+        P2C_CHECK(ts.history[0][19] == 96);
+        ts.update_history(0, 19, 12, false);
+        P2C_CHECK(ts.history[0][19] < 96);
+    }
+
+    // 4. solve_endgame_no_tt_abort at empties == 13 (no stack overflow, matches tt solver)
+    {
+        SplitMix64 rng(0x131313ULL);
+        Board b13{};
+        bool found13 = false;
+        for (int g = 0; g < 2000 && !found13; ++g) {
+            Board b = Board::initial();
+            int consec = 0;
+            while (consec < 2) {
+                const uint64_t mv = bb::get_moves(b.P, b.O);
+                if (!mv) {
+                    if (!bb::get_moves(b.O, b.P)) break;
+                    b = apply_pass(b);
+                    ++consec;
+                    continue;
+                }
+                consec = 0;
+                if (b.empties() == 13 && bb::popcount(mv) >= 12) {
+                    b13 = b;
+                    found13 = true;
+                    break;
+                }
+                if (b.empties() < 13) break;
+                const int cnt = bb::popcount(mv);
+                int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                uint64_t m = mv;
+                for (int k = 0; k < pick; ++k) m &= (m - 1);
+                const int sq = bb::ctz(m);
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+        }
+        P2C_CHECK(found13);
+        p2c::search::AbortGuard abort_guard{};
+        uint64_t nodes_no_tt = 0, nodes_tt = 0;
+        const uint8_t par = compute_parity(b13.P, b13.O);
+        const int sc_no_tt = p2c::search::detail::solve_endgame_no_tt_abort(
+            b13.P, b13.O, -64, 64, par, 13, nodes_no_tt, abort_guard);
+        TranspositionTable tt = TranspositionTable::with_buckets(4096);
+        const int sc_tt = p2c::search::detail::solve_endgame_tt_abort<true>(
+            b13.P, b13.O, -64, 64, par, 13, tt, 1, nodes_tt, abort_guard);
+        P2C_CHECK(sc_no_tt == sc_tt);
+    }
+
+    std::printf("[PASS] Pre-E26 search regressions (MPC rounding guard, d1 forced pass, history gravity, no-TT 13e)\n");
+}
+
 int main() {
     test_e16a_endgame_helpers();
     test_e16b_egmo3_endgame_exact();
+    test_pre_e26_search_regressions();
     test_mpc_eg_d2_and_csv();
     test_e13b_midgame_exact_p2core();
     test_exact_endgame_trigger();

@@ -57,7 +57,7 @@ struct SearchConfig {
     bool    disable_lmr            = true;  // E10-A: midgame LMR disabled by default (audit flag)
     bool    mpc_no_recursive       = false; // E5-B: audit flag to disable recursive MPC (probe_mpc_lvl = 0)
     bool    mid_mpc_recursive      = false; // E9-B: midgame recursive MPC disabled by default (endgame recursive stays ON)
-    int     d1_skip_moves_empties  = 20;    // E18-A: skip d=1 child get_moves when empties-1 >= threshold
+    int     d1_skip_moves_empties  = 41;    // E18-A: skip d=1 child get_moves when empties-1 >= threshold (empties > 40 guard)
     bool    d2_tt_probe            = true;  // E18-A: gate d=2 NWS TT probe
     float   static_mpc_d2_t_offset = 0.35f; // E18-A: d=2 static MPC selectivity offset over mpc_t_base
     bool    mid_mpc_d3             = true;  // E18-B: enable d==3 -> ds=1 midgame MPC
@@ -629,11 +629,12 @@ struct ThreadState {
         }
     }
 
-    void update_history(int ply, uint8_t sq, int depth) noexcept {
+    void update_history(int ply, uint8_t sq, int depth, bool is_cutoff = true) noexcept {
         if (sq >= 64) return;
         int& h = history[ply & 1][sq];
         const int bonus = std::clamp(depth * 4, 4, 48);
-        h = std::clamp(h + bonus, -96, 96);
+        const int delta = is_cutoff ? bonus : -bonus;
+        h = std::clamp(h + delta - (h * std::abs(delta)) / 96, -96, 96);
     }
 
     void update_countermove(int ply, uint8_t prev_sq, uint8_t sq) noexcept {
@@ -1171,6 +1172,8 @@ public:
                         FastGateTraceCollector* fg_collector = nullptr) {
         bump_generation();
         stop_flag_.store(false, std::memory_order_relaxed);
+        shared_in_ladder_.store(false, std::memory_order_relaxed);
+        shared_ladder_stage_.store(-1, std::memory_order_relaxed);
         if (ts_collector != nullptr) ts_collector->clear_move();
 
         const int num_threads = std::max(1, cfg.num_threads);
@@ -1670,12 +1673,14 @@ public:
             int eg_stable_cnt = 0;
             bool exact_borrowed = false;
 
+            shared_in_ladder_.store(true, std::memory_order_relaxed);
             for (size_t si = 0; si < stages.size(); ++si) {
                 if (stop_flag_.load(std::memory_order_relaxed) ||
                     (has_deadline && std::chrono::steady_clock::now() >= deadline)) {
                     stop_flag_.store(true, std::memory_order_relaxed);
                     break;
                 }
+                shared_ladder_stage_.store(static_cast<int>(si), std::memory_order_relaxed);
                 const uint8_t st_lvl = stages[si];
                 const auto st_t0 = std::chrono::steady_clock::now();
                 bool ok = false;
@@ -2493,7 +2498,10 @@ private:
             const int step_d  = ladder_stages ? 2 : 1;
             int warmup_score = std::clamp<int>(local_eval.evaluate(P, O, ply).score, -SCORE_MAX, SCORE_MAX);
             for (int d = start_d; d <= warmup_depth; d += step_d) {
-                if (stop_flag_.load(std::memory_order_relaxed)) break;
+                if (stop_flag_.load(std::memory_order_relaxed) ||
+                    (ladder_stages && shared_in_ladder_.load(std::memory_order_relaxed))) {
+                    break;
+                }
                 int dummy_move = MOVE_NONE;
                 int sc = search_root(P, O, d, ply, mpc_lvl, cfg, local_eval, ts, dummy_move);
                 if (std::abs(sc) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
@@ -2515,6 +2523,11 @@ private:
 
                 for (size_t si = 0; si < stages.size(); ++si) {
                     if (stop_flag_.load(std::memory_order_relaxed)) break;
+                    const int sh_si = shared_ladder_stage_.load(std::memory_order_relaxed);
+                    if (sh_si > static_cast<int>(si)) {
+                        si = static_cast<size_t>(sh_si);
+                        if (si >= stages.size()) break;
+                    }
                     const uint8_t st_lvl = stages[si];
                     int dummy_move = MOVE_NONE;
                     int dummy_cd   = 0;
@@ -3239,7 +3252,7 @@ private:
             const uint8_t sq8 = static_cast<uint8_t>(sq);
             int child_sc;
             if constexpr (!detail::needs_leaf_moves_v<Eval> && detail::has_reg_diff_v<Eval> && !detail::has_cascade_fg_v<Eval>) {
-                if (empties - 1 >= cfg.d1_skip_moves_empties) {
+                if (empties > 40 && empties - 1 >= cfg.d1_skip_moves_empties) {
                     const eval::EvalOutput eo = eval.evaluate_d1_child(
                         d1_st, sq, fl, cP, cO, ply + 1,
                         -alpha - 1, -alpha, fg_margin, use_fg, ~0ULL
@@ -4465,7 +4478,7 @@ private:
                             mpc_done = true;
                             return true;
                         }
-                        if (MpcTable::predict_score(me, sc) >= bound_b) {
+                        if (sc >= probe_b && MpcTable::predict_score(me, sc) >= bound_b) {
                             mpc_ret = beta;
                             mpc_done = true;
                             return true;
@@ -4488,7 +4501,7 @@ private:
                             mpc_done = true;
                             return true;
                         }
-                        if (MpcTable::predict_score(me, sc) <= bound_a) {
+                        if (sc <= probe_a && MpcTable::predict_score(me, sc) <= bound_a) {
                             mpc_ret = alpha;
                             mpc_done = true;
                             return true;
@@ -4549,6 +4562,9 @@ private:
             }
             return inv_mo3;
         };
+
+        uint8_t failed_moves[32];
+        int num_failed = 0;
 
         auto run_child_move = [&](int sq, uint64_t fl, uint64_t cP, uint64_t cO,
                                   uint64_t c_moves = ~0ULL,
@@ -4646,11 +4662,17 @@ private:
                     alpha = best;
                     if (alpha >= beta) {
                         ts.update_killer(ply, sq8);
-                        ts.update_history(ply, sq8, depth);
+                        ts.update_history(ply, sq8, depth, true);
+                        for (int fi = 0; fi < num_failed; ++fi) {
+                            ts.update_history(ply, failed_moves[fi], depth, false);
+                        }
                         ts.update_countermove(ply, prev_sq, sq8);
                         return true;
                     }
                 }
+            }
+            if (num_failed < 32) {
+                failed_moves[num_failed++] = sq8;
             }
             return false;
         };
@@ -4773,6 +4795,8 @@ private:
     std::shared_ptr<const eval::MidMoEval>       mid_mo_eval_;
 
     std::atomic<bool> stop_flag_{false};
+    std::atomic<bool> shared_in_ladder_{false};
+    std::atomic<int>  shared_ladder_stage_{-1};
     std::mutex pool_mtx_;
     std::condition_variable pool_cv_;
     std::condition_variable done_cv_;

@@ -179,6 +179,22 @@ static void test_tt_semantics() {
             P2C_CHECK(got.score_lo == vals[i] && got.score_hi == vals[i]);
             P2C_CHECK(got.cost == c && got.gen == g && got.is_exact && got.depth == 20);
         }
+        // Out-of-range depth (>63) and mpc_level (>7) must clamp, NOT wrap around to 0!
+        {
+            const uint64_t hk_clamp = hash_board(0x300000003ULL, 0x400000003ULL);
+            btt.store_st(hk_clamp, 64, false, 8, -100, 100, 19, 1, 1);
+            TTData got{};
+            P2C_CHECK(btt.probe_st(hk_clamp, got));
+            P2C_CHECK(got.depth == 63u);
+            P2C_CHECK(got.mpc_level == 7u);
+
+            const uint64_t hk_clamp2 = hash_board(0x300000004ULL, 0x400000004ULL);
+            btt.store(hk_clamp2, 128, true, 15, -64, 64, 26, 2, 3);
+            P2C_CHECK(btt.probe(hk_clamp2, got));
+            P2C_CHECK(got.depth == 63u);
+            P2C_CHECK(got.mpc_level == 7u);
+        }
+
         // Out-of-range clamp check: +/- (SCORE_INF + 100) must clamp to +/- SCORE_INF
         {
             const uint64_t hk_lo = hash_board(0x300000001ULL, 0x400000001ULL);
