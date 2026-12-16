@@ -246,7 +246,12 @@ public:
         } catch (...) {
             if (fd_in_ >= 0) { ::close(fd_in_); fd_in_ = -1; }
             if (fd_out_ >= 0) { ::close(fd_out_); fd_out_ = -1; }
-            pid_ = -1;
+            if (pid_ > 0) {
+                int status = 0;
+                ::kill(pid_, SIGKILL);
+                while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {}
+                pid_ = -1;
+            }
         }
     }
 
@@ -814,9 +819,10 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
                 const int pid = next_pair.fetch_add(1, std::memory_order_relaxed);
                 if (pid >= cfg.num_pairs) break;
                 const XotOpening& op = openings[static_cast<size_t>(pid) % openings.size()];
-                bool ok1 = true, ok2 = true;
+                bool ok1 = true, ok2 = false;
                 int p1 = 0, p2 = 0;
                 int d_black = 0, d_white = 0;
+                EdaxGameStats pair_stats{};
                 std::vector<EdaxTraceRow> trace_rows;
                 std::vector<EdaxTraceRow>* trace_ptr = write_trace ? &trace_rows : nullptr;
                 if ((cfg.edax_restart_per_game || !edax.is_running()) &&
@@ -829,42 +835,48 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
                     engine.clear_aux_tt();
                     d_black = play_single_edax_game(
                         engine, edax, op, true, scfg, ok1, p1,
-                        cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &tstats,
+                        cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &pair_stats,
                         trace_ptr, pid, 0
                     );
                     if (!ok1) edax.close();
                 }
-                if ((cfg.edax_restart_per_game || !edax.is_running()) &&
-                    !edax.start(cfg.edax_bin, cfg.edax_level, 1, cfg.eval_file,
-                                cfg.edax_move_time_ms, cfg.edax_game_time_ms)) {
-                    ok2 = false;
-                    start_ok.store(false, std::memory_order_relaxed);
-                } else {
-                    tt.clear();
-                    engine.clear_aux_tt();
-                    d_white = play_single_edax_game(
-                        engine, edax, op, false, scfg, ok2, p2,
-                        cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &tstats,
-                        trace_ptr, pid, 1
-                    );
-                    if (!ok2) edax.close();
-                }
-                if (!ok1) proto_errs.fetch_add(1, std::memory_order_relaxed);
-                if (!ok2) proto_errs.fetch_add(1, std::memory_order_relaxed);
-                pass_sum.fetch_add(p1 + p2, std::memory_order_relaxed);
-
                 if (ok1) {
+                    ok2 = true;
+                    if ((cfg.edax_restart_per_game || !edax.is_running()) &&
+                        !edax.start(cfg.edax_bin, cfg.edax_level, 1, cfg.eval_file,
+                                    cfg.edax_move_time_ms, cfg.edax_game_time_ms)) {
+                        ok2 = false;
+                        start_ok.store(false, std::memory_order_relaxed);
+                    } else {
+                        tt.clear();
+                        engine.clear_aux_tt();
+                        d_white = play_single_edax_game(
+                            engine, edax, op, false, scfg, ok2, p2,
+                            cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &pair_stats,
+                            trace_ptr, pid, 1
+                        );
+                        if (!ok2) edax.close();
+                    }
+                }
+                if (!ok1)      proto_errs.fetch_add(1, std::memory_order_relaxed);
+                else if (!ok2) proto_errs.fetch_add(1, std::memory_order_relaxed);
+
+                if (ok1 && ok2) {
+                    pass_sum.fetch_add(p1 + p2, std::memory_order_relaxed);
+                    tstats.p2c_sec             += pair_stats.p2c_sec;
+                    tstats.edax_sec            += pair_stats.edax_sec;
+                    tstats.p2c_moves           += pair_stats.p2c_moves;
+                    tstats.edax_moves          += pair_stats.edax_moves;
+                    tstats.p2c_depth_sum       += pair_stats.p2c_depth_sum;
+                    tstats.exact_games         += pair_stats.exact_games;
+                    tstats.exact_first_emp_sum += pair_stats.exact_first_emp_sum;
                     if (d_black > 0)      ++tstats.g1_wins;
                     else if (d_black < 0) ++tstats.g1_losses;
                     else                  ++tstats.g1_draws;
-                }
-                if (ok2) {
                     if (d_white > 0)      ++tstats.g2_wins;
                     else if (d_white < 0) ++tstats.g2_losses;
                     else                  ++tstats.g2_draws;
-                }
 
-                if (ok1 && ok2) {
                     std::lock_guard<std::mutex> lk(sprt_mtx);
                     agg.record_pair(d_black, d_white);
                     if (write_trace && trace_ofs) {

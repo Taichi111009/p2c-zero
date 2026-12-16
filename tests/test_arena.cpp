@@ -92,6 +92,24 @@ static void test_pentanomial_sprt() {
         std::printf("[PASS] PentanomialSprt INCONCLUSIVE: games=%d Elo=%.1f +/-%.1f\n",
                     s_inc.total_games(), s_inc.elo(), s_inc.elo_ci95());
     }
+
+    // 4. All-draw small sample CI regularization & LLR sign/monotonicity
+    {
+        PentanomialSprt s_dd(SprtConfig{0.0, 15.0, 0.05, 0.05, 100});
+        for (int i = 0; i < 5; ++i) s_dd.record_pair(0, 0); // DD -> {0,0,5,0,0}
+        CHECK(s_dd.elo_ci95() > 10.0);
+
+        PentanomialSprt s_ww5(SprtConfig{0.0, 15.0, 0.05, 0.05, 200});
+        for (int i = 0; i < 5; ++i) s_ww5.record_pair(+10, +10); // WW
+        const double l_ww5 = s_ww5.llr();
+        CHECK(l_ww5 > 0.0);
+        for (int i = 0; i < 5; ++i) s_ww5.record_pair(+10, +10);
+        CHECK(s_ww5.llr() > l_ww5);
+
+        PentanomialSprt s_ll5(SprtConfig{0.0, 15.0, 0.05, 0.05, 200});
+        for (int i = 0; i < 5; ++i) s_ll5.record_pair(-10, -10); // LL
+        CHECK(s_ll5.llr() < 0.0);
+    }
 }
 
 static std::vector<XotOpening> test_xot_openings() {
@@ -2839,6 +2857,7 @@ void test_phase_e22c_spsa_and_params(const std::vector<XotOpening>& openings) {
         scfg.num_threads         = 4;
         scfg.tt_mb               = 4;
         scfg.game_time_ms        = 20;
+        scfg.forfeit_on_time     = false;
         scfg.depth               = 8;
         scfg.endgame_empties     = 10;
         scfg.endgame_mpc_empties = 0;
@@ -2905,6 +2924,45 @@ void test_phase_e22c_spsa_and_params(const std::vector<XotOpening>& openings) {
     CHECK(save_search_params_file(g1_seed_file, {{"mpc_t_base", 0.95}}, "g1 carry-over test"));
     run_smoke("g2", make_spsa_group2_specs(def_cfg), g1_seed_file, 0.95f);
     (void)std::remove(g1_seed_file.c_str());
+
+    // Time-forfeit unit test: 1ms clock with depth=20 must forfeit (-64 or +64)
+    {
+        TranspositionTable tt_fb(4), tt_fw(4);
+        SearchEngine<MobilityEval> eng_fb(tt_fb, nullptr, mob_ev);
+        SearchEngine<MobilityEval> eng_fw(tt_fw, nullptr, mob_ev);
+        SearchConfig sc_forf = def_cfg;
+        sc_forf.max_depth = 20;
+        sc_forf.endgame_exact_empties = 10;
+        sc_forf.num_threads = 1;
+        uint64_t f_nodes = 0;
+        const int f_diff = play_single_arena_game(
+            eng_fb, eng_fw, openings[0], sc_forf, sc_forf, f_nodes, 1, nullptr, nullptr, true
+        );
+        CHECK(f_diff == -64 || f_diff == 64);
+    }
+
+    // SPSA smoke with forfeit_on_time=true and adequate clock
+    {
+        SpsaConfig scfg{};
+        scfg.iters               = 2;
+        scfg.pairs_per_iter      = 2;
+        scfg.num_threads         = 2;
+        scfg.tt_mb               = 4;
+        scfg.game_time_ms        = 200;
+        scfg.forfeit_on_time     = true;
+        scfg.depth               = 6;
+        scfg.endgame_empties     = 10;
+        scfg.endgame_mpc_empties = 0;
+        scfg.mpc_enabled         = false;
+        scfg.multi_stage_mpc     = false;
+        scfg.static_mpc          = false;
+        scfg.endgame_ladder      = false;
+        scfg.monitor_every       = 0;
+        scfg.verbose             = false;
+        const auto res = run_spsa_tune(mob_ev, nullptr, train_ops, openings, make_spsa_group1_specs(def_cfg), scfg);
+        CHECK(res.completed_iters == 2);
+        CHECK(res.total_games == 8);
+    }
 
     // P2-2: 0-byte init_params_file monitor must not hit failbit, and init_params_file overrides theta initial values
     {

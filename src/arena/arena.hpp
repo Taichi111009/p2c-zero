@@ -68,6 +68,7 @@ struct ArenaConfig {
     bool       mpc_enabled              = false;
     bool       mpc_dyn_t                = true;
     float      mpc_t_base               = 1.55f;
+    bool       forfeit_on_time          = false;
     std::string cand_params_file;
     std::string base_params_file;
     SprtConfig sprt{};
@@ -100,13 +101,14 @@ inline int play_single_arena_game(search::SearchEngine<EvalBlack>& eng_b,
                                   uint64_t& nodes_out,
                                   int game_time_ms = 0,
                                   ArenaSideStats* black_stats = nullptr,
-                                  ArenaSideStats* white_stats = nullptr) {
+                                  ArenaSideStats* white_stats = nullptr,
+                                  bool forfeit_on_time = false) {
     Board b = op.board;
     int ply = op.ply;
     bool stm_is_black = ((ply & 1) == 0);
     int consec_pass = 0;
-    int rem_b_ms = game_time_ms;
-    int rem_w_ms = game_time_ms;
+    int64_t rem_b_us = static_cast<int64_t>(game_time_ms) * 1000LL;
+    int64_t rem_w_us = static_cast<int64_t>(game_time_ms) * 1000LL;
 
     while (b.empties() > 0 && consec_pass < 2) {
         const uint64_t m = bb::get_moves(b.P, b.O);
@@ -123,48 +125,55 @@ inline int play_single_arena_game(search::SearchEngine<EvalBlack>& eng_b,
         const auto m_t0 = std::chrono::steady_clock::now();
         if (stm_is_black) {
             if (game_time_ms > 0) {
+                const int rem_ms = static_cast<int>(std::max<int64_t>(5, (rem_b_us + 999) / 1000));
                 search::SearchConfig mcfg = cfg_b;
-                mcfg.remaining_game_ms = rem_b_ms;
-                search::compute_move_time_budget(rem_b_ms, b.empties(), mcfg.soft_time_limit_ms, mcfg.time_limit_ms, &mcfg);
+                mcfg.remaining_game_ms = rem_ms;
+                search::compute_move_time_budget(rem_ms, b.empties(), mcfg.soft_time_limit_ms, mcfg.time_limit_ms, &mcfg);
                 res = eng_b.search(b.P, b.O, ply, mcfg);
             } else {
                 res = eng_b.search(b.P, b.O, ply, cfg_b);
             }
             const auto m_t1 = std::chrono::steady_clock::now();
-            if (game_time_ms > 0) {
-                const int spent = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                    m_t1 - m_t0).count());
-                rem_b_ms = std::max(5, rem_b_ms - spent);
-            }
             if (black_stats != nullptr) {
                 black_stats->nodes     += res.nodes;
                 black_stats->moves     += 1ULL;
                 black_stats->depth_sum += static_cast<uint64_t>(std::max(0, res.completed_depth));
                 black_stats->sec       += std::chrono::duration<double>(m_t1 - m_t0).count();
             }
+            nodes_out += res.nodes;
+            if (game_time_ms > 0) {
+                const int64_t spent_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    m_t1 - m_t0).count();
+                rem_b_us -= spent_us;
+                if (forfeit_on_time && rem_b_us <= 0) return -64;
+                if (!forfeit_on_time) rem_b_us = std::max<int64_t>(5000, rem_b_us);
+            }
         } else {
             if (game_time_ms > 0) {
+                const int rem_ms = static_cast<int>(std::max<int64_t>(5, (rem_w_us + 999) / 1000));
                 search::SearchConfig mcfg = cfg_w;
-                mcfg.remaining_game_ms = rem_w_ms;
-                search::compute_move_time_budget(rem_w_ms, b.empties(), mcfg.soft_time_limit_ms, mcfg.time_limit_ms, &mcfg);
+                mcfg.remaining_game_ms = rem_ms;
+                search::compute_move_time_budget(rem_ms, b.empties(), mcfg.soft_time_limit_ms, mcfg.time_limit_ms, &mcfg);
                 res = eng_w.search(b.P, b.O, ply, mcfg);
             } else {
                 res = eng_w.search(b.P, b.O, ply, cfg_w);
             }
             const auto m_t1 = std::chrono::steady_clock::now();
-            if (game_time_ms > 0) {
-                const int spent = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                    m_t1 - m_t0).count());
-                rem_w_ms = std::max(5, rem_w_ms - spent);
-            }
             if (white_stats != nullptr) {
                 white_stats->nodes     += res.nodes;
                 white_stats->moves     += 1ULL;
                 white_stats->depth_sum += static_cast<uint64_t>(std::max(0, res.completed_depth));
                 white_stats->sec       += std::chrono::duration<double>(m_t1 - m_t0).count();
             }
+            nodes_out += res.nodes;
+            if (game_time_ms > 0) {
+                const int64_t spent_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    m_t1 - m_t0).count();
+                rem_w_us -= spent_us;
+                if (forfeit_on_time && rem_w_us <= 0) return +64;
+                if (!forfeit_on_time) rem_w_us = std::max<int64_t>(5000, rem_w_us);
+            }
         }
-        nodes_out += res.nodes;
 
         int sq = res.best_move;
         if (sq < 0 || sq >= 64 || !((m >> sq) & 1ULL)) {
@@ -261,7 +270,7 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
             eng_b.clear_aux_tt();
             const int blk_diff1 = play_single_arena_game(
                 eng_c, eng_b, op, scfg_c, scfg_b, result.total_nodes, cfg.game_time_ms,
-                &result.cand_stats, &result.base_stats
+                &result.cand_stats, &result.base_stats, cfg.forfeit_on_time
             );
             tt_c.clear();
             tt_b.clear();
@@ -269,7 +278,7 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
             eng_b.clear_aux_tt();
             const int blk_diff2 = play_single_arena_game(
                 eng_b, eng_c, op, scfg_b, scfg_c, result.total_nodes, cfg.game_time_ms,
-                &result.base_stats, &result.cand_stats
+                &result.base_stats, &result.cand_stats, cfg.forfeit_on_time
             );
 
             result.sprt.record_pair(blk_diff1, -blk_diff2);
@@ -307,23 +316,36 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
                     const int pid = next_pair.fetch_add(1, std::memory_order_relaxed);
                     if (pid >= max_pairs) break;
                     const auto& op = openings[static_cast<size_t>(pid) % openings.size()];
+                    ArenaSideStats pair_cs{}, pair_bs{};
+                    uint64_t pair_nodes = 0;
                     tt_c.clear();
                     tt_b.clear();
                     eng_c.clear_aux_tt();
                     eng_b.clear_aux_tt();
                     const int blk_diff1 = play_single_arena_game(
-                        eng_c, eng_b, op, scfg_c, scfg_b, local_nodes, cfg.game_time_ms, &cs, &bs
+                        eng_c, eng_b, op, scfg_c, scfg_b, pair_nodes, cfg.game_time_ms,
+                        &pair_cs, &pair_bs, cfg.forfeit_on_time
                     );
                     tt_c.clear();
                     tt_b.clear();
                     eng_c.clear_aux_tt();
                     eng_b.clear_aux_tt();
                     const int blk_diff2 = play_single_arena_game(
-                        eng_b, eng_c, op, scfg_b, scfg_c, local_nodes, cfg.game_time_ms, &bs, &cs
+                        eng_b, eng_c, op, scfg_b, scfg_c, pair_nodes, cfg.game_time_ms,
+                        &pair_bs, &pair_cs, cfg.forfeit_on_time
                     );
 
                     std::lock_guard<std::mutex> lk(sprt_mtx);
                     if (result.sprt.state() == SprtState::RUNNING) {
+                        local_nodes  += pair_nodes;
+                        cs.nodes     += pair_cs.nodes;
+                        cs.moves     += pair_cs.moves;
+                        cs.depth_sum += pair_cs.depth_sum;
+                        cs.sec       += pair_cs.sec;
+                        bs.nodes     += pair_bs.nodes;
+                        bs.moves     += pair_bs.moves;
+                        bs.depth_sum += pair_bs.depth_sum;
+                        bs.sec       += pair_bs.sec;
                         result.sprt.record_pair(blk_diff1, -blk_diff2);
                         if (result.sprt.state() != SprtState::RUNNING) {
                             stop.store(true, std::memory_order_relaxed);

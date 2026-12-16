@@ -69,6 +69,13 @@ struct SpsaConfig {
     bool       mid_mpc_recursive      = false;
     bool       d2_tt_probe            = true;
     bool       mid_mpc_d3             = true;
+    bool       forfeit_on_time        = true;
+    int        d1_skip_moves_empties  = 20;
+    float      static_mpc_d2_t_offset = 0.35f;
+    int        mo_1ply_top_k          = 5;
+    int        etc_min_depth          = 6;
+    bool       use_corr_hist          = false;
+    float      corr_hist_scale        = 1.00f;
     std::shared_ptr<const eval::EndgameMoEval> mo_eval;
     std::shared_ptr<const eval::MidMoEval>     mid_mo_eval;
 
@@ -277,6 +284,12 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
     base_scfg.mid_mpc_recursive      = cfg.mid_mpc_recursive;
     base_scfg.d2_tt_probe            = cfg.d2_tt_probe;
     base_scfg.mid_mpc_d3             = cfg.mid_mpc_d3;
+    base_scfg.d1_skip_moves_empties  = cfg.d1_skip_moves_empties;
+    base_scfg.static_mpc_d2_t_offset = cfg.static_mpc_d2_t_offset;
+    base_scfg.mo_1ply_top_k          = cfg.mo_1ply_top_k;
+    base_scfg.etc_min_depth          = cfg.etc_min_depth;
+    base_scfg.use_corr_hist          = cfg.use_corr_hist;
+    base_scfg.corr_hist_scale        = cfg.corr_hist_scale;
     std::vector<std::string> loaded_keys;
     if (!cfg.init_params_file.empty()) {
         (void)search::load_search_params_file(cfg.init_params_file, base_scfg, &loaded_keys);
@@ -351,8 +364,8 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
     search::SearchConfig shared_cfg_minus{};
     std::vector<size_t> iter_op_indices(static_cast<size_t>(cfg.pairs_per_iter), 0);
     std::atomic<int> next_game{0};
-    double iter_util_sum = 0.0;
-    int iter_game_cnt = 0;
+    std::vector<double> iter_game_utils(static_cast<size_t>(games_per_iter), 0.0);
+    std::vector<uint8_t> iter_game_done(static_cast<size_t>(games_per_iter), 0u);
 
     std::vector<std::thread> workers;
     workers.reserve(static_cast<size_t>(nthreads));
@@ -376,8 +389,6 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
                     local_gen = work_gen;
                 }
 
-                double local_util = 0.0;
-                int local_games = 0;
                 while (true) {
                     const int gid = next_game.fetch_add(1, std::memory_order_relaxed);
                     if (gid >= games_per_iter) break;
@@ -393,23 +404,21 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
                     if (plus_is_black) {
                         const int diff = play_single_arena_game(
                             eng_p, eng_m, op, shared_cfg_plus, shared_cfg_minus,
-                            dummy_nodes, cfg.game_time_ms
+                            dummy_nodes, cfg.game_time_ms, nullptr, nullptr, cfg.forfeit_on_time
                         );
-                        local_util += spsa_game_utility(diff, cfg.w_wdl, cfg.disc_tau);
+                        iter_game_utils[static_cast<size_t>(gid)] = spsa_game_utility(diff, cfg.w_wdl, cfg.disc_tau);
                     } else {
                         const int diff = play_single_arena_game(
                             eng_m, eng_p, op, shared_cfg_minus, shared_cfg_plus,
-                            dummy_nodes, cfg.game_time_ms
+                            dummy_nodes, cfg.game_time_ms, nullptr, nullptr, cfg.forfeit_on_time
                         );
-                        local_util += spsa_game_utility(-diff, cfg.w_wdl, cfg.disc_tau);
+                        iter_game_utils[static_cast<size_t>(gid)] = spsa_game_utility(-diff, cfg.w_wdl, cfg.disc_tau);
                     }
-                    local_games += 1;
+                    iter_game_done[static_cast<size_t>(gid)] = 1u;
                 }
 
                 {
                     std::lock_guard<std::mutex> lk(mtx);
-                    iter_util_sum += local_util;
-                    iter_game_cnt += local_games;
                     if (--active_workers == 0) {
                         cv_done.notify_one();
                     }
@@ -468,10 +477,9 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
         }
 
         next_game.store(0, std::memory_order_relaxed);
+        std::fill(iter_game_done.begin(), iter_game_done.end(), 0u);
         {
             std::lock_guard<std::mutex> lk(mtx);
-            iter_util_sum = 0.0;
-            iter_game_cnt = 0;
             active_workers = nthreads;
             ++work_gen;
         }
@@ -482,6 +490,14 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
             cv_done.wait(lk, [&]() { return active_workers == 0; });
         }
 
+        double iter_util_sum = 0.0;
+        int iter_game_cnt = 0;
+        for (int gid = 0; gid < games_per_iter; ++gid) {
+            if (iter_game_done[static_cast<size_t>(gid)] != 0u) {
+                iter_util_sum += iter_game_utils[static_cast<size_t>(gid)];
+                ++iter_game_cnt;
+            }
+        }
         const double mean_u = (iter_game_cnt > 0)
             ? (iter_util_sum / static_cast<double>(iter_game_cnt))
             : 0.0;
@@ -506,6 +522,12 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
             did_mon = true;
             const std::string tmp_p = "/tmp/p2c_spsa_mon_" + std::to_string(static_cast<long>(::getpid())) +
                                       "_" + std::to_string(iter + 1) + ".txt";
+            struct TempFileGuard {
+                std::string path;
+                ~TempFileGuard() {
+                    if (!path.empty()) (void)std::remove(path.c_str());
+                }
+            } tmp_guard{tmp_p};
             std::vector<std::pair<std::string, double>> cur_kvs;
             cur_kvs.reserve(D);
             for (size_t i = 0; i < D; ++i) {
@@ -569,6 +591,14 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
             acfg.base_mid_mpc_recursive = cfg.mid_mpc_recursive;
             acfg.d2_tt_probe            = cfg.d2_tt_probe;
             acfg.mid_mpc_d3             = cfg.mid_mpc_d3;
+            acfg.forfeit_on_time        = cfg.forfeit_on_time;
+            acfg.d1_skip_moves_empties  = cfg.d1_skip_moves_empties;
+            acfg.static_mpc_d2_t_offset = cfg.static_mpc_d2_t_offset;
+            acfg.mo_1ply_top_k          = cfg.mo_1ply_top_k;
+            acfg.etc_min_depth          = cfg.etc_min_depth;
+            acfg.cand_use_corr_hist     = cfg.use_corr_hist;
+            acfg.base_use_corr_hist     = cfg.use_corr_hist;
+            acfg.corr_hist_scale        = cfg.corr_hist_scale;
             acfg.cand_mo_eval           = cfg.mo_eval;
             acfg.base_mo_eval           = cfg.mo_eval;
             acfg.cand_mid_mo_eval       = cfg.mid_mo_eval;

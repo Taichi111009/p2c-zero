@@ -3479,6 +3479,12 @@ inline int cmd_bench_edax(const ArgParser& ap) {
             "equal-game-time-ms=%d will give Edax extra time. Use >=3000ms for strict 1:1 clock parity.\n",
             cfg.edax_game_time_ms);
     }
+    if (cfg.edax_move_time_ms > 0 && cfg.edax_move_time_ms < 1000) {
+        std::fprintf(stderr,
+            "Warning: Edax 4.7 clamps per-move time (-t) to a minimum of 1000ms (1s); "
+            "edax-move-time-ms=%d will be clamped to 1000ms.\n",
+            cfg.edax_move_time_ms);
+    }
 
     bool bench_ok = false;
     bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {

@@ -102,7 +102,7 @@ public:
             const double x = 0.25 * static_cast<double>(k) - mu;
             ss += static_cast<double>(penta_[k]) * x * x;
         }
-        return ss / static_cast<double>(n);
+        return ss / static_cast<double>(n - 1);
     }
 
     static std::array<double, 5> solve_mle_probs(const std::array<double, 5>& p, double mu) noexcept {
@@ -149,11 +149,9 @@ public:
         const auto q1 = solve_mle_probs(p, elo_to_score(cfg_.elo1));
         double sum_llr = 0.0;
         for (int k = 0; k < 5; ++k) {
-            if (penta_[k] > 0) {
-                sum_llr += static_cast<double>(penta_[k]) * (std::log(q1[k]) - std::log(q0[k]));
-            }
+            sum_llr += p[k] * (std::log(q1[k]) - std::log(q0[k]));
         }
-        return sum_llr;
+        return static_cast<double>(n) * sum_llr;
     }
 
     double elo() const noexcept {
@@ -163,8 +161,24 @@ public:
     double elo_ci95() const noexcept {
         const int n = total_pairs();
         if (n < 2) return 0.0;
+        std::array<double, 5> p{};
+        double sum_r = 0.0;
+        for (int k = 0; k < 5; ++k) {
+            p[k] = (penta_[k] > 0) ? static_cast<double>(penta_[k]) : 0.5;
+            sum_r += p[k];
+        }
+        double mu_reg = 0.0;
+        for (int k = 0; k < 5; ++k) {
+            p[k] /= sum_r;
+            mu_reg += p[k] * (0.25 * static_cast<double>(k));
+        }
+        double reg_var = 0.0;
+        for (int k = 0; k < 5; ++k) {
+            const double x = 0.25 * static_cast<double>(k) - mu_reg;
+            reg_var += p[k] * x * x;
+        }
         const double mu  = std::clamp(mean_score(), 0.01, 0.99);
-        const double var = std::max(pair_variance(), 1e-6);
+        const double var = std::max({pair_variance(), reg_var, 1e-6});
         const double se  = std::sqrt(var / static_cast<double>(n));
         constexpr double kEloSlope = 400.0 / 2.302585092994046; // 400 / ln(10)
         return (1.95996 * se / (mu * (1.0 - mu))) * kEloSlope;
