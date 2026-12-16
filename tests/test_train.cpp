@@ -5824,7 +5824,121 @@ static void test_phase_e25_rgsc_pfsp_treestrap_rcr() {
             assert(rep.train_count > 0ULL);
             auto w_chk = std::make_shared<eval::P2CoreV3Eval::Weights>();
             assert(w_chk->load(out_p2z) && w_chk->num_stages() == 60);
+            // Verify train_sigma=false writes 0 to all var[] and evaluate_stateless returns sigma==0
+            for (int st = 0; st < 60; ++st) {
+                const uint8_t* vp = w_chk->var_ptr(st);
+                for (int vi = 0; vi < eval::P2CoreV3Eval::kVarStates; ++vi) {
+                    assert(vp[vi] == 0u);
+                }
+            }
+            eval::P2CoreV3Eval ev_nosig(w_chk, false, true);
+            assert(ev_nosig.evaluate_stateless(bP, bO, 22).sigma == 0u);
+
+            // Verify Phase 2a QB with TreeStrap one-sided bounds present in ring
+            {
+                auto qb_cfg = tcfg;
+                qb_cfg.train_nl_head = true;
+                qb_cfg.phase2_epochs = 1;
+                P2CoreV3Trainer tr_qb(0xE250007ULL);
+                const auto rep_qb = tr_qb.train_from_ring_v2(r_mix, out_p2z, qb_cfg);
+                assert(rep_qb.saved);
+                auto w_qb = std::make_shared<eval::P2CoreV3Eval::Weights>();
+                assert(w_qb->load(out_p2z) && w_qb->num_stages() == 60);
+            }
+
+            // Verify use_pcg=true + use_rcr_pair=true + enable_qat=true completes, loads, and preserves D4 symmetry
+            {
+                auto pr_cfg = tcfg;
+                pr_cfg.use_pcg         = true;
+                pr_cfg.pcg_outer       = 1;
+                pr_cfg.pcg_pair_weight = 0.20f;
+                pr_cfg.qat_pair_weight = 0.25f;
+                pr_cfg.train_nl_head   = false;
+                P2CoreV3Trainer tr_pr(0xE250008ULL);
+                const auto rep_pr = tr_pr.train_from_ring_v2(r_mix, out_p2z, pr_cfg);
+                assert(rep_pr.saved);
+                auto w_pr = std::make_shared<eval::P2CoreV3Eval::Weights>();
+                assert(w_pr->load(out_p2z) && w_pr->num_stages() == 60);
+                eval::P2CoreV3Eval ev_pr(w_pr, false, false);
+                const auto ref_pr = ev_pr.evaluate_stateless(bP, bO, 22);
+                for (int sym = 0; sym < 8; ++sym) {
+                    const uint64_t Ps = eval::transform_bb(bP, sym);
+                    const uint64_t Os = eval::transform_bb(bO, sym);
+                    assert(ev_pr.evaluate_stateless(Ps, Os, 22).score == ref_pr.score);
+                }
+            }
             r_mix.close();
+        }
+
+        // AdamW Phase 1 filtering: skip_d4_leaves=true and tail_window+old_weight=0.0f
+        {
+            const std::string filt_ring = "/tmp/p2c_test_e25_filt_ring.bin";
+            {
+                MmapRingBufferV2 r_leaf;
+                assert(r_leaf.open(filt_ring, 256, true));
+                std::vector<Sample32> singles;
+                std::vector<std::pair<Sample32, Sample32>> pairs;
+                for (int i = 0; i < 64; ++i) {
+                    const uint8_t ply = (i < 16) ? 20 : 22;
+                    singles.push_back(mk_sample(bP ^ (static_cast<uint64_t>(i) << 40),
+                                                bO ^ (static_cast<uint64_t>(i) << 10),
+                                                ply, 10 * 256,
+                                                (i < 16) ? S32_NONE : S32_IS_LEAF_RESEARCH,
+                                                128u, 0u));
+                }
+                r_leaf.append_samples(singles, pairs);
+                P2CoreTrainConfig fcfg{};
+                fcfg.num_threads    = 1;
+                fcfg.num_stages     = 60;
+                fcfg.use_pcg        = false;
+                fcfg.skip_d4_leaves = true;
+                fcfg.phase1_epochs  = 2;
+                fcfg.batch_size     = 32;
+                fcfg.enable_qat     = false;
+                fcfg.train_nl_head  = false;
+                fcfg.train_sigma    = false;
+                P2CoreV3Trainer tr_f(0xE250009ULL);
+                const auto rep_f = tr_f.train_from_ring_v2(r_leaf, out_p2z, fcfg);
+                assert(rep_f.saved);
+                auto w_f = std::make_shared<eval::P2CoreV3Eval::Weights>();
+                assert(w_f->load(out_p2z));
+                assert(w_f->stages[22].linear_bias == 0);
+                r_leaf.close();
+            }
+            {
+                MmapRingBufferV2 r_tail;
+                assert(r_tail.open(filt_ring, 256, true));
+                std::vector<Sample32> singles;
+                std::vector<std::pair<Sample32, Sample32>> pairs;
+                for (int i = 0; i < 64; ++i) {
+                    const uint8_t ply = (i < 54) ? 20 : 22;
+                    const int16_t val = (i < 54) ? static_cast<int16_t>(10 * 256) : static_cast<int16_t>(-10 * 256);
+                    singles.push_back(mk_sample(bP ^ (static_cast<uint64_t>(i) << 40),
+                                                bO ^ (static_cast<uint64_t>(i) << 10),
+                                                ply, val, S32_NONE, 128u, 0u));
+                }
+                r_tail.append_samples(singles, pairs);
+                P2CoreTrainConfig fcfg{};
+                fcfg.num_threads   = 1;
+                fcfg.num_stages    = 60;
+                fcfg.use_pcg       = false;
+                fcfg.tail_window   = 10ULL;
+                fcfg.old_weight    = 0.0f;
+                fcfg.phase1_epochs = 2;
+                fcfg.batch_size    = 32;
+                fcfg.enable_qat    = false;
+                fcfg.train_nl_head = false;
+                fcfg.train_sigma   = false;
+                P2CoreV3Trainer tr_t(0xE25000AULL);
+                const auto rep_t = tr_t.train_from_ring_v2(r_tail, out_p2z, fcfg);
+                assert(rep_t.saved);
+                auto w_t = std::make_shared<eval::P2CoreV3Eval::Weights>();
+                assert(w_t->load(out_p2z));
+                assert(w_t->stages[20].linear_bias == 0);
+                assert(w_t->stages[22].linear_bias != 0);
+                r_tail.close();
+            }
+            std::remove(filt_ring.c_str());
         }
 
         std::remove(sp_ring.c_str());

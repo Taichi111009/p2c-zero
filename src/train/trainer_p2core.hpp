@@ -1258,23 +1258,6 @@ public:
         auto is_dag_idx = [&](uint64_t gidx) noexcept -> bool {
             return gidx >= N123;
         };
-        auto sample_weight_and_target = [&](uint64_t gidx, const Sample32& s, double& target_d) noexcept -> double {
-            double wt = compute_p2core_sample_weight_and_target(s, target_d, cfg.continuous_w_fin);
-            if (is_extra_idx(gidx)) {
-                wt *= static_cast<double>(cfg.extra_weight);
-            } else if (is_extra2_idx(gidx)) {
-                wt *= static_cast<double>(cfg.extra2_weight);
-            } else if (is_dag_idx(gidx)) {
-                wt *= static_cast<double>(cfg.dag_weight);
-            }
-            if (s.ply >= 42) {
-                wt *= static_cast<double>(cfg.eg_weight_scale);
-            }
-            if (sample_ts_bound_kind(s) != 0) {
-                wt *= static_cast<double>(cfg.treestrap_weight);
-            }
-            return wt;
-        };
 
         // Build P2-HPF parent projection tables for all 9/10-cell pattern types (types 0..6):
         //   0: Edge+2X       (10c) -> parent 8c (cells 0..7, 6561 states)
@@ -1967,6 +1950,11 @@ public:
         std::vector<uint32_t>          lifted_child_obs_cnt;
 
         if (cfg.use_pcg) {
+            if (cfg.use_rcr_pair && cfg.pcg_pair_weight > 0.0f) {
+                std::fprintf(stderr,
+                    "Warning: use_rcr_pair is not supported in PCG Phase 1 (using standard PCG PairRank); "
+                    "RCR ListCE will be applied in QAT Phase 1.5.\n");
+            }
             // =================================================================
             // Phase 1 (PCG): E15-A Hierarchical IRLS-PCG
             //   - D4-canonical shared 8c parent hierarchy (v2: 6 parents / 23,652; v1: 4 / 16,686)
@@ -4380,9 +4368,9 @@ public:
                     for (size_t i = s0; i < s1; ++i) {
                         const uint64_t gidx = order[i];
                         const Sample32& s = at_merged(gidx);
-                        double target_d = 0.0;
-                        const float wt = static_cast<float>(sample_weight_and_target(gidx, s, target_d));
-                        if (wt <= 0.0f) continue;
+                        double target_d = 0.0, wt_d = 0.0;
+                        if (!filter_and_weight_sample(gidx, s, target_d, wt_d)) continue;
+                        const float wt = static_cast<float>(wt_d);
                         const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
                         const int st_id = stage_of(ply);
                         const int dp = bb::popcount(s.P);
@@ -4430,6 +4418,8 @@ public:
                         const size_t psz = porder.size();
                         for (size_t k = pk0; k < pk1; ++k) {
                             const uint64_t idx = porder[(batch_pair_cursor + k) % psz];
+                            const bool is_old = (cfg.tail_window > 0ULL && idx < N1 && idx < tail_start);
+                            if (is_old && cfg.old_weight <= 0.0f) continue;
                             const Sample32& s1 = at_merged(idx);
                             const Sample32& s2 = at_merged(idx + 1ULL);
                             const int ply = std::clamp<int>(static_cast<int>(s1.ply), 0, EvalT::kNumPlies - 1);
@@ -4453,6 +4443,8 @@ public:
                             if (is_extra_idx(idx))       pw *= cfg.extra_weight;
                             else if (is_extra2_idx(idx)) pw *= cfg.extra2_weight;
                             else if (is_dag_idx(idx))    pw *= cfg.dag_weight;
+                            if (is_old)                  pw *= cfg.old_weight;
+                            if (pw <= 0.0f) continue;
                             float gp1 = 0.0f, gp2 = 0.0f;
                             if (cfg.use_rcr_pair) {
                                 const float tau = static_cast<float>(
@@ -5321,7 +5313,7 @@ public:
                     };
 
                     const bool use_compact_qat = cfg.use_pcg && !lifted_samples.empty();
-                    const bool use_compact_qpair = cfg.use_pcg && !lifted_pairs.empty() && (cfg.pcg_pair_weight > 0.0f);
+                    const bool use_compact_qpair = cfg.use_pcg && !cfg.use_rcr_pair && !lifted_pairs.empty() && (cfg.pcg_pair_weight > 0.0f);
                     std::vector<uint32_t> q_sorder, q_srec, q_sold;
                     if (use_compact_qat) {
                         q_sorder.resize(lifted_samples.size());
@@ -5489,28 +5481,39 @@ public:
                                             if (cp.sgn[0] != cp.sgn[1]) {
                                                 pout.push_back(QatGradRec{st8, 5u, 0u, gp1 + gp2});
                                             }
-                                            if (dp1 != dp2 || cp.sgn[0] != cp.sgn[1]) {
+                                            if (dp1 != dp2) {
                                                 pout.push_back(QatGradRec{st8, 1u, static_cast<uint32_t>(dp1), gp1});
                                                 pout.push_back(QatGradRec{st8, 1u, static_cast<uint32_t>(dp2), gp2});
+                                            } else if (cp.sgn[0] != cp.sgn[1]) {
+                                                pout.push_back(QatGradRec{st8, 1u, static_cast<uint32_t>(dp1), gp1 + gp2});
                                             }
-                                            if (cp.par[0] != cp.par[1] || cp.sgn[0] != cp.sgn[1]) {
+                                            if (cp.par[0] != cp.par[1]) {
                                                 pout.push_back(QatGradRec{st8, 2u, static_cast<uint32_t>(cp.par[0]), gp1});
                                                 pout.push_back(QatGradRec{st8, 2u, static_cast<uint32_t>(cp.par[1]), gp2});
+                                            } else if (cp.sgn[0] != cp.sgn[1]) {
+                                                pout.push_back(QatGradRec{st8, 2u, static_cast<uint32_t>(cp.par[0]), gp1 + gp2});
                                             }
-                                            if (cp.pot[0] != cp.pot[1] || cp.sgn[0] != cp.sgn[1]) {
+                                            if (cp.pot[0] != cp.pot[1]) {
                                                 pout.push_back(QatGradRec{st8, 3u, static_cast<uint32_t>(cp.pot[0]), gp1});
                                                 pout.push_back(QatGradRec{st8, 3u, static_cast<uint32_t>(cp.pot[1]), gp2});
+                                            } else if (cp.sgn[0] != cp.sgn[1]) {
+                                                pout.push_back(QatGradRec{st8, 3u, static_cast<uint32_t>(cp.pot[0]), gp1 + gp2});
                                             }
-                                            if (cp.est[0] != cp.est[1] || cp.sgn[0] != cp.sgn[1]) {
+                                            if (cp.est[0] != cp.est[1]) {
                                                 pout.push_back(QatGradRec{st8, 4u, static_cast<uint32_t>(cp.est[0]), gp1});
                                                 pout.push_back(QatGradRec{st8, 4u, static_cast<uint32_t>(cp.est[1]), gp2});
+                                            } else if (cp.sgn[0] != cp.sgn[1]) {
+                                                pout.push_back(QatGradRec{st8, 4u, static_cast<uint32_t>(cp.est[0]), gp1 + gp2});
                                             }
                                             for (int p = 0; p < kNumPatterns; ++p) {
                                                 const uint32_t c1 = qat_pat_canon_off[static_cast<size_t>(p)] + cp.local_canon[0][p];
                                                 const uint32_t c2 = qat_pat_canon_off[static_cast<size_t>(p)] + cp.local_canon[1][p];
-                                                if (c1 == c2 && cp.sgn[0] == cp.sgn[1]) continue;
-                                                pout.push_back(QatGradRec{st8, 0u, c1, gp1});
-                                                pout.push_back(QatGradRec{st8, 0u, c2, gp2});
+                                                if (c1 != c2) {
+                                                    pout.push_back(QatGradRec{st8, 0u, c1, gp1});
+                                                    pout.push_back(QatGradRec{st8, 0u, c2, gp2});
+                                                } else if (cp.sgn[0] != cp.sgn[1]) {
+                                                    pout.push_back(QatGradRec{st8, 0u, c1, gp1 + gp2});
+                                                }
                                             }
                                         }
                                     } else {
@@ -5798,6 +5801,8 @@ public:
                         const Sample32& s = at_merged(idx);
                         double td = 0.0, wt = 0.0;
                         if (!filter_and_weight_sample(idx, s, td, wt)) continue;
+                        const int bk = sample_ts_bound_kind(s);
+                        if (bk == 1 || bk == -1) continue;
                         const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
                         tr_by_stage[static_cast<size_t>(stage_of(ply))].push_back(idx);
                     }
@@ -5924,6 +5929,8 @@ public:
                                 const Sample32& s = at_merged(gidx);
                                 double target_d = 0.0, wt = 0.0;
                                 if (!filter_and_weight_sample(gidx, s, target_d, wt)) continue;
+                                const int bk = sample_ts_bound_kind(s);
+                                if (bk == 1 || bk == -1) continue;
                                 const uint8_t dp = static_cast<uint8_t>(bb::popcount(s.P));
                                 const uint8_t do_c = static_cast<uint8_t>(bb::popcount(s.O));
                                 const uint8_t pm = EvalT::quad_parity_mask(s.P, s.O);
@@ -6069,6 +6076,8 @@ public:
                             const Sample32& s = at_merged(gidx);
                             double target_d = 0.0, wt_d = 0.0;
                             if (!filter_and_weight_sample(gidx, s, target_d, wt_d)) continue;
+                            const int bk = sample_ts_bound_kind(s);
+                            if (bk == 1 || bk == -1) continue;
                             const float wt = static_cast<float>(wt_d);
                             const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
                             const int st_id = stage_of(ply);
@@ -6364,32 +6373,39 @@ public:
                     }
                 }
             }
-            double sum_wv = 0.0;
-            uint64_t sum_c = 0;
-            for (int i = 0; i < kVarStates; ++i) {
-                if (var_raw_to_canon[static_cast<size_t>(i)] != static_cast<uint32_t>(i)) continue;
-                const uint32_t vc = var_cnt[static_cast<size_t>(st_id)][static_cast<size_t>(i)];
-                if (vc > 0u) {
-                    sum_wv += static_cast<double>(vc) * static_cast<double>(src.var[static_cast<size_t>(i)]);
-                    sum_c  += vc;
-                }
-            }
-            const double v_stage = (sum_c > 0) ? (sum_wv / static_cast<double>(sum_c)) : (16.0 / 32.0);
+            const bool do_sigma = (cfg.train_sigma && cfg.sigma_epochs > 0);
             uint8_t* dst_var = qw->var_ptr(st_id);
-            for (int i = 0; i < kVarStates; ++i) {
-                if (var_raw_to_canon[static_cast<size_t>(i)] != static_cast<uint32_t>(i)) continue;
-                const uint32_t vc = var_cnt[static_cast<size_t>(st_id)][static_cast<size_t>(i)];
-                const double n = static_cast<double>(vc);
-                const double v_eb  = (n * static_cast<double>(src.var[static_cast<size_t>(i)]) + 16.0 * v_stage) / (n + 16.0);
-                const double v_exp = v_eb * (1.0 + 0.35 * (8.0 / (n + 8.0)));
-                const long vq = std::lround(v_exp * EvalT::kVarScaleQ6);
-                dst_var[i] = static_cast<uint8_t>(std::clamp<long>(vq, 1L, 255L));
-            }
-            for (int i = 0; i < kVarStates; ++i) {
-                const uint32_t c = var_raw_to_canon[static_cast<size_t>(i)];
-                dst_var[i] = dst_var[c];
-                if (var_cnt[static_cast<size_t>(st_id)][c] == 0u) ++var_unseen_cnt;
-                if (dst_var[i] == 0u) ++var_zero_cnt;
+            if (do_sigma) {
+                double sum_wv = 0.0;
+                uint64_t sum_c = 0;
+                for (int i = 0; i < kVarStates; ++i) {
+                    if (var_raw_to_canon[static_cast<size_t>(i)] != static_cast<uint32_t>(i)) continue;
+                    const uint32_t vc = var_cnt[static_cast<size_t>(st_id)][static_cast<size_t>(i)];
+                    if (vc > 0u) {
+                        sum_wv += static_cast<double>(vc) * static_cast<double>(src.var[static_cast<size_t>(i)]);
+                        sum_c  += vc;
+                    }
+                }
+                const double v_stage = (sum_c > 0) ? (sum_wv / static_cast<double>(sum_c)) : (16.0 / 32.0);
+                for (int i = 0; i < kVarStates; ++i) {
+                    if (var_raw_to_canon[static_cast<size_t>(i)] != static_cast<uint32_t>(i)) continue;
+                    const uint32_t vc = var_cnt[static_cast<size_t>(st_id)][static_cast<size_t>(i)];
+                    const double n = static_cast<double>(vc);
+                    const double v_eb  = (n * static_cast<double>(src.var[static_cast<size_t>(i)]) + 16.0 * v_stage) / (n + 16.0);
+                    const double v_exp = v_eb * (1.0 + 0.35 * (8.0 / (n + 8.0)));
+                    const long vq = std::lround(v_exp * EvalT::kVarScaleQ6);
+                    dst_var[i] = static_cast<uint8_t>(std::clamp<long>(vq, 1L, 255L));
+                }
+                for (int i = 0; i < kVarStates; ++i) {
+                    const uint32_t c = var_raw_to_canon[static_cast<size_t>(i)];
+                    dst_var[i] = dst_var[c];
+                    if (var_cnt[static_cast<size_t>(st_id)][c] == 0u) ++var_unseen_cnt;
+                    if (dst_var[i] == 0u) ++var_zero_cnt;
+                }
+            } else {
+                std::memset(dst_var, 0, static_cast<size_t>(kVarStates));
+                var_unseen_cnt += static_cast<uint64_t>(kVarStates);
+                var_zero_cnt   += static_cast<uint64_t>(kVarStates);
             }
         }
         qw->symmetrize();
