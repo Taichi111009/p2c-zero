@@ -47,14 +47,12 @@ inline Board apply_pass(Board b) noexcept {
 
 // Compute 4-bit quadrant parity of empty squares (~(P | O))
 inline uint8_t compute_parity(uint64_t P, uint64_t O) noexcept {
-    uint64_t empty = ~(P | O);
-    uint8_t parity = 0;
-    for (int q = 0; q < 4; ++q) {
-        if (bb::popcount(empty & QUADRANT_MASK[q]) & 1) {
-            parity |= static_cast<uint8_t>(1u << q);
-        }
-    }
-    return parity;
+    uint64_t x = ~(P | O);
+    x ^= (x >> 16);
+    x ^= (x >> 8);
+    x ^= (x >> 2);
+    x ^= (x >> 1);
+    return static_cast<uint8_t>((x & 1ULL) | ((x >> 3) & 2ULL) | ((x >> 30) & 4ULL) | ((x >> 33) & 8ULL));
 }
 
 inline std::string move_to_string(int sq) {

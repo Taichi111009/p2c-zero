@@ -470,9 +470,42 @@ static void test_last_flip_and_flip_context_exact() {
     std::printf("[PASS] count_last_flip_fast, FlipContext/Hybrid, lone_empties_gpr & rbit64 exact across 10k boards\n");
 }
 
+static void test_compute_parity_exact() {
+    auto ref_parity = [](uint64_t P, uint64_t O) noexcept -> uint8_t {
+        const uint64_t emp = ~(P | O);
+        uint8_t parity = 0;
+        for (int q = 0; q < 4; ++q) {
+            if (bb::popcount(emp & QUADRANT_MASK[q]) & 1) {
+                parity |= static_cast<uint8_t>(1u << q);
+            }
+        }
+        return parity;
+    };
+
+    // Single-empty-square boards across all 64 squares + all-full / all-empty
+    P2C_CHECK(compute_parity(~0ULL, 0ULL) == 0u);
+    P2C_CHECK(compute_parity(0ULL, 0ULL) == 0u);
+    for (int sq = 0; sq < 64; ++sq) {
+        const uint64_t emp = 1ULL << sq;
+        const uint64_t P   = (~emp) & 0xAAAAAAAAAAAAAAAAULL;
+        const uint64_t O   = (~emp) & ~P;
+        P2C_CHECK(compute_parity(P, O) == ref_parity(P, O));
+    }
+
+    SplitMix64Core rng(0x13A0000399887766ULL);
+    for (int iter = 0; iter < 10000; ++iter) {
+        const uint64_t occ = rng.next() | (rng.next() & 0x00FF00FF00FF00FFULL);
+        const uint64_t P   = occ & rng.next();
+        const uint64_t O   = occ & ~P;
+        P2C_CHECK(compute_parity(P, O) == ref_parity(P, O));
+    }
+    std::printf("[PASS] compute_parity pure-GPR 9-op XOR fold exact across 64 single-empty + 10k random boards\n");
+}
+
 int main() {
     test_div128();
     test_final_disc_diff();
+    test_compute_parity_exact();
     test_calc_flip_exact();
     test_potential_mobility_exact();
     test_last_flip_and_flip_context_exact();

@@ -9,7 +9,7 @@ else
     ARCH_FLAGS :=
 endif
 
-CXXFLAGS := -O3 -std=c++17 -fno-rtti -Wall -Wextra -Wpedantic -Isrc $(ARCH_FLAGS)
+CXXFLAGS := -O3 -std=c++17 -fno-rtti -DNDEBUG -Wall -Wextra -Wpedantic -Isrc $(ARCH_FLAGS)
 LDFLAGS  := -pthread $(ARCH_FLAGS)
 
 BUILD_DIR := build
@@ -161,7 +161,7 @@ bench-eval: $(BUILD_DIR)/bench_eval
 	./$(BUILD_DIR)/bench_eval
 
 check-arm64:
-	aarch64-linux-gnu-g++ -fsyntax-only -std=c++17 -O3 -mcpu=neoverse-n1 -Wall -Wextra -Wpedantic -Isrc \
+	aarch64-linux-gnu-g++ -fsyntax-only -std=c++17 -O3 -mcpu=neoverse-n1 -DNDEBUG -Wall -Wextra -Wpedantic -Isrc \
 		src/main.cpp \
 		tests/test_core.cpp tests/test_tt.cpp tests/test_layer1.cpp tests/test_layer2.cpp \
 		tests/test_layer3_ffo.cpp tests/test_layer4_fuzz.cpp tests/test_eval.cpp \
