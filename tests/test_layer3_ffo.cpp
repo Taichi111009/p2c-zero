@@ -1,4 +1,3 @@
-#include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -7,6 +6,8 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include "test_common.hpp"
 
 #include "core/bitboard_simd.hpp"
 #include "core/board.hpp"
@@ -66,7 +67,7 @@ int main(int argc, char** argv) {
     }
 
     auto problems = load_ffo_file("data/ffo40_59.pos");
-    assert(problems.size() == 20);
+    P2C_CHECK(problems.size() == 20);
     if (limit > problems.size()) limit = problems.size();
 
     search::TranspositionTable tt(tt_mb);
@@ -101,9 +102,9 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(nodes), ms, mnps);
         std::fflush(stdout);
 
-        assert(score == p.expected_score);
+        P2C_CHECK(score == p.expected_score);
         uint64_t legal = bb::get_moves(b.P, b.O);
-        assert(best_move >= 0 && best_move < 64 && ((legal >> best_move) & 1ULL));
+        P2C_CHECK(best_move >= 0 && best_move < 64 && ((legal >> best_move) & 1ULL));
     }
 
     double total_mnps = (total_ms > 0.0) ? (static_cast<double>(total_nodes) / (total_ms * 1000.0)) : 0.0;

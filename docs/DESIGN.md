@@ -419,7 +419,7 @@ static_assert(sizeof(TrainingSample) == 24, "TrainingSample must be exactly 24 b
   - **グローバル特徴・非線形ヘッド**: `surplus[65]`、`parity_lut[16]`、`potmob_diff[65]`、`edge_stab_diff[33]` に加え、D4 同変 4 象限 Bilinear ヘッド（`qb_w[8]`）を統合。
   - **不確実性テーブル分離**: 不確実性 `var[]` は `VarStageTable` へ分離し、通常推論の L2 キャッシュフットプリントから隔離（`var_sum == 0` は Sigma 未使用センチネル）。
   - **NEON ゼロスタック最適化**: `delta_pow3_x2` 事前 2 倍化、`compute_d1_regs()` / `eval_score_from_regs()` によるレジスタ完結計算、`apply_move_delta_copy()` の 1–2 枚返し特殊化。
-- **Move Ordering**: `EGMO3`（終盤 16 型）および `MIDMO3`（中盤手並替え）を `SearchEngine` に統合。
+- **Move Ordering**: `EGMO3`（終盤 4 型 14 パターン・16 レーンパディング・91,854 状態）および `MIDMO3`（中盤 6 ステージ 2-Q NEON 手並替え）を `SearchEngine` に統合。
 
 ### 6.4 現行学習パイプライン・チューナー（`src/train/`, `src/arena/`）
 - **V2 リングバッファ（`Sample32`, 32B）とデータ分割**:

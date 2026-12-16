@@ -1,11 +1,12 @@
 #include <atomic>
-#include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <thread>
 #include <vector>
+
+#include "test_common.hpp"
 
 #include "core/bitboard_simd.hpp"
 #include "core/board.hpp"
@@ -88,7 +89,7 @@ static std::vector<Board> generate_endgame_positions() {
 int main() {
     auto t0 = std::chrono::steady_clock::now();
     std::vector<Board> positions = generate_endgame_positions();
-    assert(positions.size() == 1000);
+    P2C_CHECK(positions.size() == 1000);
 
     std::atomic<size_t> next_idx{0};
     std::atomic<int> pass_positions{0};
@@ -112,35 +113,35 @@ int main() {
 
                 int bm_ab = -1;
                 int ab_sc = search::solve_endgame_ab_root(b.P, b.O, bm_ab);
-                assert(ab_sc == naive_sc);
+                P2C_CHECK(ab_sc == naive_sc);
 
                 int bm_nws = -1;
                 uint64_t nodes = 0;
                 gen = static_cast<uint8_t>((gen + 1) & 0x7F);
                 int nws_sc = search::solve_endgame_nws(b.P, b.O, tt, gen, bm_nws, nodes, 0);
-                assert(nws_sc == naive_sc);
+                P2C_CHECK(nws_sc == naive_sc);
 
                 uint64_t moves = bb::get_moves(b.P, b.O);
                 if (moves == 0ULL) {
                     if (bb::get_moves(b.O, b.P) == 0ULL) {
-                        assert(bm_ab == MOVE_NONE);
-                        assert(bm_nws == MOVE_NONE);
+                        P2C_CHECK(bm_ab == MOVE_NONE);
+                        P2C_CHECK(bm_nws == MOVE_NONE);
                         double_pass_positions.fetch_add(1, std::memory_order_relaxed);
                     } else {
-                        assert(bm_ab == MOVE_PASS);
-                        assert(bm_nws == MOVE_PASS);
+                        P2C_CHECK(bm_ab == MOVE_PASS);
+                        P2C_CHECK(bm_nws == MOVE_PASS);
                         pass_positions.fetch_add(1, std::memory_order_relaxed);
                     }
                 } else {
-                    assert(bm_ab >= 0 && bm_ab < 64 && ((moves >> bm_ab) & 1ULL));
-                    assert(bm_nws >= 0 && bm_nws < 64 && ((moves >> bm_nws) & 1ULL));
+                    P2C_CHECK(bm_ab >= 0 && bm_ab < 64 && ((moves >> bm_ab) & 1ULL));
+                    P2C_CHECK(bm_nws >= 0 && bm_nws < 64 && ((moves >> bm_nws) & 1ULL));
                     uint64_t fl_ab = bb::calc_flip(b.P, b.O, bm_ab);
                     Board ch_ab = apply_move(b, bm_ab, fl_ab);
-                    assert(-search::solve_minimax_naive(ch_ab.P, ch_ab.O) == naive_sc);
+                    P2C_CHECK(-search::solve_minimax_naive(ch_ab.P, ch_ab.O) == naive_sc);
 
                     uint64_t fl_nws = bb::calc_flip(b.P, b.O, bm_nws);
                     Board ch_nws = apply_move(b, bm_nws, fl_nws);
-                    assert(-search::solve_minimax_naive(ch_nws.P, ch_nws.O) == naive_sc);
+                    P2C_CHECK(-search::solve_minimax_naive(ch_nws.P, ch_nws.O) == naive_sc);
                 }
             }
         });

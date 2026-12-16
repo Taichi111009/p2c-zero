@@ -89,16 +89,16 @@ $(BUILD_DIR):
 $(BUILD_DIR)/test_core: tests/test_core.cpp tests/test_common.hpp $(CORE_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_tt: tests/test_tt.cpp $(CORE_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_tt: tests/test_tt.cpp tests/test_common.hpp $(CORE_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_layer1: tests/test_layer1.cpp $(CORE_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_layer1: tests/test_layer1.cpp tests/test_common.hpp $(CORE_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_layer2: tests/test_layer2.cpp $(CORE_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_layer2: tests/test_layer2.cpp tests/test_common.hpp $(CORE_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
-$(BUILD_DIR)/test_layer3_ffo: tests/test_layer3_ffo.cpp $(CORE_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
+$(BUILD_DIR)/test_layer3_ffo: tests/test_layer3_ffo.cpp tests/test_common.hpp $(CORE_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/test_layer4_fuzz: tests/test_layer4_fuzz.cpp tests/test_common.hpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH_HDRS) | $(BUILD_DIR)

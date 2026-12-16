@@ -1,8 +1,9 @@
 #include <array>
-#include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+
+#include "test_common.hpp"
 
 #include "core/bitboard_simd.hpp"
 #include "core/board.hpp"
@@ -71,7 +72,7 @@ static void test_simd_1m_parity() {
             }
         }
 
-        assert((P & O) == 0ULL);
+        P2C_CHECK((P & O) == 0ULL);
 
         // 1. Popcount parity
         int pop_s = bb::scalar::popcount(P);
@@ -96,11 +97,11 @@ static void test_simd_1m_parity() {
             int sq = bb::ctz(tmp);
             uint64_t fl_s = bb::scalar::calc_flip(P, O, sq);
             uint64_t fl_a = bb::calc_flip(P, O, sq);
-            assert(fl_s != 0ULL);
-            assert(fl_s == fl_a);
+            P2C_CHECK(fl_s != 0ULL);
+            P2C_CHECK(fl_s == fl_a);
 #if defined(__ARM_NEON) || defined(__aarch64__)
-            assert(fl_s == bb::neon::calc_flip_neon_ks(P, O, sq));
-            assert(fl_s == bb::neon::calc_flip_rbit_hq(P, O, sq));
+            P2C_CHECK(fl_s == bb::neon::calc_flip_neon_ks(P, O, sq));
+            P2C_CHECK(fl_s == bb::neon::calc_flip_rbit_hq(P, O, sq));
 #endif
             tmp &= (tmp - 1);
         }
@@ -108,10 +109,10 @@ static void test_simd_1m_parity() {
         int probe_sq = static_cast<int>(rng.next() & 63ULL);
         uint64_t p_s = bb::scalar::calc_flip(P, O, probe_sq);
         uint64_t p_a = bb::calc_flip(P, O, probe_sq);
-        assert(p_s == p_a);
+        P2C_CHECK(p_s == p_a);
 #if defined(__ARM_NEON) || defined(__aarch64__)
-        assert(p_s == bb::neon::calc_flip_neon_ks(P, O, probe_sq));
-        assert(p_s == bb::neon::calc_flip_rbit_hq(P, O, probe_sq));
+        P2C_CHECK(p_s == bb::neon::calc_flip_neon_ks(P, O, probe_sq));
+        P2C_CHECK(p_s == bb::neon::calc_flip_rbit_hq(P, O, probe_sq));
 #endif
 
         // Advance random walk game for realistic board distribution
@@ -165,7 +166,7 @@ static void test_perft_d1_d10() {
                     static_cast<unsigned long long>(nodes),
                     static_cast<unsigned long long>(kExpected[d - 1]),
                     ms, mnps);
-        assert(nodes == kExpected[d - 1]);
+        P2C_CHECK(nodes == kExpected[d - 1]);
     }
     std::printf("[PASS] Perft d1..d10 exact match\n");
 }
@@ -185,7 +186,7 @@ static void test_solve_1_neon_and_flip_neighbor_mask() {
                 }
             }
         }
-        assert(FLIP_NEIGHBOR_MASK[sq] == ref);
+        P2C_CHECK(FLIP_NEIGHBOR_MASK[sq] == ref);
     }
 
     SplitMix64 rng(0xE5C01EADULL);
@@ -206,18 +207,18 @@ static void test_solve_1_neon_and_flip_neighbor_mask() {
         // 1. solve_1_exact must match exact score 100%
         uint64_t n_full = 0ULL;
         const int full_sc = search::detail::solve_1_exact(P, pos, n_full);
-        assert(n_full == 1ULL);
-        assert(full_sc == exact);
+        P2C_CHECK(n_full == 1ULL);
+        P2C_CHECK(full_sc == exact);
 
         // 2. solve_1_nws must satisfy strict fail-soft soundness for EVERY alpha in [-64, +64]
         for (int alpha = -64; alpha <= 64; ++alpha) {
             uint64_t n_nw = 0ULL;
             const int nw_sc = search::detail::solve_1_nws(P, alpha, pos, n_nw);
-            assert(n_nw == 1ULL);
+            P2C_CHECK(n_nw == 1ULL);
             if (nw_sc <= alpha) {
-                assert(exact <= nw_sc && nw_sc <= alpha);
+                P2C_CHECK(exact <= nw_sc && nw_sc <= alpha);
             } else {
-                assert(alpha < nw_sc && nw_sc <= exact);
+                P2C_CHECK(alpha < nw_sc && nw_sc <= exact);
             }
         }
     }
@@ -296,12 +297,12 @@ static void test_stability_zero_lut_and_twosided_nws() {
         const uint64_t ref_o = scalar_stable(O, empty);
 
         // Exactness & soundness: zero-LUT pre-seed + 6-mask-removed get_stable_discs matches 4-axis fixed point
-        assert((st_p & ~P) == 0ULL);
-        assert((st_o & ~O) == 0ULL);
-        assert((st_p & ~ref_p) == 0ULL);
-        assert((st_o & ~ref_o) == 0ULL);
-        assert(st_p == ref_p);
-        assert(st_o == ref_o);
+        P2C_CHECK((st_p & ~P) == 0ULL);
+        P2C_CHECK((st_o & ~O) == 0ULL);
+        P2C_CHECK((st_p & ~ref_p) == 0ULL);
+        P2C_CHECK((st_o & ~ref_o) == 0ULL);
+        P2C_CHECK(st_p == ref_p);
+        P2C_CHECK(st_o == ref_o);
 
         // Phase E21-B: Stage-2 edge LUT enabled for empties >= 10 (superset of zero-LUT, subset of color)
         const auto fl = search::compute_full_lines(occ);
@@ -312,10 +313,10 @@ static void test_stability_zero_lut_and_twosided_nws() {
         const uint64_t st_eff_o = use_elut
             ? search::get_stable_discs_seeded(O, fl, search::seed_edge_runs_zero_lut(O, 0ULL, 0ULL), P, true)
             : st_o;
-        assert((st_eff_p & ~P) == 0ULL);
-        assert((st_eff_o & ~O) == 0ULL);
-        assert((ref_p & ~st_eff_p) == 0ULL);
-        assert((ref_o & ~st_eff_o) == 0ULL);
+        P2C_CHECK((st_eff_p & ~P) == 0ULL);
+        P2C_CHECK((st_eff_o & ~O) == 0ULL);
+        P2C_CHECK((ref_p & ~st_eff_p) == 0ULL);
+        P2C_CHECK((ref_o & ~st_eff_o) == 0ULL);
 
         // Two-sided stability_cutoff_nws soundness check (respecting empties>=10 Stage-2 edge LUT)
         const int ub_p_eff = 64 - 2 * bb::popcount(st_eff_o);
@@ -327,10 +328,10 @@ static void test_stability_zero_lut_and_twosided_nws() {
             int sc = 0;
             if (search::stability_cutoff_nws(P, O, alpha, empties, sc)) {
                 if (sc <= alpha) {
-                    assert(ub_p_eff <= sc && sc <= alpha);
+                    P2C_CHECK(ub_p_eff <= sc && sc <= alpha);
                     ++fail_low_hits;
                 } else {
-                    assert(lb_p_eff >= sc && sc > alpha);
+                    P2C_CHECK(lb_p_eff >= sc && sc > alpha);
                     ++fail_high_hits;
                 }
             }
@@ -343,15 +344,15 @@ static void test_stability_zero_lut_and_twosided_nws() {
                 int sc = 0;
                 if (search::stability_cutoff_nws(P, O, alpha, empties, sc)) {
                     if (sc <= alpha) {
-                        assert(exact <= sc && exact <= alpha);
+                        P2C_CHECK(exact <= sc && exact <= alpha);
                     } else {
-                        assert(exact >= sc && exact > alpha);
+                        P2C_CHECK(exact >= sc && exact > alpha);
                     }
                 }
             }
         }
     }
-    assert(fail_low_hits > 0 && fail_high_hits > 0);
+    P2C_CHECK(fail_low_hits > 0 && fail_high_hits > 0);
     std::printf("[PASS] get_stable_discs (zero-LUT & >=10e edge-LUT) & two-sided stability_cutoff_nws exact across 10k boards (FL=%d, FH=%d)\n",
                 fail_low_hits, fail_high_hits);
 }

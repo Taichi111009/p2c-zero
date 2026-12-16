@@ -80,17 +80,24 @@ public:
         }
         const size_t nth = static_cast<size_t>(std::min<size_t>(static_cast<size_t>(num_threads), num_buckets_));
         std::vector<std::thread> ths;
-        ths.reserve(nth - 1u);
-        auto worker = [&](size_t tid) noexcept {
-            const size_t b0 = (num_buckets_ * tid) / nth;
-            const size_t b1 = (num_buckets_ * (tid + 1u)) / nth;
-            if (b1 > b0) {
-                std::memset(buckets_.data() + b0, 0, (b1 - b0) * sizeof(TTBucket));
+        try {
+            ths.reserve(nth - 1u);
+            auto worker = [&](size_t tid) noexcept {
+                const size_t b0 = (num_buckets_ * tid) / nth;
+                const size_t b1 = (num_buckets_ * (tid + 1u)) / nth;
+                if (b1 > b0) {
+                    std::memset(buckets_.data() + b0, 0, (b1 - b0) * sizeof(TTBucket));
+                }
+            };
+            for (size_t t = 1u; t < nth; ++t) ths.emplace_back(worker, t);
+            worker(0u);
+            for (auto& th : ths) th.join();
+        } catch (...) {
+            for (auto& th : ths) {
+                if (th.joinable()) th.join();
             }
-        };
-        for (size_t t = 1u; t < nth; ++t) ths.emplace_back(worker, t);
-        worker(0u);
-        for (auto& th : ths) th.join();
+            std::memset(buckets_.data(), 0, num_buckets_ * sizeof(TTBucket));
+        }
     }
 
     size_t bucket_index(uint64_t key) const noexcept {
