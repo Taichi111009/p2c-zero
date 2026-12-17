@@ -4077,6 +4077,15 @@ static void test_p2core_v2_mlp_complete() {
         for (size_t i = 0u; i < mlp.b2.size(); i += 3u)  check_param(mlp.b2[i], gb2_an[i]);
         for (size_t i = 0u; i < mlp.W3.size(); i += 2u)  check_param(mlp.W3[i], gW3_an[i]);
         check_param(mlp.b3, gb3_an);
+
+        // Verify prepare_baked_weights() + forward_batch_pretransposed() == forward_batch()
+        mlp.forward_batch(X.data(), B);
+        const std::vector<float> ref_pred = mlp.y_pred;
+        mlp.prepare_baked_weights();
+        mlp.forward_batch_pretransposed(X.data(), B);
+        for (int b = 0; b < B; ++b) {
+            P2C_CHECK(std::abs(mlp.y_pred[static_cast<size_t>(b)] - ref_pred[static_cast<size_t>(b)]) < 1.0e-6f);
+        }
     }
 
     // 2. Strict D4 symmetry of baked output for num_stab >= 2 pattern types
@@ -6543,7 +6552,48 @@ static void test_wd_exemption_and_fork_pool_regressions() {
         P2C_CHECK((tr_td[2].flags & S32_OFFPOLICY_TRUNC) == 0u);
     }
 
-    std::printf("[PASS] WD exemptions (FusedNTuple/L2Hybrid), ForkQueue slot_id/key & pool offpolicy_after\n");
+    // 5. PRB start (from_prb) must stay on-policy even when pool_prob == 1.0f
+    {
+        const std::string ring_p = "/tmp/p2c_test_prb_onpolicy.ring";
+        std::remove(ring_p.c_str());
+        {
+            MmapRingBufferV2 ring;
+            P2C_CHECK(ring.open(ring_p, 1024, true, false));
+            ForkQueue fq;
+            const Board b0 = Board::initial();
+            const uint64_t m0 = bb::get_moves(b0.P, b0.O);
+            const int sq0 = bb::ctz(m0);
+            const Board b1 = apply_move(b0, sq0, bb::calc_flip(b0.P, b0.O, sq0));
+            for (int i = 0; i < 8; ++i) {
+                fq.push(b1.P, b1.O, 1, false);
+            }
+
+            auto w_champ = std::make_shared<eval::P2CoreV3Eval::Weights>(60);
+            auto w_pool  = std::make_shared<eval::P2CoreV3Eval::Weights>(60);
+            eval::P2CoreV3Eval ev_champ(w_champ, false, false);
+            std::vector<eval::P2CoreV3Eval> pool_evs{eval::P2CoreV3Eval(w_pool, false, false)};
+
+            DcrSelfPlayConfig sp_cfg{};
+            sp_cfg.num_games          = 4;
+            sp_cfg.num_threads        = 1;
+            sp_cfg.d_fast             = 1;
+            sp_cfg.d_deep             = 1;
+            sp_cfg.eg_anchor_empties  = 4;
+            sp_cfg.clean_v6           = true;
+            sp_cfg.use_rgsc           = true;
+            sp_cfg.fork_prob          = 1.0f;
+            sp_cfg.pool_prob          = 1.0f;
+            sp_cfg.seed               = 0x98B01234ULL;
+
+            const auto stats = run_selfplay_dcr(ev_champ, pool_evs, nullptr, ring, &fq, sp_cfg);
+            P2C_CHECK(stats.games_completed == 4u);
+            P2C_CHECK(stats.fork_starts > 0u);
+            P2C_CHECK(stats.pool_games == 0u);
+        }
+        std::remove(ring_p.c_str());
+    }
+
+    std::printf("[PASS] WD exemptions (FusedNTuple/L2Hybrid), ForkQueue slot_id/key & pool offpolicy_after / PRB on-policy\n");
 }
 
 static void test_eofm_shard_compress_and_p2core_qat_clamp() {

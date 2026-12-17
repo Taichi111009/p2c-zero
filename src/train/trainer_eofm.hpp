@@ -1998,6 +1998,34 @@ public:
             blend(ema_dense.bias, bias_);
         };
 
+        struct ShuffleDeck {
+            std::vector<uint64_t> order;
+            size_t                cursor = 0u;
+        };
+        auto shuffle_deck = [&](ShuffleDeck& dk) {
+            const size_t n = dk.order.size();
+            for (size_t i = n; i > 1u; --i) {
+                const size_t j = static_cast<size_t>(next_u64() % static_cast<uint64_t>(i));
+                std::swap(dk.order[i - 1u], dk.order[j]);
+            }
+            dk.cursor = 0u;
+        };
+        auto init_deck = [&](ShuffleDeck& dk, const std::vector<uint64_t>& src) {
+            dk.order = src;
+            shuffle_deck(dk);
+        };
+        auto deck_next = [&](ShuffleDeck& dk) -> uint64_t {
+            if (dk.cursor >= dk.order.size()) {
+                shuffle_deck(dk);
+            }
+            return dk.order[dk.cursor++];
+        };
+        ShuffleDeck deck_all, deck_rec, deck_pall, deck_prec;
+        init_deck(deck_all,  train_indices);
+        init_deck(deck_rec,  recent_train_indices);
+        init_deck(deck_pall, train_pair_indices);
+        init_deck(deck_prec, recent_train_pair_indices);
+
         auto run_epoch_steps = [&](size_t num_steps, size_t step_offset, size_t total_phase_steps,
                                    const EoFmTrainConfig& base_cfg, float lr0, float lr1,
                                    const char* tag, bool track_ema) {
@@ -2010,20 +2038,18 @@ public:
                 batch_buf.clear();
                 batch_buf.reserve(bs);
                 for (size_t k = 0; k < bs; ++k) {
-                    const bool pick_recent = (recent_thresh > 0ULL && !recent_train_indices.empty() &&
+                    const bool pick_recent = (recent_thresh > 0ULL && !deck_rec.order.empty() &&
                                               (next_u64() % 10000ULL) < recent_thresh);
-                    const auto& pool = pick_recent ? recent_train_indices : train_indices;
-                    const uint64_t ridx = pool[static_cast<size_t>(next_u64() % pool.size())];
+                    const uint64_t ridx = deck_next(pick_recent ? deck_rec : deck_all);
                     batch_buf.push_back(ring.at(ridx));
                 }
                 pair_buf.clear();
-                if (ps_bs > 0u && !train_pair_indices.empty()) {
+                if (ps_bs > 0u && !deck_pall.order.empty()) {
                     pair_buf.reserve(ps_bs);
                     for (size_t k = 0; k < ps_bs; ++k) {
-                        const bool pick_recent = (recent_thresh > 0ULL && !recent_train_pair_indices.empty() &&
+                        const bool pick_recent = (recent_thresh > 0ULL && !deck_prec.order.empty() &&
                                                   (next_u64() % 10000ULL) < recent_thresh);
-                        const auto& ppool = pick_recent ? recent_train_pair_indices : train_pair_indices;
-                        const uint64_t pidx = ppool[static_cast<size_t>(next_u64() % ppool.size())];
+                        const uint64_t pidx = deck_next(pick_recent ? deck_prec : deck_pall);
                         Sample32 s1 = ring.at(pidx);
                         Sample32 s2 = ring.at(pidx + 1ULL);
                         if (q8_to_discs(s1.root_q_q8) < q8_to_discs(s2.root_q_q8)) std::swap(s1, s2);

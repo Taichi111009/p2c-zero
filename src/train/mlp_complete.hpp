@@ -373,6 +373,7 @@ struct PatternCompletionMLP {
     std::vector<float> gW1, gb1, gW2, gb2, gW3;
     float gb3 = 0.0f;
     std::vector<float> scratch_bt;
+    std::vector<float> W1_t, W2_t;
 
     void init(int hidden_dim, uint64_t seed) {
         H = std::max(4, hidden_dim);
@@ -441,6 +442,55 @@ struct PatternCompletionMLP {
         if (y_pred.size() < static_cast<size_t>(B)) {
             y_pred.resize(static_cast<size_t>(B));
         }
+    }
+
+    // Pre-transpose W1 [H x kInDim] -> W1_t [kInDim x H] and W2 [H x H] -> W2_t [H x H]
+    // once before the baking loop so ARM64 NEON avoids per-batch transposes.
+    void prepare_baked_weights() {
+        const size_t sz1 = static_cast<size_t>(kInDim) * static_cast<size_t>(H);
+        const size_t sz2 = static_cast<size_t>(H) * static_cast<size_t>(H);
+        W1_t.resize(sz1);
+        W2_t.resize(sz2);
+        for (int n = 0; n < H; ++n) {
+            const float* w1_row = W1.data() + static_cast<size_t>(n) * kInDim;
+            for (int k = 0; k < kInDim; ++k) {
+                W1_t[static_cast<size_t>(k) * H + n] = w1_row[k];
+            }
+            const float* w2_row = W2.data() + static_cast<size_t>(n) * H;
+            for (int k = 0; k < H; ++k) {
+                W2_t[static_cast<size_t>(k) * H + n] = w2_row[k];
+            }
+        }
+    }
+
+    void forward_batch_pretransposed(const float* X, int B) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        ensure_batch_buffers(B);
+        const size_t bH = static_cast<size_t>(B) * static_cast<size_t>(H);
+
+        mlp_gemm::gemm_nn_bias_neon(B, H, kInDim, X, W1_t.data(), b1.data(), z1.data());
+        for (size_t i = 0u; i < bH; ++i) {
+            const float v = z1[i];
+            h1[i] = (v > 0.0f) ? v : (kLeakyAlpha * v);
+        }
+
+        mlp_gemm::gemm_nn_bias_neon(B, H, H, h1.data(), W2_t.data(), b2.data(), z2.data());
+        for (size_t i = 0u; i < bH; ++i) {
+            const float v = z2[i];
+            h2[i] = (v > 0.0f) ? v : (kLeakyAlpha * v);
+        }
+
+        for (int b = 0; b < B; ++b) {
+            const float* hr = h2.data() + static_cast<size_t>(b) * static_cast<size_t>(H);
+            float acc = b3;
+            for (int j = 0; j < H; ++j) {
+                acc += hr[j] * W3[static_cast<size_t>(j)];
+            }
+            y_pred[static_cast<size_t>(b)] = acc;
+        }
+#else
+        forward_batch(X, B);
+#endif
     }
 
     // Forward pass on X [B x 26] -> y_pred [B]
@@ -751,6 +801,7 @@ inline MlpCompleteResult train_and_bake_table_mlps(
             }
 
             // 4. Bake predictions for all (st, lid) with n <= taper_hi (exact D4 mirror average)
+            mlp.prepare_baked_weights();
             std::vector<uint32_t> bake_lids;
             bake_lids.reserve(lcnt);
             size_t local_baked = 0u;
@@ -777,12 +828,12 @@ inline MlpCompleteResult train_and_bake_table_mlps(
                             std::memcpy(xm + kBF, semb, sizeof(float) * kSF);
                         }
                     }
-                    mlp.forward_batch(X_batch.data(), B);
+                    mlp.forward_batch_pretransposed(X_batch.data(), B);
                     for (int b = 0; b < B; ++b) {
                         y_batch[static_cast<size_t>(b)] = mlp.y_pred[static_cast<size_t>(b)];
                     }
                     if (has_mirror) {
-                        mlp.forward_batch(X_mir_batch.data(), B);
+                        mlp.forward_batch_pretransposed(X_mir_batch.data(), B);
                         for (int b = 0; b < B; ++b) {
                             const float avg = 0.5f * (y_batch[static_cast<size_t>(b)] + mlp.y_pred[static_cast<size_t>(b)]);
                             const uint32_t lid = bake_lids[i0 + static_cast<size_t>(b)];

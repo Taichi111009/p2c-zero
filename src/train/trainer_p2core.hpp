@@ -2343,6 +2343,24 @@ public:
             std::vector<std::vector<float>> t_glob_buf2(
                 use_ms ? static_cast<size_t>(n_threads) : 0u,
                 std::vector<float>(use_ms ? active_len : 0u, 0.0f));
+            std::vector<int> t_c6_lo(static_cast<size_t>(n_threads), kNumCoarse);
+            std::vector<int> t_c6_hi(static_cast<size_t>(n_threads), -1);
+            std::array<std::vector<int>, kNumCoarse> c6_owners{};
+            if (use_ms) {
+                for (int t = 0; t < n_threads; ++t) {
+                    const int s0 = t_st_begin[static_cast<size_t>(t)];
+                    const int s1 = t_st_end[static_cast<size_t>(t)];
+                    if (s0 < s1) {
+                        const int lo = s0 / 10;
+                        const int hi = (s1 - 1) / 10;
+                        t_c6_lo[static_cast<size_t>(t)] = lo;
+                        t_c6_hi[static_cast<size_t>(t)] = hi;
+                        for (int b = lo; b <= hi; ++b) {
+                            c6_owners[static_cast<size_t>(b)].push_back(t);
+                        }
+                    }
+                }
+            }
 
             auto build_eff_stage = [&](const std::vector<float>& vec, int st, float* eff_out) noexcept -> const float* {
                 const float* ws = vec.data() + static_cast<size_t>(st) * stride;
@@ -2657,8 +2675,14 @@ public:
                     float* tglb_r  = use_ms ? t_glob_buf1[static_cast<size_t>(tid)].data() : nullptr;
                     float* tglb_d  = use_ms ? t_glob_buf2[static_cast<size_t>(tid)].data() : nullptr;
                     if (use_ms) {
-                        std::fill(tc6_r, tc6_r + static_cast<size_t>(kNumCoarse) * active_len, 0.0f);
-                        std::fill(tc6_d, tc6_d + static_cast<size_t>(kNumCoarse) * active_len, 0.0f);
+                        const int c6_lo = t_c6_lo[static_cast<size_t>(tid)];
+                        const int c6_hi = t_c6_hi[static_cast<size_t>(tid)];
+                        if (c6_lo <= c6_hi) {
+                            const size_t c6_beg = static_cast<size_t>(c6_lo) * active_len;
+                            const size_t c6_end = static_cast<size_t>(c6_hi + 1) * active_len;
+                            std::fill(tc6_r + c6_beg, tc6_r + c6_end, 0.0f);
+                            std::fill(tc6_d + c6_beg, tc6_d + c6_end, 0.0f);
+                        }
                         std::fill(tglb_r, tglb_r + active_len, 0.0f);
                         std::fill(tglb_d, tglb_d + active_len, 0.0f);
                     }
@@ -2985,13 +3009,20 @@ public:
                         for (int b = 0; b < kNumCoarse; ++b) {
                             float* rs = r_vec.data() + static_cast<size_t>(n_stages + b) * stride;
                             float* df = diag_full.data() + static_cast<size_t>(n_stages + b) * stride;
-                            const float* sr0 = t_c6_buf1[0].data() + static_cast<size_t>(b) * active_len;
-                            const float* sd0 = t_c6_buf2[0].data() + static_cast<size_t>(b) * active_len;
-                            for (size_t j = j0; j < j1; ++j) { rs[j] = sr0[j]; df[j] = sd0[j]; }
-                            for (int t = 1; t < n_threads; ++t) {
-                                const float* sr = t_c6_buf1[static_cast<size_t>(t)].data() + static_cast<size_t>(b) * active_len;
-                                const float* sd = t_c6_buf2[static_cast<size_t>(t)].data() + static_cast<size_t>(b) * active_len;
-                                for (size_t j = j0; j < j1; ++j) { rs[j] += sr[j]; df[j] += sd[j]; }
+                            const auto& owners = c6_owners[static_cast<size_t>(b)];
+                            if (owners.empty()) {
+                                for (size_t j = j0; j < j1; ++j) { rs[j] = 0.0f; df[j] = 0.0f; }
+                            } else {
+                                const int t0 = owners[0];
+                                const float* sr0 = t_c6_buf1[static_cast<size_t>(t0)].data() + static_cast<size_t>(b) * active_len;
+                                const float* sd0 = t_c6_buf2[static_cast<size_t>(t0)].data() + static_cast<size_t>(b) * active_len;
+                                for (size_t j = j0; j < j1; ++j) { rs[j] = sr0[j]; df[j] = sd0[j]; }
+                                for (size_t oi = 1u; oi < owners.size(); ++oi) {
+                                    const int t = owners[oi];
+                                    const float* sr = t_c6_buf1[static_cast<size_t>(t)].data() + static_cast<size_t>(b) * active_len;
+                                    const float* sd = t_c6_buf2[static_cast<size_t>(t)].data() + static_cast<size_t>(b) * active_len;
+                                    for (size_t j = j0; j < j1; ++j) { rs[j] += sr[j]; df[j] += sd[j]; }
+                                }
                             }
                             const float* wb   = w_vec.data() + static_cast<size_t>(n_stages + b) * stride;
                             const float* wb_m = (b > 0) ? (w_vec.data() + static_cast<size_t>(n_stages + b - 1) * stride) : nullptr;
@@ -3076,7 +3107,13 @@ public:
                         float* tc6_a  = use_ms ? t_c6_buf1[static_cast<size_t>(tid)].data() : nullptr;
                         float* tglb_a = use_ms ? t_glob_buf1[static_cast<size_t>(tid)].data() : nullptr;
                         if (use_ms) {
-                            std::fill(tc6_a, tc6_a + static_cast<size_t>(kNumCoarse) * active_len, 0.0f);
+                            const int c6_lo = t_c6_lo[static_cast<size_t>(tid)];
+                            const int c6_hi = t_c6_hi[static_cast<size_t>(tid)];
+                            if (c6_lo <= c6_hi) {
+                                const size_t c6_beg = static_cast<size_t>(c6_lo) * active_len;
+                                const size_t c6_end = static_cast<size_t>(c6_hi + 1) * active_len;
+                                std::fill(tc6_a + c6_beg, tc6_a + c6_end, 0.0f);
+                            }
                             std::fill(tglb_a, tglb_a + active_len, 0.0f);
                         }
                         uint32_t c_ids[kNumPatterns];
@@ -3295,11 +3332,18 @@ public:
                             const size_t c_end = (j1 > C_p) ? (j1 - C_p) : 0u;
                             for (int b = 0; b < kNumCoarse; ++b) {
                                 float* aps = Ap_vec.data() + static_cast<size_t>(n_stages + b) * stride;
-                                const float* sa0 = t_c6_buf1[0].data() + static_cast<size_t>(b) * active_len;
-                                for (size_t j = j0; j < j1; ++j) aps[j] = sa0[j];
-                                for (int t = 1; t < n_threads; ++t) {
-                                    const float* sa = t_c6_buf1[static_cast<size_t>(t)].data() + static_cast<size_t>(b) * active_len;
-                                    for (size_t j = j0; j < j1; ++j) aps[j] += sa[j];
+                                const auto& owners = c6_owners[static_cast<size_t>(b)];
+                                if (owners.empty()) {
+                                    for (size_t j = j0; j < j1; ++j) aps[j] = 0.0f;
+                                } else {
+                                    const int t0 = owners[0];
+                                    const float* sa0 = t_c6_buf1[static_cast<size_t>(t0)].data() + static_cast<size_t>(b) * active_len;
+                                    for (size_t j = j0; j < j1; ++j) aps[j] = sa0[j];
+                                    for (size_t oi = 1u; oi < owners.size(); ++oi) {
+                                        const int t = owners[oi];
+                                        const float* sa = t_c6_buf1[static_cast<size_t>(t)].data() + static_cast<size_t>(b) * active_len;
+                                        for (size_t j = j0; j < j1; ++j) aps[j] += sa[j];
+                                    }
                                 }
                                 const float* pb   = p_vec.data() + static_cast<size_t>(n_stages + b) * stride;
                                 const float* pb_m = (b > 0) ? (p_vec.data() + static_cast<size_t>(n_stages + b - 1) * stride) : nullptr;
@@ -4951,11 +4995,11 @@ public:
                             uint16_t eff[kNumPatterns];
                             for (uint64_t gidx : train_idx) {
                                 const Sample32& s = at_merged(gidx);
-                                double td = 0.0, wt = 0.0;
-                                if (!filter_and_weight_sample(gidx, s, td, wt)) continue;
                                 const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
                                 const int st = stage_of(ply);
                                 if (st % n_threads != tid) continue;
+                                double td = 0.0, wt = 0.0;
+                                if (!filter_and_weight_sample(gidx, s, td, wt)) continue;
                                 EvalT::extract_indices(s.P, s.O, eff);
                                 auto& vis = visited[static_cast<size_t>(st)];
                                 for (int p = 0; p < kNumPatterns; ++p) {
@@ -5606,7 +5650,7 @@ public:
                         }
                     });
                     // Refresh per-stage linear MAE baseline for Phase 2a gating
-                    (void)evaluate_val(false, &p1_st_mae);
+                    rep.phase1_val = evaluate_val(false, &p1_st_mae);
                 }
             }
         }

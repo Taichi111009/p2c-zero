@@ -1222,7 +1222,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     bool pool_plays_black = false;
     size_t pool_idx = 0u;
     search::SearchEngine<Eval>* opp_engine = nullptr;
-    if ((cfg.clean_v6 || (!cfg.clean_v3 && !cfg.clean_v4 && !cfg.clean_v5)) && !pool_engines.empty() && cfg.pool_prob > 0.0f && rng.next_unit() < static_cast<double>(cfg.pool_prob)) {
+    if (!from_prb && (cfg.clean_v6 || (!cfg.clean_v3 && !cfg.clean_v4 && !cfg.clean_v5)) && !pool_engines.empty() && cfg.pool_prob > 0.0f && rng.next_unit() < static_cast<double>(cfg.pool_prob)) {
         use_pool = true;
         pool_plays_black = ((rng.next() & 1ULL) == 0ULL);
         pool_idx = (cfg.use_pfsp && pfsp != nullptr)

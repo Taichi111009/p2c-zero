@@ -11,6 +11,7 @@
 
 #include "core/bitboard_simd.hpp"
 #include "core/board.hpp"
+#include "core/thread_pool.hpp"
 #include "core/types.hpp"
 #include "eval/eval_common.hpp"
 #include "eval/eval_l2_hybrid.hpp"
@@ -1052,12 +1053,8 @@ public:
             if (active_threads == 1) {
                 compute_chunk(0);
             } else {
-                std::vector<std::thread> ths;
-                ths.reserve(static_cast<size_t>(active_threads));
-                for (int tid = 0; tid < active_threads; ++tid) {
-                    ths.emplace_back(compute_chunk, tid);
-                }
-                for (auto& th : ths) th.join();
+                ensure_pool(active_threads);
+                pool_.ptr->run(compute_chunk);
             }
         } else {
             // Two-phase deterministic cached pass: single forward pass + deterministic slope barrier
@@ -1085,12 +1082,8 @@ public:
             if (active_threads == 1) {
                 compute_phase1(0);
             } else {
-                std::vector<std::thread> ths;
-                ths.reserve(static_cast<size_t>(active_threads));
-                for (int tid = 0; tid < active_threads; ++tid) {
-                    ths.emplace_back(compute_phase1, tid);
-                }
-                for (auto& th : ths) th.join();
+                ensure_pool(active_threads);
+                pool_.ptr->run(compute_phase1);
             }
 
             compute_slope_reg_barrier(active_threads, cfg, slope_loss_val, batch_slope_val);
@@ -1112,12 +1105,8 @@ public:
             if (active_threads == 1) {
                 compute_phase2(0);
             } else {
-                std::vector<std::thread> ths;
-                ths.reserve(static_cast<size_t>(active_threads));
-                for (int tid = 0; tid < active_threads; ++tid) {
-                    ths.emplace_back(compute_phase2, tid);
-                }
-                for (auto& th : ths) th.join();
+                ensure_pool(active_threads);
+                pool_.ptr->run(compute_phase2);
             }
         }
 
@@ -2424,12 +2413,12 @@ private:
         if (active_threads == 1) {
             for (int s = 0; s < reduce_shards; ++s) update_shard(s);
         } else {
-            std::vector<std::thread> ths;
-            ths.reserve(static_cast<size_t>(reduce_shards));
-            for (int s = 0; s < reduce_shards; ++s) {
-                ths.emplace_back(update_shard, s);
-            }
-            for (auto& th : ths) th.join();
+            ensure_pool(active_threads);
+            pool_.ptr->run([&](int tid) {
+                for (int s = tid; s < reduce_shards; s += active_threads) {
+                    update_shard(s);
+                }
+            });
         }
 
         // Deterministic AdamW update for learnable ranking temperature theta_rank_[16]
@@ -2734,9 +2723,25 @@ private:
     float cached_beta1_ = -1.0f;
     float cached_beta2_ = -1.0f;
 
+    struct CopyResetPool {
+        std::unique_ptr<core::LocalTrainerPool> ptr;
+        CopyResetPool() = default;
+        CopyResetPool(const CopyResetPool&) {}
+        CopyResetPool& operator=(const CopyResetPool&) { ptr.reset(); return *this; }
+        CopyResetPool(CopyResetPool&&) noexcept = default;
+        CopyResetPool& operator=(CopyResetPool&&) noexcept = default;
+    };
+
+    void ensure_pool(int active_threads) {
+        if (active_threads > 1 && (!pool_.ptr || pool_.ptr->num_threads() != active_threads)) {
+            pool_.ptr = std::make_unique<core::LocalTrainerPool>(active_threads);
+        }
+    }
+
     std::vector<ThreadWork> work_;
     std::vector<ThreadWork> pair_work_;
     std::array<ShardReduceWork, 4> shard_work_;
+    CopyResetPool pool_;
 };
 
 // =============================================================================
@@ -3048,12 +3053,12 @@ public:
         if (active_threads == 1) {
             for (int s = 0; s < 4; ++s) reduce_shard(s);
         } else {
-            std::vector<std::thread> ths;
-            ths.reserve(4);
-            for (int s = 0; s < 4; ++s) {
-                ths.emplace_back(reduce_shard, s);
-            }
-            for (auto& th : ths) th.join();
+            ensure_pool(active_threads);
+            pool_.ptr->run([&](int tid) {
+                for (int s = tid; s < 4; s += active_threads) {
+                    reduce_shard(s);
+                }
+            });
         }
 
         return metrics;
@@ -3715,7 +3720,23 @@ private:
     std::vector<double> inv_bc1_, inv_bc2_;
     float cached_beta1_ = -1.0f;
     float cached_beta2_ = -1.0f;
+    struct CopyResetPool {
+        std::unique_ptr<core::LocalTrainerPool> ptr;
+        CopyResetPool() = default;
+        CopyResetPool(const CopyResetPool&) {}
+        CopyResetPool& operator=(const CopyResetPool&) { ptr.reset(); return *this; }
+        CopyResetPool(CopyResetPool&&) noexcept = default;
+        CopyResetPool& operator=(CopyResetPool&&) noexcept = default;
+    };
+
+    void ensure_pool(int active_threads) {
+        if (active_threads > 1 && (!pool_.ptr || pool_.ptr->num_threads() != active_threads)) {
+            pool_.ptr = std::make_unique<core::LocalTrainerPool>(active_threads);
+        }
+    }
+
     std::vector<ThreadWork> work_;
+    CopyResetPool pool_;
 };
 
 } // namespace p2c::train
