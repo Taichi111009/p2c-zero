@@ -16,6 +16,7 @@
 #include "eval/eval_eofm.hpp"
 #include "eval/eval_l2_hybrid.hpp"
 #include "eval/eval_ntuple.hpp"
+#include "search/search.hpp"
 #include "train/mpc_calibrator.hpp"
 #include "train/open_dag.hpp"
 #include "train/quantize.hpp"
@@ -6795,6 +6796,215 @@ int main() {
         P2C_CHECK(p2c::train::detail::round_clip_s32(pinf, 8192.0f) == 8192);
         P2C_CHECK(p2c::train::detail::round_clip_s32(ninf, 8192.0f) == -8192);
         std::printf("[PASS] Infra safety: round_clip_s8/s16/s32 NaN/Inf guards\n");
+    }
+
+    // Phase E28: Folded-FM & HL-Gauss numerical gradients + exact folding + 1T==4T E2E
+    {
+        using namespace p2c::train;
+        // 1. Numerical gradient check for FM + HL-Gauss 33-bin
+        {
+            float v[2][16]{}, alpha[16]{};
+            for (int f = 0; f < 16; ++f) {
+                v[0][f]  = 0.12f * std::sin(static_cast<float>(f + 1));
+                v[1][f]  = -0.09f * std::cos(static_cast<float>(f + 2));
+                alpha[f] = 0.25f * ((f & 1) ? 1.0f : -1.0f);
+            }
+            float hl_w[33][32]{}, hl_b[33]{};
+            for (int b = 0; b < 33; ++b) {
+                hl_b[b] = 0.02f * static_cast<float>(b - 16);
+                for (int k = 0; k < 32; ++k) hl_w[b][k] = 0.03f * std::sin(static_cast<float>(b * 32 + k + 1));
+            }
+            const float target_y = 4.5f, wt = 1.2f, hl_wt = 0.15f;
+
+            auto eval_total_loss = [&](const float vv[2][16]) -> double {
+                float S[16]{}, Q[16]{};
+                for (int f = 0; f < 16; ++f) {
+                    S[f] = vv[0][f] + vv[1][f];
+                    Q[f] = vv[0][f] * vv[0][f] + vv[1][f] * vv[1][f];
+                }
+                float fm = 0.0f;
+                float h[32]{};
+                for (int f = 0; f < 16; ++f) {
+                    const float sc = std::clamp(S[f], -16.0f, 16.0f);
+                    fm += 0.5f * alpha[f] * (sc * sc - Q[f]);
+                    h[f] = sc;
+                    h[16 + f] = std::clamp(0.5f * (sc * sc - Q[f]), -32.0f, 32.0f);
+                }
+                const double diff = static_cast<double>(fm) - static_cast<double>(target_y);
+                const double l_main = 0.5 * static_cast<double>(wt) * diff * diff;
+                float dlog[33]{}, dh[32]{};
+                const double l_hl = detail::eval_hl_gauss_33_loss_grad(
+                    h, target_y, wt * hl_wt, hl_w, hl_b, dlog, dh);
+                return l_main + l_hl;
+            };
+
+            float S[16]{}, Q[16]{}, s_clamped[16]{}, h[32]{}, dlog[33]{}, dh[32]{};
+            for (int f = 0; f < 16; ++f) {
+                S[f] = v[0][f] + v[1][f];
+                Q[f] = v[0][f] * v[0][f] + v[1][f] * v[1][f];
+                s_clamped[f] = std::clamp(S[f], -16.0f, 16.0f);
+                h[f] = s_clamped[f];
+                h[16 + f] = std::clamp(0.5f * (s_clamped[f] * s_clamped[f] - Q[f]), -32.0f, 32.0f);
+            }
+            float fm_tmp = 0.0f;
+            for (int f = 0; f < 16; ++f) fm_tmp += 0.5f * alpha[f] * (s_clamped[f] * s_clamped[f] - Q[f]);
+            const float g_val = wt * (fm_tmp - target_y);
+            (void)detail::eval_hl_gauss_33_loss_grad(h, target_y, wt * hl_wt, hl_w, hl_b, dlog, dh);
+            float hl_S[16]{}, hl_Q[16]{};
+            for (int f = 0; f < 16; ++f) {
+                hl_S[f] = dh[f] + dh[16 + f] * s_clamped[f];
+                hl_Q[f] = -0.5f * dh[16 + f];
+            }
+            float g_a[16]{}, g_S[16]{}, g_Q[16]{};
+            detail::eval_fm_loss_and_grads(S, Q, alpha, g_val, hl_S, hl_Q, fm_tmp, s_clamped, g_a, g_S, g_Q);
+
+            const float eps = 1e-3f;
+            for (int f = 0; f < 4; ++f) {
+                float vp[2][16], vm[2][16];
+                std::memcpy(vp, v, sizeof(v));
+                std::memcpy(vm, v, sizeof(v));
+                vp[0][f] += eps;
+                vm[0][f] -= eps;
+                const double num_g = (eval_total_loss(vp) - eval_total_loss(vm)) / (2.0 * eps);
+                const double ana_g = static_cast<double>(g_S[f] + 2.0f * v[0][f] * g_Q[f]);
+                P2C_CHECK(std::abs(num_g - ana_g) <= 1e-3 * std::max(1.0, std::abs(num_g)));
+            }
+        }
+
+        // 2. Exact diagonal folding identity
+        {
+            p2c::eval::P2CoreV3Eval::FoldedFmTable fm{};
+            fm.enabled = 1u;
+            fm.stage_enabled[0] = 1u;
+            for (int f = 0; f < 16; ++f) {
+                fm.alpha[0][f] = static_cast<int16_t>((f - 8) * 128);
+                fm.fm_bias[0][f] = static_cast<int16_t>(f * 4 - 30);
+                for (int ft = 0; ft < 5; ++ft) fm.v_pat[ft][17][f] = static_cast<int8_t>((ft + 1) * 5 - f);
+            }
+            float a_q[16]{}, S[16]{}, Q[16]{};
+            for (int f = 0; f < 16; ++f) {
+                a_q[f] = static_cast<float>(fm.alpha[0][f]) / 1024.0f;
+                S[f]   = static_cast<float>(fm.fm_bias[0][f]) / 64.0f;
+            }
+            float diag_sum = 0.0f;
+            for (int p = 0; p < 5; ++p) {
+                for (int f = 0; f < 16; ++f) {
+                    const float vf = static_cast<float>(fm.v_pat[p][17][f]) / 64.0f;
+                    S[f] += vf;
+                    Q[f] += vf * vf;
+                    diag_sum += 0.5f * a_q[f] * vf * vf;
+                }
+            }
+            float explicit_fm = 0.0f, folded_fm = 0.0f;
+            for (int f = 0; f < 16; ++f) {
+                explicit_fm += 0.5f * a_q[f] * (S[f] * S[f] - Q[f]);
+                folded_fm   += 0.5f * a_q[f] * (S[f] * S[f]);
+            }
+            P2C_CHECK(std::abs(explicit_fm - (folded_fm - diag_sum)) < 1e-4f);
+        }
+
+        // 3. 1T == 4T bit-deterministic E2E on small Sample32 ring + SearchEngine smoke
+        {
+            const std::string ring_p = "/tmp/p2c_test_e28_fm_ring.ring";
+            const std::string out_1t = "/tmp/p2c_test_e28_fm_1t.p2z";
+            const std::string out_4t = "/tmp/p2c_test_e28_fm_4t.p2z";
+            std::remove(ring_p.c_str());
+            std::remove(out_1t.c_str());
+            std::remove(out_4t.c_str());
+
+            MmapRingBufferV2 ring;
+            P2C_CHECK(ring.open(ring_p, 4096ULL, true));
+            std::vector<Sample32> batch;
+            std::mt19937_64 rng_e(0xE28E2E01ULL);
+            for (int i = 0; i < 600; ++i) {
+                Board b = Board::initial();
+                int ply = 0;
+                const int steps = static_cast<int>(rng_e() % 30ULL) + 6;
+                for (int k = 0; k < steps; ++k) {
+                    const uint64_t mv = bb::get_moves(b.P, b.O);
+                    if (mv == 0ULL) break;
+                    int cands[64], nc = 0;
+                    uint64_t tmp = mv;
+                    while (tmp) { cands[nc++] = bb::ctz(tmp); tmp &= (tmp - 1ULL); }
+                    const int sq = cands[rng_e() % static_cast<uint64_t>(nc)];
+                    b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                    ++ply;
+                }
+                if (b.P == 0ULL && b.O == 0ULL) continue;
+                Sample32 s{};
+                s.P = b.P; s.O = b.O;
+                s.ply = static_cast<uint8_t>(std::clamp(ply, 0, 59));
+                s.depth_eff = 2u;
+                s.weight_q8 = 256u;
+                s.root_q_q8 = static_cast<int16_t>((static_cast<int>(rng_e() % 33ULL) - 16) * 256);
+                s.leaf_val_q8 = s.root_q_q8;
+                s.td_anchor_q8 = s.root_q_q8;
+                s.lambda_q8 = 128u;
+                batch.push_back(s);
+            }
+            ring.append_samples(batch, {});
+
+            P2CoreTrainConfig tcfg{};
+            tcfg.num_stages      = 22;
+            tcfg.phase1_epochs   = 2;
+            tcfg.train_nl_head   = false;
+            tcfg.train_folded_fm = true;
+            tcfg.fm_epochs       = 2;
+            tcfg.fm_hl_weight    = 0.15f;
+            tcfg.enable_qat      = true;
+            tcfg.qat_epochs      = 1;
+            tcfg.train_sigma     = false;
+            tcfg.batch_size      = 256;
+            tcfg.seed            = 0xE28E2E02ULL;
+
+            tcfg.num_threads = 1;
+            P2CoreV3Trainer tr1(tcfg.seed);
+            const auto rep1 = tr1.train_from_ring_v2(ring, out_1t, tcfg);
+            P2C_CHECK(rep1.saved && rep1.quant_rms_discs < 0.25);
+
+            tcfg.num_threads = 4;
+            P2CoreV3Trainer tr4(tcfg.seed);
+            const auto rep4 = tr4.train_from_ring_v2(ring, out_4t, tcfg);
+            P2C_CHECK(rep4.saved && rep4.quant_rms_discs < 0.25);
+
+            auto read_all = [](const std::string& p) -> std::vector<uint8_t> {
+                std::FILE* fp = std::fopen(p.c_str(), "rb");
+                if (!fp) return {};
+                std::fseek(fp, 0, SEEK_END);
+                const long sz = std::ftell(fp);
+                std::fseek(fp, 0, SEEK_SET);
+                std::vector<uint8_t> buf(static_cast<size_t>(std::max(0L, sz)));
+                if (sz > 0) {
+                    const size_t nr = std::fread(buf.data(), 1, buf.size(), fp);
+                    P2C_CHECK(nr == buf.size());
+                }
+                std::fclose(fp);
+                return buf;
+            };
+            const auto b1 = read_all(out_1t);
+            const auto b4 = read_all(out_4t);
+            P2C_CHECK(!b1.empty() && b1 == b4);
+
+            auto w_ld = std::make_shared<p2c::eval::P2CoreV3Eval::Weights>();
+            P2C_CHECK(w_ld->load(out_1t));
+            p2c::eval::P2CoreV3Eval ev(w_ld, true, false);
+            p2c::search::TranspositionTable tt(1);
+            p2c::search::SearchEngine<p2c::eval::P2CoreV3Eval> eng(tt, nullptr, ev);
+            p2c::search::SearchConfig scfg{};
+            scfg.max_depth = 4;
+            scfg.endgame_exact_empties = 0;
+            scfg.num_threads = 1;
+            const Board b0 = Board::initial();
+            const auto sr = eng.search(b0.P, b0.O, 0, scfg);
+            P2C_CHECK(sr.best_move >= 0 && sr.best_move < 64);
+
+            ring.close();
+            std::remove(ring_p.c_str());
+            std::remove(out_1t.c_str());
+            std::remove(out_4t.c_str());
+            std::printf("[PASS] Phase E28 Folded-FM train (FM+HL numgrad, folding id, 1T==4T exact .p2z, QuantRMS=%.4f, Search OK)\n",
+                        rep1.quant_rms_discs);
+        }
     }
     std::printf("All test_train CI checks PASSED!\n");
     return 0;

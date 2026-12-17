@@ -3246,6 +3246,12 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.use_rcr_pair         = ap.has_flag("--rcr-pair");
     cfg.eg_weight_scale      = static_cast<float>(std::clamp(ap.get_double("--eg-weight-scale", 1.0), 0.0, 2.0));
     cfg.treestrap_weight     = static_cast<float>(std::clamp(ap.get_double("--treestrap-weight", 0.50), 0.0, 2.0));
+    cfg.train_folded_fm      = ap.has_flag("--folded-fm");
+    cfg.fm_epochs            = ap.get_int("--fm-epochs", 3);
+    cfg.fm_lr_start          = static_cast<float>(ap.get_double("--fm-lr", 0.015));
+    cfg.fm_lr_end            = static_cast<float>(ap.get_double("--fm-lr-end", 0.001));
+    cfg.fm_l2_reg            = static_cast<float>(ap.get_double("--fm-l2", 5.0e-4));
+    cfg.fm_hl_weight         = static_cast<float>(ap.get_double("--fm-hl-weight", 0.15));
     cfg.seed                 = ap.get_u64("--seed", 0xC0DE6401ULL);
 
     p2c::train::P2CorePipelineReport rep{};
@@ -3277,6 +3283,9 @@ inline int cmd_train_p2core(const ArgParser& ap) {
                 rep.quant_val.pair_acc);
     if (arch == "v3") {
         std::printf(" Shifts(A=%.2f B=%.2f C=%.2f)", rep.avg_shift_a, rep.avg_shift_b, rep.avg_shift_c);
+    }
+    if (cfg.train_folded_fm) {
+        std::printf(" FM(en=%d/%d valMAE=%.3f)", rep.fm_stages_enabled, report_stages, rep.fm_val_mae_discs);
     }
     std::printf(" saved=%d (%.1fs)\n", rep.saved ? 1 : 0, rep.elapsed_sec);
     return rep.saved ? 0 : 1;

@@ -110,9 +110,10 @@ inline std::vector<TrainingSample> collect_calib_pool_v2(const MmapRingBufferV2&
         if (s.weight_q8 == 0u) continue;
         if ((s.flags & S32_IS_LEAF_RESEARCH) != 0u) continue;
         if ((s.flags & S32_OFFPOLICY_TRUNC) != 0u && s.pair_salt == 0u &&
-            (s.lambda_q8 == S32_LAM_TS_UPPER || s.lambda_q8 == S32_LAM_TS_LOWER)) {
+            (s.lambda_q8 == S32_LAM_TS_LOWER || s.lambda_q8 == S32_LAM_TS_UPPER || s.lambda_q8 == S32_LAM_TS_EXACT)) {
             continue;
         }
+        if ((s.flags & S32_IS_FORK) != 0u) continue;
 
         TrainingSample ts{};
         ts.P            = s.P;

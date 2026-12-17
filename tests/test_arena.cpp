@@ -553,6 +553,59 @@ static void test_mpc_calib_excludes_treestrap(const std::vector<XotOpening>& ope
     std::printf("[PASS] MPC Calibrator excludes FLAG_TREESTRAP_NODE from collect_calib_pool & calibrate_mpc\n");
 }
 
+static void test_mpc_calib_v2_excludes_ts_and_fork(const std::vector<XotOpening>& openings) {
+    namespace fs = std::filesystem;
+    const std::string ring_path = "/tmp/p2c_test_mpc_v2_ts_fork.ring";
+    fs::remove(ring_path);
+
+    MmapRingBufferV2 ring;
+    CHECK(ring.open(ring_path, 512ULL, true));
+
+    std::vector<Sample32> samples;
+    for (int i = 0; i < 60; ++i) {
+        const Board& b = openings[static_cast<size_t>(i) % openings.size()].board;
+        Sample32 s{};
+        s.P         = b.P;
+        s.O         = b.O;
+        s.weight_q8 = 256u;
+        s.depth_eff = 6u;
+        s.pair_salt = 0u;
+        if (i < 12) {
+            s.flags = S32_NONE;
+            s.lambda_q8 = 128u;
+            s.ply = 14u;
+        } else if (i < 24) {
+            s.flags = S32_OFFPOLICY_TRUNC;
+            s.lambda_q8 = S32_LAM_TS_LOWER;
+            s.ply = 21u;
+        } else if (i < 36) {
+            s.flags = S32_OFFPOLICY_TRUNC;
+            s.lambda_q8 = S32_LAM_TS_UPPER;
+            s.ply = 22u;
+        } else if (i < 48) {
+            s.flags = S32_OFFPOLICY_TRUNC;
+            s.lambda_q8 = S32_LAM_TS_EXACT;
+            s.ply = 23u;
+        } else {
+            s.flags = S32_IS_FORK;
+            s.lambda_q8 = 128u;
+            s.ply = 24u;
+        }
+        samples.push_back(s);
+    }
+    ring.append_samples(samples, {});
+
+    const auto pool = collect_calib_pool_v2(ring, 100, 0xE2801234ULL, 512ULL);
+    CHECK(!pool.empty());
+    for (const auto& ts : pool) {
+        CHECK(ts.ply == 14);
+    }
+
+    ring.close();
+    fs::remove(ring_path);
+    std::printf("[PASS] collect_calib_pool_v2 excludes TreeStrap (LOWER/UPPER/EXACT) & S32_IS_FORK\n");
+}
+
 static void test_mpc_d16_and_eg_csv_roundtrip(const std::vector<XotOpening>& openings) {
     namespace fs = std::filesystem;
     for (int e = MpcTable::kEgMpcMinEmpties; e <= MpcTable::kEgMpcMaxEmpties; ++e) {
@@ -3384,20 +3437,19 @@ static void test_mpc_calib_v2_wrapped_and_treestrap() {
 
     const auto pool = collect_calib_pool_v2(ring, 100, 0xCAFE1234ULL, 32ULL);
     CHECK(!pool.empty());
-    bool saw_exact = false;
     bool saw_normal = false;
     for (const auto& ts : pool) {
         CHECK(ts.gen_id == 2u);
         CHECK(ts.ply != 21);
         CHECK(ts.ply != 22);
-        if (ts.ply == 23) saw_exact = true;
+        CHECK(ts.ply != 23);
         if (ts.ply == 24) saw_normal = true;
     }
-    CHECK(saw_exact && saw_normal);
+    CHECK(saw_normal);
 
     ring.close();
     std::remove(ring_p.c_str());
-    std::printf("[PASS] collect_calib_pool_v2 wrapped at_logical & TreeStrap one-sided exclusion\n");
+    std::printf("[PASS] collect_calib_pool_v2 wrapped at_logical & TreeStrap exclusion\n");
 }
 
 static void test_search_tm_mpc_7_bugfixes(const std::vector<XotOpening>& openings) {
@@ -3570,6 +3622,7 @@ int main() {
     test_continuous_and_init_fp_cli_smoke();
     const auto openings = test_xot_openings();
     test_mpc_calib_excludes_treestrap(openings);
+    test_mpc_calib_v2_excludes_ts_and_fork(openings);
     test_mpc_calib_v2_wrapped_and_treestrap();
     test_mpc_calibrator(openings);
     test_mpc_d16_and_eg_csv_roundtrip(openings);
