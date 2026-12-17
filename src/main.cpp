@@ -3412,6 +3412,7 @@ struct CommonSearchCliOpts {
     int   etc_min_depth          = 6;
     bool  use_corr_hist          = false;
     float corr_hist_scale        = 1.0f;
+    bool  mpc_tt_store           = false;
 };
 
 static CommonSearchCliOpts parse_common_search_cli(const ArgParser& ap,
@@ -3445,6 +3446,7 @@ static CommonSearchCliOpts parse_common_search_cli(const ArgParser& ap,
     o.etc_min_depth          = ap.get_int("--etc-min-depth", 6);
     o.use_corr_hist          = ap.has_flag("--corr-hist");
     o.corr_hist_scale        = static_cast<float>(ap.get_double("--corr-hist-scale", 1.0));
+    o.mpc_tt_store           = ap.has_flag("--mpc-tt-store");
     return o;
 }
 
@@ -3554,6 +3556,8 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.cand_use_corr_hist       = scli.use_corr_hist || ap.has_flag("--cand-corr-hist");
     cfg.base_use_corr_hist       = scli.use_corr_hist || ap.has_flag("--base-corr-hist");
     cfg.corr_hist_scale          = scli.corr_hist_scale;
+    cfg.cand_mpc_tt_store        = scli.mpc_tt_store || ap.has_flag("--cand-mpc-tt-store");
+    cfg.base_mpc_tt_store        = scli.mpc_tt_store || ap.has_flag("--base-mpc-tt-store");
     cfg.cand_mo_eval             = cand_mo;
     cfg.base_mo_eval             = base_mo;
     cfg.cand_mid_mo_eval         = cand_mid_mo;
@@ -3888,6 +3892,7 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             sc.use_local_tt           = use_local_tt;
             sc.use_corr_hist          = scli.use_corr_hist;
             sc.corr_hist_scale        = scli.corr_hist_scale;
+            sc.mpc_tt_store           = scli.mpc_tt_store;
             if (!params_p.empty()) {
                 (void)p2c::search::load_search_params_file(params_p, sc);
             }

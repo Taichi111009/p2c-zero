@@ -3261,7 +3261,75 @@ static void test_phase_e24_correction_history(const std::vector<arena::XotOpenin
         }
     }
 
-    std::printf("[PASS] Phase E24 4-table Multi-Correction History (unit, KV, 1T/4T SMP & exact invariance)\n");
+    // Fixed-point probe_q8 vs double reference across scales {0.0, 0.75, 1.0, 1.45, 2.0}
+    {
+        search::detail::CorrectionHistory ch;
+        const Board b0 = openings[0].board;
+        for (int iter = 0; iter < 64; ++iter) {
+            const uint64_t P = b0.P ^ (static_cast<uint64_t>(iter) << 16);
+            const uint64_t O = b0.O & ~P;
+            ch.update(P, O, 12 + (iter & 15), 32 - (iter & 7), static_cast<uint8_t>(iter & 63), 6,
+                      ((iter & 1) ? 1 : -1) * 512);
+        }
+        const float scales[] = {0.0f, 0.75f, 1.0f, 1.45f, 2.0f};
+        for (int iter = 0; iter < 32; ++iter) {
+            const uint64_t P = b0.P ^ (static_cast<uint64_t>(iter) << 16);
+            const uint64_t O = b0.O & ~P;
+            const int ply = 12 + (iter & 15);
+            const int emp = 32 - (iter & 7);
+            const uint8_t psq = static_cast<uint8_t>(iter & 63);
+            const int raw_c1 = ch.probe_q8(P, O, ply, emp, psq, 256);
+            CHECK(raw_c1 == ch.probe(P, O, ply, emp, psq, 1.0f));
+            for (float sc : scales) {
+                const int32_t sq8 = static_cast<int32_t>(std::lround(static_cast<double>(sc) * 256.0));
+                const int got_q8  = ch.probe_q8(P, O, ply, emp, psq, sq8);
+                const int got_flt = ch.probe(P, O, ply, emp, psq, sc);
+                CHECK(got_q8 == got_flt);
+                const int approx_ref = static_cast<int>(std::lround(static_cast<double>(raw_c1) * static_cast<double>(sc)));
+                CHECK(std::abs(got_q8 - approx_ref) <= 2);
+            }
+        }
+    }
+
+    // mpc_tt_store = true stores non-exact mpc_level > 0 bounds without polluting subsequent full-width search
+    {
+        search::MpcTable mpc;
+        CHECK(mpc.load_csv("data/mpc_default.csv"));
+        search::TranspositionTable tt_mpc(4);
+        search::TranspositionTable tt_clean(4);
+        search::SearchEngine<eval::MobilityEval> eng_mpc(tt_mpc, &mpc, eval::MobilityEval{});
+        search::SearchEngine<eval::MobilityEval> eng_clean(tt_clean, nullptr, eval::MobilityEval{});
+
+        search::SearchConfig mcfg{};
+        mcfg.max_depth             = 6;
+        mcfg.endgame_exact_empties = 0;
+        mcfg.num_threads           = 1;
+        mcfg.mpc_enabled           = true;
+        mcfg.mpc_level             = 2;
+        mcfg.mpc_t_base            = 1.55f;
+        mcfg.mpc_tt_store          = true;
+
+        search::SearchConfig fcfg{};
+        fcfg.max_depth             = 6;
+        fcfg.endgame_exact_empties = 0;
+        fcfg.num_threads           = 1;
+        fcfg.mpc_enabled           = false;
+
+        for (size_t i = 0; i < 6; ++i) {
+            const auto& op = openings[i];
+            const auto r_mpc = eng_mpc.search(op.board.P, op.board.O, op.ply, mcfg);
+            CHECK(std::abs(r_mpc.score) < SCORE_ABORT);
+
+            // Re-use the SAME un-cleared tt_mpc for a full-width non-MPC search:
+            // must match an empty-TT full-width search bit-for-bit!
+            const auto r_after = eng_mpc.search(op.board.P, op.board.O, op.ply, fcfg);
+            tt_clean.clear();
+            const auto r_clean = eng_clean.search(op.board.P, op.board.O, op.ply, fcfg);
+            CHECK(r_after.score == r_clean.score);
+        }
+    }
+
+    std::printf("[PASS] Phase E24 4-table Multi-Correction History (unit, KV, fixed-point q8, mpc_tt_store, 1T/4T SMP & exact invariance)\n");
 }
 
 static void test_mpc_calib_v2_wrapped_and_treestrap() {

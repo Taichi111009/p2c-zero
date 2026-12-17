@@ -83,6 +83,7 @@ struct SearchConfig {
     float   eg_ladder_kappa_scale  = 1.00f; // Endgame ladder next-stage kappa scale
     bool    use_corr_hist          = false; // E24: 4-table Multi-Correction History
     float   corr_hist_scale        = 1.00f; // E24: Correction History amplitude scale [0.0, 2.0]
+    bool    mpc_tt_store           = false; // Store MPC cutoff bounds into TT with mpc_lvl tag
 };
 
 struct SearchResult {
@@ -554,8 +555,8 @@ struct alignas(64) CorrectionHistory {
         return static_cast<int>((h >> 53) & static_cast<uint64_t>(kTableMask));
     }
 
-    inline int probe(uint64_t P, uint64_t O, int ply, int empties,
-                     uint8_t prev_sq, float scale = 1.0f) const noexcept {
+    inline int probe_q8(uint64_t P, uint64_t O, int ply, int empties,
+                        uint8_t prev_sq, int32_t scale_q8 = 256) const noexcept {
         const int par = empties & 1;
         const int st8 = std::clamp(ply >> 3, 0, 7);
         const int psq = (prev_sq < 64) ? static_cast<int>(prev_sq) : 64;
@@ -570,10 +571,20 @@ struct alignas(64) CorrectionHistory {
                           + 40 * static_cast<int32_t>(edge_[par][ie])
                           + 28 * static_cast<int32_t>(center_[par][im])
                           + 24 * static_cast<int32_t>(cont_[par][st8][psq]);
-        const int corr = (scale == 1.0f)
-            ? (raw / 256)
-            : static_cast<int>(std::lround(static_cast<double>(raw) * static_cast<double>(scale) / 256.0));
+        int corr = 0;
+        if (scale_q8 == 256) {
+            corr = raw / 256;
+        } else {
+            const int64_t prod = static_cast<int64_t>(raw) * static_cast<int64_t>(scale_q8);
+            corr = static_cast<int>((prod >= 0 ? (prod + 32768LL) : (prod - 32768LL)) / 65536LL);
+        }
         return std::clamp(corr, -kMaxCorr, kMaxCorr);
+    }
+
+    inline int probe(uint64_t P, uint64_t O, int ply, int empties,
+                     uint8_t prev_sq, float scale = 1.0f) const noexcept {
+        const int32_t sq8 = static_cast<int32_t>(std::lround(static_cast<double>(scale) * 256.0));
+        return probe_q8(P, O, ply, empties, prev_sq, sq8);
     }
 
     static inline void apply_gravity(int16_t& entry, int bonus) noexcept {
@@ -611,6 +622,7 @@ struct ThreadState {
     FastGateTraceCollector* fg_collector = nullptr;
     LocalEndgameTT* local_tt = nullptr;
     CorrectionHistory* corr_hist = nullptr;
+    int32_t corr_scale_q8 = 256;
     std::array<std::array<uint8_t, 2>, 64> killers{};
     std::array<std::array<int, 64>, 2> history{};
     std::array<std::array<uint8_t, 64>, 2> countermoves{};
@@ -1363,6 +1375,7 @@ public:
         if (cfg.use_corr_hist) {
             if (!main_corr_hist_) main_corr_hist_ = std::make_unique<detail::CorrectionHistory>();
             main_ts.corr_hist = main_corr_hist_.get();
+            main_ts.corr_scale_q8 = static_cast<int32_t>(std::lround(static_cast<double>(cfg.corr_hist_scale) * 256.0));
         }
 
         const uint8_t mpc_lvl = resolve_midgame_mpc_level(cfg);
@@ -2439,6 +2452,7 @@ private:
             if (cfg.use_corr_hist) {
                 if (!local_corr_hist) local_corr_hist = std::make_unique<detail::CorrectionHistory>();
                 ts.corr_hist = local_corr_hist.get();
+                ts.corr_scale_q8 = static_cast<int32_t>(std::lround(static_cast<double>(cfg.corr_hist_scale) * 256.0));
             } else {
                 ts.corr_hist = nullptr;
             }
@@ -3052,12 +3066,12 @@ private:
     }
 
     int apply_corr(int raw_sc, uint64_t P, uint64_t O, int ply, int empties,
-                   uint8_t prev_sq, const SearchConfig& cfg,
+                   uint8_t prev_sq, const SearchConfig& /*cfg*/,
                    const detail::ThreadState& ts) const noexcept {
         if (ts.corr_hist == nullptr) {
             return std::clamp(raw_sc, -SCORE_MAX, SCORE_MAX);
         }
-        const int corr = ts.corr_hist->probe(P, O, ply, empties, prev_sq, cfg.corr_hist_scale);
+        const int corr = ts.corr_hist->probe_q8(P, O, ply, empties, prev_sq, ts.corr_scale_q8);
         return std::clamp(raw_sc + corr, -SCORE_MAX, SCORE_MAX);
     }
 
@@ -4527,7 +4541,19 @@ private:
                     }
 
                     ts.ts_collector = saved_ts;
-                    if (mpc_done) return mpc_ret;
+                    if (mpc_done) {
+                        if (std::abs(mpc_ret) < SCORE_ABORT && cfg.mpc_tt_store && mpc_probe_depth == 0 && mpc_lvl > 0) {
+                            const int16_t lo = (mpc_ret >= beta)
+                                ? static_cast<int16_t>(std::clamp(beta, -SCORE_MAX, SCORE_MAX))
+                                : static_cast<int16_t>(-SCORE_INF);
+                            const int16_t hi = (mpc_ret >= beta)
+                                ? static_cast<int16_t>(SCORE_INF)
+                                : static_cast<int16_t>(std::clamp(alpha, -SCORE_MAX, SCORE_MAX));
+                            tt_store_fast(key, static_cast<uint8_t>(std::min(depth, 63)), false, mpc_lvl,
+                                          lo, hi, MOVE_NONE, gen_, st, 0);
+                        }
+                        return mpc_ret;
+                    }
                     if (mpc_probed && (tt_m1 == MOVE_NONE || tt_m1_depth < static_cast<uint8_t>(ds))) {
                         TTData ptd{};
                         if (tt_probe_fast(key, ptd, st) && ptd.best_move < 64 && ((moves >> ptd.best_move) & 1ULL)) {
