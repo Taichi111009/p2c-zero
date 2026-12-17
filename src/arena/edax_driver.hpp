@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <csignal>
@@ -306,6 +307,45 @@ public:
         return -1;
     }
 
+    static bool parse_gtp_response_block(const std::string& raw_block,
+                                         int expected_id,
+                                         std::string& out_payload,
+                                         bool* out_found_gtp = nullptr) {
+        if (out_found_gtp != nullptr) *out_found_gtp = false;
+        std::string block;
+        block.reserve(raw_block.size());
+        for (char ch : raw_block) {
+            if (ch != '\r') block.push_back(ch);
+        }
+        size_t pos = 0;
+        size_t gtp_pos = std::string::npos;
+        while (pos < block.size()) {
+            if (block[pos] == '=' || block[pos] == '?') {
+                const bool has_next = (pos + 1 < block.size());
+                const char nc = has_next ? block[pos + 1] : '\0';
+                if (!has_next || nc == ' ' || nc == '\t' || nc == '\n' || (nc >= '0' && nc <= '9')) {
+                    gtp_pos = pos;
+                    break;
+                }
+            }
+            const size_t nl = block.find('\n', pos);
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+        if (gtp_pos == std::string::npos) return false;
+        if (out_found_gtp != nullptr) *out_found_gtp = true;
+        if (block[gtp_pos] != '=') return false;
+        const size_t line_end = block.find('\n', gtp_pos);
+        const std::string gtp_line = (line_end == std::string::npos)
+            ? block.substr(gtp_pos + 1)
+            : block.substr(gtp_pos + 1, line_end - (gtp_pos + 1));
+        std::istringstream iss(gtp_line);
+        int resp_id = -1;
+        if (!(iss >> resp_id) || resp_id != expected_id) return false;
+        std::getline(iss, out_payload);
+        return true;
+    }
+
 private:
     bool send_command(const std::string& cmd, std::string& out_payload, int timeout_ms = 60000) {
         if (fd_in_ < 0 || fd_out_ < 0) return false;
@@ -359,29 +399,10 @@ private:
 
                 // Edax 4.7 can emit stdout diagnostics (e.g. "*** SEARCH STILL RUNNING ? (0) ***")
                 // ahead of the "= <id> ..." GTP response line.
-                size_t pos = 0;
-                size_t gtp_pos = std::string::npos;
-                while (pos < block.size()) {
-                    if (block[pos] == '=' || block[pos] == '?') {
-                        gtp_pos = pos;
-                        break;
-                    }
-                    const size_t nl = block.find('\n', pos);
-                    if (nl == std::string::npos) break;
-                    pos = nl + 1;
-                }
-                if (gtp_pos == std::string::npos) continue;
-
-                if (block[gtp_pos] != '=') return false;
-                const size_t line_end = block.find('\n', gtp_pos);
-                const std::string gtp_line = (line_end == std::string::npos)
-                    ? block.substr(gtp_pos + 1)
-                    : block.substr(gtp_pos + 1, line_end - (gtp_pos + 1));
-                std::istringstream iss(gtp_line);
-                int resp_id = -1;
-                if (!(iss >> resp_id) || resp_id != id) return false;
-                std::getline(iss, out_payload);
-                return true;
+                bool found_gtp = false;
+                const bool ok_resp = parse_gtp_response_block(block, id, out_payload, &found_gtp);
+                if (!found_gtp) continue;
+                return ok_resp;
             }
             if (!wait_fd(fd_out_, POLLIN)) return false;
             char tmp[512];
@@ -391,7 +412,9 @@ private:
                 return false;
             }
             if (r == 0) return false;
-            rx_buf_.append(tmp, static_cast<size_t>(r));
+            for (ssize_t i = 0; i < r; ++i) {
+                if (tmp[i] != '\r') rx_buf_.push_back(tmp[i]);
+            }
         }
     }
 
@@ -440,6 +463,7 @@ struct EdaxBenchConfig {
     bool        use_corr_hist          = false;
     float       corr_hist_scale        = 1.00f;
     bool        edax_restart_per_game  = false;
+    bool        forfeit_on_time        = false;
     std::shared_ptr<const eval::EndgameMoEval> mo_eval;
     std::shared_ptr<const eval::MidMoEval>     mid_mo_eval;
     std::string params_file;
@@ -545,7 +569,8 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
                                  EdaxGameStats* stats,
                                  std::vector<EdaxTraceRow>* trace_out = nullptr,
                                  int pair_id = 0,
-                                 int game_idx = 0) {
+                                 int game_idx = 0,
+                                 bool forfeit_on_time = false) {
     ok = true;
     pass_count = 0;
     if (!edax.clear_board()) { ok = false; return 0; }
@@ -568,8 +593,10 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
     int ply = op.ply;
     bool stm_is_black = ((ply & 1) == 0);
     int consec_pass = 0;
-    int p2c_rem_ms = engine_game_time_ms;
-    int edax_rem_ms = edax_game_time_ms;
+    double p2c_rem_d = static_cast<double>(engine_game_time_ms);
+    double edax_rem_d = static_cast<double>(edax_game_time_ms);
+    bool forfeited = false;
+    int forfeit_diff = 0;
     const int genmove_timeout_ms = std::max(60000, edax_game_time_ms * 4 + 30000);
     (void)edax_level;
     int max_exact_emp = 0;
@@ -588,6 +615,14 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
                 const auto pt1 = std::chrono::steady_clock::now();
                 pass_ms = std::chrono::duration<double, std::milli>(pt1 - pt0).count();
                 if (emv != MOVE_PASS) { ok = false; break; }
+                if (sync_edax_time) {
+                    edax_rem_d -= pass_ms;
+                    if (forfeit_on_time && edax_rem_d <= 0.0) {
+                        forfeited = true;
+                        forfeit_diff = 64;
+                    }
+                    if (edax_rem_d < 0.0) edax_rem_d = 0.0;
+                }
             }
             if (trace_out != nullptr) {
                 EdaxTraceRow tr{};
@@ -600,10 +635,13 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
                 tr.is_p2c        = (stm_is_black == engine_is_black) ? 1 : 0;
                 tr.board_obf     = format_board_obf(b, stm_is_black);
                 tr.move_sq       = "pass";
-                tr.rem_before_ms = (tr.is_p2c && engine_game_time_ms > 0) ? p2c_rem_ms : 0;
+                tr.rem_before_ms = (tr.is_p2c && engine_game_time_ms > 0)
+                    ? static_cast<int>(std::max(0.0, std::ceil(p2c_rem_d)))
+                    : 0;
                 tr.move_ms       = pass_ms;
                 trace_out->push_back(std::move(tr));
             }
+            if (forfeited) break;
             ++pass_count;
             b = apply_pass(b);
             stm_is_black = !stm_is_black;
@@ -615,11 +653,16 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
         int sq = MOVE_NONE;
         if (stm_is_black == engine_is_black) {
             const int cur_emp = b.empties();
-            const int rem_before = (engine_game_time_ms > 0) ? p2c_rem_ms : 0;
+            const int cur_rem_int = (engine_game_time_ms > 0)
+                ? static_cast<int>(std::max(5.0, std::ceil(p2c_rem_d)))
+                : 0;
+            const int rem_before = (engine_game_time_ms > 0)
+                ? static_cast<int>(std::max(0.0, std::ceil(p2c_rem_d)))
+                : 0;
             search::SearchConfig mcfg = scfg;
             if (engine_game_time_ms > 0) {
-                mcfg.remaining_game_ms = p2c_rem_ms;
-                search::compute_move_time_budget(p2c_rem_ms, cur_emp,
+                mcfg.remaining_game_ms = cur_rem_int;
+                search::compute_move_time_budget(cur_rem_int, cur_emp,
                                                  mcfg.soft_time_limit_ms, mcfg.time_limit_ms, &mcfg);
             }
             const auto mt0 = std::chrono::steady_clock::now();
@@ -628,9 +671,12 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
             const double dt_s = std::chrono::duration<double>(mt1 - mt0).count();
             const double dt_ms = std::chrono::duration<double, std::milli>(mt1 - mt0).count();
             if (engine_game_time_ms > 0) {
-                const int spent_ms = static_cast<int>(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(mt1 - mt0).count());
-                p2c_rem_ms = std::max(5, p2c_rem_ms - spent_ms);
+                p2c_rem_d -= dt_ms;
+                if (forfeit_on_time && p2c_rem_d <= 0.0) {
+                    forfeited = true;
+                    forfeit_diff = -64;
+                }
+                if (p2c_rem_d < 0.0) p2c_rem_d = 0.0;
             }
             if (r.exact_endgame && cur_emp > max_exact_emp) {
                 max_exact_emp = cur_emp;
@@ -663,10 +709,11 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
                 tr.move_ms         = dt_ms;
                 trace_out->push_back(std::move(tr));
             }
+            if (forfeited) break;
             if (!edax.play_move(stm_is_black, sq)) { ok = false; break; }
         } else {
             if (sync_edax_time) {
-                if (!edax.set_time_left(stm_is_black, static_cast<double>(std::max(1, edax_rem_ms)) / 1000.0, 0)) {
+                if (!edax.set_time_left(stm_is_black, std::max(0.001, edax_rem_d / 1000.0), 0)) {
                     ok = false;
                     break;
                 }
@@ -676,9 +723,12 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
             const auto et1 = std::chrono::steady_clock::now();
             const double et_ms = std::chrono::duration<double, std::milli>(et1 - et0).count();
             if (sync_edax_time) {
-                const int spent_ms = static_cast<int>(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(et1 - et0).count());
-                edax_rem_ms = std::max(0, edax_rem_ms - spent_ms);
+                edax_rem_d -= et_ms;
+                if (forfeit_on_time && edax_rem_d <= 0.0) {
+                    forfeited = true;
+                    forfeit_diff = 64;
+                }
+                if (edax_rem_d < 0.0) edax_rem_d = 0.0;
             }
             if (stats != nullptr) {
                 stats->edax_sec   += std::chrono::duration<double>(et1 - et0).count();
@@ -702,6 +752,7 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
                 tr.move_ms      = et_ms;
                 trace_out->push_back(std::move(tr));
             }
+            if (forfeited) break;
         }
 
         b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
@@ -714,7 +765,9 @@ inline int play_single_edax_game(search::SearchEngine<Eval>& engine,
         stats->exact_first_emp_sum += static_cast<uint64_t>(max_exact_emp);
     }
     const int stm_diff = final_disc_diff(b.P, b.O);
-    const int p2c_diff = (stm_is_black == engine_is_black) ? stm_diff : -stm_diff;
+    const int p2c_diff = forfeited
+        ? forfeit_diff
+        : ((stm_is_black == engine_is_black) ? stm_diff : -stm_diff);
     if (trace_out != nullptr) {
         for (size_t i = trace_start_idx; i < trace_out->size(); ++i) {
             (*trace_out)[i].final_p2c_diff = p2c_diff;
@@ -836,7 +889,7 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
                     d_black = play_single_edax_game(
                         engine, edax, op, true, scfg, ok1, p1,
                         cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &pair_stats,
-                        trace_ptr, pid, 0
+                        trace_ptr, pid, 0, cfg.forfeit_on_time
                     );
                     if (!ok1) edax.close();
                 }
@@ -853,7 +906,7 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
                         d_white = play_single_edax_game(
                             engine, edax, op, false, scfg, ok2, p2,
                             cfg.engine_game_time_ms, cfg.edax_game_time_ms, cfg.edax_level, &pair_stats,
-                            trace_ptr, pid, 1
+                            trace_ptr, pid, 1, cfg.forfeit_on_time
                         );
                         if (!ok2) edax.close();
                     }

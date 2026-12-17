@@ -106,6 +106,7 @@ struct SpsaResult {
     int                                        completed_iters  = 0;
     int                                        total_games      = 0;
     bool                                       aborted_early    = false;
+    bool                                       save_ok          = true;
     double                                     elapsed_sec      = 0.0;
     double                                     last_monitor_elo = 0.0;
     std::vector<std::pair<std::string, double>> final_params;
@@ -714,15 +715,21 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
     };
 
     if (!cfg.out_final_params.empty()) {
-        (void)search::save_search_params_file(
-            cfg.out_final_params, build_merged_kvs(res.final_params),
-            "Phase E22-C SPSA final parameters (iters=" + std::to_string(res.completed_iters) + ")");
+        if (!search::save_search_params_file(
+                cfg.out_final_params, build_merged_kvs(res.final_params),
+                "Phase E22-C SPSA final parameters (iters=" + std::to_string(res.completed_iters) + ")")) {
+            std::fprintf(stderr, "Error: failed to save SPSA params to '%s'\n", cfg.out_final_params.c_str());
+            res.save_ok = false;
+        }
     }
     if (!cfg.out_polyak_params.empty()) {
-        (void)search::save_search_params_file(
-            cfg.out_polyak_params, build_merged_kvs(res.polyak_params),
-            "Phase E22-C SPSA Polyak-Ruppert suffix-averaged parameters (iters=" +
-                std::to_string(res.completed_iters) + ")");
+        if (!search::save_search_params_file(
+                cfg.out_polyak_params, build_merged_kvs(res.polyak_params),
+                "Phase E22-C SPSA Polyak-Ruppert suffix-averaged parameters (iters=" +
+                    std::to_string(res.completed_iters) + ")")) {
+            std::fprintf(stderr, "Error: failed to save SPSA params to '%s'\n", cfg.out_polyak_params.c_str());
+            res.save_ok = false;
+        }
     }
 
     const auto t_end = std::chrono::steady_clock::now();

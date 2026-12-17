@@ -3488,6 +3488,82 @@ static void test_search_tm_mpc_7_bugfixes(const std::vector<XotOpening>& opening
     std::printf("[PASS] 7 search/TM/MpcTable bugfixes (hard_frac, crisis cap, stab SCORE_MAX, clear_aux_tt, corr_hist, set_param_eg, CSV)\n");
 }
 
+static void test_spsa_edax_6_bugfixes(const std::vector<XotOpening>& openings) {
+    // 1. EdaxProcess::parse_gtp_response_block: CRLF, diagnostic banners, ID mismatch, '?' error
+    {
+        std::string payload;
+        bool found_gtp = false;
+        CHECK(EdaxProcess::parse_gtp_response_block("= 7 f5\r\n", 7, payload, &found_gtp));
+        CHECK(found_gtp);
+        CHECK(payload.find("f5") != std::string::npos);
+
+        payload.clear();
+        found_gtp = false;
+        const std::string mixed =
+            "=== DEBUG ===\r\n"
+            "*** SEARCH STILL RUNNING ? (0) ***\r\n"
+            "??? weird\r\n"
+            "= 3 d3\r\n";
+        CHECK(EdaxProcess::parse_gtp_response_block(mixed, 3, payload, &found_gtp));
+        CHECK(found_gtp);
+        CHECK(payload.find("d3") != std::string::npos);
+
+        payload.clear();
+        found_gtp = true;
+        const std::string diag_only =
+            "=== BANNER ===\r\n"
+            "*** SEARCH STILL RUNNING ? (0) ***\r\n";
+        CHECK(!EdaxProcess::parse_gtp_response_block(diag_only, 3, payload, &found_gtp));
+        CHECK(!found_gtp);
+
+        found_gtp = false;
+        CHECK(!EdaxProcess::parse_gtp_response_block("= 4 d3\r\n", 3, payload, &found_gtp));
+        CHECK(found_gtp);
+
+        found_gtp = false;
+        CHECK(!EdaxProcess::parse_gtp_response_block("? 3 illegal move\r\n", 3, payload, &found_gtp));
+        CHECK(found_gtp);
+    }
+
+    // 2. run_spsa_tune save_ok detection (unwritable path vs valid path)
+    {
+        p2c::eval::MobilityEval mob_ev;
+        std::vector<XotOpening> train_ops(openings.begin(), openings.begin() + std::min<size_t>(4, openings.size()));
+        p2c::search::SearchConfig def_cfg{};
+        auto specs = make_spsa_group1_specs(def_cfg);
+        if (specs.size() > 1) specs.resize(1);
+
+        SpsaConfig scfg{};
+        scfg.iters               = 1;
+        scfg.pairs_per_iter      = 1;
+        scfg.num_threads         = 1;
+        scfg.tt_mb               = 1;
+        scfg.game_time_ms        = 0;
+        scfg.depth               = 2;
+        scfg.endgame_empties     = 4;
+        scfg.endgame_mpc_empties = 0;
+        scfg.mpc_enabled         = false;
+        scfg.multi_stage_mpc     = false;
+        scfg.static_mpc          = false;
+        scfg.endgame_ladder      = false;
+        scfg.monitor_every       = 0;
+        scfg.verbose             = false;
+
+        scfg.out_final_params = "/tmp/p2c_nonexistent_dir_spsa_test/final.txt";
+        const auto res_bad = run_spsa_tune(mob_ev, nullptr, train_ops, openings, specs, scfg);
+        CHECK(!res_bad.save_ok);
+
+        const std::string good_path = "/tmp/p2c_spsa_save_ok_test.txt";
+        std::remove(good_path.c_str());
+        scfg.out_final_params = good_path;
+        const auto res_good = run_spsa_tune(mob_ev, nullptr, train_ops, openings, specs, scfg);
+        CHECK(res_good.save_ok);
+        std::remove(good_path.c_str());
+    }
+
+    std::printf("[PASS] 6 SPSA / Edax GTP / time-precision bugfixes\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -3528,6 +3604,7 @@ int main() {
     test_phase_e23a_clock_and_borrow();
     test_phase_e24_correction_history(openings);
     test_search_tm_mpc_7_bugfixes(openings);
+    test_spsa_edax_6_bugfixes(openings);
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;
 }
