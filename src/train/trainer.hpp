@@ -2215,12 +2215,8 @@ private:
         if (active_threads == 1) {
             compute_chunk(0);
         } else {
-            std::vector<std::thread> ths;
-            ths.reserve(static_cast<size_t>(active_threads));
-            for (int tid = 0; tid < active_threads; ++tid) {
-                ths.emplace_back(compute_chunk, tid);
-            }
-            for (auto& th : ths) th.join();
+            ensure_pool(active_threads);
+            pool_.ptr->run(compute_chunk);
         }
 
         for (int tid = 0; tid < active_threads; ++tid) {
@@ -3003,12 +2999,8 @@ public:
         if (active_threads == 1) {
             compute_chunk(0);
         } else {
-            std::vector<std::thread> ths;
-            ths.reserve(static_cast<size_t>(active_threads));
-            for (int tid = 0; tid < active_threads; ++tid) {
-                ths.emplace_back(compute_chunk, tid);
-            }
-            for (auto& th : ths) th.join();
+            ensure_pool(active_threads);
+            pool_.ptr->run(compute_chunk);
         }
 
         for (int tid = 0; tid < active_threads; ++tid) {
