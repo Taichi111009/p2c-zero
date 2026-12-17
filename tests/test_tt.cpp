@@ -2,6 +2,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <thread>
 #include <vector>
 
 #include "test_common.hpp"
@@ -528,11 +529,60 @@ static void test_tt_phase_e21b_3plus1_and_depth_weight() {
     std::printf("[PASS] Phase E21-B TT 3+1 Exact protection, 16/4 depth weight & age>=3 Exact decay\n");
 }
 
+static void test_tt_concurrent_same_key_consistency() {
+    TranspositionTable tt = TranspositionTable::with_buckets(16);
+    constexpr int kNumKeys = 8;
+    std::array<uint64_t, kNumKeys> keys{};
+    for (int i = 0; i < kNumKeys; ++i) {
+        keys[static_cast<size_t>(i)] = hash_board(0x11110000ULL + static_cast<uint64_t>(i) * 13ULL,
+                                                  0x22220000ULL + static_cast<uint64_t>(i) * 29ULL);
+    }
+
+    constexpr int kThreads = 4;
+    constexpr int kIters   = 40000;
+    std::vector<std::thread> ths;
+    ths.reserve(kThreads);
+    for (int tid = 0; tid < kThreads; ++tid) {
+        ths.emplace_back([&, tid]() {
+            SplitMix64 rng(0x77C011C000ULL + static_cast<uint64_t>(tid) * 997ULL);
+            for (int it = 0; it < kIters; ++it) {
+                const uint64_t key = keys[static_cast<size_t>(rng.next() % kNumKeys)];
+                if ((it & 1) == 0) {
+                    // Store consistent bounds encoding (lo <= hi), depth in [8..20], valid move
+                    const int16_t base = static_cast<int16_t>(static_cast<int>(rng.next() % 1001ULL) - 500);
+                    const bool is_ex = (it & 4) != 0;
+                    const int16_t lo = is_ex ? base : static_cast<int16_t>(base - 32);
+                    const int16_t hi = is_ex ? base : static_cast<int16_t>(base + 32);
+                    const uint8_t d  = static_cast<uint8_t>(8u + (rng.next() % 13ULL));
+                    const uint8_t mv = static_cast<uint8_t>((rng.next() % 64ULL));
+                    const uint8_t gen = static_cast<uint8_t>((it >> 8) & 0x0Fu);
+                    tt.store(key, d, is_ex, 0u, lo, hi, mv, gen, 2u);
+                } else {
+                    TTData got{};
+                    if (tt.probe(key, got)) {
+                        P2C_CHECK(got.depth >= 8u && got.depth <= 20u);
+                        P2C_CHECK(got.mpc_level == 0u);
+                        P2C_CHECK(got.score_lo <= got.score_hi);
+                        P2C_CHECK(got.best_move < 64u);
+                        if (got.is_exact) {
+                            P2C_CHECK(got.score_lo == got.score_hi);
+                        }
+                    }
+                }
+            }
+        });
+    }
+    for (auto& th : ths) th.join();
+    std::printf("[PASS] 4T concurrent TT same-key store/probe memory-order consistency (%d ops)\n",
+                kThreads * kIters);
+}
+
 int main() {
     test_hash_1m();
     test_hash_dual_basis_rank();
     test_tt_semantics();
     test_tt_phase_e21b_3plus1_and_depth_weight();
+    test_tt_concurrent_same_key_consistency();
     std::printf("All test_tt checks PASSED!\n");
     return 0;
 }

@@ -1985,11 +1985,12 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
             worker_stats.total_nodes += res.nodes;
 
             DcrTraceEntry te{};
-            te.P            = b.P;
-            te.O            = b.O;
-            te.ply          = static_cast<uint8_t>(std::clamp(ply, 0, 59));
-            te.stm_is_black = stm_is_black;
-            te.is_deep      = false;
+            te.P               = b.P;
+            te.O               = b.O;
+            te.ply             = static_cast<uint8_t>(std::clamp(ply, 0, 59));
+            te.stm_is_black    = stm_is_black;
+            te.is_deep         = false;
+            te.offpolicy_after = true;
             trace.push_back(te);
 
             int chosen_sq = res.best_move;
@@ -2364,7 +2365,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     }
 
     if (cfg.use_rgsc && fork_queue != nullptr && !early_aborted) {
-        if (from_prb && has_prb_start_score) {
+        if (from_prb && has_prb_start_score && !use_pool) {
             const float s_fin = static_cast<float>(
                 (prb_start_stm == eg_anchor_stm) ? eg_anchor_diff : -eg_anchor_diff);
             const float r_new = std::abs(static_cast<float>(prb_start_score128) / 128.0f - s_fin);

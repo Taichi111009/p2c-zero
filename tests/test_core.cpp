@@ -467,7 +467,72 @@ static void test_last_flip_and_flip_context_exact() {
         P2C_CHECK(bb::count_last_flip_fast(P1, pos) == ref_p);
         P2C_CHECK(bb::count_last_flip_fast(O1, pos) == ref_o);
     }
-    std::printf("[PASS] count_last_flip_fast, FlipContext/Hybrid, lone_empties_gpr & rbit64 exact across 10k boards\n");
+    // Regression: A1 (bit 0) set in P with opponent-only lo rays (notO & ml == 0)
+    // must not false-flip when ml & P == 0 (verifies non-ARM64 FlipContextHybrid & (ml & P) fix).
+    {
+        auto portable_hybrid_calc_flip = [](uint64_t P, uint64_t O, int sq) noexcept -> uint64_t {
+            const auto& rm = bb::detail::DIRECT_RAY_MASKS[static_cast<size_t>(sq)];
+            const uint64_t notO = ~O;
+            uint64_t f = 0ULL;
+            for (int d = 0; d < 4; ++d) {
+                const uint64_t mh    = rm.hi[d];
+                const uint64_t oh    = mh & notO;
+                const uint64_t out_h = (oh & (~oh + 1ULL)) & P;
+                f |= out_h ? (mh & (out_h - 1ULL)) : 0ULL;
+
+                const uint64_t ml    = rm.lo[d];
+                const uint64_t out_l = (0x8000000000000000ULL >> __builtin_clzll((notO & ml) | 1ULL)) & (ml & P);
+                f |= ml & (0ULL - (out_l << 1));
+            }
+            return f;
+        };
+
+        struct Bit0Case { uint64_t P; uint64_t O; int sq; };
+        const Bit0Case cases[] = {
+            // A1 (bit 0) in P, B1..G1 (bits 1..6) in O, play H1 (sq=7): legal horizontal flip B1..G1, no false vertical/diag flips
+            { (1ULL << 0), 0x000000000000007EULL, 7 },
+            // A1 (bit 0) in P, B1..G1 in O, play H8 (sq=63): A2..A7/B2..G7 empty/O, diag lo ray must NOT false-flip via bit 0
+            { (1ULL << 0), 0x004020100804027EULL, 63 },
+            // A1 (bit 0) in P, A2..A7 (col 0) in O, play A8 (sq=56)
+            { (1ULL << 0), 0x0001010101010100ULL, 56 },
+            // A1 (bit 0) in P, B1..F1 in O, play G1 (sq=6) while col 0/diag have opponent stones from G1..A1? (G1 lo dir hits A1, others don't)
+            { (1ULL << 0), 0x000000000000003EULL, 6 },
+            // A1 (bit 0) in P, opponent-only along B2..G2 (no P on row 1), play H2 (sq=15)
+            { (1ULL << 0), 0x0000000000007E00ULL, 15 },
+            // A1 (bit 0) in P, opponent-only along B1..E1, play F1 (sq=5) with empty/O on other rays
+            { (1ULL << 0) | (1ULL << 63), 0x008040201008041EULL, 5 }
+        };
+        for (const auto& c : cases) {
+            P2C_CHECK((c.P & c.O) == 0ULL);
+            P2C_CHECK(((c.P | c.O) & (1ULL << c.sq)) == 0ULL);
+            const bb::FlipContext fctx(c.P, c.O);
+            const bb::FlipContextHybrid hfctx(c.P, c.O);
+            const uint64_t ref = bb::scalar::calc_flip(c.P, c.O, c.sq);
+            P2C_CHECK(fctx.calc_flip(c.sq) == ref);
+            P2C_CHECK(hfctx.calc_flip_unchecked(c.sq) == ref);
+            P2C_CHECK(bb::calc_flip_unchecked(c.P, c.O, c.sq) == ref);
+            P2C_CHECK(portable_hybrid_calc_flip(c.P, c.O, c.sq) == ref);
+        }
+        // Random boards forced with bit-0 in P and dense O across lo rays
+        for (int iter = 0; iter < 1000; ++iter) {
+            const uint64_t O = (rng.next() | rng.next()) & ~1ULL;
+            const uint64_t P = ((rng.next() & ~O) | 1ULL);
+            const uint64_t emp = ~(P | O);
+            const bb::FlipContext fctx(P, O);
+            const bb::FlipContextHybrid hfctx(P, O);
+            uint64_t e = emp;
+            while (e) {
+                const int sq = bb::ctz(e);
+                e &= e - 1ULL;
+                const uint64_t ref = bb::scalar::calc_flip(P, O, sq);
+                P2C_CHECK(fctx.calc_flip(sq) == ref);
+                P2C_CHECK(hfctx.calc_flip_unchecked(sq) == ref);
+                P2C_CHECK(bb::calc_flip_unchecked(P, O, sq) == ref);
+                P2C_CHECK(portable_hybrid_calc_flip(P, O, sq) == ref);
+            }
+        }
+    }
+    std::printf("[PASS] count_last_flip_fast, FlipContext/Hybrid (incl. bit-0 lo-ray), lone_empties_gpr & rbit64 exact across 10k boards\n");
 }
 
 static void test_compute_parity_exact() {

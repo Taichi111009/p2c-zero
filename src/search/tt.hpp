@@ -254,8 +254,8 @@ private:
                     const uint8_t new_cost = std::max(old.cost, cost_clamped);
                     const uint64_t packed = pack(new_lo, new_hi, d_clamped, is_exact,
                                                  mpc_clamped, new_best, new_sec, g, new_cost);
-                    store_u64<Atomic>(&b.data[w], packed);
-                    store_u64<Atomic>(&b.key_xor_data[w], key ^ packed);
+                    store_u64<Atomic, __ATOMIC_RELAXED>(&b.key_xor_data[w], key ^ packed);
+                    store_u64<Atomic, __ATOMIC_RELEASE>(&b.data[w], packed);
                     return;
                 }
 
@@ -285,8 +285,8 @@ private:
                         const uint64_t packed = pack(old.score_lo, old.score_hi, old.depth,
                                                      old.is_exact, old.mpc_level, move,
                                                      old.second_move, old.gen, old.cost);
-                        store_u64<Atomic>(&b.data[w], packed);
-                        store_u64<Atomic>(&b.key_xor_data[w], key ^ packed);
+                        store_u64<Atomic, __ATOMIC_RELAXED>(&b.key_xor_data[w], key ^ packed);
+                        store_u64<Atomic, __ATOMIC_RELEASE>(&b.data[w], packed);
                     }
                     return;
                 }
@@ -306,8 +306,8 @@ private:
                 const uint8_t new_cost = std::max(old.cost, cost_clamped);
                 const uint64_t packed = pack(lo, hi, d_clamped, is_exact,
                                              mpc_clamped, new_best, new_sec, g, new_cost);
-                store_u64<Atomic>(&b.data[w], packed);
-                store_u64<Atomic>(&b.key_xor_data[w], key ^ packed);
+                store_u64<Atomic, __ATOMIC_RELAXED>(&b.key_xor_data[w], key ^ packed);
+                store_u64<Atomic, __ATOMIC_RELEASE>(&b.data[w], packed);
                 return;
             }
         }

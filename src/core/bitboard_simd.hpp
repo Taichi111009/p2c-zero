@@ -593,7 +593,7 @@ inline int count_last_flip_fast(uint64_t P, int pos) noexcept {
         const uint64_t out_l = (0x8000000000000000ULL >> __builtin_clzll(mpl | 1ULL)) & mpl;
         f_lo |= ml & (0ULL - (out_l << 1));
     }
-    return popcount(f_hi) + popcount(f_lo);
+    return popcount(f_hi | f_lo);
 #endif
 }
 
@@ -708,7 +708,7 @@ struct FlipContextHybrid {
             f |= out_h ? (mh & (out_h - 1ULL)) : 0ULL;
 
             const uint64_t ml    = rm.lo[d];
-            const uint64_t out_l = (0x8000000000000000ULL >> __builtin_clzll((notO & ml) | 1ULL)) & P;
+            const uint64_t out_l = (0x8000000000000000ULL >> __builtin_clzll((notO & ml) | 1ULL)) & (ml & P);
             f |= ml & (0ULL - (out_l << 1));
         }
         return f;
