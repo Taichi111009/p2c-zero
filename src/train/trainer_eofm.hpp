@@ -2734,10 +2734,12 @@ private:
         const int num_shards = 4;
         auto run_shard = [&](int sh) {
             ShardReduceWork& sw = shard_work_.shards[static_cast<size_t>(sh)];
-            auto reduce_sharded_stamp = [&](auto member, size_t param_sz) -> uint32_t {
-                if (sw.stamps.size() < param_sz) {
-                    sw.stamps.assign(param_sz, 0u);
-                    sw.acc.assign(param_sz, 0.0);
+            auto reduce_sharded_stamp = [&](auto member, uint32_t stage_N, int num_lvls) -> uint32_t {
+                const uint32_t shard_stride = (stage_N + 3u) >> 2;
+                const size_t slot_sz = static_cast<size_t>(num_lvls) * static_cast<size_t>(shard_stride);
+                if (sw.stamps.size() < slot_sz) {
+                    sw.stamps.assign(slot_sz, 0u);
+                    sw.acc.assign(slot_sz, 0.0);
                     sw.stamp_gen = 0u;
                 }
                 if (++sw.stamp_gen == 0u) {
@@ -2746,31 +2748,30 @@ private:
                 }
                 const uint32_t gen = sw.stamp_gen;
                 sw.touched.clear();
+                sw.touched_slot.clear();
                 const size_t shu = static_cast<size_t>(sh);
-                for (int t = 0; t < active_threads; ++t) {
-                    for (const auto& kv : (work_[static_cast<size_t>(t)].*member)[shu]) {
-                        const uint32_t k = kv.key;
-                        if (sw.stamps[k] != gen) {
-                            sw.stamps[k] = gen;
-                            sw.acc[k] = static_cast<double>(kv.val);
+                auto accum_vec = [&](const std::vector<SparseKV>& vec) {
+                    for (const auto& kv : vec) {
+                        const uint32_t k    = kv.key;
+                        const uint32_t st   = k / stage_N;
+                        const uint32_t cid  = k - st * stage_N;
+                        const uint32_t slot = st * shard_stride + (cid >> 2);
+                        if (sw.stamps[slot] != gen) {
+                            sw.stamps[slot] = gen;
+                            sw.acc[slot]    = static_cast<double>(kv.val);
                             sw.touched.push_back(k);
+                            sw.touched_slot.push_back(slot);
                         } else {
-                            sw.acc[k] += static_cast<double>(kv.val);
+                            sw.acc[slot] += static_cast<double>(kv.val);
                         }
                     }
+                };
+                for (int t = 0; t < active_threads; ++t) {
+                    accum_vec((work_[static_cast<size_t>(t)].*member)[shu]);
                 }
                 if (has_pairs) {
                     for (int t = 0; t < active_threads; ++t) {
-                        for (const auto& kv : (pair_work_[static_cast<size_t>(t)].*member)[shu]) {
-                            const uint32_t k = kv.key;
-                            if (sw.stamps[k] != gen) {
-                                sw.stamps[k] = gen;
-                                sw.acc[k] = static_cast<double>(kv.val);
-                                sw.touched.push_back(k);
-                            } else {
-                                sw.acc[k] += static_cast<double>(kv.val);
-                            }
-                        }
+                        accum_vec((pair_work_[static_cast<size_t>(t)].*member)[shu]);
                     }
                 }
                 return gen;
@@ -2811,14 +2812,15 @@ private:
                                               std::vector<float>& param, std::vector<float>& m_vec, std::vector<float>& v_vec,
                                               std::vector<uint16_t>& t_vec,
                                               float smooth_alpha, float max_abs, double fixed_wd) {
-                (void)reduce_sharded_stamp(member, param.size());
+                (void)reduce_sharded_stamp(member, stage_N, num_lvls);
                 if (sw.touched.empty()) return;
                 const bool do_smooth = (smooth_alpha > 0.0f && num_lvls > 1);
                 if (do_smooth) precompute_nbrs(stage_N, num_lvls, smooth_alpha, param);
                 const size_t tn = sw.touched.size();
                 for (size_t idx = 0; idx < tn; ++idx) {
-                    const uint32_t k = sw.touched[idx];
-                    const float g    = static_cast<float>(sw.acc[k]);
+                    const uint32_t k    = sw.touched[idx];
+                    const uint32_t slot = sw.touched_slot[idx];
+                    const float g       = static_cast<float>(sw.acc[slot]);
                     if (t_vec[k] < 65535u) ++t_vec[k];
                     const uint16_t tc = t_vec[k];
                     float& mp = m_vec[k];
@@ -2841,16 +2843,17 @@ private:
                                              std::vector<uint16_t>& t_vec,
                                              float smooth_alpha, double base_wd) {
                 const uint32_t stage_N = gz_N * 6u;
-                (void)reduce_sharded_stamp(member, param.size());
+                (void)reduce_sharded_stamp(member, stage_N, num_lvls);
                 if (sw.touched.empty()) return;
                 const bool do_smooth = (smooth_alpha > 0.0f && num_lvls > 1);
                 if (do_smooth) precompute_nbrs(stage_N, num_lvls, smooth_alpha, param);
                 constexpr double kArdMult[6] = {1.0, 1.0, 1.0, 1.5, 2.0, 2.5};
                 const size_t tn = sw.touched.size();
                 for (size_t idx = 0; idx < tn; ++idx) {
-                    const uint32_t k = sw.touched[idx];
-                    const uint32_t d = k % 6u;
-                    const float g = static_cast<float>(sw.acc[k]);
+                    const uint32_t k    = sw.touched[idx];
+                    const uint32_t slot = sw.touched_slot[idx];
+                    const uint32_t d    = k % 6u;
+                    const float g       = static_cast<float>(sw.acc[slot]);
                     if (t_vec[k] < 65535u) ++t_vec[k];
                     const uint16_t tc = t_vec[k];
                     float& mp = m_vec[k];
@@ -3005,6 +3008,7 @@ private:
         std::vector<uint32_t> stamps;
         std::vector<double>   acc;
         std::vector<uint32_t> touched;
+        std::vector<uint32_t> touched_slot;
         std::vector<float>    avg_nbr;
         std::vector<uint8_t>  has_nbr;
         uint32_t              stamp_gen = 0u;

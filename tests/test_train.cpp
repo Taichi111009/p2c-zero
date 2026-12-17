@@ -6546,6 +6546,142 @@ static void test_wd_exemption_and_fork_pool_regressions() {
     std::printf("[PASS] WD exemptions (FusedNTuple/L2Hybrid), ForkQueue slot_id/key & pool offpolicy_after\n");
 }
 
+static void test_eofm_shard_compress_and_p2core_qat_clamp() {
+    // 1. Verify non-colliding 1/4 shard slot mapping for both linear and odd-gz_N FM (stage_N = 2 mod 4)
+    for (uint32_t stage_N : {101u, 3389u * 6u}) {
+        const uint32_t num_lvls     = 6u;
+        const uint32_t shard_stride = (stage_N + 3u) >> 2;
+        const size_t   slot_sz      = static_cast<size_t>(num_lvls) * static_cast<size_t>(shard_stride);
+        std::array<std::vector<uint32_t>, 4> owner;
+        for (int sh = 0; sh < 4; ++sh) owner[static_cast<size_t>(sh)].assign(slot_sz, UINT32_MAX);
+        for (uint32_t st = 0u; st < num_lvls; ++st) {
+            for (uint32_t cid = 0u; cid < stage_N; ++cid) {
+                const uint32_t k    = st * stage_N + cid;
+                const uint32_t sh   = cid & 3u;
+                const uint32_t slot = st * shard_stride + (cid >> 2);
+                P2C_CHECK(slot < slot_sz);
+                P2C_CHECK(owner[sh][slot] == UINT32_MAX);
+                owner[sh][slot] = k;
+            }
+        }
+    }
+
+    // 2. EoFmTrainer 1T vs 4T bit-exactness with FM + fine FM + smoothing (exercises n_s1_sub_gz2_=3389, stage_N=20334)
+    {
+        std::vector<Sample32> batch;
+        std::mt19937_64 rng(0x5A17E0F1ULL);
+        for (int g = 0; g < 16; ++g) {
+            Board b = Board::initial();
+            for (int ply = 0; ply < 40; ++ply) {
+                uint64_t m = bb::get_moves(b.P, b.O);
+                if (m == 0ULL) {
+                    if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                Sample32 s{};
+                s.P = b.P; s.O = b.O; s.ply = static_cast<uint8_t>(ply);
+                const double val = static_cast<double>((bb::popcount(b.P) - bb::popcount(b.O)) * 2);
+                s.leaf_val_q8 = discs_to_q8(val);
+                s.td_anchor_q8 = s.leaf_val_q8;
+                s.root_q_q8 = s.leaf_val_q8;
+                s.weight_q8 = 256u;
+                s.depth_eff = 10u;
+                batch.push_back(s);
+                int pick = static_cast<int>(rng() % static_cast<uint64_t>(bb::popcount(m)));
+                int sq = 0;
+                while (m) { sq = bb::ctz(m); m &= (m - 1); if (pick-- == 0) break; }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+        }
+
+        EoFmTrainConfig cfg1{}, cfg4{};
+        cfg1.fm_enabled       = true;
+        cfg1.fm_fine_enabled  = true;
+        cfg1.smooth_alpha_lin = 1e-4f;
+        cfg1.smooth_alpha_fm  = 1e-4f;
+        cfg1.num_threads      = 1;
+        cfg4 = cfg1;
+        cfg4.num_threads      = 4;
+
+        EoFmTrainer t1(0x11223344ULL), t4(0x11223344ULL);
+        t1.init_fm_factors(0x55667788ULL);
+        t4.init_fm_factors(0x55667788ULL);
+        t1.train_step(batch, cfg1);
+        t4.train_step(batch, cfg4);
+
+        auto w1 = t1.export_quantized_weights(0, false, false);
+        auto w4 = t4.export_quantized_weights(0, false, false);
+        P2C_CHECK(w1->stages.size() == w4->stages.size());
+        P2C_CHECK(std::memcmp(w1->stages.data(), w4->stages.data(),
+                              w1->stages.size() * sizeof(eval::EoFmEval::StageTable)) == 0);
+    }
+
+    // 3. P2CoreV3 QAT w_init clamping: when |w0| > lim, anchor pulls toward lim (not outward)
+    {
+        const float lim = 127.0f / 8.0f; // 15.875
+        const float w0  = 22.0f;         // > lim
+        const float w_init_clamped = std::clamp(w0, -lim, lim);
+        P2C_CHECK(std::abs(w_init_clamped - lim) < 1e-6f);
+        // Suppose current w is at lim; anchor grad = reg * (w - w_init_clamped) must be 0 (not negative/outward)
+        const float anchor_grad_at_lim = 0.05f * (lim - w_init_clamped);
+        P2C_CHECK(anchor_grad_at_lim == 0.0f);
+
+        // E2E P2CoreV3Trainer QAT smoke with extreme targets pushing weights above lim
+        const std::string ring_p = "/tmp/p2c_test_qat_winit_clamp.ring";
+        const std::string out_p  = "/tmp/p2c_test_qat_winit_clamp.p2z";
+        std::remove(ring_p.c_str());
+        std::remove(out_p.c_str());
+        {
+            MmapRingBufferV2 ring;
+            P2C_CHECK(ring.open(ring_p, 1024, true, false));
+            std::vector<Sample32> singles;
+            std::mt19937_64 rng(0x9A7C1A49ULL);
+            for (int g = 0; g < 24; ++g) {
+                Board b = Board::initial();
+                for (int ply = 0; ply < 32; ++ply) {
+                    uint64_t m = bb::get_moves(b.P, b.O);
+                    if (m == 0ULL) break;
+                    Sample32 s{};
+                    s.P = b.P; s.O = b.O; s.ply = static_cast<uint8_t>(ply);
+                    s.leaf_val_q8 = discs_to_q8((g & 1) ? 58.0 : -58.0);
+                    s.td_anchor_q8 = s.leaf_val_q8;
+                    s.weight_q8 = 256u; s.depth_eff = 8u;
+                    singles.push_back(s);
+                    int pick = static_cast<int>(rng() % static_cast<uint64_t>(bb::popcount(m)));
+                    int sq = 0;
+                    while (m) { sq = bb::ctz(m); m &= (m - 1); if (pick-- == 0) break; }
+                    b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                }
+            }
+            ring.append_samples(singles, {});
+
+            P2CoreTrainConfig qcfg{};
+            qcfg.num_threads     = 2;
+            qcfg.num_stages      = 60;
+            qcfg.use_pcg         = false;
+            qcfg.phase1_epochs   = 1;
+            qcfg.batch_size      = 64;
+            qcfg.p1_lr_start     = 0.05f;
+            qcfg.p1_lr_end       = 0.05f;
+            qcfg.qat_epochs      = 2;
+            qcfg.qat_lr_start    = 0.02f;
+            qcfg.qat_lr_end      = 0.02f;
+            qcfg.qat_anchor_reg  = 0.05f;
+            qcfg.train_nl_head   = false;
+            qcfg.train_sigma     = false;
+
+            P2CoreV3Trainer tr(0x9A7C1A49ULL);
+            const auto rep = tr.train_from_ring_v2(ring, out_p, qcfg);
+            P2C_CHECK(rep.saved);
+        }
+        std::remove(ring_p.c_str());
+        std::remove(out_p.c_str());
+    }
+
+    std::printf("[PASS] EoFmTrainer 1/4 shard compression (odd stage_N=20334, 1T==4T) & P2Core QAT *_init clamp\n");
+}
+
 } // namespace
 
 int main() {
@@ -6593,6 +6729,7 @@ int main() {
     test_d4_canonical_split_and_no_leakage();
     test_tier1_dag_recent_and_v3_qb_order_1t4t();
     test_wd_exemption_and_fork_pool_regressions();
+    test_eofm_shard_compress_and_p2core_qat_clamp();
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }

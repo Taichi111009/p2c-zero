@@ -5047,34 +5047,34 @@ public:
                             for (uint32_t cid = 0u; cid < C_c; ++cid) {
                                 const float w0 = src.w[canon_rep[cid]];
                                 qs.w_canon[cid] = w0;
-                                qs.w_init[cid]  = w0;
                                 const int8_t g = canon_grp[cid];
                                 const float Q   = (g < 0) ? 1024.0f : qs.Q_grp[g];
                                 const float lim = (g < 0) ? 31.5f   : qs.lim_grp[g];
-                                qs.w_fq[cid] = fake_quant(w0, Q, lim);
+                                qs.w_init[cid] = std::clamp(w0, -lim, lim);
+                                qs.w_fq[cid]   = fake_quant(w0, Q, lim);
                             }
                             for (int i = 0; i < kSurplusStates; ++i) {
                                 const float v = src.surplus[static_cast<size_t>(i)];
                                 qs.surplus[static_cast<size_t>(i)]      = v;
-                                qs.surplus_init[static_cast<size_t>(i)] = v;
+                                qs.surplus_init[static_cast<size_t>(i)] = std::clamp(v, -31.5f, 31.5f);
                                 qs.surplus_fq[static_cast<size_t>(i)]   = fake_quant(v, 1024.0f, 31.5f);
                             }
                             for (int i = 0; i < kParityStates; ++i) {
                                 const float v = src.parity[static_cast<size_t>(kParityCanon[static_cast<size_t>(i)])];
                                 qs.parity[static_cast<size_t>(i)]      = v;
-                                qs.parity_init[static_cast<size_t>(i)] = v;
+                                qs.parity_init[static_cast<size_t>(i)] = std::clamp(v, -31.5f, 31.5f);
                                 qs.parity_fq[static_cast<size_t>(i)]   = fake_quant(v, 1024.0f, 31.5f);
                             }
                             for (int i = 0; i < kPotMobStates; ++i) {
                                 const float v = src.potmob[static_cast<size_t>(i)];
                                 qs.potmob[static_cast<size_t>(i)]      = v;
-                                qs.potmob_init[static_cast<size_t>(i)] = v;
+                                qs.potmob_init[static_cast<size_t>(i)] = std::clamp(v, -31.5f, 31.5f);
                                 qs.potmob_fq[static_cast<size_t>(i)]   = fake_quant(v, 1024.0f, 31.5f);
                             }
                             for (int i = 0; i < kEdgeStabStates; ++i) {
                                 const float v = src.estab[static_cast<size_t>(i)];
                                 qs.estab[static_cast<size_t>(i)]      = v;
-                                qs.estab_init[static_cast<size_t>(i)] = v;
+                                qs.estab_init[static_cast<size_t>(i)] = std::clamp(v, -31.5f, 31.5f);
                                 qs.estab_fq[static_cast<size_t>(i)]   = fake_quant(v, 1024.0f, 31.5f);
                             }
                             qs.bias      = src.bias;
