@@ -3018,7 +3018,7 @@ private:
                 best_sq = mv.sq;
                 if (best > alpha) {
                     alpha = best;
-                    if (alpha >= beta) {
+                    if (alpha >= beta || best >= SCORE_MAX) {
                         beta_cut = true;
                         break;
                     }
@@ -4698,7 +4698,7 @@ private:
                 best_sq = sq8;
                 if (best > alpha) {
                     alpha = best;
-                    if (alpha >= beta) {
+                    if (alpha >= beta || best >= SCORE_MAX) {
                         ts.update_killer(ply, sq8);
                         ts.update_history(ply, sq8, depth, true);
                         for (int fi = 0; fi < num_failed; ++fi) {

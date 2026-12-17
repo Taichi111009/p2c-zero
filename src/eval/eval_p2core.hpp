@@ -143,7 +143,8 @@ public:
         0u, 0u, 0u, 0u, 6561u, 26244u, 0u, 0u
     };
     static constexpr uint8_t kV3FlagStageShifts = 1u; // P2CoreHeader::reserved[0] bit 0
-    static constexpr uint8_t kV3FlagFoldedFm    = 2u; // P2CoreHeader::reserved[0] bit 1
+    static constexpr uint8_t kV3FlagFoldedFm    = 2u; // P2CoreHeader::reserved[0] bit 1 (k=16)
+    static constexpr uint8_t kV3FlagFoldedFm8   = 4u; // P2CoreHeader::reserved[0] bit 2 (k=8)
     static constexpr int     kFmRank            = 16; // k = 16 (2 NEON int16x8_t regs)
     static constexpr int     kFmNumTypes        = 5;  // T0(Edge8), T3(Corner8), T7(Line2), T10(Diag8), T11(Center2x4)
     static constexpr int     kFmStatesPerType   = 6561; // 3^8
@@ -269,20 +270,26 @@ public:
     };
     static_assert(sizeof(VarStageTable) % 64 == 0, "P2CoreEvalBase::VarStageTable must be 64-byte aligned");
 
-    struct alignas(64) FoldedFmTable {
-        int8_t   v_pat[kFmNumTypes][kFmStatesPerType][kFmRank]{}; // 524,880 B (512.58 KiB)
-        int8_t   v_surplus[kSurplusStates][kFmRank]{};            //   1,040 B
-        int8_t   v_parity[kParityStates][kFmRank]{};              //     256 B
-        int8_t   v_potmob[kPotMobStates][kFmRank]{};              //   1,040 B
-        int8_t   v_estab[kEdgeStabStates][kFmRank]{};             //     528 B
-        int16_t  alpha[kMaxStages][kFmRank]{};                    //   1,920 B (Q10, clamped [-4096, 4096])
-        int16_t  fm_bias[kMaxStages][kFmRank]{};                  //   1,920 B (Q6 = 64, clamped [-1024, 1024])
-        uint8_t  stage_enabled[kMaxStages]{};                     //      60 B (0/1 per stage)
-        uint8_t  enabled = 0u;                                    //       1 B (global enable)
-        uint8_t  pad[3]{};                                        // pad to exact 64B multiple (531,648 B)
+    template <int Rank>
+    struct alignas(64) FoldedFmTableT {
+        static constexpr int kRank = Rank;
+        int8_t   v_pat[kFmNumTypes][kFmStatesPerType][Rank]{};
+        int8_t   v_surplus[kSurplusStates][Rank]{};
+        int8_t   v_parity[kParityStates][Rank]{};
+        int8_t   v_potmob[kPotMobStates][Rank]{};
+        int8_t   v_estab[kEdgeStabStates][Rank]{};
+        int16_t  alpha[kMaxStages][Rank]{};
+        int16_t  fm_bias[kMaxStages][Rank]{};
+        uint8_t  stage_enabled[kMaxStages]{};
+        uint8_t  enabled = 0u;
+        uint8_t  pad[3]{};
     };
+    using FoldedFmTable  = FoldedFmTableT<16>;
+    using FoldedFmTable8 = FoldedFmTableT<8>;
     static_assert(sizeof(FoldedFmTable) == 531648 && sizeof(FoldedFmTable) % 64 == 0,
-                  "FoldedFmTable must be 531,648 bytes (64-byte aligned)");
+                  "FoldedFmTable(k=16) must be 531,648 bytes (64-byte aligned)");
+    static_assert(sizeof(FoldedFmTable8) == 265856 && sizeof(FoldedFmTable8) % 64 == 0,
+                  "FoldedFmTable8(k=8) must be 265,856 bytes (64-byte aligned)");
 
     struct alignas(8) P2CoreHeader {
         char     magic[8];        // "P2CORE64"
@@ -375,12 +382,13 @@ public:
         return tbls;
     }
 
-    static void symmetrize_folded_fm(FoldedFmTable& fm) {
+    template <int Rank>
+    static void symmetrize_folded_fm(FoldedFmTableT<Rank>& fm) {
         static constexpr uint8_t kParityCanon[kParityStates] = {
             0, 1, 1, 3, 1, 5, 3, 7, 1, 3, 5, 7, 3, 7, 7, 15
         };
         const auto& canon8 = fm_canon8_tables();
-        std::vector<int32_t> sum(static_cast<size_t>(kFmStatesPerType) * kFmRank, 0);
+        std::vector<int32_t> sum(static_cast<size_t>(kFmStatesPerType) * Rank, 0);
         std::vector<uint32_t> cnt(static_cast<size_t>(kFmStatesPerType), 0u);
         for (int ft = 0; ft < kFmNumTypes; ++ft) {
             std::fill(sum.begin(), sum.end(), 0);
@@ -388,30 +396,30 @@ public:
             for (int s = 0; s < kFmStatesPerType; ++s) {
                 const uint16_t c = canon8[static_cast<size_t>(ft)][static_cast<size_t>(s)];
                 ++cnt[c];
-                for (int f = 0; f < kFmRank; ++f) {
-                    sum[static_cast<size_t>(c) * kFmRank + f] += fm.v_pat[ft][s][f];
+                for (int f = 0; f < Rank; ++f) {
+                    sum[static_cast<size_t>(c) * Rank + f] += fm.v_pat[ft][s][f];
                 }
             }
             for (int s = 0; s < kFmStatesPerType; ++s) {
                 const uint16_t c = canon8[static_cast<size_t>(ft)][static_cast<size_t>(s)];
                 const double inv = 1.0 / static_cast<double>(cnt[c]);
-                for (int f = 0; f < kFmRank; ++f) {
-                    const long avg = std::lround(static_cast<double>(sum[static_cast<size_t>(c) * kFmRank + f]) * inv);
+                for (int f = 0; f < Rank; ++f) {
+                    const long avg = std::lround(static_cast<double>(sum[static_cast<size_t>(c) * Rank + f]) * inv);
                     fm.v_pat[ft][s][f] = static_cast<int8_t>(std::clamp<long>(avg, -127L, 127L));
                 }
             }
         }
-        int32_t p_sum[kParityStates][kFmRank]{};
+        int32_t p_sum[kParityStates][Rank]{};
         uint32_t p_cnt[kParityStates]{};
         for (int m = 0; m < kParityStates; ++m) {
             const uint8_t c = kParityCanon[m];
             ++p_cnt[c];
-            for (int f = 0; f < kFmRank; ++f) p_sum[c][f] += fm.v_parity[m][f];
+            for (int f = 0; f < Rank; ++f) p_sum[c][f] += fm.v_parity[m][f];
         }
         for (int m = 0; m < kParityStates; ++m) {
             const uint8_t c = kParityCanon[m];
             const double inv = 1.0 / static_cast<double>(p_cnt[c]);
-            for (int f = 0; f < kFmRank; ++f) {
+            for (int f = 0; f < Rank; ++f) {
                 const long avg = std::lround(static_cast<double>(p_sum[c][f]) * inv);
                 fm.v_parity[m][f] = static_cast<int8_t>(std::clamp<long>(avg, -127L, 127L));
             }
@@ -422,6 +430,7 @@ public:
         HugePageBuffer<StageTable> stages;
         HugePageBuffer<VarStageTable> var_stages;
         HugePageBuffer<FoldedFmTable> fm_table;
+        HugePageBuffer<FoldedFmTable8> fm_table8;
 
         explicit Weights(int n_stages = kDefaultStages) {
             const int ns = (n_stages == kMaxStages) ? kMaxStages : kDefaultStages;
@@ -435,15 +444,28 @@ public:
             return static_cast<int>(stages.size());
         }
 
-        bool has_folded_fm() const noexcept {
+        bool has_folded_fm16() const noexcept {
             return PatternVer == 3 && !fm_table.empty() && fm_table[0].enabled != 0u;
+        }
+
+        bool has_folded_fm8() const noexcept {
+            return PatternVer == 3 && !fm_table8.empty() && fm_table8[0].enabled != 0u;
+        }
+
+        bool has_folded_fm() const noexcept {
+            return has_folded_fm16() || has_folded_fm8();
+        }
+
+        int fm_rank() const noexcept {
+            return has_folded_fm8() ? 8 : (has_folded_fm16() ? 16 : 0);
         }
 
         size_t memory_bytes() const noexcept {
             if constexpr (PatternVer >= 2) {
                 return stages.size() * sizeof(StageTable)
                      + var_stages.size() * sizeof(VarStageTable)
-                     + fm_table.size() * sizeof(FoldedFmTable);
+                     + fm_table.size() * sizeof(FoldedFmTable)
+                     + fm_table8.size() * sizeof(FoldedFmTable8);
             } else {
                 return stages.size() * sizeof(StageTable);
             }
@@ -595,6 +617,9 @@ public:
                 if (!fm_table.empty()) {
                     symmetrize_folded_fm(fm_table[0]);
                 }
+                if (!fm_table8.empty()) {
+                    symmetrize_folded_fm(fm_table8[0]);
+                }
             }
         }
 
@@ -611,11 +636,15 @@ public:
                 payload += var_bytes;
                 csum = p2core_fnv1a64_update(csum, var_stages.data(), static_cast<size_t>(var_bytes));
             }
-            const bool save_fm = has_folded_fm();
+            const bool save_fm16 = has_folded_fm16();
+            const bool save_fm8  = !save_fm16 && has_folded_fm8();
             if constexpr (PatternVer == 3) {
-                if (save_fm) {
+                if (save_fm16) {
                     payload += sizeof(FoldedFmTable);
                     csum = p2core_fnv1a64_update(csum, fm_table.data(), sizeof(FoldedFmTable));
+                } else if (save_fm8) {
+                    payload += sizeof(FoldedFmTable8);
+                    csum = p2core_fnv1a64_update(csum, fm_table8.data(), sizeof(FoldedFmTable8));
                 }
             }
 
@@ -629,7 +658,8 @@ public:
             hdr.checksum_fnv1a64 = csum;
             if constexpr (PatternVer == 3) {
                 hdr.reserved[0] |= kV3FlagStageShifts;
-                if (save_fm) hdr.reserved[0] |= kV3FlagFoldedFm;
+                if (save_fm16)     hdr.reserved[0] |= kV3FlagFoldedFm;
+                else if (save_fm8) hdr.reserved[0] |= kV3FlagFoldedFm8;
             }
 
             struct FileCloser {
@@ -645,8 +675,10 @@ public:
                 ok = ok && (std::fwrite(var_stages.data(), sizeof(VarStageTable), static_cast<size_t>(n_stages), fp.get()) == static_cast<size_t>(n_stages));
             }
             if constexpr (PatternVer == 3) {
-                if (save_fm) {
+                if (save_fm16) {
                     ok = ok && (std::fwrite(fm_table.data(), sizeof(FoldedFmTable), 1, fp.get()) == 1);
+                } else if (save_fm8) {
+                    ok = ok && (std::fwrite(fm_table8.data(), sizeof(FoldedFmTable8), 1, fp.get()) == 1);
                 }
             }
             return ok;
@@ -672,14 +704,17 @@ public:
                 hdr.var_states != static_cast<uint32_t>(kVarStates)) {
                 return false;
             }
-            const bool has_fm = (PatternVer == 3) && ((hdr.reserved[0] & kV3FlagFoldedFm) != 0u);
+            const bool has_fm16 = (PatternVer == 3) && ((hdr.reserved[0] & kV3FlagFoldedFm) != 0u);
+            const bool has_fm8  = (PatternVer == 3) && ((hdr.reserved[0] & kV3FlagFoldedFm8) != 0u);
+            if (has_fm16 && has_fm8) return false;
             const uint64_t stages_bytes = static_cast<uint64_t>(hdr.num_stages) * sizeof(StageTable);
             uint64_t expected_payload = stages_bytes;
             if constexpr (PatternVer >= 2) {
                 expected_payload += static_cast<uint64_t>(hdr.num_stages) * sizeof(VarStageTable);
             }
             if constexpr (PatternVer == 3) {
-                if (has_fm) expected_payload += sizeof(FoldedFmTable);
+                if (has_fm16)     expected_payload += sizeof(FoldedFmTable);
+                else if (has_fm8) expected_payload += sizeof(FoldedFmTable8);
             }
             if (hdr.payload_bytes != expected_payload) {
                 return false;
@@ -698,14 +733,21 @@ public:
                 const uint64_t var_bytes = static_cast<uint64_t>(hdr.num_stages) * sizeof(VarStageTable);
                 csum = p2core_fnv1a64_update(csum, tmp_v.data(), static_cast<size_t>(var_bytes));
 
-                HugePageBuffer<FoldedFmTable> tmp_fm;
+                HugePageBuffer<FoldedFmTable> tmp_fm16;
+                HugePageBuffer<FoldedFmTable8> tmp_fm8;
                 if constexpr (PatternVer == 3) {
-                    if (has_fm) {
-                        tmp_fm.resize(1);
-                        if (std::fread(tmp_fm.data(), sizeof(FoldedFmTable), 1, fp.get()) != 1) {
+                    if (has_fm16) {
+                        tmp_fm16.resize(1);
+                        if (std::fread(tmp_fm16.data(), sizeof(FoldedFmTable), 1, fp.get()) != 1) {
                             return false;
                         }
-                        csum = p2core_fnv1a64_update(csum, tmp_fm.data(), sizeof(FoldedFmTable));
+                        csum = p2core_fnv1a64_update(csum, tmp_fm16.data(), sizeof(FoldedFmTable));
+                    } else if (has_fm8) {
+                        tmp_fm8.resize(1);
+                        if (std::fread(tmp_fm8.data(), sizeof(FoldedFmTable8), 1, fp.get()) != 1) {
+                            return false;
+                        }
+                        csum = p2core_fnv1a64_update(csum, tmp_fm8.data(), sizeof(FoldedFmTable8));
                     }
                 }
                 fp.reset();
@@ -732,28 +774,36 @@ public:
                             if (!std::isfinite(tmp[st].qb_w[j])) return false;
                         }
                     }
-                    if (has_fm) {
-                        const auto& fm = tmp_fm[0];
+                    auto validate_fm = [](const auto& fm) noexcept -> bool {
                         for (int st = 0; st < kMaxStages; ++st) {
-                            for (int f = 0; f < kFmRank; ++f) {
+                            for (int f = 0; f < fm.kRank; ++f) {
                                 if (fm.alpha[st][f] < -4096 || fm.alpha[st][f] > 4096) return false;
                                 if (fm.fm_bias[st][f] < -1024 || fm.fm_bias[st][f] > 1024) return false;
                             }
                         }
-                    }
+                        return true;
+                    };
+                    if (has_fm16 && !validate_fm(tmp_fm16[0])) return false;
+                    if (has_fm8  && !validate_fm(tmp_fm8[0]))  return false;
                 }
                 stages     = std::move(tmp);
                 var_stages = std::move(tmp_v);
-                if (has_fm) {
-                    fm_table = std::move(tmp_fm);
+                if (has_fm16) {
+                    fm_table = std::move(tmp_fm16);
+                    fm_table8.clear();
+                } else if (has_fm8) {
+                    fm_table8 = std::move(tmp_fm8);
+                    fm_table.clear();
                 } else {
                     fm_table.clear();
+                    fm_table8.clear();
                 }
             } else {
                 fp.reset();
                 if (csum != hdr.checksum_fnv1a64) return false;
                 stages = std::move(tmp);
                 fm_table.clear();
+                fm_table8.clear();
             }
             return true;
         }
@@ -1145,7 +1195,8 @@ public:
         return static_cast<int32_t>(std::lround(res * 1024.0));
     }
 
-    static inline int32_t eval_folded_fm_q3_from_eff(const FoldedFmTable& fm,
+    template <int Rank>
+    static inline int32_t eval_folded_fm_q3_from_eff(const FoldedFmTableT<Rank>& fm,
                                                       int st,
                                                       const uint16_t eff[kNumPatterns],
                                                       uint8_t disc_p,
@@ -1153,11 +1204,11 @@ public:
                                                       uint8_t pot_idx,
                                                       uint8_t stab_idx) noexcept {
         if (fm.stage_enabled[st] == 0u) return 0;
-        int16_t S[kFmRank];
-        for (int f = 0; f < kFmRank; ++f) S[f] = fm.fm_bias[st][f];
+        int16_t S[Rank];
+        for (int f = 0; f < Rank; ++f) S[f] = fm.fm_bias[st][f];
 
         auto add_vec = [&](const int8_t* ptr) noexcept {
-            for (int f = 0; f < kFmRank; ++f) S[f] = static_cast<int16_t>(S[f] + ptr[f]);
+            for (int f = 0; f < Rank; ++f) S[f] = static_cast<int16_t>(S[f] + ptr[f]);
         };
         for (int p = 0;  p < 4;  ++p) add_vec(fm.v_pat[0][fast_mod_6561(eff[p])]);
         for (int p = 12; p < 16; ++p) add_vec(fm.v_pat[1][fast_mod_6561(eff[p])]);
@@ -1170,7 +1221,7 @@ public:
         add_vec(fm.v_estab[stab_idx]);
 
         int32_t dot = 0;
-        for (int f = 0; f < kFmRank; ++f) {
+        for (int f = 0; f < Rank; ++f) {
             const int32_t sc   = std::clamp<int32_t>(S[f], -1024, 1024);
             const int16_t sq_q = static_cast<int16_t>(std::min<int32_t>((sc * sc + 16) >> 5, 32767));
             dot += static_cast<int32_t>(fm.alpha[st][f]) * static_cast<int32_t>(sq_q);
@@ -1601,7 +1652,10 @@ public:
                       + static_cast<int32_t>(tab.potmob_diff[pot_idx])
                       + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
             if (use_nl_head_) {
-                if (weights_->has_folded_fm()) {
+                if (weights_->has_folded_fm8()) {
+                    total_q3 += eval_folded_fm_q3_from_eff(
+                        weights_->fm_table8[0], stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx);
+                } else if (weights_->has_folded_fm16()) {
                     total_q3 += eval_folded_fm_q3_from_eff(
                         weights_->fm_table[0], stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx);
                 } else if (tab.qb_enabled) {
@@ -2252,43 +2306,58 @@ private:
                                                        uint8_t pot_idx,
                                                        uint8_t stab_idx) noexcept {
         if (fm.stage_enabled[st] == 0u) return 0;
-        int16x8_t s_lo = vld1q_s16(fm.fm_bias[st]);
-        int16x8_t s_hi = vld1q_s16(fm.fm_bias[st] + 8);
-        auto add_vec = [&](const int8_t* ptr) noexcept {
-            const int8x16_t x = vld1q_s8(ptr);
-            s_lo = vaddw_s8(s_lo, vget_low_s8(x));
-            s_hi = vaddw_high_s8(s_hi, x);
-        };
         const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
         const uint64_t q1_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[1]), 1);
         const uint64_t q4_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 0);
         const uint64_t q5_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[5]), 1);
 
-        add_vec(fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))]);
-        add_vec(fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))]);
-        add_vec(fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))]);
-        add_vec(fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))]);
+        const int8_t* p0  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))];
+        const int8_t* p1  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))];
+        const int8_t* p2  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))];
+        const int8_t* p3  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))];
+        const int8_t* p4  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi))];
+        const int8_t* p5  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 16))];
+        const int8_t* p6  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 32))];
+        const int8_t* p7  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 48))];
+        const int8_t* p8  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo))];
+        const int8_t* p9  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 16))];
+        const int8_t* p10 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 32))];
+        const int8_t* p11 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 48))];
+        const int8_t* p12 = fm.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi))];
+        const int8_t* p13 = fm.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi >> 16))];
+        const int8_t* p14 = fm.v_pat[4][static_cast<uint16_t>(q5_hi >> 32)];
+        const int8_t* p15 = fm.v_pat[4][static_cast<uint16_t>(q5_hi >> 48)];
 
-        add_vec(fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi))]);
-        add_vec(fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 16))]);
-        add_vec(fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 32))]);
-        add_vec(fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 48))]);
+        __builtin_prefetch(p8,  0, 1);
+        __builtin_prefetch(p9,  0, 1);
+        __builtin_prefetch(p10, 0, 1);
+        __builtin_prefetch(p11, 0, 1);
+        __builtin_prefetch(p12, 0, 1);
+        __builtin_prefetch(p13, 0, 1);
+        __builtin_prefetch(p14, 0, 1);
+        __builtin_prefetch(p15, 0, 1);
 
-        add_vec(fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo))]);
-        add_vec(fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 16))]);
-        add_vec(fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 32))]);
-        add_vec(fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 48))]);
+        int16x8_t a_lo = vdupq_n_s16(0), a_hi = vdupq_n_s16(0);
+        int16x8_t b_lo = vdupq_n_s16(0), b_hi = vdupq_n_s16(0);
+        auto add_pair = [&](const int8_t* px, const int8_t* py, int16x8_t& lo, int16x8_t& hi) noexcept {
+            const int8x16_t vx = vld1q_s8(px);
+            const int8x16_t vy = vld1q_s8(py);
+            lo = vaddq_s16(lo, vaddl_s8(vget_low_s8(vx), vget_low_s8(vy)));
+            hi = vaddq_s16(hi, vaddl_high_s8(vx, vy));
+        };
+        add_pair(p0,  p1,  a_lo, a_hi);
+        add_pair(p2,  p3,  b_lo, b_hi);
+        add_pair(p4,  p5,  a_lo, a_hi);
+        add_pair(p6,  p7,  b_lo, b_hi);
+        add_pair(p8,  p9,  a_lo, a_hi);
+        add_pair(p10, p11, b_lo, b_hi);
+        add_pair(p12, p13, a_lo, a_hi);
+        add_pair(p14, p15, b_lo, b_hi);
+        add_pair(fm.v_surplus[disc_p], fm.v_parity[pmask],   a_lo, a_hi);
+        add_pair(fm.v_potmob[pot_idx], fm.v_estab[stab_idx], b_lo, b_hi);
 
-        add_vec(fm.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi))]);
-        add_vec(fm.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi >> 16))]);
-
-        add_vec(fm.v_pat[4][static_cast<uint16_t>(q5_hi >> 32)]);
-        add_vec(fm.v_pat[4][static_cast<uint16_t>(q5_hi >> 48)]);
-
-        add_vec(fm.v_surplus[disc_p]);
-        add_vec(fm.v_parity[pmask]);
-        add_vec(fm.v_potmob[pot_idx]);
-        add_vec(fm.v_estab[stab_idx]);
+        int16x8_t s_lo = vaddq_s16(vaddq_s16(a_lo, b_lo), vld1q_s16(fm.fm_bias[st]));
+        int16x8_t s_hi = vaddq_s16(vaddq_s16(a_hi, b_hi), vld1q_s16(fm.fm_bias[st] + 8));
 
         const int16x8_t vmin = vdupq_n_s16(-1024);
         const int16x8_t vmax = vdupq_n_s16(1024);
@@ -2302,14 +2371,79 @@ private:
             vqrshrn_n_s32(vmull_s16(vget_low_s16(s_hi), vget_low_s16(s_hi)), 5),
             vqrshrn_n_s32(vmull_high_s16(s_hi, s_hi), 5));
 
-        const int16x8_t a_lo = vld1q_s16(fm.alpha[st]);
-        const int16x8_t a_hi = vld1q_s16(fm.alpha[st] + 8);
-        int32x4_t acc = vmlal_s16(vmull_s16(vget_low_s16(a_lo), vget_low_s16(sq_lo)),
-                                  vget_low_s16(a_hi), vget_low_s16(sq_hi));
-        acc = vmlal_high_s16(acc, a_lo, sq_lo);
-        acc = vmlal_high_s16(acc, a_hi, sq_hi);
+        const int16x8_t a_lo_w = vld1q_s16(fm.alpha[st]);
+        const int16x8_t a_hi_w = vld1q_s16(fm.alpha[st] + 8);
+        int32x4_t acc = vmlal_s16(vmull_s16(vget_low_s16(a_lo_w), vget_low_s16(sq_lo)),
+                                  vget_low_s16(a_hi_w), vget_low_s16(sq_hi));
+        acc = vmlal_high_s16(acc, a_lo_w, sq_lo);
+        acc = vmlal_high_s16(acc, a_hi_w, sq_hi);
         const int32_t dot = vaddvq_s32(acc);
         return asr32<8>(dot + 128);
+    }
+
+    static inline int32_t eval_folded_fm_q3_from_regs(const FoldedFmTable8& fm,
+                                                       int st,
+                                                       const uint16x8_t v[kNumNeonRegs],
+                                                       uint8_t disc_p,
+                                                       uint8_t pmask,
+                                                       uint8_t pot_idx,
+                                                       uint8_t stab_idx) noexcept {
+        if (fm.stage_enabled[st] == 0u) return 0;
+        const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
+        const uint64_t q1_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[1]), 1);
+        const uint64_t q4_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 0);
+        const uint64_t q5_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[5]), 1);
+
+        const int8_t* p0  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))];
+        const int8_t* p1  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))];
+        const int8_t* p2  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))];
+        const int8_t* p3  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))];
+        const int8_t* p4  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi))];
+        const int8_t* p5  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 16))];
+        const int8_t* p6  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 32))];
+        const int8_t* p7  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 48))];
+        const int8_t* p8  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo))];
+        const int8_t* p9  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 16))];
+        const int8_t* p10 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 32))];
+        const int8_t* p11 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 48))];
+        const int8_t* p12 = fm.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi))];
+        const int8_t* p13 = fm.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi >> 16))];
+        const int8_t* p14 = fm.v_pat[4][static_cast<uint16_t>(q5_hi >> 32)];
+        const int8_t* p15 = fm.v_pat[4][static_cast<uint16_t>(q5_hi >> 48)];
+
+        __builtin_prefetch(p8,  0, 1);
+        __builtin_prefetch(p9,  0, 1);
+        __builtin_prefetch(p10, 0, 1);
+        __builtin_prefetch(p11, 0, 1);
+        __builtin_prefetch(p12, 0, 1);
+        __builtin_prefetch(p13, 0, 1);
+        __builtin_prefetch(p14, 0, 1);
+        __builtin_prefetch(p15, 0, 1);
+
+        auto pair8 = [](const int8_t* px, const int8_t* py) noexcept -> int16x8_t {
+            return vaddl_s8(vld1_s8(px), vld1_s8(py));
+        };
+        int16x8_t s0 = pair8(p0, p1);
+        int16x8_t s1 = pair8(p2, p3);
+        int16x8_t s2 = pair8(p4, p5);
+        int16x8_t s3 = pair8(p6, p7);
+        s0 = vaddq_s16(s0, pair8(p8,  p9));
+        s1 = vaddq_s16(s1, pair8(p10, p11));
+        s2 = vaddq_s16(s2, pair8(p12, p13));
+        s3 = vaddq_s16(s3, pair8(p14, p15));
+        s0 = vaddq_s16(s0, pair8(fm.v_surplus[disc_p], fm.v_parity[pmask]));
+        s1 = vaddq_s16(s1, pair8(fm.v_potmob[pot_idx], fm.v_estab[stab_idx]));
+
+        int16x8_t s = vaddq_s16(vaddq_s16(vaddq_s16(s0, s1), vaddq_s16(s2, s3)),
+                                vld1q_s16(fm.fm_bias[st]));
+        s = vminq_s16(vmaxq_s16(s, vdupq_n_s16(-1024)), vdupq_n_s16(1024));
+        const int16x8_t sq = vcombine_s16(
+            vqrshrn_n_s32(vmull_s16(vget_low_s16(s), vget_low_s16(s)), 5),
+            vqrshrn_n_s32(vmull_high_s16(s, s), 5));
+        const int16x8_t a = vld1q_s16(fm.alpha[st]);
+        int32x4_t acc = vmull_s16(vget_low_s16(a), vget_low_s16(sq));
+        acc = vmlal_high_s16(acc, a, sq);
+        return asr32<8>(vaddvq_s32(acc) + 128);
     }
 
     inline int16_t eval_linear_from_regs(int ply, const uint16x8_t v[kNumNeonRegs], uint8_t disc_p) const noexcept {
@@ -2356,16 +2490,37 @@ private:
         const int st_id = stage_idx(ply);
         const auto& tab = weights_->stages[static_cast<size_t>(st_id)];
         if constexpr (PatternVer == 3) {
-            const bool use_fm = use_nl_head_ && weights_->has_folded_fm();
+            const bool use_fm8  = use_nl_head_ && weights_->has_folded_fm8();
+            const bool use_fm16 = use_nl_head_ && !use_fm8 && weights_->has_folded_fm16();
+            const bool use_fm   = use_fm8 || use_fm16;
             int32_t total_q3 = (use_nl_head_ && !use_fm && tab.qb_enabled)
                 ? v3_linear_and_qb_q3_from_regs(tab, v, pmask, disc_p, disc_o)
                 : v3_linear_q3_from_regs(tab, v, disc_p);
+            if (use_fm) {
+                const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
+                if (use_fm8) {
+                    const auto& fm8 = weights_->fm_table8[0];
+                    __builtin_prefetch(fm8.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))], 0, 1);
+                    __builtin_prefetch(fm8.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))], 0, 1);
+                    __builtin_prefetch(fm8.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))], 0, 1);
+                    __builtin_prefetch(fm8.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))], 0, 1);
+                } else {
+                    const auto& fm16 = weights_->fm_table[0];
+                    __builtin_prefetch(fm16.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))], 0, 1);
+                    __builtin_prefetch(fm16.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))], 0, 1);
+                    __builtin_prefetch(fm16.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))], 0, 1);
+                    __builtin_prefetch(fm16.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))], 0, 1);
+                }
+            }
             uint8_t pot_idx = 32u, stab_idx = 16u;
             compute_pot_and_estab_idx_neon(P, O, pot_idx, stab_idx);
             total_q3 += static_cast<int32_t>(tab.parity_lut[pmask])
                       + static_cast<int32_t>(tab.potmob_diff[pot_idx])
                       + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
-            if (use_fm) {
+            if (use_fm8) {
+                total_q3 += eval_folded_fm_q3_from_regs(
+                    weights_->fm_table8[0], st_id, v, disc_p, pmask, pot_idx, stab_idx);
+            } else if (use_fm16) {
                 total_q3 += eval_folded_fm_q3_from_regs(
                     weights_->fm_table[0], st_id, v, disc_p, pmask, pot_idx, stab_idx);
             }
@@ -2562,7 +2717,10 @@ private:
                       + static_cast<int32_t>(tab.potmob_diff[pot_idx])
                       + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
             if (use_nl_head_) {
-                if (weights_->has_folded_fm()) {
+                if (weights_->has_folded_fm8()) {
+                    total_q3 += eval_folded_fm_q3_from_eff(
+                        weights_->fm_table8[0], stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx);
+                } else if (weights_->has_folded_fm16()) {
                     total_q3 += eval_folded_fm_q3_from_eff(
                         weights_->fm_table[0], stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx);
                 } else if (tab.qb_enabled) {

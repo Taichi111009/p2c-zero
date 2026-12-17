@@ -3616,6 +3616,65 @@ static void test_spsa_edax_6_bugfixes(const std::vector<XotOpening>& openings) {
     std::printf("[PASS] 6 SPSA / Edax GTP / time-precision bugfixes\n");
 }
 
+static void test_score_max_immediate_cutoff() {
+    struct ParitySatEval : public p2c::eval::NullEval {
+        EvalOutput evaluate(uint64_t, uint64_t, int ply) const noexcept {
+            return EvalOutput{static_cast<int16_t>(((ply & 1) == 0) ? SCORE_MAX : -SCORE_MAX), 0};
+        }
+        EvalOutput evaluate_with_moves(uint64_t P, uint64_t O, int ply, uint64_t) const noexcept {
+            return evaluate(P, O, ply);
+        }
+        EvalOutput evaluate_stateless(uint64_t P, uint64_t O, int ply) const noexcept {
+            return evaluate(P, O, ply);
+        }
+        EvalOutput evaluate_lazy(uint64_t P, uint64_t O, int ply,
+                                 int, int, int, bool& out_lazy_hit) const noexcept {
+            out_lazy_hit = false;
+            return evaluate(P, O, ply);
+        }
+        EvalOutput evaluate_stateless_fast(uint64_t P, uint64_t O, int ply) const noexcept {
+            return evaluate(P, O, ply);
+        }
+    };
+    ParitySatEval sat_ev;
+    p2c::search::TranspositionTable tt(1);
+    p2c::search::SearchEngine<ParitySatEval> eng(tt, nullptr, sat_ev);
+
+    Board b = Board::initial();
+    int ply = 0;
+    for (int k = 0; k < 10; ++k) {
+        const uint64_t m = bb::get_moves(b.P, b.O);
+        if (m == 0ULL) break;
+        const int sq = bb::ctz(m);
+        b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+        ++ply;
+    }
+    const uint64_t moves = bb::get_moves(b.P, b.O);
+    CHECK(bb::popcount(moves) >= 4);
+
+    p2c::search::SearchConfig scfg{};
+    scfg.max_depth = 6;
+    scfg.endgame_exact_empties = 0;
+    scfg.num_threads = 1;
+    scfg.mpc_enabled = false;
+    const auto r_nompc = eng.search(b.P, b.O, ply, scfg);
+    CHECK(r_nompc.score == SCORE_MAX);
+    CHECK(r_nompc.best_move >= 0 && r_nompc.best_move < 64 && ((moves >> r_nompc.best_move) & 1ULL));
+    CHECK(r_nompc.nodes < 5000ULL);
+
+    tt.clear();
+    eng.clear_aux_tt();
+    scfg.mpc_enabled = true;
+    const auto r_mpc = eng.search(b.P, b.O, ply, scfg);
+    CHECK(r_mpc.score == SCORE_MAX);
+    CHECK(r_mpc.best_move >= 0 && r_mpc.best_move < 64 && ((moves >> r_mpc.best_move) & 1ULL));
+    CHECK(r_mpc.nodes < 5000ULL);
+
+    std::printf("[PASS] SCORE_MAX immediate cutoff at root & PV (nompc=%llu nodes, mpc=%llu nodes)\n",
+                static_cast<unsigned long long>(r_nompc.nodes),
+                static_cast<unsigned long long>(r_mpc.nodes));
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -3658,6 +3717,7 @@ int main() {
     test_phase_e24_correction_history(openings);
     test_search_tm_mpc_7_bugfixes(openings);
     test_spsa_edax_6_bugfixes(openings);
+    test_score_max_immediate_cutoff();
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;
 }

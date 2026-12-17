@@ -126,8 +126,9 @@ struct P2CoreTrainConfig {
     bool     use_rcr_pair         = false; // E25-4a: Regression-Compatible Ranking ListCE(sigmoid)
     float    eg_weight_scale      = 1.00f; // E25-4b: Weight multiplier for ply >= 42 (<=18e exact zone)
     float    treestrap_weight     = 0.50f; // E25-3: Weight scale for TreeStrap one-sided bound samples
-    // Phase E28: 5-type 8-cell + 4-global Folded-FM k=16 + HL-Gauss 33-bin aux head
+    // Phase E28: 5-type 8-cell + 4-global Folded-FM k=16/8 + HL-Gauss 33-bin aux head
     bool     train_folded_fm      = false;
+    int      fm_rank              = 16; // 8 or 16
     int      fm_epochs            = 3;
     float    fm_lr_start          = 0.015f;
     float    fm_lr_end            = 0.001f;
@@ -199,13 +200,14 @@ struct P2CorePipelineReport {
 
 namespace detail {
 
-inline double eval_hl_gauss_33_loss_grad(const float h[32],
+template <int HDim = 32>
+inline double eval_hl_gauss_33_loss_grad(const float h[HDim],
                                          float target_y,
                                          float weight,
-                                         const float hl_w[33][32],
+                                         const float hl_w[33][HDim],
                                          const float hl_b[33],
                                          float out_dlogit[33],
-                                         float out_dh[32]) noexcept {
+                                         float out_dh[HDim]) noexcept {
     constexpr int kBins = 33;
     constexpr double kInvSigRt2 = 1.0 / (3.0 * 1.4142135623730950488);
     double q[kBins]{};
@@ -224,7 +226,7 @@ inline double eval_hl_gauss_33_loss_grad(const float h[32],
     for (int b = 0; b < kBins; ++b) {
         q[b] = (q_sum > 1e-12) ? (q[b] * inv_qs) : inv_qs;
         double acc = static_cast<double>(hl_b[b]);
-        for (int k = 0; k < 32; ++k) {
+        for (int k = 0; k < HDim; ++k) {
             acc += static_cast<double>(hl_w[b][k]) * static_cast<double>(h[k]);
         }
         logit[b] = acc;
@@ -240,32 +242,33 @@ inline double eval_hl_gauss_33_loss_grad(const float h[32],
     const double inv_es = 1.0 / exp_sum;
     const double log_z  = max_l + std::log(exp_sum);
     double ce = 0.0;
-    for (int k = 0; k < 32; ++k) out_dh[k] = 0.0f;
+    for (int k = 0; k < HDim; ++k) out_dh[k] = 0.0f;
     for (int b = 0; b < kBins; ++b) {
         const double pb = p[b] * inv_es;
         ce -= q[b] * (logit[b] - log_z);
         const float dl = weight * static_cast<float>(pb - q[b]);
         out_dlogit[b] = dl;
-        for (int k = 0; k < 32; ++k) {
+        for (int k = 0; k < HDim; ++k) {
             out_dh[k] += dl * hl_w[b][k];
         }
     }
     return static_cast<double>(weight) * ce;
 }
 
-inline void eval_fm_loss_and_grads(const float v_sum[16],
-                                   const float q_sum[16],
-                                   const float alpha[16],
+template <int Rank = 16>
+inline void eval_fm_loss_and_grads(const float v_sum[Rank],
+                                   const float q_sum[Rank],
+                                   const float alpha[Rank],
                                    float g_val,
                                    const float* g_hl_S,
                                    const float* g_hl_Q,
                                    float& out_fm,
-                                   float out_s_clamped[16],
-                                   float out_g_alpha[16],
-                                   float out_g_S[16],
-                                   float out_g_Q[16]) noexcept {
+                                   float out_s_clamped[Rank],
+                                   float out_g_alpha[Rank],
+                                   float out_g_S[Rank],
+                                   float out_g_Q[Rank]) noexcept {
     float fm_acc = 0.0f;
-    for (int f = 0; f < 16; ++f) {
+    for (int f = 0; f < Rank; ++f) {
         const float s_raw = v_sum[f];
         const float sc    = std::clamp(s_raw, -16.0f, 16.0f);
         const float d     = sc * sc - q_sum[f];
@@ -5042,15 +5045,28 @@ public:
         rep.phase1_val = evaluate_val(false, &p1_st_mae);
 
         // ---------------------------------------------------------------------
-        // Phase 2-FM (E28, v3 only): 5-type 8-cell + 4-global Folded-FM (k=16)
+        // Phase 2-FM (E28, v3 only): 5-type 8-cell + 4-global Folded-FM (k=16 or 8)
         //   with explicit diagonal subtraction, HL-Gauss 33-bin aux head,
         //   and exact diagonal folding into FP32 stages BEFORE Phase 1.5 QAT.
         // ---------------------------------------------------------------------
-        std::unique_ptr<typename EvalT::FoldedFmTable> built_fm;
+        std::unique_ptr<typename EvalT::FoldedFmTable>  built_fm16;
+        std::unique_ptr<typename EvalT::FoldedFmTable8> built_fm8;
         bool has_built_fm = false;
+        auto eval_built_fm_q3 = [&](int st_id, const uint16_t eff[kNumPatterns],
+                                    uint8_t dp, uint8_t par_i, uint8_t pot_i, uint8_t est_i) noexcept -> int32_t {
+            if constexpr (EvalT::kPatternVer == 3) {
+                if (built_fm8)  return EvalT::eval_folded_fm_q3_from_eff(*built_fm8,  st_id, eff, dp, par_i, pot_i, est_i);
+                if (built_fm16) return EvalT::eval_folded_fm_q3_from_eff(*built_fm16, st_id, eff, dp, par_i, pot_i, est_i);
+            } else {
+                (void)st_id; (void)eff; (void)dp; (void)par_i; (void)pot_i; (void)est_i;
+            }
+            return 0;
+        };
         if constexpr (EvalT::kPatternVer == 3) {
             if (cfg.train_folded_fm && cfg.fm_epochs > 0 && !train_idx.empty()) {
-                constexpr int kRank    = EvalT::kFmRank;
+                auto run_phase2_fm = [&](auto rank_tag) {
+                constexpr int kRank    = decltype(rank_tag)::value;
+                constexpr int kHDim    = 2 * kRank;
                 constexpr int kFmTypes = EvalT::kFmNumTypes;
                 const auto& canon8_raw = EvalT::fm_canon8_tables();
                 std::array<std::vector<uint16_t>, kFmTypes> canon8_compact;
@@ -5105,9 +5121,9 @@ public:
 
                 const bool use_hl = (cfg.fm_hl_weight > 0.0f);
                 constexpr int kHlBins = 33;
-                float hl_w[kHlBins][32]{};
-                float hl_m[kHlBins][32]{};
-                float hl_v[kHlBins][32]{};
+                float hl_w[kHlBins][kHDim]{};
+                float hl_m[kHlBins][kHDim]{};
+                float hl_v[kHlBins][kHDim]{};
                 float hl_b[kHlBins]{};
                 float hl_bm[kHlBins]{};
                 float hl_bv[kHlBins]{};
@@ -5121,7 +5137,7 @@ public:
                         return z ^ (z >> 31);
                     };
                     for (int b = 0; b < kHlBins; ++b) {
-                        for (int k = 0; k < 32; ++k) {
+                        for (int k = 0; k < kHDim; ++k) {
                             const double u1 = std::max(1e-12, (static_cast<double>(next_u64() >> 11) + 0.5) * (1.0 / 9007199254740992.0));
                             const double u2 = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
                             hl_w[b][k] = static_cast<float>(0.05 * std::sqrt(-2.0 * std::log(u1)) * std::cos(6.2831853071795864769 * u2));
@@ -5146,7 +5162,7 @@ public:
                 };
 
                 struct FmRowGrad { uint32_t row; float g[kRank]; };
-                struct FmHlGrad  { float h[32]; float dl[kHlBins]; };
+                struct FmHlGrad  { float h[kHDim]; float dl[kHlBins]; };
                 std::vector<std::vector<FmRowGrad>> t_fm_grads(static_cast<size_t>(n_threads));
                 std::vector<std::vector<FmHlGrad>>  t_hl_grads(static_cast<size_t>(n_threads));
                 std::vector<uint32_t> fm_stamps(total_rows, 0u);
@@ -5232,7 +5248,7 @@ public:
                                 const float* hl_Q_ptr = nullptr;
                                 if (use_hl) {
                                     FmHlGrad hgr{};
-                                    float out_dh[32]{};
+                                    float out_dh[kHDim]{};
                                     bool d_in_rng[kRank]{};
                                     for (int f = 0; f < kRank; ++f) {
                                         hgr.h[f] = s_clamped[f];
@@ -5240,7 +5256,7 @@ public:
                                         d_in_rng[f] = (raw_d > -32.0f && raw_d < 32.0f);
                                         hgr.h[kRank + f] = std::clamp(raw_d, -32.0f, 32.0f);
                                     }
-                                    (void)detail::eval_hl_gauss_33_loss_grad(
+                                    (void)detail::eval_hl_gauss_33_loss_grad<kHDim>(
                                         hgr.h, target_f, wt * cfg.fm_hl_weight, hl_w, hl_b, hgr.dl, out_dh);
                                     for (int f = 0; f < kRank; ++f) {
                                         const float dh_d = d_in_rng[f] ? out_dh[kRank + f] : 0.0f;
@@ -5253,7 +5269,7 @@ public:
                                 }
 
                                 float g_alpha[kRank], g_S[kRank], g_Q[kRank];
-                                detail::eval_fm_loss_and_grads(
+                                detail::eval_fm_loss_and_grads<kRank>(
                                     S, Q, fm_rows[r_a].w, g_val, hl_S_ptr, hl_Q_ptr,
                                     fm_out_tmp, s_clamped, g_alpha, g_S, g_Q);
 
@@ -5318,7 +5334,7 @@ public:
                         }
 
                         if (use_hl) {
-                            double gw[kHlBins][32]{};
+                            double gw[kHlBins][kHDim]{};
                             double gb[kHlBins]{};
                             bool any_hl = false;
                             for (int t = 0; t < n_threads; ++t) {
@@ -5327,7 +5343,7 @@ public:
                                     for (int b = 0; b < kHlBins; ++b) {
                                         const double dl = static_cast<double>(hg.dl[b]);
                                         gb[b] += dl;
-                                        for (int k = 0; k < 32; ++k) {
+                                        for (int k = 0; k < kHDim; ++k) {
                                             gw[b][k] += dl * static_cast<double>(hg.h[k]);
                                         }
                                     }
@@ -5345,7 +5361,7 @@ public:
                                     const float vhat_b = hl_bv[b] * bc2_f;
                                     hl_b[b]  = std::clamp(
                                         hl_b[b] - lr * mhat_b / (std::sqrt(vhat_b) + 1.0e-6f), -16.0f, 16.0f);
-                                    for (int k = 0; k < 32; ++k) {
+                                    for (int k = 0; k < kHDim; ++k) {
                                         const float gww = static_cast<float>(gw[b][k]) * inv_bn;
                                         hl_m[b][k] = 0.9f * hl_m[b][k] + 0.1f * gww;
                                         hl_v[b][k] = 0.999f * hl_v[b][k] + 0.001f * gww * gww;
@@ -5433,8 +5449,8 @@ public:
                 rep.fm_val_mae_discs  = (tot_fm_n > 0u) ? (tot_fm_abs / static_cast<double>(tot_fm_n)) : 0.0;
 
                 if (en_cnt > 0) {
-                    built_fm = std::make_unique<typename EvalT::FoldedFmTable>();
-                    auto& fm = *built_fm;
+                    auto fm_ptr = std::make_unique<typename EvalT::template FoldedFmTableT<kRank>>();
+                    auto& fm = *fm_ptr;
                     fm.enabled = 1u;
                     for (int st = 0; st < n_stages; ++st) fm.stage_enabled[st] = st_en[static_cast<size_t>(st)];
 
@@ -5471,7 +5487,6 @@ public:
                         }
                     }
                     EvalT::symmetrize_folded_fm(fm);
-                    has_built_fm = true;
 
                     // Exact diagonal folding using quantized FoldedFmTable into FP32 stages
                     trainer_pool->run([&](int tid) {
@@ -5517,7 +5532,13 @@ public:
                             fold_global(dst_st.estab,   fm.v_estab,   kEdgeStabStates);
                         }
                     });
+                    if constexpr (kRank == 8) built_fm8  = std::move(fm_ptr);
+                    else                      built_fm16 = std::move(fm_ptr);
+                    has_built_fm = true;
                 }
+                };
+                if (cfg.fm_rank == 8) run_phase2_fm(std::integral_constant<int, 8>{});
+                else                  run_phase2_fm(std::integral_constant<int, 16>{});
             }
         }
 
@@ -5717,8 +5738,8 @@ public:
                         }
                         if constexpr (EvalT::kPatternVer == 3) {
                             if (has_built_fm) {
-                                sum += static_cast<float>(EvalT::eval_folded_fm_q3_from_eff(
-                                    *built_fm, st_id, eff, static_cast<uint8_t>(dp), par_i, pot_i, est_i)) * (1.0f / 1024.0f);
+                                sum += static_cast<float>(eval_built_fm_q3(
+                                    st_id, eff, static_cast<uint8_t>(dp), par_i, pot_i, est_i)) * (1.0f / 1024.0f);
                             }
                         }
                         return sum;
@@ -5775,8 +5796,8 @@ public:
                                 for (int p = 12; p < 16; ++p) set_eff(p);
                                 for (int p = 32; p < 36; ++p) set_eff(p);
                                 for (int p = 44; p < 48; ++p) set_eff(p);
-                                sum += static_cast<float>(EvalT::eval_folded_fm_q3_from_eff(
-                                    *built_fm, st_id, fm_eff, static_cast<uint8_t>(dp), par_i, pot_i, est_i)) * (1.0f / 1024.0f);
+                                sum += static_cast<float>(eval_built_fm_q3(
+                                    st_id, fm_eff, static_cast<uint8_t>(dp), par_i, pot_i, est_i)) * (1.0f / 1024.0f);
                             }
                         }
                         return sum;
@@ -6391,8 +6412,10 @@ public:
                 dst.qb_enabled = 0u;
                 for (int j = 0; j < kQuadBilinearDim; ++j) dst.qb_w[j] = 0.0f;
             }
-            if (has_built_fm) {
-                qw->fm_table.assign(1u, *built_fm);
+            if (built_fm8) {
+                qw->fm_table8.assign(1u, *built_fm8);
+            } else if (built_fm16) {
+                qw->fm_table.assign(1u, *built_fm16);
             }
             qw->symmetrize();
 
@@ -6425,8 +6448,7 @@ public:
                         const uint8_t es = EvalT::edge_stab_diff_idx(s.P, s.O);
                         double fp_raw = static_cast<double>(forward_hpf_linear(st_id, eff, g, dp, pm, po, es));
                         if (has_built_fm) {
-                            fp_raw += static_cast<double>(EvalT::eval_folded_fm_q3_from_eff(
-                                *built_fm, st_id, eff, dp, pm, po, es)) / 1024.0;
+                            fp_raw += static_cast<double>(eval_built_fm_q3(st_id, eff, dp, pm, po, es)) / 1024.0;
                         }
                         const double fp_lin = std::clamp(fp_raw, -64.0, 64.0);
                         const double qp_lin = static_cast<double>(qeval_lin.evaluate_stateless(s.P, s.O, ply).score) / static_cast<double>(SCORE_UNIT);
@@ -7095,8 +7117,7 @@ public:
             if constexpr (kHasQuadBilinear) {
                 if constexpr (EvalT::kPatternVer == 3) {
                     if (has_built_fm) {
-                        fp += static_cast<float>(EvalT::eval_folded_fm_q3_from_eff(
-                            *built_fm, st_id, vc.eff, vc.dp, vc.pmask, vc.pot_i, vc.stab_i)) / 1024.0f;
+                        fp += static_cast<float>(eval_built_fm_q3(st_id, vc.eff, vc.dp, vc.pmask, vc.pot_i, vc.stab_i)) / 1024.0f;
                     } else if (stages[static_cast<size_t>(st_id)].qb_enabled) {
                         fp += forward_qb_fp32(stages[static_cast<size_t>(st_id)], vc.eff, vc.pmask, vc.dp, vc.do_c);
                     }

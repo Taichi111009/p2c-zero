@@ -7056,6 +7056,35 @@ int main() {
             std::remove(out_pcg1.c_str());
             std::remove(out_pcg4.c_str());
 
+            // Folded-FM k=8 (fm_rank=8) 1T==4T E2E + SearchEngine smoke
+            const std::string out_k8_1 = "/tmp/p2c_test_e28_fm8_1t.p2z";
+            const std::string out_k8_4 = "/tmp/p2c_test_e28_fm8_4t.p2z";
+            std::remove(out_k8_1.c_str());
+            std::remove(out_k8_4.c_str());
+            tcfg.use_pcg   = false;
+            tcfg.fm_rank   = 8;
+            tcfg.fm_epochs = 4;
+            tcfg.num_threads = 1;
+            const auto r8_1 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, out_k8_1, tcfg);
+            tcfg.num_threads = 4;
+            const auto r8_4 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, out_k8_4, tcfg);
+            P2C_CHECK(r8_1.saved && r8_4.saved && r8_1.quant_rms_discs < 0.25 && r8_1.fm_stages_enabled > 0);
+            const auto bk8_1 = read_all(out_k8_1);
+            const auto bk8_4 = read_all(out_k8_4);
+            P2C_CHECK(!bk8_1.empty() && bk8_1 == bk8_4);
+            auto w_ld8 = std::make_shared<p2c::eval::P2CoreV3Eval::Weights>();
+            P2C_CHECK(w_ld8->load(out_k8_1));
+            P2C_CHECK(w_ld8->has_folded_fm8() && w_ld8->fm_rank() == 8 && !w_ld8->has_folded_fm16());
+            {
+                p2c::eval::P2CoreV3Eval ev8(w_ld8, true, false);
+                p2c::search::TranspositionTable tt8(1);
+                p2c::search::SearchEngine<p2c::eval::P2CoreV3Eval> eng8(tt8, nullptr, ev8);
+                const auto sr8 = eng8.search(b0.P, b0.O, 0, scfg);
+                P2C_CHECK(sr8.best_move >= 0 && sr8.best_move < 64);
+            }
+            std::remove(out_k8_1.c_str());
+            std::remove(out_k8_4.c_str());
+
             ring.close();
             std::remove(ring_p.c_str());
             std::remove(out_1t.c_str());

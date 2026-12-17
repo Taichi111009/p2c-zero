@@ -3247,6 +3247,11 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.eg_weight_scale      = static_cast<float>(std::clamp(ap.get_double("--eg-weight-scale", 1.0), 0.0, 2.0));
     cfg.treestrap_weight     = static_cast<float>(std::clamp(ap.get_double("--treestrap-weight", 0.50), 0.0, 2.0));
     cfg.train_folded_fm      = ap.has_flag("--folded-fm");
+    cfg.fm_rank              = ap.get_int("--fm-rank", 16);
+    if (cfg.fm_rank != 8 && cfg.fm_rank != 16) {
+        std::fprintf(stderr, "Error: --fm-rank must be 8 or 16 (got %d)\n", cfg.fm_rank);
+        return 1;
+    }
     cfg.fm_epochs            = ap.get_int("--fm-epochs", 3);
     cfg.fm_lr_start          = static_cast<float>(ap.get_double("--fm-lr", 0.015));
     cfg.fm_lr_end            = static_cast<float>(ap.get_double("--fm-lr-end", 0.001));
@@ -3285,7 +3290,7 @@ inline int cmd_train_p2core(const ArgParser& ap) {
         std::printf(" Shifts(A=%.2f B=%.2f C=%.2f)", rep.avg_shift_a, rep.avg_shift_b, rep.avg_shift_c);
     }
     if (cfg.train_folded_fm) {
-        std::printf(" FM(en=%d/%d valMAE=%.3f)", rep.fm_stages_enabled, report_stages, rep.fm_val_mae_discs);
+        std::printf(" FM(k=%d en=%d/%d valMAE=%.3f)", cfg.fm_rank, rep.fm_stages_enabled, report_stages, rep.fm_val_mae_discs);
     }
     std::printf(" saved=%d (%.1fs)\n", rep.saved ? 1 : 0, rep.elapsed_sec);
     return rep.saved ? 0 : 1;
