@@ -5299,9 +5299,8 @@ public:
                         for (uint32_t r : fm_touched) {
                             auto& rw = fm_rows[r];
                             ++rw.step;
-                            const double bc1 = 1.0 / (1.0 - std::pow(0.9, static_cast<double>(rw.step)));
-                            const double bc2 = 1.0 / (1.0 - std::pow(0.999, static_cast<double>(rw.step)));
-                            const float step_lr = lr * static_cast<float>(std::sqrt(bc2) * bc1);
+                            const float bc1_f = static_cast<float>(1.0 / (1.0 - std::pow(0.9, static_cast<double>(rw.step))));
+                            const float bc2_f = static_cast<float>(1.0 / (1.0 - std::pow(0.999, static_cast<double>(rw.step))));
                             const bool is_bias  = (r >= row_bias);
                             const bool is_alpha = (r >= row_alpha && r < row_bias);
                             const float wd      = is_bias ? 0.0f : cfg.fm_l2_reg;
@@ -5311,7 +5310,9 @@ public:
                                 const float g = static_cast<float>(gsrc[f]) * inv_bn;
                                 rw.m[f] = 0.9f * rw.m[f] + 0.1f * g;
                                 rw.v[f] = 0.999f * rw.v[f] + 0.001f * g * g;
-                                const float upd = step_lr * rw.m[f] / (std::sqrt(rw.v[f]) + 1e-8f) + lr * wd * rw.w[f];
+                                const float mhat = rw.m[f] * bc1_f;
+                                const float vhat = rw.v[f] * bc2_f;
+                                const float upd  = lr * mhat / (std::sqrt(vhat) + 1.0e-6f) + lr * wd * rw.w[f];
                                 rw.w[f] = std::clamp(rw.w[f] - upd, -lim, lim);
                             }
                         }
@@ -5334,20 +5335,23 @@ public:
                             }
                             if (any_hl) {
                                 ++hl_step;
-                                const double bc1 = 1.0 / (1.0 - std::pow(0.9, static_cast<double>(hl_step)));
-                                const double bc2 = 1.0 / (1.0 - std::pow(0.999, static_cast<double>(hl_step)));
-                                const float step_lr = lr * static_cast<float>(std::sqrt(bc2) * bc1);
+                                const float bc1_f = static_cast<float>(1.0 / (1.0 - std::pow(0.9, static_cast<double>(hl_step))));
+                                const float bc2_f = static_cast<float>(1.0 / (1.0 - std::pow(0.999, static_cast<double>(hl_step))));
                                 for (int b = 0; b < kHlBins; ++b) {
                                     const float gbb = static_cast<float>(gb[b]) * inv_bn;
                                     hl_bm[b] = 0.9f * hl_bm[b] + 0.1f * gbb;
                                     hl_bv[b] = 0.999f * hl_bv[b] + 0.001f * gbb * gbb;
+                                    const float mhat_b = hl_bm[b] * bc1_f;
+                                    const float vhat_b = hl_bv[b] * bc2_f;
                                     hl_b[b]  = std::clamp(
-                                        hl_b[b] - step_lr * hl_bm[b] / (std::sqrt(hl_bv[b]) + 1e-8f), -16.0f, 16.0f);
+                                        hl_b[b] - lr * mhat_b / (std::sqrt(vhat_b) + 1.0e-6f), -16.0f, 16.0f);
                                     for (int k = 0; k < 32; ++k) {
                                         const float gww = static_cast<float>(gw[b][k]) * inv_bn;
                                         hl_m[b][k] = 0.9f * hl_m[b][k] + 0.1f * gww;
                                         hl_v[b][k] = 0.999f * hl_v[b][k] + 0.001f * gww * gww;
-                                        const float upd = step_lr * hl_m[b][k] / (std::sqrt(hl_v[b][k]) + 1e-8f)
+                                        const float mhat_w = hl_m[b][k] * bc1_f;
+                                        const float vhat_w = hl_v[b][k] * bc2_f;
+                                        const float upd = lr * mhat_w / (std::sqrt(vhat_w) + 1.0e-6f)
                                                         + lr * cfg.fm_l2_reg * hl_w[b][k];
                                         hl_w[b][k] = std::clamp(hl_w[b][k] - upd, -4.0f, 4.0f);
                                     }
@@ -5379,7 +5383,7 @@ public:
                             const int st_id = static_cast<int>(vc.stage);
                             const float pred_lin = forward_hpf_linear(
                                 st_id, vc.eff, g_grp, vc.dp, vc.pmask, vc.pot_i, vc.stab_i);
-                            extract_fm_rows(st_id, vc.eff, vc.dp, vc.pmask, vc.pot_i, vc.stab_i, frows);
+                            extract_fm_rows(st_id, vc.eff, vc.dp, kParityCanon[vc.pmask], vc.pot_i, vc.stab_i, frows);
                             const uint32_t r_a = row_alpha + static_cast<uint32_t>(st_id);
                             const uint32_t r_b = row_bias  + static_cast<uint32_t>(st_id);
                             float S[kRank], Q[kRank];
@@ -6242,7 +6246,9 @@ public:
                         }
                     });
                     // Refresh per-stage linear MAE baseline for Phase 2a gating
-                    rep.phase1_val = evaluate_val(false, &p1_st_mae);
+                    if (!has_built_fm) {
+                        rep.phase1_val = evaluate_val(false, &p1_st_mae);
+                    }
                 }
             }
         }
@@ -6732,7 +6738,7 @@ public:
                 }
                 rep.nl_stages_enabled = enabled_cnt;
                 rep.phase2_val = evaluate_quant_val_v3(true);
-            } else {
+            } else if (!has_built_fm) {
                 rep.phase2_val = rep.phase1_val;
             }
         } else if (cfg.train_nl_head && cfg.phase2_epochs > 0) {

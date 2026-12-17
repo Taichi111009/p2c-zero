@@ -6916,10 +6916,10 @@ int main() {
             P2C_CHECK(ring.open(ring_p, 4096ULL, true));
             std::vector<Sample32> batch;
             std::mt19937_64 rng_e(0xE28E2E01ULL);
-            for (int i = 0; i < 600; ++i) {
+            for (int i = 0; i < 1200; ++i) {
                 Board b = Board::initial();
                 int ply = 0;
-                const int steps = static_cast<int>(rng_e() % 30ULL) + 6;
+                const int steps = 10 + static_cast<int>(rng_e() % 16ULL);
                 for (int k = 0; k < steps; ++k) {
                     const uint64_t mv = bb::get_moves(b.P, b.O);
                     if (mv == 0ULL) break;
@@ -6931,12 +6931,21 @@ int main() {
                     ++ply;
                 }
                 if (b.P == 0ULL && b.O == 0ULL) continue;
+                const int dp = bb::popcount(b.P);
+                const int do_c = bb::popcount(b.O);
+                const uint8_t pm = p2c::eval::P2CoreV3Eval::quad_parity_mask(b.P, b.O);
+                const int po = static_cast<int>(p2c::eval::P2CoreV3Eval::potmob_diff_idx(b.P, b.O));
+                const int es = static_cast<int>(p2c::eval::P2CoreV3Eval::edge_stab_diff_idx(b.P, b.O));
+                const int p_sign = (bb::popcount(static_cast<uint64_t>(pm)) >= 2) ? 1 : -1;
+                const double y = std::clamp(
+                    (dp - do_c) * 0.4 + p_sign * (po - 32) * 0.25 + (es - 16) * (po - 32) * 0.04,
+                    -32.0, 32.0);
                 Sample32 s{};
                 s.P = b.P; s.O = b.O;
                 s.ply = static_cast<uint8_t>(std::clamp(ply, 0, 59));
                 s.depth_eff = 2u;
                 s.weight_q8 = 256u;
-                s.root_q_q8 = static_cast<int16_t>((static_cast<int>(rng_e() % 33ULL) - 16) * 256);
+                s.root_q_q8 = discs_to_q8(y);
                 s.leaf_val_q8 = s.root_q_q8;
                 s.td_anchor_q8 = s.root_q_q8;
                 s.lambda_q8 = 128u;
@@ -6949,7 +6958,7 @@ int main() {
             tcfg.phase1_epochs   = 2;
             tcfg.train_nl_head   = false;
             tcfg.train_folded_fm = true;
-            tcfg.fm_epochs       = 2;
+            tcfg.fm_epochs       = 4;
             tcfg.fm_hl_weight    = 0.15f;
             tcfg.enable_qat      = true;
             tcfg.qat_epochs      = 1;
@@ -6961,6 +6970,9 @@ int main() {
             P2CoreV3Trainer tr1(tcfg.seed);
             const auto rep1 = tr1.train_from_ring_v2(ring, out_1t, tcfg);
             P2C_CHECK(rep1.saved && rep1.quant_rms_discs < 0.25);
+            P2C_CHECK(rep1.fm_stages_enabled > 0);
+            P2C_CHECK(rep1.nl_stages_enabled == rep1.fm_stages_enabled);
+            P2C_CHECK(rep1.phase2_val.count > 0 && rep1.phase2_val.overall_mae_discs > 0.0);
 
             tcfg.num_threads = 4;
             P2CoreV3Trainer tr4(tcfg.seed);
@@ -6987,6 +6999,30 @@ int main() {
 
             auto w_ld = std::make_shared<p2c::eval::P2CoreV3Eval::Weights>();
             P2C_CHECK(w_ld->load(out_1t));
+            P2C_CHECK(w_ld->has_folded_fm());
+            {
+                const auto& fm_t = w_ld->fm_table[0];
+                int max_abs_alpha = 0;
+                for (int st = 0; st < tcfg.num_stages; ++st) {
+                    if (!fm_t.stage_enabled[st]) continue;
+                    for (int f = 0; f < p2c::eval::P2CoreV3Eval::kFmRank; ++f) {
+                        max_abs_alpha = std::max(max_abs_alpha, std::abs(static_cast<int>(fm_t.alpha[st][f])));
+                    }
+                }
+                P2C_CHECK(max_abs_alpha > 0 && max_abs_alpha < 4096);
+                size_t nz_cnt = 0, sat_cnt = 0;
+                for (int ft = 0; ft < p2c::eval::P2CoreV3Eval::kFmNumTypes; ++ft) {
+                    for (int s = 0; s < p2c::eval::P2CoreV3Eval::kFmStatesPerType; ++s) {
+                        for (int f = 0; f < p2c::eval::P2CoreV3Eval::kFmRank; ++f) {
+                            const int av = std::abs(static_cast<int>(fm_t.v_pat[ft][s][f]));
+                            if (av > 0) ++nz_cnt;
+                            if (av == 127) ++sat_cnt;
+                        }
+                    }
+                }
+                P2C_CHECK(nz_cnt > 0 && sat_cnt < nz_cnt);
+            }
+
             p2c::eval::P2CoreV3Eval ev(w_ld, true, false);
             p2c::search::TranspositionTable tt(1);
             p2c::search::SearchEngine<p2c::eval::P2CoreV3Eval> eng(tt, nullptr, ev);
@@ -6998,12 +7034,34 @@ int main() {
             const auto sr = eng.search(b0.P, b0.O, 0, scfg);
             P2C_CHECK(sr.best_move >= 0 && sr.best_move < 64);
 
+            // PCG path (forward_qat_canon) + Folded-FM 1T==4T smoke
+            const std::string out_pcg1 = "/tmp/p2c_test_e28_fm_pcg_1t.p2z";
+            const std::string out_pcg4 = "/tmp/p2c_test_e28_fm_pcg_4t.p2z";
+            std::remove(out_pcg1.c_str());
+            std::remove(out_pcg4.c_str());
+            tcfg.use_pcg   = true;
+            tcfg.pcg_outer = 2;
+            tcfg.pcg_inner = 4;
+            tcfg.fm_epochs = 2;
+            tcfg.num_threads = 1;
+            const auto rp1 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, out_pcg1, tcfg);
+            tcfg.num_threads = 4;
+            const auto rp4 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, out_pcg4, tcfg);
+            P2C_CHECK(rp1.saved && rp4.saved && rp1.quant_rms_discs < 0.25 && rp1.fm_stages_enabled > 0);
+            const auto bp1 = read_all(out_pcg1);
+            const auto bp4 = read_all(out_pcg4);
+            P2C_CHECK(!bp1.empty() && bp1 == bp4);
+            auto w_pcg_ld = std::make_shared<p2c::eval::P2CoreV3Eval::Weights>();
+            P2C_CHECK(w_pcg_ld->load(out_pcg1) && w_pcg_ld->has_folded_fm());
+            std::remove(out_pcg1.c_str());
+            std::remove(out_pcg4.c_str());
+
             ring.close();
             std::remove(ring_p.c_str());
             std::remove(out_1t.c_str());
             std::remove(out_4t.c_str());
-            std::printf("[PASS] Phase E28 Folded-FM train (FM+HL numgrad, folding id, 1T==4T exact .p2z, QuantRMS=%.4f, Search OK)\n",
-                        rep1.quant_rms_discs);
+            std::printf("[PASS] Phase E28 Folded-FM train (FM+HL numgrad, folding id, AdamW+PCG 1T==4T exact, en=%d, QuantRMS=%.4f, Search OK)\n",
+                        rep1.fm_stages_enabled, rep1.quant_rms_discs);
         }
     }
     std::printf("All test_train CI checks PASSED!\n");

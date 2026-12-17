@@ -2789,8 +2789,9 @@ int main() {
         // Copy constructor independence
         P2CoreV3Eval::Weights w_copy(*w_fm_ld);
         P2C_CHECK(w_copy.has_folded_fm());
-        w_copy.fm_table[0].alpha[0][0] = 0;
-        P2C_CHECK(w_fm_ld->fm_table[0].alpha[0][0] != 0 || w_copy.fm_table[0].alpha[0][0] == 0);
+        const int16_t orig_a00 = w_fm_ld->fm_table[0].alpha[0][0];
+        w_copy.fm_table[0].alpha[0][0] = static_cast<int16_t>(orig_a00 ^ 1);
+        P2C_CHECK(w_fm_ld->fm_table[0].alpha[0][0] == orig_a00);
 
         // Corrupt payload byte -> checksum reject
         {
