@@ -3431,6 +3431,8 @@ struct CommonSearchCliOpts {
     bool  use_corr_hist          = false;
     float corr_hist_scale        = 1.0f;
     bool  mpc_tt_store           = false;
+    bool  use_ua_mpc             = false;
+    float ua_mpc_strength        = 1.0f;
 };
 
 static CommonSearchCliOpts parse_common_search_cli(const ArgParser& ap,
@@ -3465,6 +3467,8 @@ static CommonSearchCliOpts parse_common_search_cli(const ArgParser& ap,
     o.use_corr_hist          = ap.has_flag("--corr-hist");
     o.corr_hist_scale        = static_cast<float>(ap.get_double("--corr-hist-scale", 1.0));
     o.mpc_tt_store           = ap.has_flag("--mpc-tt-store");
+    o.use_ua_mpc             = ap.has_flag("--ua-mpc");
+    o.ua_mpc_strength        = std::clamp(static_cast<float>(ap.get_double("--ua-mpc-strength", 1.0)), 0.0f, 2.0f);
     return o;
 }
 
@@ -3576,6 +3580,9 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.corr_hist_scale          = scli.corr_hist_scale;
     cfg.cand_mpc_tt_store        = scli.mpc_tt_store || ap.has_flag("--cand-mpc-tt-store");
     cfg.base_mpc_tt_store        = scli.mpc_tt_store || ap.has_flag("--base-mpc-tt-store");
+    cfg.cand_use_ua_mpc          = scli.use_ua_mpc || ap.has_flag("--cand-ua-mpc");
+    cfg.base_use_ua_mpc          = scli.use_ua_mpc || ap.has_flag("--base-ua-mpc");
+    cfg.ua_mpc_strength          = scli.ua_mpc_strength;
     cfg.cand_mo_eval             = cand_mo;
     cfg.base_mo_eval             = base_mo;
     cfg.cand_mid_mo_eval         = cand_mid_mo;
@@ -3721,6 +3728,8 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.etc_min_depth          = scli.etc_min_depth;
     cfg.use_corr_hist          = scli.use_corr_hist;
     cfg.corr_hist_scale        = scli.corr_hist_scale;
+    cfg.use_ua_mpc             = scli.use_ua_mpc;
+    cfg.ua_mpc_strength        = scli.ua_mpc_strength;
     cfg.edax_restart_per_game  = ap.has_flag("--edax-restart-per-game");
     cfg.forfeit_on_time        = ap.has_flag("--forfeit-on-time");
     cfg.mo_eval                = mo_eval;
@@ -3912,6 +3921,8 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             sc.use_corr_hist          = scli.use_corr_hist;
             sc.corr_hist_scale        = scli.corr_hist_scale;
             sc.mpc_tt_store           = scli.mpc_tt_store;
+            sc.use_ua_mpc             = scli.use_ua_mpc;
+            sc.ua_mpc_strength        = scli.ua_mpc_strength;
             if (!params_p.empty()) {
                 (void)p2c::search::load_search_params_file(params_p, sc);
             }
@@ -4929,6 +4940,8 @@ inline int cmd_spsa_tune(const ArgParser& ap) {
     init_scfg.etc_min_depth          = cfg.etc_min_depth;
     init_scfg.use_corr_hist          = cfg.use_corr_hist;
     init_scfg.corr_hist_scale        = cfg.corr_hist_scale;
+    init_scfg.use_ua_mpc             = scli.use_ua_mpc;
+    init_scfg.ua_mpc_strength        = scli.ua_mpc_strength;
     if (!cfg.init_params_file.empty()) {
         if (!p2c::search::load_search_params_file(cfg.init_params_file, init_scfg)) {
             std::fprintf(stderr, "Error: failed to load --init-params-file '%s'\n", cfg.init_params_file.c_str());

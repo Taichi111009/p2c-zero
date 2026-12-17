@@ -47,6 +47,12 @@ struct MpcCalibResult {
     double eg_r2        = 0.0;
     search::MpcTable::ParamMid param_mid{};
     search::MpcTable::ParamEg  param_eg{};
+    search::MpcTable::UaMpcParams ua_mid{};
+    search::MpcTable::UaMpcParams ua_eg{};
+    double ua_mid_nll_gain = 0.0;
+    double ua_eg_nll_gain  = 0.0;
+    double ua_mid_q4_q1    = 1.0;
+    double ua_eg_q4_q1     = 1.0;
     std::array<float, search::MpcTable::kNumBuckets> mean_leaf_sigma{};
     std::array<float, search::MpcTable::kNumBuckets> fast_gate_sigma{};
     bool saved          = false;
@@ -225,6 +231,245 @@ inline std::vector<double> weighted_pava_nondecreasing(const std::vector<double>
     return out;
 }
 
+inline void fit_faithful_ua_nll(
+    const std::vector<std::array<float, search::MpcTable::kUaDim>>& feats,
+    const std::vector<double>& z_sq,
+    const std::vector<size_t>& group_ids,
+    double ridge,
+    float s_min,
+    float s_max,
+    search::MpcTable::UaMpcParams& out_params,
+    double& out_oof_nll_gain,
+    double& out_q4_q1_ratio) {
+    constexpr int kD = search::MpcTable::kUaDim;
+    out_params = search::MpcTable::UaMpcParams{{}, s_min, s_max, false};
+    out_oof_nll_gain = 0.0;
+    out_q4_q1_ratio  = 1.0;
+
+    const size_t n = feats.size();
+    if (n < 10u || z_sq.size() != n || group_ids.size() != n) return;
+    if (!std::isfinite(s_min) || !std::isfinite(s_max) || s_min < 0.50f || s_min > 1.0f || s_max < 1.0f || s_max > 2.50f) {
+        return;
+    }
+
+    std::vector<double> z2(n, 1.0);
+    double sum_z2_all = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double v = std::isfinite(z_sq[i]) ? z_sq[i] : 1.0;
+        z2[i] = std::clamp(v, 0.01, 25.0);
+        sum_z2_all += z2[i];
+    }
+    const double s0_all = std::log(sum_z2_all / static_cast<double>(n));
+
+    auto eval_obj = [&](const std::vector<size_t>& idxs, const std::array<double, kD>& th) -> double {
+        const double inv_m = 1.0 / static_cast<double>(idxs.size());
+        double sum_nll = 0.0;
+        for (size_t idx : idxs) {
+            double s = 0.0;
+            for (int k = 0; k < kD; ++k) s += th[static_cast<size_t>(k)] * static_cast<double>(feats[idx][static_cast<size_t>(k)]);
+            s = std::clamp(s, -12.0, 12.0);
+            sum_nll += s + z2[idx] * std::exp(-s);
+        }
+        double reg = 0.0;
+        for (int k = 1; k < kD; ++k) reg += th[static_cast<size_t>(k)] * th[static_cast<size_t>(k)];
+        return 0.5 * inv_m * (sum_nll + ridge * reg);
+    };
+
+    auto solve_linear = [&](double H[kD][kD], double rhs[kD], double sol[kD]) -> bool {
+        for (int col = 0; col < kD; ++col) {
+            int piv = col;
+            double best = std::abs(H[col][col]);
+            for (int r = col + 1; r < kD; ++r) {
+                const double av = std::abs(H[r][col]);
+                if (av > best) {
+                    best = av;
+                    piv = r;
+                }
+            }
+            if (!std::isfinite(best) || best < 1.0e-14) return false;
+            if (piv != col) {
+                for (int c = col; c < kD; ++c) std::swap(H[col][c], H[piv][c]);
+                std::swap(rhs[col], rhs[piv]);
+            }
+            const double inv = 1.0 / H[col][col];
+            for (int r = col + 1; r < kD; ++r) {
+                const double f = H[r][col] * inv;
+                for (int c = col; c < kD; ++c) H[r][c] -= f * H[col][c];
+                rhs[r] -= f * rhs[col];
+            }
+        }
+        for (int i = kD - 1; i >= 0; --i) {
+            double s = rhs[i];
+            for (int c = i + 1; c < kD; ++c) s -= H[i][c] * sol[c];
+            sol[i] = s / H[i][i];
+            if (!std::isfinite(sol[i])) return false;
+        }
+        return true;
+    };
+
+    auto fit_single = [&](const std::vector<size_t>& idxs, std::array<double, kD>& th) {
+        th.fill(0.0);
+        if (idxs.empty()) {
+            th[0] = s0_all;
+            return;
+        }
+        double sz = 0.0;
+        for (size_t idx : idxs) sz += z2[idx];
+        th[0] = std::log(sz / static_cast<double>(idxs.size()));
+        const double inv_m = 1.0 / static_cast<double>(idxs.size());
+
+        for (int it = 0; it < 25; ++it) {
+            const double L0 = eval_obj(idxs, th);
+            double g[kD]{};
+            double H[kD][kD]{};
+            for (size_t idx : idxs) {
+                double s = 0.0;
+                for (int k = 0; k < kD; ++k) s += th[static_cast<size_t>(k)] * static_cast<double>(feats[idx][static_cast<size_t>(k)]);
+                s = std::clamp(s, -12.0, 12.0);
+                const double w_exp = z2[idx] * std::exp(-s);
+                const double gi = 0.5 * inv_m * (1.0 - w_exp);
+                const double hi = 0.5 * inv_m * w_exp;
+                for (int j = 0; j < kD; ++j) {
+                    const double fj = static_cast<double>(feats[idx][static_cast<size_t>(j)]);
+                    g[j] += gi * fj;
+                    for (int k = j; k < kD; ++k) {
+                        H[j][k] += hi * fj * static_cast<double>(feats[idx][static_cast<size_t>(k)]);
+                    }
+                }
+            }
+            for (int j = 0; j < kD; ++j) {
+                for (int k = 0; k < j; ++k) H[j][k] = H[k][j];
+                if (j >= 1) {
+                    g[j] += ridge * inv_m * th[static_cast<size_t>(j)];
+                    H[j][j] += ridge * inv_m;
+                }
+                H[j][j] += 1.0e-8;
+            }
+            double rhs[kD]{};
+            for (int j = 0; j < kD; ++j) rhs[j] = -g[j];
+            double delta[kD]{};
+            if (!solve_linear(H, rhs, delta)) break;
+
+            double dir = 0.0;
+            double max_d = 0.0;
+            for (int j = 0; j < kD; ++j) {
+                dir += g[j] * delta[j];
+                max_d = std::max(max_d, std::abs(delta[j]));
+            }
+            if (!std::isfinite(dir) || dir >= 0.0 || max_d < 1.0e-8) break;
+
+            double step = 1.0;
+            bool accepted = false;
+            for (int ls = 0; ls < 20; ++ls) {
+                std::array<double, kD> th_try = th;
+                for (int j = 0; j < kD; ++j) th_try[static_cast<size_t>(j)] += step * delta[j];
+                const double L_try = eval_obj(idxs, th_try);
+                if (std::isfinite(L_try) && L_try <= L0 + 1.0e-4 * step * dir) {
+                    th = th_try;
+                    accepted = true;
+                    break;
+                }
+                step *= 0.5;
+            }
+            if (!accepted) break;
+        }
+    };
+
+    // Group 5-fold OOF cross-validation
+    std::vector<double> oof_s(n, s0_all);
+    for (size_t fold = 0; fold < 5u; ++fold) {
+        std::vector<size_t> tr_idxs;
+        std::vector<size_t> va_idxs;
+        tr_idxs.reserve(n);
+        va_idxs.reserve(n / 4u + 1u);
+        for (size_t i = 0; i < n; ++i) {
+            if ((group_ids[i] % 5u) == fold) va_idxs.push_back(i);
+            else tr_idxs.push_back(i);
+        }
+        if (va_idxs.empty()) continue;
+        std::array<double, kD> th_fold{};
+        fit_single(tr_idxs, th_fold);
+        for (size_t idx : va_idxs) {
+            double s = 0.0;
+            for (int k = 0; k < kD; ++k) s += th_fold[static_cast<size_t>(k)] * static_cast<double>(feats[idx][static_cast<size_t>(k)]);
+            oof_s[idx] = s;
+        }
+    }
+
+    double sum_nll_null = 0.0;
+    double sum_nll_oof  = 0.0;
+    const double exp_neg_s0 = std::exp(-std::clamp(s0_all, -12.0, 12.0));
+    for (size_t i = 0; i < n; ++i) {
+        const double sc0 = std::clamp(s0_all, -12.0, 12.0);
+        const double sco = std::clamp(oof_s[i], -12.0, 12.0);
+        sum_nll_null += sc0 + z2[i] * exp_neg_s0;
+        sum_nll_oof  += sco + z2[i] * std::exp(-sco);
+    }
+    const double inv_n = 1.0 / static_cast<double>(n);
+    out_oof_nll_gain = 0.5 * inv_n * (sum_nll_null - sum_nll_oof);
+
+    std::vector<size_t> ord(n);
+    for (size_t i = 0; i < n; ++i) ord[i] = i;
+    std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+        return (oof_s[a] != oof_s[b]) ? (oof_s[a] < oof_s[b]) : (a < b);
+    });
+    const size_t q_cnt = std::max<size_t>(1u, n / 4u);
+    double q1_sum = 0.0, q4_sum = 0.0;
+    for (size_t k = 0; k < q_cnt; ++k) {
+        const double r1 = std::sqrt(std::max(0.0, std::isfinite(z_sq[ord[k]]) ? z_sq[ord[k]] : 1.0));
+        const double r4 = std::sqrt(std::max(0.0, std::isfinite(z_sq[ord[n - 1u - k]]) ? z_sq[ord[n - 1u - k]] : 1.0));
+        q1_sum += r1;
+        q4_sum += r4;
+    }
+    const double q1_mean = q1_sum / static_cast<double>(q_cnt);
+    const double q4_mean = q4_sum / static_cast<double>(q_cnt);
+    out_q4_q1_ratio = (q1_mean > 1.0e-12) ? (q4_mean / q1_mean) : 1.0;
+
+    // Final full fit
+    std::vector<size_t> all_idxs(n);
+    for (size_t i = 0; i < n; ++i) all_idxs[i] = i;
+    std::array<double, kD> theta{};
+    fit_single(all_idxs, theta);
+
+    // Calibrate intercept theta[0] so mean clipped scale == 1.000
+    std::vector<double> base_s(n, 0.0);
+    double sum_base = 0.0;
+    double b_min = 1.0e30, b_max = -1.0e30;
+    for (size_t i = 0; i < n; ++i) {
+        double bs = 0.0;
+        for (int k = 1; k < kD; ++k) bs += theta[static_cast<size_t>(k)] * static_cast<double>(feats[i][static_cast<size_t>(k)]);
+        base_s[i] = bs;
+        sum_base += bs;
+        b_min = std::min(b_min, bs);
+        b_max = std::max(b_max, bs);
+    }
+    const double c_mid = -sum_base * inv_n;
+    double lo = std::min(c_mid - 4.0, -b_max - 1.0);
+    double hi = std::max(c_mid + 4.0, -b_min + 1.0);
+    auto mean_scale_for_c = [&](double c) -> double {
+        double sum_sc = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double sc_arg = std::clamp(0.5 * (c + base_s[i]), -1.5, 1.5);
+            const double sc = std::clamp(std::exp(sc_arg), static_cast<double>(s_min), static_cast<double>(s_max));
+            sum_sc += sc;
+        }
+        return sum_sc * inv_n;
+    };
+    for (int iter = 0; iter < 40; ++iter) {
+        const double mid = 0.5 * (lo + hi);
+        if (mean_scale_for_c(mid) < 1.0) lo = mid;
+        else hi = mid;
+    }
+    theta[0] = 0.5 * (lo + hi);
+
+    bool all_ok = std::isfinite(out_oof_nll_gain) && std::isfinite(out_q4_q1_ratio);
+    for (int k = 0; k < kD; ++k) {
+        if (!std::isfinite(theta[static_cast<size_t>(k)])) all_ok = false;
+        out_params.w[static_cast<size_t>(k)] = static_cast<float>(theta[static_cast<size_t>(k)]);
+    }
+    out_params.valid = all_ok && (out_oof_nll_gain > 0.0);
+}
+
 } // namespace detail
 
 template <typename Eval>
@@ -349,10 +594,20 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
 
     if (items.empty() && eg_items.empty()) return res;
 
+    struct UaRawObs {
+        size_t item_idx = 0;
+        std::array<float, search::MpcTable::kUaDim> f{};
+        double err = 0.0;
+        int ply = 0;
+        int d_or_emp = 0;
+    };
+
     // Residual vectors per (bucket, d, ds_kind: 0=ds0, 1=ds_eg_d2)
     struct ThreadAccum {
         std::array<std::array<std::array<std::vector<double>, 2>, kDepthDim>, kBuckets> mid_errs;
         std::array<std::vector<double>, kEgMaxAll + 1> eg_errs;
+        std::vector<UaRawObs> mid_ua_obs;
+        std::vector<UaRawObs> eg_ua_obs;
         std::array<double, kBuckets> sig_sum{};
         std::array<int, kBuckets> sig_cnt{};
         std::array<double, kBuckets> fg_sse{};
@@ -408,6 +663,14 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                         valid[d] = engine.search_single_depth_clean(it.P, it.O, it.ply, d, scores[d], acc.nodes);
                     }
 
+                    const int mob_p = bb::popcount(bb::get_moves(it.P, it.O));
+                    std::array<float, search::MpcTable::kUaDim> ua_f{};
+                    if (mob_p > 0) {
+                        const int mob_o = bb::popcount(bb::get_moves(it.O, it.P));
+                        const int emp   = 64 - bb::popcount(it.P | it.O);
+                        search::MpcTable::extract_ua_features(it.P, it.O, mob_p, mob_o, emp, scores[0], ua_f.data());
+                    }
+
                     for (int d = 2; d <= low_max_d; ++d) {
                         if (!valid[d] || std::abs(scores[d]) >= 63 * SCORE_UNIT) continue;
                         // ds = 0 (0-ply -> d error)
@@ -420,6 +683,9 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                         if (ds >= 1 && valid[ds] && std::abs(scores[ds]) < 63 * SCORE_UNIT) {
                             const double eds = static_cast<double>(scores[d] - scores[ds]) / 128.0;
                             acc.mid_errs[it.bucket][d][1].push_back(eds);
+                            if (mob_p > 0) {
+                                acc.mid_ua_obs.push_back(UaRawObs{i, ua_f, eds, it.ply, d});
+                            }
                         }
                     }
                 }
@@ -440,6 +706,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                 search::TranspositionTable tt_sh(4);
                 search::SearchEngine<Eval> sh_engine(tt_sh, nullptr, base_eval);
                 search::TranspositionTable tt_ex(cfg.tt_mb_per_thread);
+                Eval leaf_ev = base_eval;
                 auto& acc = t_acc[static_cast<size_t>(tid)];
 
                 while (true) {
@@ -462,6 +729,15 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
 
                     const double err_discs = static_cast<double>(ex_disc * SCORE_UNIT - x_sc) / 128.0;
                     acc.eg_errs[it.empties].push_back(err_discs);
+
+                    const int mob_p = bb::popcount(bb::get_moves(it.P, it.O));
+                    if (mob_p > 0) {
+                        const int mob_o = bb::popcount(bb::get_moves(it.O, it.P));
+                        const auto eo0 = leaf_ev.evaluate_stateless(it.P, it.O, it.ply);
+                        std::array<float, search::MpcTable::kUaDim> ua_f{};
+                        search::MpcTable::extract_ua_features(it.P, it.O, mob_p, mob_o, it.empties, eo0.score, ua_f.data());
+                        acc.eg_ua_obs.push_back(UaRawObs{i, ua_f, err_discs, it.ply, it.empties});
+                    }
                 }
             });
         }
@@ -478,6 +754,8 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
     std::array<int, kBuckets> fg_cnt{};
     std::array<std::array<std::array<std::vector<double>, 2>, kDepthDim>, kBuckets> mid_errs;
     std::array<std::vector<double>, kEgMaxAll + 1> eg_errs;
+    std::vector<UaRawObs> mid_ua_obs;
+    std::vector<UaRawObs> eg_ua_obs;
 
     for (const auto& ta : t_acc) {
         res.nodes += ta.nodes;
@@ -497,7 +775,14 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
             const auto& v = ta.eg_errs[e];
             eg_errs[e].insert(eg_errs[e].end(), v.begin(), v.end());
         }
+        mid_ua_obs.insert(mid_ua_obs.end(), ta.mid_ua_obs.begin(), ta.mid_ua_obs.end());
+        eg_ua_obs.insert(eg_ua_obs.end(), ta.eg_ua_obs.begin(), ta.eg_ua_obs.end());
     }
+    auto ua_obs_cmp = [](const UaRawObs& a, const UaRawObs& b) {
+        return (a.item_idx != b.item_idx) ? (a.item_idx < b.item_idx) : (a.d_or_emp < b.d_or_emp);
+    };
+    std::sort(mid_ua_obs.begin(), mid_ua_obs.end(), ua_obs_cmp);
+    std::sort(eg_ua_obs.begin(), eg_ua_obs.end(), ua_obs_cmp);
 
     for (int pb = 0; pb < kBuckets; ++pb) {
         if (sig_cnt[pb] > 0) {
@@ -630,6 +915,28 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
             }
         }
         res.pairs_fitted = static_cast<int>(mid_cells.size());
+    }
+
+    if (res.pairs_fitted > 0 && mid_ua_obs.size() >= 200u) {
+        std::vector<std::array<float, search::MpcTable::kUaDim>> feats;
+        std::vector<double> z_sq;
+        std::vector<size_t> group_ids;
+        feats.reserve(mid_ua_obs.size());
+        z_sq.reserve(mid_ua_obs.size());
+        group_ids.reserve(mid_ua_obs.size());
+        for (const auto& obs : mid_ua_obs) {
+            const int ds = search::eg_d2_shallow_depth(obs.d_or_emp);
+            const double base_sig = static_cast<double>(search::MpcTable::eval_param_mid_units(
+                res.param_mid, obs.ply, obs.d_or_emp, ds)) / 128.0;
+            if (base_sig <= 1.0e-6) continue;
+            const double z = obs.err / base_sig;
+            feats.push_back(obs.f);
+            z_sq.push_back(z * z);
+            group_ids.push_back(obs.item_idx);
+        }
+        detail::fit_faithful_ua_nll(feats, z_sq, group_ids, 40.0, 0.80f, 1.50f,
+                                    res.ua_mid, res.ua_mid_nll_gain, res.ua_mid_q4_q1);
+        if (res.ua_mid.valid) table.set_ua_mid(res.ua_mid);
     }
 
     // Fit endgame sigma model across empties = 13..eg_max (E19-A: parity-split weighted PAVA or legacy parametric)
@@ -904,6 +1211,27 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
         res.eg_pairs_fitted = static_cast<int>(eg_cells.size());
     }
 
+    if (res.eg_pairs_fitted > 0 && eg_ua_obs.size() >= 100u) {
+        std::vector<std::array<float, search::MpcTable::kUaDim>> feats;
+        std::vector<double> z_sq;
+        std::vector<size_t> group_ids;
+        feats.reserve(eg_ua_obs.size());
+        z_sq.reserve(eg_ua_obs.size());
+        group_ids.reserve(eg_ua_obs.size());
+        for (const auto& obs : eg_ua_obs) {
+            const int ds = search::eg_mpc_shallow_depth(obs.d_or_emp);
+            const double base_sig = static_cast<double>(table.eg_sigma_units(obs.d_or_emp, ds)) / 128.0;
+            if (base_sig <= 1.0e-6) continue;
+            const double z = obs.err / base_sig;
+            feats.push_back(obs.f);
+            z_sq.push_back(z * z);
+            group_ids.push_back(obs.item_idx);
+        }
+        detail::fit_faithful_ua_nll(feats, z_sq, group_ids, 30.0, 0.82f, 1.45f,
+                                    res.ua_eg, res.ua_eg_nll_gain, res.ua_eg_q4_q1);
+        if (res.ua_eg.valid) table.set_ua_eg(res.ua_eg);
+    }
+
     if (res.pairs_fitted == 0 && res.eg_pairs_fitted == 0) {
         return res;
     }
@@ -955,6 +1283,14 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                     table.eg_sigma_units(26, search::eg_mpc_shallow_depth(26)) / 128.0f,
                     table.eg_sigma_units(30, search::eg_mpc_shallow_depth(30)) / 128.0f);
     }
+    if (!mid_ua_obs.empty()) {
+        std::printf("MPC UA-Mid: n=%zu oof_nll_gain=%+.4f Q4/Q1=%.2fx valid=%d\n",
+                    mid_ua_obs.size(), res.ua_mid_nll_gain, res.ua_mid_q4_q1, res.ua_mid.valid ? 1 : 0);
+    }
+    if (!eg_ua_obs.empty()) {
+        std::printf("MPC UA-Eg: n=%zu oof_nll_gain=%+.4f Q4/Q1=%.2fx valid=%d\n",
+                    eg_ua_obs.size(), res.ua_eg_nll_gain, res.ua_eg_q4_q1, res.ua_eg.valid ? 1 : 0);
+    }
 
     std::ofstream ofs(out_csv_path);
     if (!ofs) return res;
@@ -980,6 +1316,22 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
         ofs << ' ' << std::fixed << std::setprecision(2) << res.fast_gate_sigma[pb];
     }
     ofs << '\n';
+    if (res.ua_mid.valid) {
+        ofs << "# ua_mid: " << std::fixed << std::setprecision(6)
+            << res.ua_mid.scale_min << ',' << res.ua_mid.scale_max;
+        for (int k = 0; k < search::MpcTable::kUaDim; ++k) {
+            ofs << ',' << res.ua_mid.w[static_cast<size_t>(k)];
+        }
+        ofs << '\n';
+    }
+    if (res.ua_eg.valid) {
+        ofs << "# ua_eg: " << std::fixed << std::setprecision(6)
+            << res.ua_eg.scale_min << ',' << res.ua_eg.scale_max;
+        for (int k = 0; k < search::MpcTable::kUaDim; ++k) {
+            ofs << ',' << res.ua_eg.w[static_cast<size_t>(k)];
+        }
+        ofs << '\n';
+    }
     ofs << "ply_bucket,depth,d_shallow,a,b,sigma\n";
     for (int pb = 0; pb < kBuckets; ++pb) {
         for (int d = 2; d <= search::MpcTable::kMaxDepth; ++d) {

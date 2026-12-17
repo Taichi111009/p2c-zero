@@ -60,6 +60,9 @@ struct ArenaConfig {
     float      corr_hist_scale          = 1.00f;
     bool       cand_mpc_tt_store        = false;
     bool       base_mpc_tt_store        = false;
+    bool       cand_use_ua_mpc          = false;
+    bool       base_use_ua_mpc          = false;
+    float      ua_mpc_strength          = 1.00f;
     std::shared_ptr<const eval::EndgameMoEval> cand_mo_eval;
     std::shared_ptr<const eval::EndgameMoEval> base_mo_eval;
     std::shared_ptr<const eval::MidMoEval>     cand_mid_mo_eval;
@@ -244,6 +247,8 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
         scfg.use_corr_hist          = is_cand ? cfg.cand_use_corr_hist : cfg.base_use_corr_hist;
         scfg.corr_hist_scale        = cfg.corr_hist_scale;
         scfg.mpc_tt_store           = is_cand ? cfg.cand_mpc_tt_store : cfg.base_mpc_tt_store;
+        scfg.use_ua_mpc             = is_cand ? cfg.cand_use_ua_mpc : cfg.base_use_ua_mpc;
+        scfg.ua_mpc_strength        = cfg.ua_mpc_strength;
         const std::string& pfile = is_cand ? cfg.cand_params_file : cfg.base_params_file;
         if (!pfile.empty()) {
             (void)search::load_search_params_file(pfile, scfg);

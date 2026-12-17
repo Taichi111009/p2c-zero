@@ -72,6 +72,58 @@ public:
         float k_eg   = 1.00f;
     };
 
+    static constexpr int kUaDim = 11;
+
+    struct UaMpcParams {
+        std::array<float, kUaDim> w{};
+        float scale_min = 0.80f;
+        float scale_max = 1.50f;
+        bool  valid     = false;
+    };
+
+    static inline void extract_ua_features(uint64_t P, uint64_t O,
+                                           int mob_p, int mob_o,
+                                           int empties, int static_sc128,
+                                           float out_f[kUaDim]) noexcept {
+        const uint64_t occ = P | O;
+        const uint64_t emp = ~occ;
+        const int emp_edge    = __builtin_popcountll(emp & 0xFF818181818181FFULL);
+        const int emp_corners = __builtin_popcountll(emp & 0x8100000000000081ULL);
+
+        int x_tens = 0;
+        int c_tens = 0;
+        if (emp & (1ULL << 0))  { x_tens += static_cast<int>((occ >> 9)  & 1ULL); c_tens += static_cast<int>(((occ >> 1)  & 1ULL) + ((occ >> 8)  & 1ULL)); }
+        if (emp & (1ULL << 7))  { x_tens += static_cast<int>((occ >> 14) & 1ULL); c_tens += static_cast<int>(((occ >> 6)  & 1ULL) + ((occ >> 15) & 1ULL)); }
+        if (emp & (1ULL << 56)) { x_tens += static_cast<int>((occ >> 49) & 1ULL); c_tens += static_cast<int>(((occ >> 48) & 1ULL) + ((occ >> 57) & 1ULL)); }
+        if (emp & (1ULL << 63)) { x_tens += static_cast<int>((occ >> 54) & 1ULL); c_tens += static_cast<int>(((occ >> 55) & 1ULL) + ((occ >> 62) & 1ULL)); }
+
+        const int odd_q = (__builtin_popcountll(emp & 0x0F0F0F0FULL) & 1)
+                        + (__builtin_popcountll(emp & 0xF0F0F0F0ULL) & 1)
+                        + (__builtin_popcountll(emp & 0x0F0F0F0F00000000ULL) & 1)
+                        + (__builtin_popcountll(emp & 0xF0F0F0F000000000ULL) & 1);
+        const float abs_ev = std::min(std::abs(static_cast<float>(static_sc128)) * (1.0f / 128.0f), 24.0f);
+
+        out_f[0]  = 1.0f;
+        out_f[1]  = static_cast<float>(emp_edge)    * (1.0f / 28.0f);
+        out_f[2]  = static_cast<float>(mob_p)       * (1.0f / 16.0f);
+        out_f[3]  = static_cast<float>(mob_o)       * (1.0f / 16.0f);
+        out_f[4]  = static_cast<float>(std::abs(mob_p - mob_o)) * (1.0f / 16.0f);
+        out_f[5]  = static_cast<float>(emp_corners) * (1.0f / 4.0f);
+        out_f[6]  = static_cast<float>(x_tens)      * (1.0f / 4.0f);
+        out_f[7]  = static_cast<float>(c_tens)      * (1.0f / 8.0f);
+        out_f[8]  = static_cast<float>(odd_q)       * (1.0f / 4.0f);
+        out_f[9]  = abs_ev                          * (1.0f / 24.0f);
+        out_f[10] = static_cast<float>(std::min(std::max(empties, 0), 40)) * (1.0f / 40.0f);
+    }
+
+    static inline float eval_ua_scale(const UaMpcParams& p, const float f[kUaDim], float strength) noexcept {
+        if (!p.valid || strength <= 0.0f) return 1.0f;
+        float s = 0.0f;
+        for (int k = 0; k < kUaDim; ++k) s += p.w[static_cast<size_t>(k)] * f[k];
+        const float scaled = std::clamp(0.5f * strength * s, -1.5f, 1.5f);
+        return std::clamp(std::exp(scaled), p.scale_min, p.scale_max);
+    }
+
     static constexpr float selectivity_t(uint8_t lvl) noexcept {
         switch (lvl) {
             case 0:  return 0.0f;  // 100% exact
@@ -118,6 +170,8 @@ public:
         ParamEg  peg_tmp{};
         bool has_pmid = false;
         bool has_peg  = false;
+        UaMpcParams ua_mid_tmp{{}, 0.80f, 1.50f, false};
+        UaMpcParams ua_eg_tmp{{}, 0.82f, 1.45f, false};
 
         std::string line;
         int loaded = 0;
@@ -125,7 +179,7 @@ public:
         while (std::getline(ifs, line)) {
             if (line.empty()) continue;
 
-            // Check for # eg_mpc: / # fast_gate_sigma: / # eofm_fg: / # param_mid: / # param_eg: directives
+            // Check for # eg_mpc: / # fast_gate_sigma: / # eofm_fg: / # param_mid: / # param_eg: / # ua_mid: / # ua_eg: directives
             const size_t first_ns = line.find_first_not_of(" \t");
             if (first_ns == std::string::npos) continue;
             if (line[first_ns] == '#') {
@@ -135,6 +189,29 @@ public:
                 const std::string eofm_fg_prefix = "# eofm_fg:";
                 const std::string pmid_prefix    = "# param_mid:";
                 const std::string peg_prefix     = "# param_eg:";
+                const std::string ua_mid_prefix  = "# ua_mid:";
+                const std::string ua_eg_prefix   = "# ua_eg:";
+                auto parse_ua_line = [](std::string rest, UaMpcParams& dst) {
+                    for (char& ch : rest) if (ch == ',') ch = ' ';
+                    std::istringstream uiss(rest);
+                    float s_min = 0.0f, s_max = 0.0f;
+                    std::array<float, kUaDim> w_tmp{};
+                    if (!(uiss >> s_min >> s_max)) return;
+                    for (int k = 0; k < kUaDim; ++k) {
+                        if (!(uiss >> w_tmp[static_cast<size_t>(k)])) return;
+                    }
+                    std::string extra;
+                    if (uiss >> extra) return;
+                    if (!std::isfinite(s_min) || !std::isfinite(s_max)) return;
+                    if (s_min < 0.50f || s_min > 1.0f || s_max < 1.0f || s_max > 2.50f) return;
+                    for (int k = 0; k < kUaDim; ++k) {
+                        if (!std::isfinite(w_tmp[static_cast<size_t>(k)])) return;
+                    }
+                    dst.scale_min = s_min;
+                    dst.scale_max = s_max;
+                    dst.w         = w_tmp;
+                    dst.valid     = true;
+                };
                 if (line.compare(first_ns, pmid_prefix.size(), pmid_prefix) == 0) {
                     std::string rest = line.substr(first_ns + pmid_prefix.size());
                     for (char& ch : rest) if (ch == ',') ch = ' ';
@@ -219,6 +296,10 @@ public:
                             });
                         }
                     }
+                } else if (line.compare(first_ns, ua_mid_prefix.size(), ua_mid_prefix) == 0) {
+                    parse_ua_line(line.substr(first_ns + ua_mid_prefix.size()), ua_mid_tmp);
+                } else if (line.compare(first_ns, ua_eg_prefix.size(), ua_eg_prefix) == 0) {
+                    parse_ua_line(line.substr(first_ns + ua_eg_prefix.size()), ua_eg_tmp);
                 }
                 continue;
             }
@@ -249,6 +330,8 @@ public:
         param_eg_  = peg_tmp;
         has_param_mid_ = has_pmid;
         has_param_eg_  = has_peg;
+        ua_mid_ = ua_mid_tmp;
+        ua_eg_  = ua_eg_tmp;
         extrapolate_high_depths();
         extrapolate_eg_entries();
         rebuild_luts();
@@ -581,6 +664,28 @@ public:
     bool has_eofm_fg() const noexcept { return !eofm_fg_rows_.empty(); }
     const std::vector<EofmFgCsvRow>& eofm_fg_rows() const noexcept { return eofm_fg_rows_; }
 
+    bool has_ua_mid() const noexcept { return ua_mid_.valid; }
+    bool has_ua_eg() const noexcept  { return ua_eg_.valid; }
+    bool has_ua(bool is_eg) const noexcept { return is_eg ? ua_eg_.valid : ua_mid_.valid; }
+    float ua_min_scale(bool is_eg) const noexcept {
+        const auto& p = is_eg ? ua_eg_ : ua_mid_;
+        return p.valid ? p.scale_min : 1.0f;
+    }
+    const UaMpcParams& ua_mid() const noexcept { return ua_mid_; }
+    const UaMpcParams& ua_eg() const noexcept  { return ua_eg_; }
+    void set_ua_mid(const UaMpcParams& p) noexcept { ua_mid_ = p; }
+    void set_ua_eg(const UaMpcParams& p) noexcept  { ua_eg_ = p; }
+
+    float calc_ua_scale(bool is_eg, uint64_t P, uint64_t O,
+                        int mob_p, int mob_o, int empties,
+                        int static_sc128, float strength) const noexcept {
+        const auto& p = is_eg ? ua_eg_ : ua_mid_;
+        if (!p.valid || strength <= 0.0f) return 1.0f;
+        float f[kUaDim];
+        extract_ua_features(P, O, mob_p, mob_o, empties, static_sc128, f);
+        return eval_ua_scale(p, f, strength);
+    }
+
     static int predict_score(const MpcEntry& e, int shallow_score) noexcept {
         return static_cast<int>(std::lround(e.a * static_cast<float>(shallow_score) + e.b));
     }
@@ -623,6 +728,8 @@ private:
     ParamEg  param_eg_{};
     bool     has_param_mid_ = false;
     bool     has_param_eg_  = false;
+    UaMpcParams ua_mid_{{}, 0.80f, 1.50f, false};
+    UaMpcParams ua_eg_{{}, 0.82f, 1.45f, false};
 };
 
 } // namespace p2c::search

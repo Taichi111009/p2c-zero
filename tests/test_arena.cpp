@@ -3675,6 +3675,403 @@ static void test_score_max_immediate_cutoff() {
                 static_cast<unsigned long long>(r_mpc.nodes));
 }
 
+static void test_phase_e26_ua_mpc(const std::vector<XotOpening>& openings) {
+    // 1. Faithful NLL solver unit test (non-negative [0, 1] features + Group 5-Fold + mean_lin > 2.5)
+    {
+        constexpr size_t kN = 2000;
+        constexpr int kD = MpcTable::kUaDim;
+        uint64_t rng = 0xE26FAC01ULL;
+        auto next_u64 = [&]() -> uint64_t {
+            uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        auto next_u01 = [&]() -> double {
+            return static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
+        };
+
+        const std::array<double, kD> w_true = {
+            0.0, 0.10, 2.20, 0.20, 1.90, 0.30, 1.60, 0.40, 1.30, 0.50, 1.10
+        };
+        std::vector<std::array<float, kD>> grp_feats(kN / 4u);
+        for (auto& gf : grp_feats) {
+            gf[0] = 1.0f;
+            for (int k = 1; k < kD; ++k) {
+                gf[static_cast<size_t>(k)] = static_cast<float>(0.1 + 0.8 * next_u01());
+            }
+        }
+
+        std::vector<std::array<float, kD>> feats(kN);
+        std::vector<size_t> group_ids(kN);
+        std::vector<double> lin(kN, 0.0);
+        double mean_lin = 0.0;
+        for (size_t i = 0; i < kN; ++i) {
+            const size_t gid = i / 4u;
+            group_ids[i] = gid;
+            feats[i][0] = 1.0f;
+            double s = 0.0;
+            for (int k = 1; k < kD; ++k) {
+                const float fk = std::clamp(
+                    grp_feats[gid][static_cast<size_t>(k)] + static_cast<float>((next_u01() - 0.5) * 0.16),
+                    0.0f, 1.0f);
+                feats[i][static_cast<size_t>(k)] = fk;
+                s += w_true[static_cast<size_t>(k)] * static_cast<double>(fk);
+            }
+            lin[i] = s;
+            mean_lin += s;
+        }
+        mean_lin /= static_cast<double>(kN);
+        CHECK(mean_lin > 2.5);
+
+        std::vector<double> z_sq(kN, 1.0);
+        for (size_t i = 0; i < kN; i += 2u) {
+            const double u1 = std::max(1.0e-12, next_u01());
+            const double u2 = next_u01();
+            const double mag = std::sqrt(-2.0 * std::log(u1));
+            const double e0 = mag * std::cos(6.283185307179586 * u2);
+            const double e1 = mag * std::sin(6.283185307179586 * u2);
+            z_sq[i]      = std::exp(lin[i] - mean_lin) * e0 * e0;
+            z_sq[i + 1u] = std::exp(lin[i + 1u] - mean_lin) * e1 * e1;
+        }
+
+        MpcTable::UaMpcParams up{};
+        double oof_gain = 0.0;
+        double q4_q1 = 1.0;
+        p2c::train::detail::fit_faithful_ua_nll(feats, z_sq, group_ids, 2.0, 0.80f, 1.50f,
+                                                up, oof_gain, q4_q1);
+        CHECK(up.valid);
+        CHECK(oof_gain > 0.05);
+        CHECK(q4_q1 > 1.2);
+
+        double mx = 0.0, my = 0.0;
+        for (int k = 1; k < kD; ++k) {
+            mx += w_true[static_cast<size_t>(k)];
+            my += static_cast<double>(up.w[static_cast<size_t>(k)]);
+        }
+        mx /= static_cast<double>(kD - 1);
+        my /= static_cast<double>(kD - 1);
+        double num = 0.0, dx2 = 0.0, dy2 = 0.0;
+        for (int k = 1; k < kD; ++k) {
+            const double dx = w_true[static_cast<size_t>(k)] - mx;
+            const double dy = static_cast<double>(up.w[static_cast<size_t>(k)]) - my;
+            num += dx * dy;
+            dx2 += dx * dx;
+            dy2 += dy * dy;
+        }
+        const double corr_r = num / std::sqrt(dx2 * dy2);
+        CHECK(corr_r > 0.95);
+
+        double sum_scale = 0.0;
+        for (size_t i = 0; i < kN; ++i) {
+            sum_scale += static_cast<double>(MpcTable::eval_ua_scale(up, feats[i].data(), 1.0f));
+        }
+        const double mean_scale = sum_scale / static_cast<double>(kN);
+        CHECK(std::abs(mean_scale - 1.0) < 0.01);
+    }
+
+    // 2. D4 symmetry invariance & feature range check (100 random boards x 8 transforms)
+    {
+        auto flip_h = [](uint64_t x) -> uint64_t {
+            x = ((x >> 1) & 0x5555555555555555ULL) | ((x & 0x5555555555555555ULL) << 1);
+            x = ((x >> 2) & 0x3333333333333333ULL) | ((x & 0x3333333333333333ULL) << 2);
+            x = ((x >> 4) & 0x0F0F0F0F0F0F0F0FULL) | ((x & 0x0F0F0F0F0F0F0F0FULL) << 4);
+            return x;
+        };
+        auto flip_v = [](uint64_t x) -> uint64_t {
+            return __builtin_bswap64(x);
+        };
+        auto transpose = [](uint64_t x) -> uint64_t {
+            uint64_t t = (x ^ (x >> 7)) & 0x00AA00AA00AA00AAULL;
+            x = x ^ t ^ (t << 7);
+            t = (x ^ (x >> 14)) & 0x0000CCCC0000CCCCULL;
+            x = x ^ t ^ (t << 14);
+            t = (x ^ (x >> 28)) & 0x00000000F0F0F0F0ULL;
+            x = x ^ t ^ (t << 28);
+            return x;
+        };
+        auto d4_xform = [&](uint64_t x, int sym) -> uint64_t {
+            if (sym & 1) x = flip_h(x);
+            if (sym & 2) x = flip_v(x);
+            if (sym & 4) x = transpose(x);
+            return x;
+        };
+
+        uint64_t rng = 0xD4E26001ULL;
+        auto next_u64 = [&]() -> uint64_t {
+            uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+
+        for (int bi = 0; bi < 100; ++bi) {
+            const auto& op = openings[static_cast<size_t>(bi) % openings.size()];
+            uint64_t P = op.board.P;
+            uint64_t O = op.board.O;
+            const int extra_plies = static_cast<int>(next_u64() % 28ULL);
+            for (int p = 0; p < extra_plies; ++p) {
+                uint64_t mv = bb::get_moves(P, O);
+                if (mv == 0ULL) {
+                    if (bb::get_moves(O, P) == 0ULL) break;
+                    std::swap(P, O);
+                    continue;
+                }
+                const int cnt = bb::popcount(mv);
+                const int pick = static_cast<int>(next_u64() % static_cast<uint64_t>(cnt));
+                for (int k = 0; k < pick; ++k) mv &= (mv - 1ULL);
+                const int sq = bb::ctz(mv);
+                const uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
+                const uint64_t nP = O ^ fl;
+                const uint64_t nO = P ^ fl ^ (1ULL << sq);
+                P = nP;
+                O = nO;
+            }
+
+            const int empties = 64 - bb::popcount(P | O);
+            const int sc128 = static_cast<int>(static_cast<int64_t>(next_u64() % 4001ULL) - 2000);
+            float f0[MpcTable::kUaDim]{};
+            MpcTable::extract_ua_features(
+                P, O, bb::popcount(bb::get_moves(P, O)), bb::popcount(bb::get_moves(O, P)),
+                empties, sc128, f0);
+            CHECK(f0[0] == 1.0f);
+            for (int k = 1; k < MpcTable::kUaDim; ++k) {
+                CHECK(std::isfinite(f0[k]) && f0[k] >= 0.0f);
+                if (k != 2 && k != 3 && k != 4) {
+                    CHECK(f0[k] <= 1.0f);
+                }
+            }
+            for (int sym = 1; sym < 8; ++sym) {
+                const uint64_t tP = d4_xform(P, sym);
+                const uint64_t tO = d4_xform(O, sym);
+                float fs[MpcTable::kUaDim]{};
+                MpcTable::extract_ua_features(
+                    tP, tO, bb::popcount(bb::get_moves(tP, tO)), bb::popcount(bb::get_moves(tO, tP)),
+                    empties, sc128, fs);
+                for (int k = 0; k < MpcTable::kUaDim; ++k) {
+                    CHECK(std::abs(fs[k] - f0[k]) < 1.0e-6f);
+                }
+            }
+        }
+    }
+
+    // 3. CSV roundtrip, corruption resistance, and legacy compatibility
+    {
+        const std::string valid_csv = "/tmp/p2c_test_e26_ua_valid.csv";
+        const std::string bad_csv   = "/tmp/p2c_test_e26_ua_bad.csv";
+        const std::array<float, MpcTable::kUaDim> wm = {
+            -0.12f, 0.25f, -0.18f, 0.14f, 0.09f, 0.31f, -0.22f, 0.19f, 0.07f, -0.15f, 0.28f
+        };
+        const std::array<float, MpcTable::kUaDim> we = {
+            0.05f, -0.11f, 0.21f, -0.09f, 0.17f, 0.24f, -0.16f, 0.13f, -0.04f, 0.12f, -0.20f
+        };
+        {
+            std::ofstream ofs(valid_csv);
+            ofs << "# param_mid: 1.60000,0.00000,0.00000,0.35000,0.15000,1.00000\n";
+            ofs << "# ua_mid: 0.800000,1.500000";
+            for (float v : wm) ofs << ',' << v;
+            ofs << '\n';
+            ofs << "# ua_eg: 0.820000,1.450000";
+            for (float v : we) ofs << ',' << v;
+            ofs << '\n';
+            ofs << "ply_bucket,depth,d_shallow,a,b,sigma\n";
+            ofs << "0,4,2,1.00000,0.000,256.000\n";
+        }
+        MpcTable tbl;
+        CHECK(tbl.load_csv(valid_csv));
+        CHECK(tbl.has_ua_mid() && tbl.has_ua_eg());
+        CHECK(std::abs(tbl.ua_mid().scale_min - 0.80f) < 1.0e-5f);
+        CHECK(std::abs(tbl.ua_mid().scale_max - 1.50f) < 1.0e-5f);
+        CHECK(std::abs(tbl.ua_eg().scale_min - 0.82f) < 1.0e-5f);
+        CHECK(std::abs(tbl.ua_eg().scale_max - 1.45f) < 1.0e-5f);
+        for (int k = 0; k < MpcTable::kUaDim; ++k) {
+            CHECK(std::abs(tbl.ua_mid().w[static_cast<size_t>(k)] - wm[static_cast<size_t>(k)]) < 1.0e-5f);
+            CHECK(std::abs(tbl.ua_eg().w[static_cast<size_t>(k)] - we[static_cast<size_t>(k)]) < 1.0e-5f);
+        }
+
+        // Corrupt directives must be ignored and reset stale state
+        {
+            std::ofstream ofs(bad_csv);
+            ofs << "# param_mid: 1.60000,0.00000,0.00000,0.35000,0.15000,1.00000\n";
+            ofs << "# ua_mid: 0.40,1.50,0,0,0,0,0,0,0,0,0,0,0\n";
+            ofs << "# ua_mid: 1.10,1.50,0,0,0,0,0,0,0,0,0,0,0\n";
+            ofs << "# ua_mid: 0.80,0.90,0,0,0,0,0,0,0,0,0,0,0\n";
+            ofs << "# ua_mid: 0.80,3.00,0,0,0,0,0,0,0,0,0,0,0\n";
+            ofs << "# ua_mid: 0.80,1.50,nan,0,0,0,0,0,0,0,0,0,0\n";
+            ofs << "# ua_eg: 0.82,1.45,0,0,0,0,0\n";
+            ofs << "# ua_eg: 0.82,1.45,0,0,0,0,0,0,0,0,0,0,0,99\n";
+            ofs << "ply_bucket,depth,d_shallow,a,b,sigma\n";
+            ofs << "0,4,2,1.00000,0.000,256.000\n";
+        }
+        CHECK(tbl.load_csv(bad_csv));
+        CHECK(!tbl.has_ua_mid() && !tbl.has_ua_eg());
+
+        // Legacy CSV compatibility
+        CHECK(tbl.load_csv("data/mpc_default.csv"));
+        CHECK(!tbl.has_ua_mid() && !tbl.has_ua_eg());
+
+        std::remove(valid_csv.c_str());
+        std::remove(bad_csv.c_str());
+    }
+
+    // 4. SearchConfig KV roundtrip
+    {
+        SearchConfig cfg{};
+        double v = -1.0;
+        CHECK(apply_search_param_kv(cfg, "ua_mpc_strength", -0.5));
+        CHECK(get_search_param_kv(cfg, "ua_mpc_strength", v) && std::abs(v - 0.0) < 1.0e-6);
+        CHECK(apply_search_param_kv(cfg, "ua_mpc_strength", 1.35));
+        CHECK(get_search_param_kv(cfg, "ua_mpc_strength", v) && std::abs(v - 1.35) < 1.0e-6);
+        CHECK(apply_search_param_kv(cfg, "ua_mpc_strength", 3.5));
+        CHECK(get_search_param_kv(cfg, "ua_mpc_strength", v) && std::abs(v - 2.0) < 1.0e-6);
+    }
+
+    // 5. Search 0-diff (use_ua_mpc=false) & execution (MobilityEval + P2CoreV3Eval(use_sigma=false))
+    {
+        MpcTable mpc_base;
+        CHECK(mpc_base.load_csv("data/mpc_default.csv"));
+        MpcTable mpc_ua = mpc_base;
+        MpcTable::UaMpcParams um{};
+        um.scale_min = 0.80f;
+        um.scale_max = 1.50f;
+        um.w = {-0.20f, 0.35f, -0.25f, 0.20f, 0.15f, 0.30f, 0.25f, -0.15f, 0.10f, -0.10f, 0.15f};
+        um.valid = true;
+        MpcTable::UaMpcParams ue = um;
+        ue.scale_min = 0.82f;
+        ue.scale_max = 1.45f;
+        mpc_ua.set_ua_mid(um);
+        mpc_ua.set_ua_eg(ue);
+
+        auto p2_w = std::make_shared<P2CoreV3Eval::Weights>(P2CoreV3Eval::kMaxStages);
+        uint64_t rng = 0xE26C0DEULL;
+        auto next_u64 = [&]() -> uint64_t {
+            uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
+            auto& tab = p2_w->stages[static_cast<size_t>(st)];
+            tab.linear_bias = static_cast<int32_t>((st - 30) * 5);
+            for (int dp = 0; dp < P2CoreV3Eval::kSurplusStates; ++dp) {
+                tab.surplus[dp] = static_cast<int16_t>((dp - 32) * 14);
+            }
+            for (int pm = 0; pm < P2CoreV3Eval::kParityStates; ++pm) {
+                tab.parity_lut[pm] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 101ULL) - 50);
+            }
+            for (int m = 0; m < P2CoreV3Eval::kPotMobStates; ++m) {
+                tab.potmob_diff[m] = static_cast<int16_t>((m - 32) * 10);
+            }
+            for (int e = 0; e < P2CoreV3Eval::kEdgeStabStates; ++e) {
+                tab.edge_stab_diff[e] = static_cast<int16_t>((e - 16) * 18);
+            }
+            for (int k = 0; k < 512; ++k) {
+                tab.w_i8[next_u64() % P2CoreV3Eval::kV3NumI8States] =
+                    static_cast<int8_t>(static_cast<int64_t>(next_u64() % 121ULL) - 60);
+            }
+            for (int k = 0; k < 256; ++k) {
+                tab.w_i16[next_u64() % P2CoreV3Eval::kV3NumI16States] =
+                    static_cast<int16_t>(static_cast<int64_t>(next_u64() % 401ULL) - 200);
+            }
+        }
+        p2_w->symmetrize();
+
+        int ply36 = 0, ply16 = 0, ply12 = 0;
+        const Board b36 = find_rollout_board(openings, 2, 36, ply36);
+        const Board b16 = find_rollout_board(openings, 5, 16, ply16);
+        const Board b12 = find_rollout_board(openings, 8, 12, ply12);
+
+        auto verify_eval = [&](auto eval_obj) {
+            using EvalT = decltype(eval_obj);
+            TranspositionTable tt_base(8);
+            TranspositionTable tt_ua(8);
+            SearchEngine<EvalT> eng_base(tt_base, &mpc_base, eval_obj);
+            SearchEngine<EvalT> eng_ua(tt_ua, &mpc_ua, eval_obj);
+
+            SearchConfig sc_mid{};
+            sc_mid.max_depth             = 7;
+            sc_mid.endgame_exact_empties = 12;
+            sc_mid.endgame_mpc_empties   = 0;
+            sc_mid.mpc_enabled           = true;
+            sc_mid.static_mpc            = true;
+            sc_mid.use_ua_mpc            = false;
+            sc_mid.num_threads           = 1;
+
+            const auto r_base = eng_base.search(b36.P, b36.O, ply36, sc_mid);
+            const auto r_off  = eng_ua.search(b36.P, b36.O, ply36, sc_mid);
+            CHECK(r_base.nodes == r_off.nodes);
+            CHECK(r_base.score == r_off.score);
+            CHECK(r_base.best_move == r_off.best_move);
+
+            // UA-MPC ON: 1T & 4T Lazy SMP midgame
+            sc_mid.use_ua_mpc      = true;
+            sc_mid.ua_mpc_strength = 1.0f;
+            tt_ua.clear();
+            eng_ua.clear_aux_tt();
+            const auto r_on1 = eng_ua.search(b36.P, b36.O, ply36, sc_mid);
+            CHECK(std::abs(r_on1.score) < SCORE_ABORT);
+            CHECK(r_on1.best_move >= 0 && r_on1.best_move < 64 &&
+                  ((bb::get_moves(b36.P, b36.O) >> r_on1.best_move) & 1ULL));
+
+            sc_mid.num_threads = 4;
+            tt_ua.clear();
+            eng_ua.clear_aux_tt();
+            const auto r_on4 = eng_ua.search(b36.P, b36.O, ply36, sc_mid);
+            CHECK(std::abs(r_on4.score) < SCORE_ABORT);
+            CHECK(r_on4.best_move >= 0 && r_on4.best_move < 64 &&
+                  ((bb::get_moves(b36.P, b36.O) >> r_on4.best_move) & 1ULL));
+
+            // UA-MPC ON: 1T & 4T selective endgame (e=16)
+            SearchConfig sc_sel{};
+            sc_sel.max_depth              = 16;
+            sc_sel.endgame_exact_empties  = 12;
+            sc_sel.endgame_mpc_empties    = 18;
+            sc_sel.endgame_mpc_leaf_exact = 12;
+            sc_sel.mpc_enabled            = true;
+            sc_sel.use_ua_mpc             = true;
+            sc_sel.ua_mpc_strength        = 1.0f;
+            sc_sel.num_threads            = 1;
+            tt_ua.clear();
+            eng_ua.clear_aux_tt();
+            const auto r_sel1 = eng_ua.search(b16.P, b16.O, ply16, sc_sel);
+            CHECK(std::abs(r_sel1.score) < SCORE_ABORT);
+            CHECK(r_sel1.best_move >= 0 && r_sel1.best_move < 64 &&
+                  ((bb::get_moves(b16.P, b16.O) >> r_sel1.best_move) & 1ULL));
+
+            sc_sel.num_threads = 4;
+            tt_ua.clear();
+            eng_ua.clear_aux_tt();
+            const auto r_sel4 = eng_ua.search(b16.P, b16.O, ply16, sc_sel);
+            CHECK(std::abs(r_sel4.score) < SCORE_ABORT);
+            CHECK(r_sel4.best_move >= 0 && r_sel4.best_move < 64 &&
+                  ((bb::get_moves(b16.P, b16.O) >> r_sel4.best_move) & 1ULL));
+
+            // Exact endgame (e=12): exact score must match with UA-MPC OFF vs ON
+            SearchConfig sc_ex{};
+            sc_ex.max_depth             = 12;
+            sc_ex.endgame_exact_empties = 12;
+            sc_ex.mpc_enabled           = true;
+            sc_ex.num_threads           = 1;
+            sc_ex.use_ua_mpc            = false;
+            tt_ua.clear();
+            eng_ua.clear_aux_tt();
+            const auto r_ex_off = eng_ua.search(b12.P, b12.O, ply12, sc_ex);
+            sc_ex.use_ua_mpc      = true;
+            sc_ex.ua_mpc_strength = 1.0f;
+            tt_ua.clear();
+            eng_ua.clear_aux_tt();
+            const auto r_ex_on  = eng_ua.search(b12.P, b12.O, ply12, sc_ex);
+            CHECK(r_ex_off.exact_endgame && r_ex_on.exact_endgame);
+            CHECK(r_ex_off.score == r_ex_on.score);
+        };
+
+        verify_eval(MobilityEval{});
+        verify_eval(P2CoreV3Eval(p2_w, false, false));
+    }
+
+    std::printf("[PASS] Phase E26 UA-MPC (Faithful NLL, D4 invariance, CSV/KV, 0-diff & 1T/4T search)\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -3718,6 +4115,7 @@ int main() {
     test_search_tm_mpc_7_bugfixes(openings);
     test_spsa_edax_6_bugfixes(openings);
     test_score_max_immediate_cutoff();
+    test_phase_e26_ua_mpc(openings);
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;
 }

@@ -84,6 +84,8 @@ struct SearchConfig {
     bool    use_corr_hist          = false; // E24: 4-table Multi-Correction History
     float   corr_hist_scale        = 1.00f; // E24: Correction History amplitude scale [0.0, 2.0]
     bool    mpc_tt_store           = false; // Store MPC cutoff bounds into TT with mpc_lvl tag
+    bool    use_ua_mpc             = false; // E26: Uncertainty-Aware dynamic MPC scaling
+    float   ua_mpc_strength        = 1.00f; // E26: UA-MPC log-variance strength [0.0, 2.0]
 };
 
 struct SearchResult {
@@ -285,6 +287,7 @@ inline bool apply_search_param_kv(SearchConfig& cfg, const std::string& key, dou
     if (key == "eg_1ply_min_empties")    { cfg.eg_1ply_min_empties    = std::clamp(static_cast<int>(std::lround(val)), 16, 30); return true; }
     if (key == "eg_1ply_top_k")          { cfg.eg_1ply_top_k          = std::clamp(static_cast<int>(std::lround(val)), 0, 16); return true; }
     if (key == "corr_hist_scale")        { cfg.corr_hist_scale        = static_cast<float>(std::clamp(val, 0.00, 2.00)); return true; }
+    if (key == "ua_mpc_strength")        { cfg.ua_mpc_strength        = static_cast<float>(std::clamp(val, 0.00, 2.00)); return true; }
     return false;
 }
 
@@ -313,6 +316,7 @@ inline bool get_search_param_kv(const SearchConfig& cfg, const std::string& key,
     if (key == "eg_1ply_min_empties")    { out_val = static_cast<double>(cfg.eg_1ply_min_empties); return true; }
     if (key == "eg_1ply_top_k")          { out_val = static_cast<double>(cfg.eg_1ply_top_k); return true; }
     if (key == "corr_hist_scale")        { out_val = static_cast<double>(cfg.corr_hist_scale); return true; }
+    if (key == "ua_mpc_strength")        { out_val = static_cast<double>(cfg.ua_mpc_strength); return true; }
     return false;
 }
 
@@ -4395,6 +4399,23 @@ private:
                 const float gate_k = is_eg_mpc ? cfg.eg_mpc_gate_k : cfg.mid_mpc_gate_k;
                 const int gate_pad = static_cast<int>(std::ceil(gate_k * s_0_to_ds));
                 bool pass_stage1 = true;
+                const bool ua_active = cfg.use_ua_mpc && (cfg.ua_mpc_strength > 0.0f) && mpc_->has_ua(is_eg_mpc);
+                float ua_scale_used = 1.0f;
+                auto check_stage1_ua = [&](int eval_sc1, int base_margin) noexcept -> bool {
+                    const int min_m = static_cast<int>(std::floor(static_cast<float>(base_margin) * mpc_->ua_min_scale(is_eg_mpc)));
+                    bool may_static_cut = false;
+                    if (cfg.static_mpc && !is_eg_mpc && mpc_probe_depth == 0 && depth >= 8 && depth < empties) {
+                        const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + cfg.static_mpc_d8_t_offset;
+                        const int min_margin0 = static_cast<int>(std::ceil(t0 * std::hypot(me.sigma, s_0_to_ds)));
+                        const int pred0 = MpcTable::predict_score(me, eval_sc1);
+                        may_static_cut = (beta + min_margin0 <= SCORE_MAX && pred0 >= beta + min_margin0) ||
+                                         (alpha - min_margin0 >= -SCORE_MAX && pred0 <= alpha - min_margin0);
+                    }
+                    const bool may_probe = (eval_sc1 >= beta)
+                        ? ((beta + min_m <= SCORE_MAX) && (eval_sc1 >= beta + min_m - gate_pad))
+                        : ((alpha - min_m >= -SCORE_MAX) && (eval_sc1 <= alpha - min_m + gate_pad));
+                    return may_static_cut || may_probe;
+                };
 
                 if constexpr (Eval::kHasSigma && detail::has_eval_score_only_v<Eval> && detail::has_eval_sigma_only_v<Eval>) {
                     const int16_t sc_only = static_cast<int16_t>(
@@ -4406,12 +4427,18 @@ private:
                         margin = is_eg_mpc
                             ? mpc_->calc_eg_margin(me, cur_eg_t, ply, 0u, eg_sigma_mult)
                             : mpc_->calc_margin(me, cur_mid_t, ply, empties, 0u, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                        if (ua_active && !check_stage1_ua(static_cast<int>(sc_only), margin)) {
+                            pass_stage1 = false;
+                        }
                     } else {
                         const int eval_sc1 = static_cast<int>(sc_only);
                         // Lower-bound margin with leaf_sig=1u (clamped to minimum scale 0.85 / 0.90)
-                        const int min_margin = is_eg_mpc
+                        int min_margin = is_eg_mpc
                             ? mpc_->calc_eg_margin(me, cur_eg_t, ply, 1u, eg_sigma_mult)
                             : mpc_->calc_margin(me, cur_mid_t, ply, empties, 1u, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                        if (ua_active) {
+                            min_margin = static_cast<int>(std::floor(static_cast<float>(min_margin) * mpc_->ua_min_scale(is_eg_mpc)));
+                        }
                         bool may_static_cut = false;
                         if (cfg.static_mpc && !is_eg_mpc && mpc_probe_depth == 0 && depth >= 8 && depth < empties) {
                             const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + cfg.static_mpc_d8_t_offset;
@@ -4444,6 +4471,9 @@ private:
                     margin = is_eg_mpc
                         ? mpc_->calc_eg_margin(me, cur_eg_t, ply, leaf_sig_used, eg_sigma_mult)
                         : mpc_->calc_margin(me, cur_mid_t, ply, empties, leaf_sig_used, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                    if (ua_active && !check_stage1_ua(static_cast<int>(static_eo.score), margin)) {
+                        pass_stage1 = false;
+                    }
                 }
 
                 if (pass_stage1) {
@@ -4462,6 +4492,14 @@ private:
                         if (alpha - margin0 >= -SCORE_MAX && pred0 <= alpha - margin0) {
                             return alpha;
                         }
+                    }
+
+                    if (ua_active) {
+                        ua_scale_used = mpc_->calc_ua_scale(
+                            is_eg_mpc, P, O,
+                            bb::popcount(all_moves), bb::popcount(bb::get_moves(O, P)),
+                            empties, static_eo.score, cfg.ua_mpc_strength);
+                        margin = static_cast<int>(std::ceil(static_cast<float>(margin) * ua_scale_used));
                     }
 
                     // Disable TreeStrap collector during shallow MPC probes; cap recursion to 1 strict level
@@ -4483,6 +4521,9 @@ private:
                             margin = is_eg_mpc
                                 ? mpc_->calc_eg_margin(me, cur_eg_t, ply, leaf_sig_used, eg_sigma_mult)
                                 : mpc_->calc_margin(me, cur_mid_t, ply, empties, leaf_sig_used, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                            if (ua_active) {
+                                margin = static_cast<int>(std::ceil(static_cast<float>(margin) * ua_scale_used));
+                            }
                         }
                     }
                     const uint8_t next_probe_depth = static_cast<uint8_t>(mpc_probe_depth + 1);
