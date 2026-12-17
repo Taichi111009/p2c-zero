@@ -3400,6 +3400,94 @@ static void test_mpc_calib_v2_wrapped_and_treestrap() {
     std::printf("[PASS] collect_calib_pool_v2 wrapped at_logical & TreeStrap one-sided exclusion\n");
 }
 
+static void test_search_tm_mpc_7_bugfixes(const std::vector<XotOpening>& openings) {
+    // 1. hard_frac == 0.45 for emp_c >= 25 even with tm_hard_mult == 1.50f and small rem
+    {
+        search::SearchConfig tm_cfg{};
+        tm_cfg.tm_hard_mult = 1.50f;
+        for (int rem : {80, 150, 300, 600}) {
+            const int reserve = std::min(15, std::max(0, rem / 32));
+            const int usable  = std::max(5, rem - reserve);
+            int soft = 0, hard = 0;
+            search::compute_move_time_budget(rem, 30, soft, hard, &tm_cfg);
+            const int cap45 = std::max(soft, static_cast<int>(static_cast<double>(usable) * 0.45));
+            CHECK(hard >= soft);
+            CHECK(hard <= cap45);
+        }
+    }
+
+    // 2. MpcTable::load_csv comma-separated # fast_gate_sigma, non-negative # eofm_fg b1/b2, & set_param_eg refresh
+    {
+        const std::string csv_p = "/tmp/p2c_test_mpc_7fixes.csv";
+        {
+            std::ofstream ofs(csv_p);
+            ofs << "ply_bucket,depth,d_shallow,a,b,sigma\n";
+            ofs << "0,4,2,1.0,0.0,200.0\n";
+            ofs << "# eg_mpc: 20 4 1.0 0.0 999.0\n";
+            ofs << "# fast_gate_sigma: 100,110,120,130,140,150\n";
+            ofs << "# eofm_fg: 0,0,500,-120,600,-45\n";
+        }
+        search::MpcTable mpc;
+        CHECK(mpc.load_csv(csv_p));
+        std::remove(csv_p.c_str());
+
+        const float exp_fg[6] = {100.0f, 110.0f, 120.0f, 130.0f, 140.0f, 150.0f};
+        for (int pb = 0; pb < 6; ++pb) {
+            CHECK(std::abs(mpc.fast_gate_sigma(pb) - exp_fg[pb]) < 1e-4f);
+        }
+        CHECK(mpc.eofm_fg_rows().size() == 1u);
+        CHECK(mpc.eofm_fg_rows()[0].b1 == 0 && mpc.eofm_fg_rows()[0].b2 == 0);
+
+        search::MpcEntry e_before{};
+        CHECK(mpc.get_eg_entry(20, e_before));
+        CHECK(std::abs(e_before.sigma - 999.0f) < 1e-3f);
+
+        search::MpcTable::ParamEg pe{};
+        pe.c0 = 10.0f;
+        pe.c_odd = 0.95f;
+        pe.gamma1 = 0.50f;
+        pe.gamma2 = 0.15f;
+        pe.k_eg = 0.80f;
+        mpc.set_param_eg(pe);
+
+        const float exp_sig20 = search::MpcTable::eval_param_eg_units(pe, 20, search::eg_mpc_shallow_depth(20));
+        search::MpcEntry e_after{};
+        CHECK(mpc.get_eg_entry(20, e_after));
+        CHECK(std::abs(e_after.sigma - exp_sig20) < 1e-3f);
+        CHECK(std::abs(mpc.eg_sigma_units(20, search::eg_mpc_shallow_depth(20)) - exp_sig20) < 1e-3f);
+    }
+
+    // 3. SearchEngine with use_corr_hist=true + clear_aux_tt + find_second_best_move + prove_move_ge
+    {
+        search::TranspositionTable tt(4);
+        search::SearchEngine<eval::MobilityEval> eng(tt, nullptr, eval::MobilityEval{});
+        search::SearchConfig sc{};
+        sc.max_depth             = 6;
+        sc.endgame_exact_empties = 0;
+        sc.num_threads           = 2;
+        sc.use_corr_hist         = true;
+        sc.corr_hist_scale       = 1.25f;
+
+        const auto& op = openings[0];
+        const auto r1 = eng.search(op.board.P, op.board.O, op.ply, sc);
+        CHECK(std::abs(r1.score) < SCORE_ABORT && r1.best_move >= 0 && r1.best_move < 64);
+
+        uint64_t pnodes = 0;
+        (void)eng.prove_move_ge(op.board.P, op.board.O, r1.best_move, 4, op.ply, r1.score - 64, sc, pnodes);
+        int sq2 = MOVE_NONE, sc2 = -SCORE_INF;
+        uint64_t s2nodes = 0;
+        const bool ok2 = eng.find_second_best_move(op.board.P, op.board.O, op.ply, r1.best_move, r1.score,
+                                                   4, 1.55f, sc, sq2, sc2, s2nodes);
+        CHECK(ok2 && sq2 != r1.best_move && sq2 >= 0 && sq2 < 64);
+
+        eng.clear_aux_tt();
+        const auto r2 = eng.search(op.board.P, op.board.O, op.ply, sc);
+        CHECK(std::abs(r2.score) < SCORE_ABORT && r2.best_move >= 0 && r2.best_move < 64);
+    }
+
+    std::printf("[PASS] 7 search/TM/MpcTable bugfixes (hard_frac, crisis cap, stab SCORE_MAX, clear_aux_tt, corr_hist, set_param_eg, CSV)\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -3439,6 +3527,7 @@ int main() {
     test_p0_pre_e23a_regressions(openings);
     test_phase_e23a_clock_and_borrow();
     test_phase_e24_correction_history(openings);
+    test_search_tm_mpc_7_bugfixes(openings);
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;
 }

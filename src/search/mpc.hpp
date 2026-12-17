@@ -183,7 +183,9 @@ public:
                         }
                     }
                 } else if (line.compare(first_ns, fg_prefix.size(), fg_prefix) == 0) {
-                    std::istringstream fiss(line.substr(first_ns + fg_prefix.size()));
+                    std::string rest = line.substr(first_ns + fg_prefix.size());
+                    for (char& ch : rest) if (ch == ',') ch = ' ';
+                    std::istringstream fiss(rest);
                     for (int pb = 0; pb < kNumBuckets; ++pb) {
                         float val = 0.0f;
                         if (!(fiss >> val)) break;
@@ -211,9 +213,9 @@ public:
                                 static_cast<uint8_t>(st),
                                 static_cast<uint8_t>(mode),
                                 static_cast<uint16_t>(std::clamp(c1, 0, 65535)),
-                                static_cast<int16_t>(std::clamp(b1, -32767, 32767)),
+                                static_cast<int16_t>(std::clamp(b1, 0, 32767)),
                                 static_cast<uint16_t>(std::clamp(c2, 0, 65535)),
-                                static_cast<int16_t>(std::clamp(b2, -32767, 32767))
+                                static_cast<int16_t>(std::clamp(b2, 0, 32767))
                             });
                         }
                     }
@@ -267,7 +269,15 @@ public:
         has_param_mid_ = true;
         rebuild_luts();
     }
-    void set_param_eg(const ParamEg& pe) noexcept   { param_eg_ = pe; has_param_eg_ = true; }
+    void set_param_eg(const ParamEg& pe) noexcept {
+        param_eg_ = pe;
+        has_param_eg_ = true;
+        for (int e = kEgMpcMinEmpties; e <= kEgMpcMaxEmpties; ++e) {
+            const int ds = eg_mpc_shallow_depth(e);
+            const float sig = eval_param_eg_units(param_eg_, e, ds);
+            eg_entries_[e] = MpcEntry{1.0f, 0.0f, sig, true, 1.0f};
+        }
+    }
     void override_param_eg_c0(float c0, float k_eg = 1.0f) noexcept {
         if (c0 <= 0.05f || k_eg <= 0.1f) return;
         param_eg_.c0 = c0;

@@ -246,11 +246,11 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
     const int soft        = std::clamp(static_cast<int>(std::lround(raw_soft)), 5, soft_cap);
 
     const double hard_mult = ((emp_c <= 22) ? 2.4 : 2.0) * hard_scale;
-    const double hard_frac = (emp_c == 24 || emp_c == 23)
-        ? 0.50
-        : ((emp_c == 22 || emp_c == 21)
-               ? 0.56
-               : ((emp_c == 20 || emp_c == 19) ? 0.72 : 0.72));
+    const double hard_frac = (emp_c >= 25)
+        ? 0.45
+        : ((emp_c == 24 || emp_c == 23)
+               ? 0.50
+               : ((emp_c == 22 || emp_c == 21) ? 0.56 : 0.72));
     const int hard_cap     = std::max(soft, static_cast<int>(static_cast<double>(usable) * hard_frac));
     const int hard         = std::clamp(static_cast<int>(std::lround(static_cast<double>(soft) * hard_mult)), soft, hard_cap);
 
@@ -852,6 +852,10 @@ public:
         std::atomic<bool> never_stop{false};
         ts.abort = AbortGuard{&never_stop, false, {}, false};
         ts.clear_heuristics();
+        if (cfg.use_corr_hist && main_corr_hist_) {
+            ts.corr_hist = main_corr_hist_.get();
+            ts.corr_scale_q8 = static_cast<int32_t>(std::lround(static_cast<double>(cfg.corr_hist_scale) * 256.0));
+        }
 
         const int sc = pvs(cP, cO, c_depth, t, t + 1, ply + 1, false, mpc_lvl, cfg, ev, ts);
         out_nodes += ts.nodes;
@@ -897,6 +901,10 @@ public:
         std::atomic<bool> never_stop{false};
         ts.abort = AbortGuard{&never_stop, false, {}, false};
         ts.clear_heuristics();
+        if (cfg.use_corr_hist && main_corr_hist_) {
+            ts.corr_hist = main_corr_hist_.get();
+            ts.corr_scale_q8 = static_cast<int32_t>(std::lround(static_cast<double>(cfg.corr_hist_scale) * 256.0));
+        }
 
         // Order alternative moves using TT hints (tt_m2 / tt_m1) + fast 1-ply eval
         const uint64_t key = hash_board(P, O);
@@ -1434,7 +1442,6 @@ public:
             const double hard_crisis = std::min({
                 std::min(base_soft_ms * 2.6, hard_cap * 1.4),
                 rem_frac_cap,
-                480.0,
                 safe_rem_floor
             });
             const double max_soft = std::max(hard_cap, hard_crisis);
@@ -2145,6 +2152,10 @@ public:
                 std::atomic<bool> never_stop{false};
                 ts.abort = AbortGuard{&never_stop, false, {}, false};
                 ts.clear_heuristics();
+                if (cfg.use_corr_hist && main_corr_hist_) {
+                    ts.corr_hist = main_corr_hist_.get();
+                    ts.corr_scale_q8 = static_cast<int32_t>(std::lround(static_cast<double>(cfg.corr_hist_scale) * 256.0));
+                }
 
                 uint64_t rem = moves & ~(1ULL << r.best_move);
                 while (rem) {
@@ -2434,6 +2445,7 @@ private:
                 }
                 if (seen_aux_epoch != aux_epoch_) {
                     if (local_corr_hist) local_corr_hist->clear();
+                    if (local_tt) local_tt->clear();
                     seen_aux_epoch = aux_epoch_;
                 }
                 P = job_P_;
@@ -4138,7 +4150,7 @@ private:
 
         // Sound O(1) stability cutoff during full-to-endgame search
         if (depth >= empties && empties <= MpcTable::kEgMpcMaxEmpties &&
-            std::abs(alpha) < SCORE_MAX && std::abs(beta) < SCORE_MAX) {
+            std::abs(alpha) <= SCORE_MAX && std::abs(beta) <= SCORE_MAX) {
             const int a_eg = std::clamp(floor_div128(alpha), -64, 64);
             const int b_eg = std::clamp(ceil_div128(beta), -64, 64);
             int stab_sc = 0;
