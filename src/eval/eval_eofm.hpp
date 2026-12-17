@@ -230,9 +230,9 @@ public:
                 if (st < 0 || st >= kNumStages || mode < 0 || mode > 1) continue;
                 tmp.params[static_cast<size_t>(st)][static_cast<size_t>(mode)] = StageGateParams{
                     static_cast<uint16_t>(std::clamp(c1, 0, 65535)),
-                    clamp_s16_sym(b1),
+                    static_cast<int16_t>(std::clamp(b1, 0, 32767)),
                     static_cast<uint16_t>(std::clamp(c2, 0, 65535)),
-                    clamp_s16_sym(b2)
+                    static_cast<int16_t>(std::clamp(b2, 0, 32767))
                 };
                 ++parsed;
             }

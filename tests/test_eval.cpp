@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -2594,6 +2595,43 @@ int main() {
 
         std::printf("[PASS] Phase E20/E22-B P2CoreV3Eval (%.3f KiB/stage, 16 types/64 inst, 50k global-feat + 500x8 D4 + 6-ply stack + d1/d2->d1/MO + FNV-1a, %zu checks)\n",
                     static_cast<double>(sizeof(P2CoreV3Eval::StageTable)) / 1024.0, v3_checks);
+    }
+
+    // Infra safety regressions: P2CoreV3 qb_w isfinite reject & FastGate negative margin clamp
+    {
+        const std::string p_qb = "/tmp/p2c_test_v3_qb_finite.p2z";
+        auto w_ok = std::make_shared<P2CoreV3Eval::Weights>(P2CoreV3Eval::kMaxStages);
+        w_ok->stages[0].qb_w[0] = 0.25f;
+        P2C_CHECK(w_ok->save(p_qb));
+        auto w_chk = std::make_shared<P2CoreV3Eval::Weights>();
+        P2C_CHECK(w_chk->load(p_qb));
+
+        for (float bad_f : {std::numeric_limits<float>::quiet_NaN(),
+                            std::numeric_limits<float>::infinity(),
+                            -std::numeric_limits<float>::infinity()}) {
+            auto w_bad_src = std::make_shared<P2CoreV3Eval::Weights>(P2CoreV3Eval::kMaxStages);
+            w_bad_src->stages[0].qb_w[0] = bad_f;
+            P2C_CHECK(w_bad_src->save(p_qb));
+            auto w_bad_dst = std::make_shared<P2CoreV3Eval::Weights>();
+            P2C_CHECK(!w_bad_dst->load(p_qb));
+        }
+        std::remove(p_qb.c_str());
+
+        const std::string p_fg = "/tmp/p2c_test_fg_neg_margin.csv";
+        {
+            std::FILE* fp = std::fopen(p_fg.c_str(), "wb");
+            P2C_CHECK(fp != nullptr);
+            std::fprintf(fp, "# stage,mode,c1_q8,b1,c2_q8,b2\n0,0,512,-50,384,-10\n");
+            std::fclose(fp);
+        }
+        EoFmEval::FastGateParams fgp;
+        P2C_CHECK(fgp.load_csv(p_fg));
+        P2C_CHECK(fgp.params[0][0].b1 == 0);
+        P2C_CHECK(fgp.params[0][0].b2 == 0);
+        P2C_CHECK(fgp.params[0][0].c1_q8 == 512);
+        P2C_CHECK(fgp.params[0][0].c2_q8 == 384);
+        std::remove(p_fg.c_str());
+        std::printf("[PASS] Infra safety: P2CoreV3 qb_w isfinite reject & FastGate negative margin clamp\n");
     }
 
     std::printf("All test_eval CI checks PASSED!\n");

@@ -43,16 +43,22 @@ struct QuantGateReport {
 namespace detail {
 
 inline int16_t round_clip_s16(float v, float mag) noexcept {
+    if (std::isnan(v)) return 0;
+    if (std::isinf(v)) return static_cast<int16_t>((v > 0.0f) ? static_cast<long>(mag) : -static_cast<long>(mag));
     const long r = std::lround(static_cast<double>(std::clamp(v, -mag, mag)));
     return static_cast<int16_t>(std::clamp<long>(r, -static_cast<long>(mag), static_cast<long>(mag)));
 }
 
 inline int8_t round_clip_s8(float v, float mag = 127.0f) noexcept {
+    if (std::isnan(v)) return 0;
+    if (std::isinf(v)) return static_cast<int8_t>((v > 0.0f) ? static_cast<long>(mag) : -static_cast<long>(mag));
     const long r = std::lround(static_cast<double>(std::clamp(v, -mag, mag)));
     return static_cast<int8_t>(std::clamp<long>(r, -static_cast<long>(mag), static_cast<long>(mag)));
 }
 
 inline int32_t round_clip_s32(float v, float mag = 8192.0f) noexcept {
+    if (std::isnan(v)) return 0;
+    if (std::isinf(v)) return static_cast<int32_t>((v > 0.0f) ? static_cast<long>(mag) : -static_cast<long>(mag));
     const long r = std::lround(static_cast<double>(std::clamp(v, -mag, mag)));
     return static_cast<int32_t>(std::clamp<long>(r, -static_cast<long>(mag), static_cast<long>(mag)));
 }

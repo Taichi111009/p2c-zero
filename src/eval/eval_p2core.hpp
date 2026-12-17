@@ -583,6 +583,11 @@ public:
                             }
                         }
                     }
+                    for (size_t st = 0; st < static_cast<size_t>(hdr.num_stages); ++st) {
+                        for (int j = 0; j < kQuadBilinearDim; ++j) {
+                            if (!std::isfinite(tmp[st].qb_w[j])) return false;
+                        }
+                    }
                 }
                 stages     = std::move(tmp);
                 var_stages = std::move(tmp_v);
@@ -1398,8 +1403,8 @@ public:
         int16_t sc = 0;
         if constexpr (PatternVer == 3) {
             int32_t total_q3 = v3_linear_q3_from_eff(tab, eff, disc_p);
-            const uint8_t pot_idx  = potmob_diff_idx(P, O);
-            const uint8_t stab_idx = edge_stab_diff_idx(P, O);
+            uint8_t pot_idx = 32u, stab_idx = 16u;
+            compute_pot_and_estab_idx_scalar(P, O, pot_idx, stab_idx);
             total_q3 += static_cast<int32_t>(tab.parity_lut[pmask])
                       + static_cast<int32_t>(tab.potmob_diff[pot_idx])
                       + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);

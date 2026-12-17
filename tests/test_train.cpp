@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -6780,6 +6781,21 @@ int main() {
     test_tier1_dag_recent_and_v3_qb_order_1t4t();
     test_wd_exemption_and_fork_pool_regressions();
     test_eofm_shard_compress_and_p2core_qat_clamp();
+    {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float ninf = -std::numeric_limits<float>::infinity();
+        P2C_CHECK(p2c::train::detail::round_clip_s8(qnan, 100.0f) == 0);
+        P2C_CHECK(p2c::train::detail::round_clip_s8(pinf, 100.0f) == 100);
+        P2C_CHECK(p2c::train::detail::round_clip_s8(ninf, 100.0f) == -100);
+        P2C_CHECK(p2c::train::detail::round_clip_s16(qnan, 1234.0f) == 0);
+        P2C_CHECK(p2c::train::detail::round_clip_s16(pinf, 1234.0f) == 1234);
+        P2C_CHECK(p2c::train::detail::round_clip_s16(ninf, 1234.0f) == -1234);
+        P2C_CHECK(p2c::train::detail::round_clip_s32(qnan, 8192.0f) == 0);
+        P2C_CHECK(p2c::train::detail::round_clip_s32(pinf, 8192.0f) == 8192);
+        P2C_CHECK(p2c::train::detail::round_clip_s32(ninf, 8192.0f) == -8192);
+        std::printf("[PASS] Infra safety: round_clip_s8/s16/s32 NaN/Inf guards\n");
+    }
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }

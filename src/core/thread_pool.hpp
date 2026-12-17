@@ -19,8 +19,20 @@ public:
         : n_threads_(std::max(1, n_threads)) {
         if (n_threads_ > 1) {
             workers_.reserve(static_cast<size_t>(n_threads_ - 1));
-            for (int tid = 1; tid < n_threads_; ++tid) {
-                workers_.emplace_back([this, tid]() { worker_loop(tid); });
+            try {
+                for (int tid = 1; tid < n_threads_; ++tid) {
+                    workers_.emplace_back([this, tid]() { worker_loop(tid); });
+                }
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    stop_ = true;
+                }
+                cv_start_.notify_all();
+                for (auto& th : workers_) {
+                    if (th.joinable()) th.join();
+                }
+                throw;
             }
         }
     }
@@ -104,11 +116,13 @@ private:
                 std::lock_guard<std::mutex> lk(mu_);
                 if (!first_exc_) first_exc_ = std::current_exception();
             }
+            bool done = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                if (--active_ == 0) {
-                    cv_done_.notify_one();
-                }
+                done = (--active_ == 0);
+            }
+            if (done) {
+                cv_done_.notify_one();
             }
         }
     }
