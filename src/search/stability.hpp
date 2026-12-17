@@ -317,22 +317,45 @@ inline bool stability_cutoff(uint64_t P, uint64_t O, int alpha, int beta,
         return false;
     }
 
-    const FullLines fl = compute_full_lines(occ);
-    const bool use_elut = (kUseEdgeStabilityLut10Plus && empties >= 10);
+    uint64_t sO_edge = 0ULL;
     if (can_cut_alpha) {
-        uint64_t sO = get_stable_discs_seeded(O, fl, seed_edge_runs_zero_lut(O, 0ULL, 0ULL), P, use_elut);
-        int upper = 64 - 2 * bb::popcount(sO);
-        if (upper <= alpha) {
-            out_score = upper;
+        sO_edge = seed_edge_runs_zero_lut(O, 0ULL, 0ULL);
+        const int upper_edge = 64 - 2 * bb::popcount(sO_edge);
+        if (upper_edge <= alpha) {
+            out_score = upper_edge;
             return true;
         }
     }
+    uint64_t sP_edge = 0ULL;
     if (can_cut_beta) {
-        uint64_t sP = get_stable_discs_seeded(P, fl, seed_edge_runs_zero_lut(P, 0ULL, 0ULL), O, use_elut);
-        int lower = 2 * bb::popcount(sP) - 64;
-        if (lower >= beta) {
-            out_score = lower;
+        sP_edge = seed_edge_runs_zero_lut(P, 0ULL, 0ULL);
+        const int lower_edge = 2 * bb::popcount(sP_edge) - 64;
+        if (lower_edge >= beta) {
+            out_score = lower_edge;
             return true;
+        }
+    }
+
+    const FullLines fl = compute_full_lines(occ);
+    const bool use_elut = (kUseEdgeStabilityLut10Plus && empties >= 10);
+    if (can_cut_alpha) {
+        const uint64_t sO = get_stable_discs_seeded(O, fl, sO_edge, P, use_elut);
+        if (sO != sO_edge) {
+            const int upper = 64 - 2 * bb::popcount(sO);
+            if (upper <= alpha) {
+                out_score = upper;
+                return true;
+            }
+        }
+    }
+    if (can_cut_beta) {
+        const uint64_t sP = get_stable_discs_seeded(P, fl, sP_edge, O, use_elut);
+        if (sP != sP_edge) {
+            const int lower = 2 * bb::popcount(sP) - 64;
+            if (lower >= beta) {
+                out_score = lower;
+                return true;
+            }
         }
     }
     return false;

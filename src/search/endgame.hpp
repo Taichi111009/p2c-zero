@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -19,6 +20,7 @@
 #include "core/bitboard_simd.hpp"
 #include "core/board.hpp"
 #include "core/hash.hpp"
+#include "core/thread_pool.hpp"
 #include "core/types.hpp"
 #include "eval/endgame_mo.hpp"
 #include "search/stability.hpp"
@@ -2484,6 +2486,7 @@ struct EndgameMoveEntry {
     uint64_t cP;
     uint64_t cO;
     uint64_t opp_moves;
+    uint64_t pot_bb = ~0ULL;
     uint64_t key;
     int key_score;
     int etc_bonus;
@@ -2684,10 +2687,11 @@ inline void score_endgame_moves_abort(EndgameMoveEntry list[MAX_MOVES], int n,
         uint64_t opp_moves;
         if (list[i].opp_moves != ~0ULL) {
             opp_moves = list[i].opp_moves;
-            pot_bb = bb::get_potential_mobility_bb(cP, cO);
+            pot_bb = (list[i].pot_bb != ~0ULL) ? list[i].pot_bb : bb::get_potential_mobility_bb(cP, cO);
         } else {
             opp_moves = bb::get_moves_and_potential(cP, cO, pot_bb);
             list[i].opp_moves = opp_moves;
+            list[i].pot_bb = pot_bb;
         }
         const int opp_mob = bb::popcount(opp_moves) + bb::popcount_corners(opp_moves);
         const int pot_mob = bb::popcount(pot_bb) + bb::popcount_corners(pot_bb);
@@ -3077,7 +3081,7 @@ inline int solve_endgame_tt_abort_impl(uint64_t P, uint64_t O, int alpha, int be
                     c_key = hash_board(cP, cO);
                     prefetch_child(c_key);
                 }
-                list[n++] = EndgameMoveEntry{cP, cO, ~0ULL, c_key, 0, 0, static_cast<uint8_t>(sq)};
+                list[n++] = EndgameMoveEntry{cP, cO, ~0ULL, ~0ULL, c_key, 0, 0, static_cast<uint8_t>(sq)};
             }
 
             if (empties >= kEtcMinEmpties) {
@@ -3172,8 +3176,10 @@ inline int solve_endgame_tt_abort_impl(uint64_t P, uint64_t O, int alpha, int be
             // Fast 0/1-reply immediate search (saves MO scoring of remaining moves on cutoff)
             if (!cutoff && n > 0) {
                 for (int i = 0; i < n; ++i) {
-                    const uint64_t om = bb::get_moves(list[i].cP, list[i].cO);
+                    uint64_t pbb = ~0ULL;
+                    const uint64_t om = bb::get_moves_and_potential(list[i].cP, list[i].cO, pbb);
                     list[i].opp_moves = om;
+                    list[i].pot_bb = pbb;
                     if ((om == 0ULL) || (empties <= 14 && (om & (om - 1)) == 0ULL && (om & kCornerMask) == 0ULL)) {
                         const auto e = list[i];
                         list[i] = list[--n];
@@ -3191,7 +3197,32 @@ inline int solve_endgame_tt_abort_impl(uint64_t P, uint64_t O, int alpha, int be
                 auto search_ordered = [&](const eval::EndgameMoEval::MoState3* cmo_arr) noexcept -> bool {
                     uint8_t ord[MAX_MOVES];
                     for (int i = 0; i < n; ++i) ord[i] = static_cast<uint8_t>(i);
-                    for (int i = 0; i < n; ++i) {
+                    int start_i = 0;
+                    if (tid > 0 && n >= 3 && empties >= 14) {
+                        const int rot_k = std::min(n, 3);
+                        for (int i = 0; i < rot_k; ++i) {
+                            int best_idx = i;
+                            int best_ks = list[ord[i]].key_score;
+                            for (int j = i + 1; j < n; ++j) {
+                                const int ks = list[ord[j]].key_score;
+                                if (ks < best_ks) {
+                                    best_ks = ks;
+                                    best_idx = j;
+                                }
+                            }
+                            if (best_idx != i) std::swap(ord[i], ord[best_idx]);
+                        }
+                        std::rotate(ord, ord + (tid % rot_k), ord + rot_k);
+                        for (int i = 0; i < rot_k; ++i) {
+                            const auto& e = list[ord[i]];
+                            const eval::EndgameMoEval::MoState3* cmo = (cmo_arr != nullptr) ? &cmo_arr[ord[i]] : nullptr;
+                            if (try_child(e.sq, e.cP, e.cO, e.opp_moves, false, cmo, e.key)) {
+                                return aborted;
+                            }
+                        }
+                        start_i = rot_k;
+                    }
+                    for (int i = start_i; i < n; ++i) {
                         int best_idx = i;
                         int best_ks = list[ord[i]].key_score;
                         for (int j = i + 1; j < n; ++j) {
@@ -3465,7 +3496,7 @@ inline int solve_endgame_root_window_abort(uint64_t P, uint64_t O, int alpha, in
                     c_key = hash_board(cP, cO);
                     prefetch_child(c_key);
                 }
-                list[n++] = EndgameMoveEntry{cP, cO, ~0ULL, c_key, 0, 0, static_cast<uint8_t>(sq)};
+                list[n++] = EndgameMoveEntry{cP, cO, ~0ULL, ~0ULL, c_key, 0, 0, static_cast<uint8_t>(sq)};
             }
 
             if (empties >= kEtcMinEmpties && child_emp >= kMinGlobal) {
@@ -3515,24 +3546,54 @@ inline int solve_endgame_root_window_abort(uint64_t P, uint64_t O, int alpha, in
 
             uint8_t ord[MAX_MOVES];
             for (int i = 0; i < n; ++i) ord[i] = static_cast<uint8_t>(i);
-            for (int i = 0; i < n; ++i) {
-                int best_idx = i;
-                int best_ks = list[ord[i]].key_score;
-                for (int j = i + 1; j < n; ++j) {
-                    const int ks = list[ord[j]].key_score;
-                    if (ks < best_ks) {
-                        best_ks = ks;
-                        best_idx = j;
+            int start_i = 0;
+            bool root_done = false;
+            if (tid > 0 && n >= 3 && empties >= 14) {
+                const int rot_k = std::min(n, 3);
+                for (int i = 0; i < rot_k; ++i) {
+                    int best_idx = i;
+                    int best_ks = list[ord[i]].key_score;
+                    for (int j = i + 1; j < n; ++j) {
+                        const int ks = list[ord[j]].key_score;
+                        if (ks < best_ks) {
+                            best_ks = ks;
+                            best_idx = j;
+                        }
+                    }
+                    if (best_idx != i) std::swap(ord[i], ord[best_idx]);
+                }
+                std::rotate(ord, ord + (tid % rot_k), ord + rot_k);
+                for (int i = 0; i < rot_k; ++i) {
+                    const auto& e = list[ord[i]];
+                    const eval::EndgameMoEval::MoState3* cmo = root_has_mo3 ? &child_mo[ord[i]] : nullptr;
+                    if (try_child(e.sq, e.cP, e.cO, e.opp_moves, false, cmo, e.key)) {
+                        if (aborted) return SCORE_ABORT;
+                        root_done = true;
+                        break;
                     }
                 }
-                if (best_idx != i) {
-                    std::swap(ord[i], ord[best_idx]);
-                }
-                const auto& e = list[ord[i]];
-                const eval::EndgameMoEval::MoState3* cmo = root_has_mo3 ? &child_mo[ord[i]] : nullptr;
-                if (try_child(e.sq, e.cP, e.cO, e.opp_moves, false, cmo, e.key)) {
-                    if (aborted) return SCORE_ABORT;
-                    break;
+                start_i = rot_k;
+            }
+            if (!root_done) {
+                for (int i = start_i; i < n; ++i) {
+                    int best_idx = i;
+                    int best_ks = list[ord[i]].key_score;
+                    for (int j = i + 1; j < n; ++j) {
+                        const int ks = list[ord[j]].key_score;
+                        if (ks < best_ks) {
+                            best_ks = ks;
+                            best_idx = j;
+                        }
+                    }
+                    if (best_idx != i) {
+                        std::swap(ord[i], ord[best_idx]);
+                    }
+                    const auto& e = list[ord[i]];
+                    const eval::EndgameMoEval::MoState3* cmo = root_has_mo3 ? &child_mo[ord[i]] : nullptr;
+                    if (try_child(e.sq, e.cP, e.cO, e.opp_moves, false, cmo, e.key)) {
+                        if (aborted) return SCORE_ABORT;
+                        break;
+                    }
                 }
             }
         }
@@ -3634,7 +3695,7 @@ inline int warmup_endgame_tt(uint64_t P, uint64_t O, int depth, int alpha, int b
     }
 
     if (mo_eval != nullptr && beta == alpha + 1 && depth >= 6 && pc_level < 2 && pc_t > 0.0f) {
-        const int d_s = (depth <= 8) ? (depth - 4) : ((depth / 2) & ~1);
+        const int d_s = 2 * (depth / 4) + (depth & 1);
         const double sigma_d = 2.0 + 0.32 * static_cast<double>(depth - d_s);
         const int pc_err = static_cast<int>(std::lround(pc_t * sigma_d * SCORE_UNIT));
         const int ev0 = mo_eval->evaluate(P, O, empties);
@@ -3905,6 +3966,37 @@ inline int solve_endgame_nws(uint64_t P, uint64_t O, TranspositionTable& tt, uin
     return lo;
 }
 
+namespace detail {
+struct EndgameSmpContext {
+    std::mutex mu;
+    int n_threads = 0;
+    std::unique_ptr<core::LocalTrainerPool> pool;
+    std::vector<std::unique_ptr<LocalEndgameTT>> local_tts;
+
+    void ensure_threads(int n, bool need_ltt) {
+        if (!pool || n_threads != n) {
+            pool = std::make_unique<core::LocalTrainerPool>(n);
+            n_threads = n;
+        }
+        if (static_cast<int>(local_tts.size()) < n) {
+            local_tts.resize(static_cast<size_t>(n));
+        }
+        if (need_ltt) {
+            for (int i = 0; i < n; ++i) {
+                if (!local_tts[static_cast<size_t>(i)]) {
+                    local_tts[static_cast<size_t>(i)] = std::make_unique<LocalEndgameTT>();
+                }
+            }
+        }
+    }
+};
+
+inline EndgameSmpContext& global_endgame_smp_ctx() {
+    static EndgameSmpContext ctx;
+    return ctx;
+}
+} // namespace detail
+
 // Multi-threaded Lazy SMP NWS endgame solver (falls back to single-thread for <= 1).
 inline int solve_endgame_nws_smp(uint64_t P, uint64_t O, TranspositionTable& tt, uint8_t gen,
                                  int num_threads, int& best_move, uint64_t& total_nodes,
@@ -3937,110 +4029,129 @@ inline int solve_endgame_nws_smp(uint64_t P, uint64_t O, TranspositionTable& tt,
     const uint8_t parity = compute_parity(P, O);
     detail::run_endgame_warmup(P, O, empties, tt, gen, total_nodes, mo_eval, initial_guess);
     std::vector<uint64_t> helper_nodes(static_cast<size_t>(num_threads - 1), 0ULL);
-    std::vector<std::thread> helpers;
-    helpers.reserve(static_cast<size_t>(num_threads - 1));
 
-    for (int tid = 1; tid < num_threads; ++tid) {
-        helpers.emplace_back([&, tid]() {
-            AbortGuard h_abort{&stop, false, {}, false};
-            std::unique_ptr<LocalEndgameTT> h_ltt;
-            if (use_local_tt) h_ltt = std::make_unique<LocalEndgameTT>();
-            uint64_t h_nodes = 0;
-            int offset = (tid == 1) ? 2 : ((tid == 2) ? -2 : 4);
-            int test = std::clamp((initial_guess + offset + 1) & ~1, -62, 64);
-            int h_lo = -64;
-            int h_hi = 64;
-            bool h_have_lo = false;
-            bool h_have_hi = false;
-            int h_step = 2;
-            while (!stop.load(std::memory_order_relaxed) && h_lo < h_hi) {
-                int dummy = MOVE_NONE;
-                int sc = detail::solve_endgame_root_window_abort<false>(
-                    P, O, test - 1, test, parity, empties, tt, gen, dummy, h_nodes, h_abort,
-                    tid, h_ltt.get(), mo_eval
-                );
-                if (std::abs(sc) >= SCORE_ABORT || stop.load(std::memory_order_relaxed)) break;
-                if (sc >= test) {
-                    int even_sc = (sc & 1) ? (sc + 1) : sc;
-                    h_lo = std::min(h_hi, std::max(h_lo, std::max(test, even_sc)));
-                    h_have_lo = true;
-                } else {
-                    int even_sc = (sc & 1) ? (sc - 1) : sc;
-                    h_hi = std::max(h_lo, std::min(h_hi, std::min(test - 2, even_sc)));
-                    h_have_hi = true;
-                }
-                if (h_lo < h_hi) {
-                    if (!h_have_hi) {
-                        test = std::min(h_hi, h_lo + h_step);
-                        h_step = std::min(h_step * 2, 32);
-                    } else if (!h_have_lo) {
-                        test = std::max(h_lo + 2, h_hi - h_step + 2);
-                        h_step = std::min(h_step * 2, 32);
-                    } else {
-                        int half = (h_hi - h_lo) / 2;
-                        test = h_lo + ((half + 1) & ~1);
-                        if (test <= h_lo) test = h_lo + 2;
-                    }
-                    if ((test & 1) != 0) ++test;
-                    test = std::clamp(test, h_lo + 2, h_hi);
-                }
-            }
-            helper_nodes[static_cast<size_t>(tid - 1)] = h_nodes;
-        });
-    }
-
-    LocalEndgameTT* m_ltt = nullptr;
-    if (use_local_tt) {
-        thread_local std::unique_ptr<LocalEndgameTT> tl_m_ltt;
-        if (!tl_m_ltt) {
-            tl_m_ltt = std::make_unique<LocalEndgameTT>();
-        }
-        m_ltt = tl_m_ltt.get();
-    }
-    AbortGuard m_abort{&stop, false, {}, true};
-    int lo = -64;
-    int hi = 64;
-    best_move = MOVE_NONE;
-    bool have_lo = false;
-    bool have_hi = false;
-    int step = 2;
-    int test = std::clamp((initial_guess + 1) & ~1, -62, 64);
-
-    while (lo < hi) {
-        int step_move = MOVE_NONE;
-        int sc = detail::solve_endgame_root_window_abort<false>(
-            P, O, test - 1, test, parity, empties, tt, gen, step_move, total_nodes, m_abort,
-            0, m_ltt, mo_eval
-        );
-        if (sc >= test) {
-            best_move = step_move;
-            int even_sc = (sc & 1) ? (sc + 1) : sc;
-            lo = std::min(hi, std::max(lo, std::max(test, even_sc)));
-            have_lo = true;
-        } else {
-            int even_sc = (sc & 1) ? (sc - 1) : sc;
-            hi = std::max(lo, std::min(hi, std::min(test - 2, even_sc)));
-            have_hi = true;
-        }
-        if (lo < hi) {
-            if (!have_hi) {
-                test = std::min(hi, lo + step);
-                step = std::min(step * 2, 32);
-            } else if (!have_lo) {
-                test = std::max(lo + 2, hi - step + 2);
-                step = std::min(step * 2, 32);
+    auto run_helper = [&](int tid, LocalEndgameTT* h_ltt) {
+        AbortGuard h_abort{&stop, false, {}, false};
+        uint64_t h_nodes = 0;
+        int offset = (tid == 1) ? 2 : ((tid == 2) ? -2 : 4);
+        int test = std::clamp((initial_guess + offset + 1) & ~1, -62, 64);
+        int h_lo = -64;
+        int h_hi = 64;
+        bool h_have_lo = false;
+        bool h_have_hi = false;
+        int h_step = 2;
+        while (!stop.load(std::memory_order_relaxed) && h_lo < h_hi) {
+            int dummy = MOVE_NONE;
+            int sc = detail::solve_endgame_root_window_abort<false>(
+                P, O, test - 1, test, parity, empties, tt, gen, dummy, h_nodes, h_abort,
+                tid, h_ltt, mo_eval
+            );
+            if (std::abs(sc) >= SCORE_ABORT || stop.load(std::memory_order_relaxed)) break;
+            if (sc >= test) {
+                int even_sc = (sc & 1) ? (sc + 1) : sc;
+                h_lo = std::min(h_hi, std::max(h_lo, std::max(test, even_sc)));
+                h_have_lo = true;
             } else {
-                int half = (hi - lo) / 2;
-                test = lo + ((half + 1) & ~1);
-                if (test <= lo) test = lo + 2;
+                int even_sc = (sc & 1) ? (sc - 1) : sc;
+                h_hi = std::max(h_lo, std::min(h_hi, std::min(test - 2, even_sc)));
+                h_have_hi = true;
             }
-            if ((test & 1) != 0) ++test;
-            test = std::clamp(test, lo + 2, hi);
+            if (h_lo < h_hi) {
+                if (!h_have_hi) {
+                    test = std::min(h_hi, h_lo + h_step);
+                    h_step = std::min(h_step * 2, 32);
+                } else if (!h_have_lo) {
+                    test = std::max(h_lo + 2, h_hi - h_step + 2);
+                    h_step = std::min(h_step * 2, 32);
+                } else {
+                    int half = (h_hi - h_lo) / 2;
+                    test = h_lo + ((half + 1) & ~1);
+                    if (test <= h_lo) test = h_lo + 2;
+                }
+                if ((test & 1) != 0) ++test;
+                test = std::clamp(test, h_lo + 2, h_hi);
+            }
         }
+        helper_nodes[static_cast<size_t>(tid - 1)] = h_nodes;
+    };
+
+    int lo = -64;
+    auto run_main = [&](LocalEndgameTT* m_ltt) {
+        AbortGuard m_abort{&stop, false, {}, true};
+        int hi = 64;
+        best_move = MOVE_NONE;
+        bool have_lo = false;
+        bool have_hi = false;
+        int step = 2;
+        int test = std::clamp((initial_guess + 1) & ~1, -62, 64);
+
+        while (lo < hi) {
+            int step_move = MOVE_NONE;
+            int sc = detail::solve_endgame_root_window_abort<false>(
+                P, O, test - 1, test, parity, empties, tt, gen, step_move, total_nodes, m_abort,
+                0, m_ltt, mo_eval
+            );
+            if (sc >= test) {
+                best_move = step_move;
+                int even_sc = (sc & 1) ? (sc + 1) : sc;
+                lo = std::min(hi, std::max(lo, std::max(test, even_sc)));
+                have_lo = true;
+            } else {
+                int even_sc = (sc & 1) ? (sc - 1) : sc;
+                hi = std::max(lo, std::min(hi, std::min(test - 2, even_sc)));
+                have_hi = true;
+            }
+            if (lo < hi) {
+                if (!have_hi) {
+                    test = std::min(hi, lo + step);
+                    step = std::min(step * 2, 32);
+                } else if (!have_lo) {
+                    test = std::max(lo + 2, hi - step + 2);
+                    step = std::min(step * 2, 32);
+                } else {
+                    int half = (hi - lo) / 2;
+                    test = lo + ((half + 1) & ~1);
+                    if (test <= lo) test = lo + 2;
+                }
+                if ((test & 1) != 0) ++test;
+                test = std::clamp(test, lo + 2, hi);
+            }
+        }
+        stop.store(true, std::memory_order_relaxed);
+    };
+
+    auto& ctx = detail::global_endgame_smp_ctx();
+    std::unique_lock<std::mutex> ctx_lk(ctx.mu, std::try_to_lock);
+    if (ctx_lk.owns_lock()) {
+        ctx.ensure_threads(num_threads, use_local_tt);
+        ctx.pool->run([&](int tid) {
+            LocalEndgameTT* ltt = use_local_tt ? ctx.local_tts[static_cast<size_t>(tid)].get() : nullptr;
+            if (tid == 0) {
+                run_main(ltt);
+            } else {
+                run_helper(tid, ltt);
+            }
+        });
+    } else {
+        std::vector<std::thread> helpers;
+        helpers.reserve(static_cast<size_t>(num_threads - 1));
+        for (int tid = 1; tid < num_threads; ++tid) {
+            helpers.emplace_back([&, tid]() {
+                std::unique_ptr<LocalEndgameTT> h_ltt;
+                if (use_local_tt) h_ltt = std::make_unique<LocalEndgameTT>();
+                run_helper(tid, h_ltt.get());
+            });
+        }
+        LocalEndgameTT* m_ltt = nullptr;
+        if (use_local_tt) {
+            thread_local std::unique_ptr<LocalEndgameTT> tl_m_ltt;
+            if (!tl_m_ltt) tl_m_ltt = std::make_unique<LocalEndgameTT>();
+            m_ltt = tl_m_ltt.get();
+        }
+        run_main(m_ltt);
+        for (auto& th : helpers) th.join();
     }
 
-    stop.store(true, std::memory_order_relaxed);
-    for (auto& th : helpers) th.join();
     for (uint64_t hn : helper_nodes) total_nodes += hn;
 
     if (best_move == MOVE_NONE) {

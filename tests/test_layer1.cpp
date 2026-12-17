@@ -273,6 +273,8 @@ static void test_stability_zero_lut_and_twosided_nws() {
     SplitMix64 rng(0x13A0000357AB1E11ULL);
     int fail_low_hits = 0;
     int fail_high_hits = 0;
+    int wide_fl_hits = 0;
+    int wide_fh_hits = 0;
     for (int iter = 0; iter < 10000; ++iter) {
         // Generate boards across varying densities, biasing toward corners/edges and endgames
         uint64_t empty = 0ULL;
@@ -335,6 +337,18 @@ static void test_stability_zero_lut_and_twosided_nws() {
                     ++fail_high_hits;
                 }
             }
+            const int wide_alpha = (side == 0) ? alpha : -64;
+            const int wide_beta  = (side == 0) ? 64 : (alpha + 1);
+            int wsc = 0;
+            if (search::stability_cutoff(P, O, wide_alpha, wide_beta, empties, wsc)) {
+                if (wsc <= wide_alpha) {
+                    P2C_CHECK(ub_p_eff <= wsc && wsc <= wide_alpha);
+                    ++wide_fl_hits;
+                } else {
+                    P2C_CHECK(lb_p_eff >= wsc && wsc >= wide_beta);
+                    ++wide_fh_hits;
+                }
+            }
         }
 
         // Exact minimax verification on small-empty boards (empties == 5 and empties == 10)
@@ -349,12 +363,21 @@ static void test_stability_zero_lut_and_twosided_nws() {
                         P2C_CHECK(exact >= sc && exact > alpha);
                     }
                 }
+                int wsc = 0;
+                if (search::stability_cutoff(P, O, alpha, std::min(64, alpha + 8), empties, wsc)) {
+                    if (wsc <= alpha) {
+                        P2C_CHECK(exact <= wsc && exact <= alpha);
+                    } else {
+                        P2C_CHECK(exact >= wsc && wsc >= std::min(64, alpha + 8));
+                    }
+                }
             }
         }
     }
     P2C_CHECK(fail_low_hits > 0 && fail_high_hits > 0);
-    std::printf("[PASS] get_stable_discs (zero-LUT & >=10e edge-LUT) & two-sided stability_cutoff_nws exact across 10k boards (FL=%d, FH=%d)\n",
-                fail_low_hits, fail_high_hits);
+    P2C_CHECK(wide_fl_hits > 0 && wide_fh_hits > 0);
+    std::printf("[PASS] get_stable_discs (zero-LUT & >=10e edge-LUT) & two-sided stability_cutoff(_nws) exact across 10k boards (FL=%d/%d, FH=%d/%d)\n",
+                fail_low_hits, wide_fl_hits, fail_high_hits, wide_fh_hits);
 }
 
 int main() {
