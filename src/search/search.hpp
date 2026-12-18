@@ -743,6 +743,27 @@ struct pre_inv_state_helper<T, true> { using type = typename T::PreInvertedState
 template <typename T>
 using pre_inv_state_t = typename pre_inv_state_helper<T>::type;
 
+// SFINAE trait for Lazy-Parent-Repair (LPR) d=1 child evaluation cache
+template <typename T, typename = void>
+struct has_d1_eval_cache : std::false_type {};
+template <typename T>
+struct has_d1_eval_cache<T, std::void_t<
+    typename T::D1EvalCache,
+    decltype(std::declval<const T&>().evaluate_d1_child_cached(
+        std::declval<const typename T::PreInvertedState&>(), 0, 0ULL, 0ULL, 0ULL, 0,
+        std::declval<typename T::D1EvalCache&>()))>>
+    : std::true_type {};
+template <typename T>
+inline constexpr bool has_d1_eval_cache_v = has_d1_eval_cache<T>::value;
+
+struct DummyD1EvalCache {};
+template <typename T, bool = has_d1_eval_cache_v<T>>
+struct d1_eval_cache_helper { using type = DummyD1EvalCache; };
+template <typename T>
+struct d1_eval_cache_helper<T, true> { using type = typename T::D1EvalCache; };
+template <typename T>
+using d1_eval_cache_t = typename d1_eval_cache_helper<T>::type;
+
 template <typename Eval>
 inline void apply_mpc_fg_overrides(Eval& ev, const MpcTable* mpc) noexcept {
     if constexpr (has_cascade_fg_v<Eval>) {
@@ -3255,6 +3276,9 @@ private:
             }
         }
         [[maybe_unused]] const auto& d1_st = *d1_st_ptr;
+        [[maybe_unused]] const bool use_d1_cache =
+            detail::has_d1_eval_cache_v<Eval> && ((moves & (moves - 1ULL)) != 0ULL);
+        [[maybe_unused]] detail::d1_eval_cache_t<Eval> d1_cache; // default ctor sets only state=0u (no 448B zero-fill)
 
         const bool use_fg = detail::has_cascade_fg_v<Eval>
             ? (cfg.fast_gate && (mpc_lvl > 0) && std::abs(alpha) < SCORE_MAX)
@@ -3283,10 +3307,18 @@ private:
             int child_sc;
             if constexpr (!detail::needs_leaf_moves_v<Eval> && detail::has_reg_diff_v<Eval> && !detail::has_cascade_fg_v<Eval>) {
                 if (empties - 1 >= cfg.d1_skip_moves_empties) {
-                    const eval::EvalOutput eo = eval.evaluate_d1_child(
-                        d1_st, sq, fl, cP, cO, ply + 1,
-                        -alpha - 1, -alpha, fg_margin, use_fg, ~0ULL
-                    );
+                    eval::EvalOutput eo;
+                    if constexpr (detail::has_d1_eval_cache_v<Eval>) {
+                        if (use_d1_cache) {
+                            eo = eval.evaluate_d1_child_cached(d1_st, sq, fl, cP, cO, ply + 1, d1_cache);
+                        } else {
+                            eo = eval.evaluate_d1_child(d1_st, sq, fl, cP, cO, ply + 1,
+                                                        -alpha - 1, -alpha, fg_margin, use_fg, ~0ULL);
+                        }
+                    } else {
+                        eo = eval.evaluate_d1_child(d1_st, sq, fl, cP, cO, ply + 1,
+                                                    -alpha - 1, -alpha, fg_margin, use_fg, ~0ULL);
+                    }
                     child_sc = apply_corr(eo.score, cP, cO, ply + 1, empties - 1, sq8, cfg, ts);
                 } else {
                     const uint64_t c_moves = bb::get_moves(cP, cO);
@@ -3312,10 +3344,18 @@ private:
                             child_sc = -apply_corr(eo.score, cO, cP, ply + 1, empties - 1, MOVE_NONE, cfg, ts);
                         }
                     } else {
-                        const eval::EvalOutput eo = eval.evaluate_d1_child(
-                            d1_st, sq, fl, cP, cO, ply + 1,
-                            -alpha - 1, -alpha, fg_margin, use_fg, c_moves
-                        );
+                        eval::EvalOutput eo;
+                        if constexpr (detail::has_d1_eval_cache_v<Eval>) {
+                            if (use_d1_cache) {
+                                eo = eval.evaluate_d1_child_cached(d1_st, sq, fl, cP, cO, ply + 1, d1_cache);
+                            } else {
+                                eo = eval.evaluate_d1_child(d1_st, sq, fl, cP, cO, ply + 1,
+                                                            -alpha - 1, -alpha, fg_margin, use_fg, c_moves);
+                            }
+                        } else {
+                            eo = eval.evaluate_d1_child(d1_st, sq, fl, cP, cO, ply + 1,
+                                                        -alpha - 1, -alpha, fg_margin, use_fg, c_moves);
+                        }
                         child_sc = apply_corr(eo.score, cP, cO, ply + 1, empties - 1, sq8, cfg, ts);
                     }
                 }
@@ -3371,10 +3411,18 @@ private:
                             child_sc = apply_corr(eo.score, cP, cO, ply + 1, empties - 1, sq8, cfg, ts);
                         }
                     } else if constexpr (detail::has_reg_diff_v<Eval>) {
-                        const eval::EvalOutput eo = eval.evaluate_d1_child(
-                            d1_st, sq, fl, cP, cO, ply + 1,
-                            -alpha - 1, -alpha, fg_margin, use_fg, c_moves
-                        );
+                        eval::EvalOutput eo;
+                        if constexpr (detail::has_d1_eval_cache_v<Eval>) {
+                            if (use_d1_cache) {
+                                eo = eval.evaluate_d1_child_cached(d1_st, sq, fl, cP, cO, ply + 1, d1_cache);
+                            } else {
+                                eo = eval.evaluate_d1_child(d1_st, sq, fl, cP, cO, ply + 1,
+                                                            -alpha - 1, -alpha, fg_margin, use_fg, c_moves);
+                            }
+                        } else {
+                            eo = eval.evaluate_d1_child(d1_st, sq, fl, cP, cO, ply + 1,
+                                                        -alpha - 1, -alpha, fg_margin, use_fg, c_moves);
+                        }
                         child_sc = apply_corr(eo.score, cP, cO, ply + 1, empties - 1, sq8, cfg, ts);
                     } else {
                         if constexpr (Eval::kIncremental) eval.make_move(P, O, sq, fl);

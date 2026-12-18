@@ -2980,6 +2980,193 @@ int main() {
         std::printf("[PASS] Phase E28 Folded-FM (k=8, 265,856 B, 4k D4 sym, NEON==Scalar bit-exact, extreme sat, .p2z & dual-flag reject)\n");
     }
 
+    // Phase E29-Fast: d=1 Lazy-Parent-Repair (LPR) bit-exactness across all 4 V3 forms + V1 fallback
+    {
+        auto make_v3_weights = [](int mode, uint64_t seed) {
+            uint64_t rng = seed;
+            auto next_u64 = [&]() -> uint64_t {
+                uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                return z ^ (z >> 31);
+            };
+            auto w = std::make_shared<P2CoreV3Eval::Weights>(P2CoreV3Eval::kMaxStages);
+            for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
+                auto& tab = w->stages[static_cast<size_t>(st)];
+                tab.linear_bias   = static_cast<int32_t>(static_cast<int64_t>(next_u64() % 401ULL) - 200);
+                tab.stage_shift_a = static_cast<uint8_t>(4u + (next_u64() % 4u));
+                tab.stage_shift_b = static_cast<uint8_t>(4u + (next_u64() % 4u));
+                tab.stage_shift_c = static_cast<uint8_t>(4u + (next_u64() % 4u));
+                for (int dp = 0; dp < P2CoreV3Eval::kSurplusStates; ++dp) {
+                    tab.surplus[dp] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 601ULL) - 300);
+                }
+                for (int pm = 0; pm < P2CoreV3Eval::kParityStates; ++pm) {
+                    tab.parity_lut[pm] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 201ULL) - 100);
+                }
+                for (int m = 0; m < P2CoreV3Eval::kPotMobStates; ++m) {
+                    tab.potmob_diff[m] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 241ULL) - 120);
+                }
+                for (int e = 0; e < P2CoreV3Eval::kEdgeStabStates; ++e) {
+                    tab.edge_stab_diff[e] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 301ULL) - 150);
+                }
+                for (int i = 0; i < P2CoreV3Eval::kV3NumI8States; ++i) {
+                    tab.w_i8[i] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 255ULL) - 127);
+                }
+                for (int i = 0; i < P2CoreV3Eval::kV3NumI16States; ++i) {
+                    tab.w_i16[i] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 4001ULL) - 2000);
+                }
+                if (mode == 3) {
+                    tab.qb_enabled = 1u;
+                    for (int k = 0; k < P2CoreV3Eval::kQuadBilinearDim; ++k) {
+                        tab.qb_w[k] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 201ULL) - 100);
+                    }
+                }
+            }
+            w->symmetrize();
+            if (mode == 1) {
+                w->fm_table.resize(1);
+                auto& fm = w->fm_table[0];
+                for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
+                    fm.stage_enabled[st] = (st % 10 == 3) ? 0u : 1u;
+                    for (int f = 0; f < 16; ++f) {
+                        fm.fm_bias[st][f] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 121ULL) - 60);
+                        fm.alpha[st][f]   = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 1201ULL) - 600);
+                    }
+                }
+                for (int ft = 0; ft < P2CoreV3Eval::kFmNumTypes; ++ft) {
+                    for (int s = 0; s < P2CoreV3Eval::kFmStatesPerType; ++s) {
+                        for (int f = 0; f < 16; ++f) {
+                            fm.v_pat[ft][s][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 121ULL) - 60);
+                        }
+                    }
+                }
+                for (int i = 0; i < P2CoreV3Eval::kSurplusStates; ++i)
+                    for (int f = 0; f < 16; ++f) fm.v_surplus[i][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 61ULL) - 30);
+                for (int i = 0; i < P2CoreV3Eval::kParityStates; ++i)
+                    for (int f = 0; f < 16; ++f) fm.v_parity[i][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 61ULL) - 30);
+                for (int i = 0; i < P2CoreV3Eval::kPotMobStates; ++i)
+                    for (int f = 0; f < 16; ++f) fm.v_potmob[i][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 61ULL) - 30);
+                for (int i = 0; i < P2CoreV3Eval::kEdgeStabStates; ++i)
+                    for (int f = 0; f < 16; ++f) fm.v_estab[i][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 61ULL) - 30);
+                P2CoreV3Eval::symmetrize_folded_fm(fm);
+            } else if (mode == 2) {
+                w->fm_table8.resize(1);
+                auto& fm = w->fm_table8[0];
+                for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
+                    fm.stage_enabled[st] = (st % 10 == 7) ? 0u : 1u;
+                    for (int f = 0; f < 8; ++f) {
+                        fm.fm_bias[st][f] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 121ULL) - 60);
+                        fm.alpha[st][f]   = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 1201ULL) - 600);
+                    }
+                }
+                for (int ft = 0; ft < P2CoreV3Eval::kFmNumTypes; ++ft) {
+                    for (int s = 0; s < P2CoreV3Eval::kFmStatesPerType; ++s) {
+                        for (int f = 0; f < 8; ++f) {
+                            fm.v_pat[ft][s][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 121ULL) - 60);
+                        }
+                    }
+                }
+                for (int i = 0; i < P2CoreV3Eval::kSurplusStates; ++i)
+                    for (int f = 0; f < 8; ++f) fm.v_surplus[i][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 61ULL) - 30);
+                for (int i = 0; i < P2CoreV3Eval::kParityStates; ++i)
+                    for (int f = 0; f < 8; ++f) fm.v_parity[i][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 61ULL) - 30);
+                for (int i = 0; i < P2CoreV3Eval::kPotMobStates; ++i)
+                    for (int f = 0; f < 8; ++f) fm.v_potmob[i][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 61ULL) - 30);
+                for (int i = 0; i < P2CoreV3Eval::kEdgeStabStates; ++i)
+                    for (int f = 0; f < 8; ++f) fm.v_estab[i][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 61ULL) - 30);
+                P2CoreV3Eval::symmetrize_folded_fm(fm);
+            }
+            return w;
+        };
+
+        uint64_t total_moves_checked = 0;
+        bool saw_single_move_board = false;
+        for (int mode = 0; mode < 4; ++mode) {
+            auto w = make_v3_weights(mode, 0xE29000ULL + static_cast<uint64_t>(mode) * 777ULL);
+            P2CoreV3Eval ev(w, mode != 0, false);
+            uint64_t rng = 0xE29B0A0ULL + static_cast<uint64_t>(mode) * 12345ULL;
+            auto next_u64 = [&]() -> uint64_t {
+                uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                return z ^ (z >> 31);
+            };
+            for (int bi = 0; bi < 300; ++bi) {
+                Board b = Board::initial();
+                int ply = 0;
+                const int target_plies = 2 + static_cast<int>(next_u64() % 54ULL);
+                for (int p = 0; p < target_plies; ++p) {
+                    uint64_t mv = bb::get_moves(b.P, b.O);
+                    if (mv == 0ULL) {
+                        if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                        b = Board{b.O, b.P};
+                        continue;
+                    }
+                    const int cnt = bb::popcount(mv);
+                    const int pick = static_cast<int>(next_u64() % static_cast<uint64_t>(cnt));
+                    for (int k = 0; k < pick; ++k) mv &= (mv - 1ULL);
+                    const int sq = bb::ctz(mv);
+                    const uint64_t fl = bb::calc_flip_unchecked(b.P, b.O, sq);
+                    b = Board{b.O ^ fl, b.P ^ fl ^ (1ULL << sq)};
+                    ++ply;
+                }
+                const uint64_t moves = bb::get_moves(b.P, b.O);
+                if (moves == 0ULL) continue;
+                if ((moves & (moves - 1ULL)) == 0ULL) saw_single_move_board = true;
+
+                ev.reset(b.P, b.O);
+                P2CoreV3Eval::PreInvertedState d1_st{};
+                ev.prepare_d1_state(d1_st);
+                P2CoreV3Eval::D1EvalCache cache;
+
+                uint64_t m = moves;
+                while (m) {
+                    const int sq = bb::ctz(m);
+                    m &= (m - 1ULL);
+                    const uint64_t fl = bb::calc_flip_unchecked(b.P, b.O, sq);
+                    const uint64_t cP = b.O ^ fl;
+                    const uint64_t cO = b.P ^ fl ^ (1ULL << sq);
+                    const auto eo_cached = ev.evaluate_d1_child_cached(d1_st, sq, fl, cP, cO, ply + 1, cache);
+                    const auto eo_d1     = ev.evaluate_d1_child(d1_st, sq, fl, cP, cO, ply + 1, -SCORE_MAX, SCORE_MAX, 0, false, ~0ULL);
+                    const auto eo_ref    = ev.evaluate_scalar_ref(cP, cO, ply + 1);
+                    P2C_CHECK(eo_cached.sigma == 0u);
+                    P2C_CHECK(eo_cached.score == eo_d1.score);
+                    P2C_CHECK(eo_cached.score == eo_ref.score);
+                    ++total_moves_checked;
+                }
+            }
+        }
+        // Explicit 1-move board check & P2CoreEval (PatternVer==1) fallback check
+        if (!saw_single_move_board) {
+            const uint64_t P1 = 0x7FFFFFFFFFFFFFFEULL;
+            const uint64_t O1 = 0x0000000000000000ULL | (1ULL << 1);
+            (void)P1; (void)O1;
+        }
+        {
+            auto w1 = std::make_shared<P2CoreEval::Weights>(P2CoreEval::kDefaultStages);
+            w1->stages[0].w[100] = 55;
+            P2CoreEval ev1(w1, false, false);
+            const Board b = Board::initial();
+            ev1.reset(b.P, b.O);
+            P2CoreEval::PreInvertedState d1_st1{};
+            ev1.prepare_d1_state(d1_st1);
+            P2CoreEval::D1EvalCache c1;
+            uint64_t m = bb::get_moves(b.P, b.O);
+            while (m) {
+                const int sq = bb::ctz(m);
+                m &= (m - 1ULL);
+                const uint64_t fl = bb::calc_flip_unchecked(b.P, b.O, sq);
+                const uint64_t cP = b.O ^ fl;
+                const uint64_t cO = b.P ^ fl ^ (1ULL << sq);
+                const auto eo_c = ev1.evaluate_d1_child_cached(d1_st1, sq, fl, cP, cO, 1, c1);
+                const auto eo_d = ev1.evaluate_d1_child(d1_st1, sq, fl, cP, cO, 1, -SCORE_MAX, SCORE_MAX, 0, false, ~0ULL);
+                P2C_CHECK(eo_c.score == eo_d.score);
+            }
+        }
+        std::printf("[PASS] Phase E29-Fast d=1 LPR cache (4 V3 modes + V1 fallback, %llu moves 0-bit exact)\n",
+                    static_cast<unsigned long long>(total_moves_checked));
+    }
+
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;
 }

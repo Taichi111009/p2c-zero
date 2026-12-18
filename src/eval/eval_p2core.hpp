@@ -153,6 +153,22 @@ public:
     static constexpr float   kFmScaleV          = 64.0f;   // int8_t [-127, 127] -> [-1.984, +1.984]
     static constexpr float   kFmScaleAlpha      = 1024.0f; // int16_t [-4096, 4096] -> [-4.0, +4.0]
     static constexpr std::array<int, kFmNumTypes> kFmSrcType = {0, 3, 7, 10, 11};
+    static constexpr bool kEnableD1LprLinear = true; // true: Lin64+FM16 LPR, false: FM16-only LPR
+
+    // V3 64-pattern group bitmasks (disjoint partition of bits 0..63)
+    static constexpr uint64_t kV3LinMaskA = 0x0F00000000FFF0FFULL; // 24 inst (w_i8, shift A): 0..7, 12..23, 56..59
+    static constexpr uint64_t kV3LinMaskB = 0x000000000F000F00ULL; //  8 inst (w_i8, shift B): 8..11, 24..27
+    static constexpr uint64_t kV3LinMaskC = 0xF0003FFFF0000000ULL; // 22 inst (w_i8, shift C): 28..45, 60..63
+    static constexpr uint64_t kV3LinMaskD = 0x00FFC00000000000ULL; // 10 inst (w_i16, shift 0): 46..55
+    static_assert((kV3LinMaskA ^ kV3LinMaskB ^ kV3LinMaskC ^ kV3LinMaskD) == ~0ULL &&
+                  (kV3LinMaskA | kV3LinMaskB | kV3LinMaskC | kV3LinMaskD) == ~0ULL,
+                  "V3 linear masks must form a disjoint partition of 0..63");
+    static constexpr std::array<uint8_t, kFmNumPatInsts> kFmPatIdx = {
+        0, 1, 2, 3, 12, 13, 14, 15, 32, 33, 34, 35, 44, 45, 46, 47
+    };
+    static constexpr std::array<uint8_t, kFmNumPatInsts> kFmFtOfInst = {
+        0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 4, 4
+    };
 
     __attribute__((always_inline)) static inline uint32_t fast_mod_6561(uint16_t x) noexcept {
         // Exact for all x in [0, 59048]: floor(x / 6561) == (x * 20457) >> 27
@@ -205,6 +221,23 @@ public:
         uint8_t  parity    = 0u;
         uint64_t P         = 0ULL;
         uint64_t O         = 0ULL;
+    };
+
+    struct alignas(64) D1EvalCache {
+        uint64_t m0_lin_mask;
+        int32_t  lin_sum_a;
+        int32_t  lin_sum_b;
+        int32_t  lin_sum_c;
+        int32_t  lin_sum_i16;
+        uint16_t m0_fm_mask;
+        uint8_t  state;   // 0: empty, 1: move0 stored, 2: repaired to parent d1_st
+        uint8_t  fm_mode; // 0: none, 1: fm16, 2: fm8
+        alignas(16) int8_t  lin_w8[kNumPatterns];
+        alignas(16) int16_t lin_w16[10];
+        alignas(16) int16_t fm_s[kFmRank];               // sum of 16 pattern instances only (no fm_bias/globals)
+        alignas(16) int8_t  fm_v[kFmNumPatInsts][kFmRank];
+
+        D1EvalCache() noexcept : state(0u) {}
     };
 
     // v1: Hot linear + L1 nonlinear head placed first; cold split var[] placed last
@@ -343,6 +376,10 @@ public:
         std::array<std::array<SqPatUpdate, kMaxSqPats>, 64> sq_updates{};
         alignas(16) std::array<std::array<uint16_t, kNumPatterns>, 64> delta_pow3{};
         alignas(16) std::array<std::array<uint16_t, kNumPatterns>, 64> delta_pow3_x2{};
+        std::array<uint64_t, 64>             sq_pat64_mask{};
+        std::array<uint16_t, 64>             sq_fm16_mask{};
+        std::array<uint32_t, kNumPatterns>   v3_pat_i8_off{};
+        std::array<uint32_t, 10>             v3_pat_i16_off{};
     };
 
     static const PatternTables& tables() noexcept {
@@ -1471,6 +1508,268 @@ public:
 #endif
     }
 
+    EvalOutput evaluate_d1_child_cached(const PreInvertedState& st, int sq, uint64_t flipped,
+                                        uint64_t cP, uint64_t cO, int child_ply,
+                                        D1EvalCache& cache) const noexcept {
+        if constexpr (PatternVer != 3) {
+            (void)cache;
+            return evaluate_d1_child(st, sq, flipped, cP, cO, child_ply, -SCORE_MAX, SCORE_MAX, 0, false, ~0ULL);
+        } else {
+            const int st_id = stage_idx(child_ply);
+            const auto& tab = weights_->stages[static_cast<size_t>(st_id)];
+            if (use_nl_head_ && !weights_->has_folded_fm() && tab.qb_enabled) {
+                return evaluate_d1_child(st, sq, flipped, cP, cO, child_ply, -SCORE_MAX, SCORE_MAX, 0, false, ~0ULL);
+            }
+
+            const auto& tbl = tables();
+            uint8_t nf = 0u;
+            alignas(16) uint16_t eff[kNumPatterns];
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            uint16x8_t v[kNumNeonRegs];
+            compute_d1_regs(st, sq, flipped, v, nf);
+            for (int k = 0; k < kNumNeonRegs; ++k) {
+                vst1q_u16(eff + k * 8, v[k]);
+            }
+#else
+            compute_d1_eff(st, sq, flipped, eff, nf);
+#endif
+
+            uint64_t chg_lin = 0ULL;
+            uint16_t chg_fm  = 0u;
+            uint64_t chg_bb  = (1ULL << sq) | flipped;
+            while (chg_bb) {
+                const int fsq = __builtin_ctzll(chg_bb);
+                chg_bb &= (chg_bb - 1ULL);
+                chg_lin |= tbl.sq_pat64_mask[static_cast<size_t>(fsq)];
+                chg_fm  |= tbl.sq_fm16_mask[static_cast<size_t>(fsq)];
+            }
+
+            const uint8_t child_disc_p = static_cast<uint8_t>(st.opp_discs - nf);
+            const uint8_t child_pmask  = static_cast<uint8_t>(st.parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)]);
+            uint8_t pot_idx = 32u, stab_idx = 16u;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            compute_pot_and_estab_idx_neon(cP, cO, pot_idx, stab_idx);
+#else
+            compute_pot_and_estab_idx_scalar(cP, cO, pot_idx, stab_idx);
+#endif
+
+            const int8_t*  w8  = tab.w_i8;
+            const int16_t* w16 = tab.w_i16;
+            int32_t lin_q3 = 0;
+            int32_t fm_q3  = 0;
+
+            if (cache.state == 0u) {
+                if constexpr (kEnableD1LprLinear) {
+                    int32_t sum_a = 0, sum_b = 0, sum_c = 0, sum_i16 = 0;
+                    for (int p = 0; p < 4; ++p) {
+                        const int8_t wv = w8[kV3I8Off[0] + eff[p]];
+                        cache.lin_w8[p] = wv; sum_a += wv;
+                    }
+                    for (int p = 4; p < 8; ++p) {
+                        const int8_t wv = w8[kV3I8Off[1] + eff[p]];
+                        cache.lin_w8[p] = wv; sum_a += wv;
+                    }
+                    for (int p = 8; p < 12; ++p) {
+                        const int8_t wv = w8[kV3I8Off[2] + eff[p]];
+                        cache.lin_w8[p] = wv; sum_b += wv;
+                    }
+                    for (int p = 12; p < 16; ++p) {
+                        const int8_t wv = w8[kV3I8Off[3] + eff[p]];
+                        cache.lin_w8[p] = wv; sum_a += wv;
+                    }
+                    for (int p = 16; p < 24; ++p) {
+                        const int8_t wv = w8[kV3I8Off[4] + eff[p]];
+                        cache.lin_w8[p] = wv; sum_a += wv;
+                    }
+                    for (int p = 24; p < 28; ++p) {
+                        const int8_t wv = w8[kV3I8Off[5] + eff[p]];
+                        cache.lin_w8[p] = wv; sum_b += wv;
+                    }
+                    for (int p = 28; p < 32; ++p) {
+                        const int8_t wv = w8[kV3I8Off[6] + eff[p]];
+                        cache.lin_w8[p] = wv; sum_c += wv;
+                    }
+                    for (int p = 32; p < 36; ++p) {
+                        const int8_t wv = w8[kV3I8Off[7] + eff[p]];
+                        cache.lin_w8[p] = wv; sum_c += wv;
+                    }
+                    for (int p = 36; p < 40; ++p) {
+                        const int8_t wv = w8[kV3I8Off[8] + eff[p]];
+                        cache.lin_w8[p] = wv; sum_c += wv;
+                    }
+                    for (int p = 40; p < 44; ++p) {
+                        const int8_t wv = w8[kV3I8Off[9] + eff[p]];
+                        cache.lin_w8[p] = wv; sum_c += wv;
+                    }
+                    for (int p = 44; p < 46; ++p) {
+                        const int8_t wv = w8[kV3I8Off[10] + eff[p]];
+                        cache.lin_w8[p] = wv; sum_c += wv;
+                    }
+                    for (int p = 46; p < 48; ++p) {
+                        const int16_t wv = w16[kV3I16Off[11] + eff[p]];
+                        cache.lin_w16[p - 46] = wv; sum_i16 += wv;
+                    }
+                    for (int p = 48; p < 52; ++p) {
+                        const int16_t wv = w16[kV3I16Off[12] + eff[p]];
+                        cache.lin_w16[p - 46] = wv; sum_i16 += wv;
+                    }
+                    for (int p = 52; p < 56; ++p) {
+                        const int16_t wv = w16[kV3I16Off[13] + eff[p]];
+                        cache.lin_w16[p - 46] = wv; sum_i16 += wv;
+                    }
+                    for (int p = 56; p < 60; ++p) {
+                        const int8_t wv = w8[kV3I8Off[14] + eff[p]];
+                        cache.lin_w8[p] = wv; sum_a += wv;
+                    }
+                    for (int p = 60; p < 64; ++p) {
+                        const int8_t wv = w8[kV3I8Off[15] + eff[p]];
+                        cache.lin_w8[p] = wv; sum_c += wv;
+                    }
+                    cache.lin_sum_a   = sum_a;
+                    cache.lin_sum_b   = sum_b;
+                    cache.lin_sum_c   = sum_c;
+                    cache.lin_sum_i16 = sum_i16;
+                    lin_q3 = tab.linear_bias + sum_i16
+                           + static_cast<int32_t>(static_cast<uint32_t>(sum_a) << tab.stage_shift_a)
+                           + static_cast<int32_t>(static_cast<uint32_t>(sum_b) << tab.stage_shift_b)
+                           + static_cast<int32_t>(static_cast<uint32_t>(sum_c) << tab.stage_shift_c)
+                           + static_cast<int32_t>(tab.surplus[child_disc_p]);
+                } else {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                    lin_q3 = v3_linear_q3_from_regs(tab, v, child_disc_p);
+#else
+                    lin_q3 = v3_linear_q3_from_eff(tab, eff, child_disc_p);
+#endif
+                }
+
+                uint8_t fm_mode = 0u;
+                if (use_nl_head_) {
+                    if (weights_->has_folded_fm8() && weights_->fm_table8[0].stage_enabled[st_id] != 0u) {
+                        fm_mode = 2u;
+                    } else if (weights_->has_folded_fm16() && weights_->fm_table[0].stage_enabled[st_id] != 0u) {
+                        fm_mode = 1u;
+                    }
+                }
+                if (fm_mode == 2u) {
+                    fm_q3 = lpr_fm_init(weights_->fm_table8[0], st_id, eff, child_disc_p, child_pmask, pot_idx, stab_idx, cache);
+                } else if (fm_mode == 1u) {
+                    fm_q3 = lpr_fm_init(weights_->fm_table[0], st_id, eff, child_disc_p, child_pmask, pot_idx, stab_idx, cache);
+                }
+
+                cache.m0_lin_mask = chg_lin;
+                cache.m0_fm_mask  = chg_fm;
+                cache.fm_mode     = fm_mode;
+                cache.state       = 1u;
+            } else {
+                if (cache.state == 1u) {
+                    if constexpr (kEnableD1LprLinear) {
+                        uint64_t ma = cache.m0_lin_mask & kV3LinMaskA;
+                        while (ma) {
+                            const int p = __builtin_ctzll(ma);
+                            ma &= (ma - 1ULL);
+                            const int8_t pw = w8[tbl.v3_pat_i8_off[static_cast<size_t>(p)] + st.base[p]];
+                            cache.lin_sum_a += static_cast<int32_t>(pw) - static_cast<int32_t>(cache.lin_w8[p]);
+                            cache.lin_w8[p] = pw;
+                        }
+                        uint64_t mb = cache.m0_lin_mask & kV3LinMaskB;
+                        while (mb) {
+                            const int p = __builtin_ctzll(mb);
+                            mb &= (mb - 1ULL);
+                            const int8_t pw = w8[tbl.v3_pat_i8_off[static_cast<size_t>(p)] + st.base[p]];
+                            cache.lin_sum_b += static_cast<int32_t>(pw) - static_cast<int32_t>(cache.lin_w8[p]);
+                            cache.lin_w8[p] = pw;
+                        }
+                        uint64_t mc = cache.m0_lin_mask & kV3LinMaskC;
+                        while (mc) {
+                            const int p = __builtin_ctzll(mc);
+                            mc &= (mc - 1ULL);
+                            const int8_t pw = w8[tbl.v3_pat_i8_off[static_cast<size_t>(p)] + st.base[p]];
+                            cache.lin_sum_c += static_cast<int32_t>(pw) - static_cast<int32_t>(cache.lin_w8[p]);
+                            cache.lin_w8[p] = pw;
+                        }
+                        uint64_t md = cache.m0_lin_mask & kV3LinMaskD;
+                        while (md) {
+                            const int p = __builtin_ctzll(md);
+                            md &= (md - 1ULL);
+                            const int16_t pw = w16[tbl.v3_pat_i16_off[static_cast<size_t>(p - 46)] + st.base[p]];
+                            cache.lin_sum_i16 += static_cast<int32_t>(pw) - static_cast<int32_t>(cache.lin_w16[p - 46]);
+                            cache.lin_w16[p - 46] = pw;
+                        }
+                    }
+                    if (cache.fm_mode == 2u) {
+                        lpr_fm_repair(weights_->fm_table8[0], st.base, cache);
+                    } else if (cache.fm_mode == 1u) {
+                        lpr_fm_repair(weights_->fm_table[0], st.base, cache);
+                    }
+                    cache.state = 2u;
+                }
+
+                // state == 2: pure differential read from parent snapshot
+                if constexpr (kEnableD1LprLinear) {
+                    int32_t sum_a   = cache.lin_sum_a;
+                    int32_t sum_b   = cache.lin_sum_b;
+                    int32_t sum_c   = cache.lin_sum_c;
+                    int32_t sum_i16 = cache.lin_sum_i16;
+                    uint64_t ma = chg_lin & kV3LinMaskA;
+                    while (ma) {
+                        const int p = __builtin_ctzll(ma);
+                        ma &= (ma - 1ULL);
+                        sum_a += static_cast<int32_t>(w8[tbl.v3_pat_i8_off[static_cast<size_t>(p)] + eff[p]])
+                               - static_cast<int32_t>(cache.lin_w8[p]);
+                    }
+                    uint64_t mb = chg_lin & kV3LinMaskB;
+                    while (mb) {
+                        const int p = __builtin_ctzll(mb);
+                        mb &= (mb - 1ULL);
+                        sum_b += static_cast<int32_t>(w8[tbl.v3_pat_i8_off[static_cast<size_t>(p)] + eff[p]])
+                               - static_cast<int32_t>(cache.lin_w8[p]);
+                    }
+                    uint64_t mc = chg_lin & kV3LinMaskC;
+                    while (mc) {
+                        const int p = __builtin_ctzll(mc);
+                        mc &= (mc - 1ULL);
+                        sum_c += static_cast<int32_t>(w8[tbl.v3_pat_i8_off[static_cast<size_t>(p)] + eff[p]])
+                               - static_cast<int32_t>(cache.lin_w8[p]);
+                    }
+                    uint64_t md = chg_lin & kV3LinMaskD;
+                    while (md) {
+                        const int p = __builtin_ctzll(md);
+                        md &= (md - 1ULL);
+                        sum_i16 += static_cast<int32_t>(w16[tbl.v3_pat_i16_off[static_cast<size_t>(p - 46)] + eff[p]])
+                                 - static_cast<int32_t>(cache.lin_w16[p - 46]);
+                    }
+                    lin_q3 = tab.linear_bias + sum_i16
+                           + static_cast<int32_t>(static_cast<uint32_t>(sum_a) << tab.stage_shift_a)
+                           + static_cast<int32_t>(static_cast<uint32_t>(sum_b) << tab.stage_shift_b)
+                           + static_cast<int32_t>(static_cast<uint32_t>(sum_c) << tab.stage_shift_c)
+                           + static_cast<int32_t>(tab.surplus[child_disc_p]);
+                } else {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                    lin_q3 = v3_linear_q3_from_regs(tab, v, child_disc_p);
+#else
+                    lin_q3 = v3_linear_q3_from_eff(tab, eff, child_disc_p);
+#endif
+                }
+
+                if (cache.fm_mode == 2u) {
+                    fm_q3 = lpr_fm_diff(weights_->fm_table8[0], st_id, eff, chg_fm,
+                                        child_disc_p, child_pmask, pot_idx, stab_idx, cache);
+                } else if (cache.fm_mode == 1u) {
+                    fm_q3 = lpr_fm_diff(weights_->fm_table[0], st_id, eff, chg_fm,
+                                        child_disc_p, child_pmask, pot_idx, stab_idx, cache);
+                }
+            }
+
+            const int32_t total_q3 = lin_q3
+                                   + static_cast<int32_t>(tab.parity_lut[child_pmask])
+                                   + static_cast<int32_t>(tab.potmob_diff[pot_idx])
+                                   + static_cast<int32_t>(tab.edge_stab_diff[stab_idx])
+                                   + fm_q3;
+            const int16_t sc = static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
+            return EvalOutput{sc, 0u};
+        }
+    }
+
     // Fast 1-ply move ordering delta score (linear 64-pattern + surplus sum only, zero NL/QB, zero var)
     int16_t eval_mo_delta_neon(const PreInvertedState& st, int sq, uint64_t flipped,
                                int child_ply) const noexcept {
@@ -2446,6 +2745,194 @@ private:
         return asr32<8>(vaddvq_s32(acc) + 128);
     }
 
+    template <int Rank>
+    static inline int32_t lpr_fm_finalize_neon(const FoldedFmTableT<Rank>& fm, int st,
+                                               int16x8_t pat_lo, int16x8_t pat_hi,
+                                               uint8_t disc_p, uint8_t pmask,
+                                               uint8_t pot_idx, uint8_t stab_idx) noexcept {
+        if constexpr (Rank == 8) {
+            const int16x8_t g0 = vaddl_s8(vld1_s8(fm.v_surplus[disc_p]), vld1_s8(fm.v_parity[pmask]));
+            const int16x8_t g1 = vaddl_s8(vld1_s8(fm.v_potmob[pot_idx]), vld1_s8(fm.v_estab[stab_idx]));
+            int16x8_t s = vaddq_s16(vaddq_s16(pat_lo, vaddq_s16(g0, g1)), vld1q_s16(fm.fm_bias[st]));
+            s = vminq_s16(vmaxq_s16(s, vdupq_n_s16(-1024)), vdupq_n_s16(1024));
+            const int16x8_t sq = vcombine_s16(
+                vqrshrn_n_s32(vmull_s16(vget_low_s16(s), vget_low_s16(s)), 5),
+                vqrshrn_n_s32(vmull_high_s16(s, s), 5));
+            const int16x8_t a = vld1q_s16(fm.alpha[st]);
+            int32x4_t acc = vmull_s16(vget_low_s16(a), vget_low_s16(sq));
+            acc = vmlal_high_s16(acc, a, sq);
+            return asr32<8>(vaddvq_s32(acc) + 128);
+        } else {
+            const int8x16_t gs0 = vld1q_s8(fm.v_surplus[disc_p]);
+            const int8x16_t gp0 = vld1q_s8(fm.v_parity[pmask]);
+            const int8x16_t gm0 = vld1q_s8(fm.v_potmob[pot_idx]);
+            const int8x16_t ge0 = vld1q_s8(fm.v_estab[stab_idx]);
+            const int16x8_t g_lo = vaddq_s16(vaddl_s8(vget_low_s8(gs0), vget_low_s8(gp0)),
+                                             vaddl_s8(vget_low_s8(gm0), vget_low_s8(ge0)));
+            const int16x8_t g_hi = vaddq_s16(vaddl_high_s8(gs0, gp0),
+                                             vaddl_high_s8(gm0, ge0));
+            int16x8_t s_lo = vaddq_s16(vaddq_s16(pat_lo, g_lo), vld1q_s16(fm.fm_bias[st]));
+            int16x8_t s_hi = vaddq_s16(vaddq_s16(pat_hi, g_hi), vld1q_s16(fm.fm_bias[st] + 8));
+            const int16x8_t vmin = vdupq_n_s16(-1024);
+            const int16x8_t vmax = vdupq_n_s16(1024);
+            s_lo = vminq_s16(vmaxq_s16(s_lo, vmin), vmax);
+            s_hi = vminq_s16(vmaxq_s16(s_hi, vmin), vmax);
+            const int16x8_t sq_lo = vcombine_s16(
+                vqrshrn_n_s32(vmull_s16(vget_low_s16(s_lo), vget_low_s16(s_lo)), 5),
+                vqrshrn_n_s32(vmull_high_s16(s_lo, s_lo), 5));
+            const int16x8_t sq_hi = vcombine_s16(
+                vqrshrn_n_s32(vmull_s16(vget_low_s16(s_hi), vget_low_s16(s_hi)), 5),
+                vqrshrn_n_s32(vmull_high_s16(s_hi, s_hi), 5));
+            const int16x8_t a_lo_w = vld1q_s16(fm.alpha[st]);
+            const int16x8_t a_hi_w = vld1q_s16(fm.alpha[st] + 8);
+            int32x4_t acc = vmlal_s16(vmull_s16(vget_low_s16(a_lo_w), vget_low_s16(sq_lo)),
+                                      vget_low_s16(a_hi_w), vget_low_s16(sq_hi));
+            acc = vmlal_high_s16(acc, a_lo_w, sq_lo);
+            acc = vmlal_high_s16(acc, a_hi_w, sq_hi);
+            return asr32<8>(vaddvq_s32(acc) + 128);
+        }
+    }
+
+    template <int Rank>
+    static inline int32_t lpr_fm_init(const FoldedFmTableT<Rank>& fm, int st,
+                                      const uint16_t eff[kNumPatterns],
+                                      uint8_t disc_p, uint8_t pmask,
+                                      uint8_t pot_idx, uint8_t stab_idx,
+                                      D1EvalCache& cache) noexcept {
+        const int8_t* ptrs[kFmNumPatInsts] = {
+            fm.v_pat[0][fast_mod_6561(eff[0])],
+            fm.v_pat[0][fast_mod_6561(eff[1])],
+            fm.v_pat[0][fast_mod_6561(eff[2])],
+            fm.v_pat[0][fast_mod_6561(eff[3])],
+            fm.v_pat[1][fast_mod_6561(eff[12])],
+            fm.v_pat[1][fast_mod_6561(eff[13])],
+            fm.v_pat[1][fast_mod_6561(eff[14])],
+            fm.v_pat[1][fast_mod_6561(eff[15])],
+            fm.v_pat[2][fast_mod_6561(eff[32])],
+            fm.v_pat[2][fast_mod_6561(eff[33])],
+            fm.v_pat[2][fast_mod_6561(eff[34])],
+            fm.v_pat[2][fast_mod_6561(eff[35])],
+            fm.v_pat[3][fast_mod_6561(eff[44])],
+            fm.v_pat[3][fast_mod_6561(eff[45])],
+            fm.v_pat[4][eff[46]],
+            fm.v_pat[4][eff[47]]
+        };
+        for (int k = 8; k < kFmNumPatInsts; ++k) __builtin_prefetch(ptrs[k], 0, 1);
+
+        if constexpr (Rank == 8) {
+            int16x8_t s0 = vdupq_n_s16(0), s1 = vdupq_n_s16(0);
+            for (int k = 0; k < kFmNumPatInsts; k += 2) {
+                const int8x8_t v0 = vld1_s8(ptrs[k]);
+                const int8x8_t v1 = vld1_s8(ptrs[k + 1]);
+                vst1_s8(cache.fm_v[k],     v0);
+                vst1_s8(cache.fm_v[k + 1], v1);
+                const int16x8_t p = vaddl_s8(v0, v1);
+                if (k & 2) s1 = vaddq_s16(s1, p);
+                else       s0 = vaddq_s16(s0, p);
+            }
+            const int16x8_t pat_s = vaddq_s16(s0, s1);
+            vst1q_s16(cache.fm_s, pat_s);
+            return lpr_fm_finalize_neon(fm, st, pat_s, vdupq_n_s16(0), disc_p, pmask, pot_idx, stab_idx);
+        } else {
+            int16x8_t a_lo = vdupq_n_s16(0), a_hi = vdupq_n_s16(0);
+            int16x8_t b_lo = vdupq_n_s16(0), b_hi = vdupq_n_s16(0);
+            for (int k = 0; k < kFmNumPatInsts; k += 2) {
+                const int8x16_t vx = vld1q_s8(ptrs[k]);
+                const int8x16_t vy = vld1q_s8(ptrs[k + 1]);
+                vst1q_s8(cache.fm_v[k],     vx);
+                vst1q_s8(cache.fm_v[k + 1], vy);
+                const int16x8_t p_lo = vaddl_s8(vget_low_s8(vx), vget_low_s8(vy));
+                const int16x8_t p_hi = vaddl_high_s8(vx, vy);
+                if (k & 2) {
+                    b_lo = vaddq_s16(b_lo, p_lo);
+                    b_hi = vaddq_s16(b_hi, p_hi);
+                } else {
+                    a_lo = vaddq_s16(a_lo, p_lo);
+                    a_hi = vaddq_s16(a_hi, p_hi);
+                }
+            }
+            const int16x8_t pat_lo = vaddq_s16(a_lo, b_lo);
+            const int16x8_t pat_hi = vaddq_s16(a_hi, b_hi);
+            vst1q_s16(cache.fm_s,     pat_lo);
+            vst1q_s16(cache.fm_s + 8, pat_hi);
+            return lpr_fm_finalize_neon(fm, st, pat_lo, pat_hi, disc_p, pmask, pot_idx, stab_idx);
+        }
+    }
+
+    template <int Rank>
+    static inline void lpr_fm_repair(const FoldedFmTableT<Rank>& fm,
+                                     const uint16_t base_idx[kNumPatterns],
+                                     D1EvalCache& cache) noexcept {
+        uint16_t mf = cache.m0_fm_mask;
+        if (!mf) return;
+        if constexpr (Rank == 8) {
+            int16x8_t s = vld1q_s16(cache.fm_s);
+            while (mf) {
+                const int k = __builtin_ctz(static_cast<unsigned>(mf));
+                mf &= static_cast<uint16_t>(mf - 1u);
+                const uint16_t idx = base_idx[kFmPatIdx[static_cast<size_t>(k)]];
+                const uint32_t fidx = (k < 14) ? fast_mod_6561(idx) : static_cast<uint32_t>(idx);
+                const int8x8_t vp = vld1_s8(fm.v_pat[kFmFtOfInst[static_cast<size_t>(k)]][fidx]);
+                const int8x8_t vc = vld1_s8(cache.fm_v[k]);
+                s = vaddq_s16(s, vsubl_s8(vp, vc));
+                vst1_s8(cache.fm_v[k], vp);
+            }
+            vst1q_s16(cache.fm_s, s);
+        } else {
+            int16x8_t s_lo = vld1q_s16(cache.fm_s);
+            int16x8_t s_hi = vld1q_s16(cache.fm_s + 8);
+            while (mf) {
+                const int k = __builtin_ctz(static_cast<unsigned>(mf));
+                mf &= static_cast<uint16_t>(mf - 1u);
+                const uint16_t idx = base_idx[kFmPatIdx[static_cast<size_t>(k)]];
+                const uint32_t fidx = (k < 14) ? fast_mod_6561(idx) : static_cast<uint32_t>(idx);
+                const int8x16_t vp = vld1q_s8(fm.v_pat[kFmFtOfInst[static_cast<size_t>(k)]][fidx]);
+                const int8x16_t vc = vld1q_s8(cache.fm_v[k]);
+                s_lo = vaddq_s16(s_lo, vsubl_s8(vget_low_s8(vp), vget_low_s8(vc)));
+                s_hi = vaddq_s16(s_hi, vsubl_high_s8(vp, vc));
+                vst1q_s8(cache.fm_v[k], vp);
+            }
+            vst1q_s16(cache.fm_s,     s_lo);
+            vst1q_s16(cache.fm_s + 8, s_hi);
+        }
+    }
+
+    template <int Rank>
+    static inline int32_t lpr_fm_diff(const FoldedFmTableT<Rank>& fm, int st,
+                                      const uint16_t eff[kNumPatterns], uint16_t chg_fm,
+                                      uint8_t disc_p, uint8_t pmask,
+                                      uint8_t pot_idx, uint8_t stab_idx,
+                                      const D1EvalCache& cache) noexcept {
+        uint16_t mf = chg_fm;
+        if constexpr (Rank == 8) {
+            int16x8_t s = vld1q_s16(cache.fm_s);
+            while (mf) {
+                const int k = __builtin_ctz(static_cast<unsigned>(mf));
+                mf &= static_cast<uint16_t>(mf - 1u);
+                const uint16_t idx = eff[kFmPatIdx[static_cast<size_t>(k)]];
+                const uint32_t fidx = (k < 14) ? fast_mod_6561(idx) : static_cast<uint32_t>(idx);
+                const int8x8_t vn = vld1_s8(fm.v_pat[kFmFtOfInst[static_cast<size_t>(k)]][fidx]);
+                const int8x8_t vc = vld1_s8(cache.fm_v[k]);
+                s = vaddq_s16(s, vsubl_s8(vn, vc));
+            }
+            return lpr_fm_finalize_neon(fm, st, s, vdupq_n_s16(0), disc_p, pmask, pot_idx, stab_idx);
+        } else {
+            int16x8_t s_lo = vld1q_s16(cache.fm_s);
+            int16x8_t s_hi = vld1q_s16(cache.fm_s + 8);
+            while (mf) {
+                const int k = __builtin_ctz(static_cast<unsigned>(mf));
+                mf &= static_cast<uint16_t>(mf - 1u);
+                const uint16_t idx = eff[kFmPatIdx[static_cast<size_t>(k)]];
+                const uint32_t fidx = (k < 14) ? fast_mod_6561(idx) : static_cast<uint32_t>(idx);
+                const int8x16_t vn = vld1q_s8(fm.v_pat[kFmFtOfInst[static_cast<size_t>(k)]][fidx]);
+                const int8x16_t vc = vld1q_s8(cache.fm_v[k]);
+                s_lo = vaddq_s16(s_lo, vsubl_s8(vget_low_s8(vn), vget_low_s8(vc)));
+                s_hi = vaddq_s16(s_hi, vsubl_high_s8(vn, vc));
+            }
+            return lpr_fm_finalize_neon(fm, st, s_lo, s_hi, disc_p, pmask, pot_idx, stab_idx);
+        }
+    }
+
     inline int16_t eval_linear_from_regs(int ply, const uint16x8_t v[kNumNeonRegs], uint8_t disc_p) const noexcept {
         const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
         if constexpr (PatternVer == 3) {
@@ -2561,6 +3048,85 @@ private:
             }
             return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
         }
+    }
+#else
+    template <int Rank>
+    static inline int32_t lpr_fm_finalize_scalar(const FoldedFmTableT<Rank>& fm, int st,
+                                                 const int16_t pat_s[kFmRank],
+                                                 uint8_t disc_p, uint8_t pmask,
+                                                 uint8_t pot_idx, uint8_t stab_idx) noexcept {
+        int32_t dot = 0;
+        for (int f = 0; f < Rank; ++f) {
+            const int32_t sum = static_cast<int32_t>(pat_s[f])
+                              + static_cast<int32_t>(fm.v_surplus[disc_p][f])
+                              + static_cast<int32_t>(fm.v_parity[pmask][f])
+                              + static_cast<int32_t>(fm.v_potmob[pot_idx][f])
+                              + static_cast<int32_t>(fm.v_estab[stab_idx][f])
+                              + static_cast<int32_t>(fm.fm_bias[st][f]);
+            const int32_t sc   = std::clamp<int32_t>(sum, -1024, 1024);
+            const int16_t sq_q = static_cast<int16_t>(std::min<int32_t>((sc * sc + 16) >> 5, 32767));
+            dot += static_cast<int32_t>(fm.alpha[st][f]) * static_cast<int32_t>(sq_q);
+        }
+        return asr32<8>(dot + 128);
+    }
+
+    template <int Rank>
+    static inline int32_t lpr_fm_init(const FoldedFmTableT<Rank>& fm, int st,
+                                      const uint16_t eff[kNumPatterns],
+                                      uint8_t disc_p, uint8_t pmask,
+                                      uint8_t pot_idx, uint8_t stab_idx,
+                                      D1EvalCache& cache) noexcept {
+        for (int f = 0; f < Rank; ++f) cache.fm_s[f] = 0;
+        for (int k = 0; k < kFmNumPatInsts; ++k) {
+            const uint16_t idx = eff[kFmPatIdx[static_cast<size_t>(k)]];
+            const uint32_t fidx = (k < 14) ? fast_mod_6561(idx) : static_cast<uint32_t>(idx);
+            const int8_t* ptr = fm.v_pat[kFmFtOfInst[static_cast<size_t>(k)]][fidx];
+            for (int f = 0; f < Rank; ++f) {
+                cache.fm_v[k][f] = ptr[f];
+                cache.fm_s[f] = static_cast<int16_t>(cache.fm_s[f] + ptr[f]);
+            }
+        }
+        return lpr_fm_finalize_scalar(fm, st, cache.fm_s, disc_p, pmask, pot_idx, stab_idx);
+    }
+
+    template <int Rank>
+    static inline void lpr_fm_repair(const FoldedFmTableT<Rank>& fm,
+                                     const uint16_t base_idx[kNumPatterns],
+                                     D1EvalCache& cache) noexcept {
+        uint16_t mf = cache.m0_fm_mask;
+        while (mf) {
+            const int k = __builtin_ctz(static_cast<unsigned>(mf));
+            mf &= static_cast<uint16_t>(mf - 1u);
+            const uint16_t idx = base_idx[kFmPatIdx[static_cast<size_t>(k)]];
+            const uint32_t fidx = (k < 14) ? fast_mod_6561(idx) : static_cast<uint32_t>(idx);
+            const int8_t* vp = fm.v_pat[kFmFtOfInst[static_cast<size_t>(k)]][fidx];
+            for (int f = 0; f < Rank; ++f) {
+                cache.fm_s[f] = static_cast<int16_t>(cache.fm_s[f] + (static_cast<int16_t>(vp[f]) - static_cast<int16_t>(cache.fm_v[k][f])));
+                cache.fm_v[k][f] = vp[f];
+            }
+        }
+    }
+
+    template <int Rank>
+    static inline int32_t lpr_fm_diff(const FoldedFmTableT<Rank>& fm, int st,
+                                      const uint16_t eff[kNumPatterns], uint16_t chg_fm,
+                                      uint8_t disc_p, uint8_t pmask,
+                                      uint8_t pot_idx, uint8_t stab_idx,
+                                      const D1EvalCache& cache) noexcept {
+        int16_t s[kFmRank];
+        for (int f = 0; f < Rank; ++f) s[f] = cache.fm_s[f];
+        uint16_t mf = chg_fm;
+        while (mf) {
+            const int k = __builtin_ctz(static_cast<unsigned>(mf));
+            mf &= static_cast<uint16_t>(mf - 1u);
+            const uint16_t idx = eff[kFmPatIdx[static_cast<size_t>(k)]];
+            const uint32_t fidx = (k < 14) ? fast_mod_6561(idx) : static_cast<uint32_t>(idx);
+            const int8_t* vn = fm.v_pat[kFmFtOfInst[static_cast<size_t>(k)]][fidx];
+            for (int f = 0; f < Rank; ++f) {
+                s[f] = static_cast<int16_t>(s[f] + (static_cast<int16_t>(vn[f]) - static_cast<int16_t>(cache.fm_v[k][f])));
+            }
+        }
+        return lpr_fm_finalize_scalar(fm, st, s, disc_p, pmask, pot_idx, stab_idx);
     }
 #endif
 
@@ -3051,6 +3617,25 @@ private:
             w_cur != static_cast<uint32_t>(kTotalStates) ||
             v_cur != static_cast<uint32_t>(kVarStates)) {
             std::abort();
+        }
+        if constexpr (PatternVer == 3) {
+            for (int p = 0; p < kNumPatterns; ++p) {
+                const auto& ps = tbl.pats[static_cast<size_t>(p)];
+                tbl.v3_pat_i8_off[static_cast<size_t>(p)] = kV3I8Off[ps.type_id];
+                for (int i = 0; i < ps.num_cells; ++i) {
+                    tbl.sq_pat64_mask[ps.cells[i]] |= (1ULL << p);
+                }
+            }
+            for (int p = 46; p < 56; ++p) {
+                tbl.v3_pat_i16_off[static_cast<size_t>(p - 46)] = kV3I16Off[tbl.pats[static_cast<size_t>(p)].type_id];
+            }
+            for (int k = 0; k < kFmNumPatInsts; ++k) {
+                const auto& ps = tbl.pats[kFmPatIdx[static_cast<size_t>(k)]];
+                const int n8 = std::min<int>(ps.num_cells, 8);
+                for (int i = 0; i < n8; ++i) {
+                    tbl.sq_fm16_mask[ps.cells[i]] |= static_cast<uint16_t>(1u << k);
+                }
+            }
         }
         return tbl;
     }
