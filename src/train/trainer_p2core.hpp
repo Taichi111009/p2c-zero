@@ -134,6 +134,12 @@ struct P2CoreTrainConfig {
     float    fm_lr_end            = 0.001f;
     float    fm_l2_reg            = 5.0e-4f;
     float    fm_hl_weight         = 0.15f;
+    // Phase E30-A: LP-FT Stage-3 Joint fine-tuning (unfreeze D4-canonical linear + FM + HL-Gauss)
+    int      fm_joint_epochs       = 0;       // 0 = disabled (exact backward compatibility)
+    float    fm_joint_lr_start     = 0.0020f; // FM/HL cosine LR start for Joint FT
+    float    fm_joint_lr_end       = 0.0003f; // FM/HL cosine LR end for Joint FT
+    float    fm_joint_lin_lr_ratio = 0.20f;   // Linear AdamW LR = lr_fm * ratio (conservative LP-FT)
+    float    fm_joint_anchor_reg   = 5.0e-4f; // L2 anchor toward Phase 1 linear weights (WD=0 on linear)
     uint64_t seed                 = 0xC0DE6401ULL;
 };
 
@@ -196,6 +202,9 @@ struct P2CorePipelineReport {
     double          avg_shift_c       = 6.0;
     double          fm_val_mae_discs  = 0.0;
     int             fm_stages_enabled = 0;
+    double          fm_joint_val_mae_discs = 0.0; // Val MAE right after Phase 2.5 (0 if skipped)
+    double          eval_jitter_discs      = 0.0; // Final quantized 1-ply eval jitter (ply 12..41, discs)
+    double          eval_jitter_eg19_26    = 0.0; // Final quantized 1-ply eval jitter (19..26e / ply 34..41)
 };
 
 namespace detail {
@@ -282,6 +291,66 @@ inline void eval_fm_loss_and_grads(const float v_sum[Rank],
         out_g_Q[f]        = -0.5f * g_val * alpha[f] + (g_hl_Q != nullptr ? g_hl_Q[f] : 0.0f);
     }
     out_fm = 0.5f * fm_acc;
+}
+
+struct EvalJitterPos {
+    uint64_t P = 0ULL;
+    uint64_t O = 0ULL;
+    int      ply = 0;
+};
+
+struct EvalJitterStats {
+    double   mean_all     = 0.0;
+    double   mean_eg19_26 = 0.0;
+    uint64_t count_all    = 0u;
+    uint64_t count_eg     = 0u;
+};
+
+template <typename EvalT>
+inline EvalJitterStats compute_eval_jitter_1ply(const EvalT& ev,
+                                                const std::vector<EvalJitterPos>& positions) noexcept {
+    EvalJitterStats st{};
+    double sum_all = 0.0;
+    double sum_eg  = 0.0;
+    const double inv_unit = 1.0 / static_cast<double>(p2c::SCORE_UNIT);
+    for (const auto& pos : positions) {
+        uint64_t moves = p2c::bb::get_moves(pos.P, pos.O);
+        if (moves == 0ULL) continue;
+        const double v0 = static_cast<double>(ev.evaluate_stateless(pos.P, pos.O, pos.ply).score) * inv_unit;
+        const int cply = std::min(pos.ply + 1, 59);
+        double v1 = -1e9;
+        while (moves) {
+            const int sq = p2c::bb::ctz(moves);
+            moves &= (moves - 1ULL);
+            const uint64_t fl = p2c::bb::calc_flip_unchecked(pos.P, pos.O, sq);
+            const uint64_t cP = pos.O ^ fl;
+            const uint64_t cO = pos.P ^ fl ^ (1ULL << sq);
+            double child_v = 0.0;
+            if (cP == 0ULL) {
+                child_v = -64.0;
+            } else if (p2c::bb::get_moves(cP, cO) == 0ULL) {
+                if (p2c::bb::get_moves(cO, cP) == 0ULL) {
+                    child_v = static_cast<double>(p2c::final_disc_diff(cP, cO));
+                } else {
+                    child_v = -static_cast<double>(ev.evaluate_stateless(cO, cP, cply).score) * inv_unit;
+                }
+            } else {
+                child_v = static_cast<double>(ev.evaluate_stateless(cP, cO, cply).score) * inv_unit;
+            }
+            const double sc = -child_v;
+            if (sc > v1) v1 = sc;
+        }
+        const double jit = std::abs(v1 - v0);
+        sum_all += jit;
+        ++st.count_all;
+        if (pos.ply >= 34 && pos.ply <= 41) {
+            sum_eg += jit;
+            ++st.count_eg;
+        }
+    }
+    if (st.count_all > 0u) st.mean_all = sum_all / static_cast<double>(st.count_all);
+    if (st.count_eg  > 0u) st.mean_eg19_26 = sum_eg / static_cast<double>(st.count_eg);
+    return st;
 }
 
 } // namespace detail
@@ -5176,6 +5245,90 @@ public:
                 size_t global_batch = 0u;
                 std::vector<uint64_t> fm_order;
 
+                auto apply_fm_hl_updates = [&](float lr_cur, size_t bn_cur) {
+                    if (++fm_gen == 0u) {
+                        std::fill(fm_stamps.begin(), fm_stamps.end(), 0u);
+                        fm_gen = 1u;
+                    }
+                    fm_touched.clear();
+                    for (int t = 0; t < n_threads; ++t) {
+                        for (const auto& rec : t_fm_grads[static_cast<size_t>(t)]) {
+                            const uint32_t r = rec.row;
+                            double* dst = fm_acc.data() + static_cast<size_t>(r) * kRank;
+                            if (fm_stamps[r] != fm_gen) {
+                                fm_stamps[r] = fm_gen;
+                                for (int f = 0; f < kRank; ++f) dst[f] = static_cast<double>(rec.g[f]);
+                                fm_touched.push_back(r);
+                            } else {
+                                for (int f = 0; f < kRank; ++f) dst[f] += static_cast<double>(rec.g[f]);
+                            }
+                        }
+                    }
+                    const float inv_bn = 1.0f / static_cast<float>(std::max<size_t>(1u, bn_cur));
+                    for (uint32_t r : fm_touched) {
+                        auto& rw = fm_rows[r];
+                        ++rw.step;
+                        const float bc1_f = static_cast<float>(1.0 / (1.0 - std::pow(0.9, static_cast<double>(rw.step))));
+                        const float bc2_f = static_cast<float>(1.0 / (1.0 - std::pow(0.999, static_cast<double>(rw.step))));
+                        const bool is_bias  = (r >= row_bias);
+                        const bool is_alpha = (r >= row_alpha && r < row_bias);
+                        const float wd      = is_bias ? 0.0f : cfg.fm_l2_reg;
+                        const float lim     = is_bias ? 16.0f : (is_alpha ? 4.0f : 1.984f);
+                        const double* gsrc  = fm_acc.data() + static_cast<size_t>(r) * kRank;
+                        for (int f = 0; f < kRank; ++f) {
+                            const float g = static_cast<float>(gsrc[f]) * inv_bn;
+                            rw.m[f] = 0.9f * rw.m[f] + 0.1f * g;
+                            rw.v[f] = 0.999f * rw.v[f] + 0.001f * g * g;
+                            const float mhat = rw.m[f] * bc1_f;
+                            const float vhat = rw.v[f] * bc2_f;
+                            const float upd  = lr_cur * mhat / (std::sqrt(vhat) + 1.0e-6f) + lr_cur * wd * rw.w[f];
+                            rw.w[f] = std::clamp(rw.w[f] - upd, -lim, lim);
+                        }
+                    }
+
+                    if (use_hl) {
+                        double gw[kHlBins][kHDim]{};
+                        double gb[kHlBins]{};
+                        bool any_hl = false;
+                        for (int t = 0; t < n_threads; ++t) {
+                            for (const auto& hg : t_hl_grads[static_cast<size_t>(t)]) {
+                                any_hl = true;
+                                for (int b = 0; b < kHlBins; ++b) {
+                                    const double dl = static_cast<double>(hg.dl[b]);
+                                    gb[b] += dl;
+                                    for (int k = 0; k < kHDim; ++k) {
+                                        gw[b][k] += dl * static_cast<double>(hg.h[k]);
+                                    }
+                                }
+                            }
+                        }
+                        if (any_hl) {
+                            ++hl_step;
+                            const float bc1_f = static_cast<float>(1.0 / (1.0 - std::pow(0.9, static_cast<double>(hl_step))));
+                            const float bc2_f = static_cast<float>(1.0 / (1.0 - std::pow(0.999, static_cast<double>(hl_step))));
+                            for (int b = 0; b < kHlBins; ++b) {
+                                const float gbb = static_cast<float>(gb[b]) * inv_bn;
+                                hl_bm[b] = 0.9f * hl_bm[b] + 0.1f * gbb;
+                                hl_bv[b] = 0.999f * hl_bv[b] + 0.001f * gbb * gbb;
+                                const float mhat_b = hl_bm[b] * bc1_f;
+                                const float vhat_b = hl_bv[b] * bc2_f;
+                                hl_b[b]  = std::clamp(
+                                    hl_b[b] - lr_cur * mhat_b / (std::sqrt(vhat_b) + 1.0e-6f), -16.0f, 16.0f);
+                                for (int k = 0; k < kHDim; ++k) {
+                                    const float gww = static_cast<float>(gw[b][k]) * inv_bn;
+                                    hl_m[b][k] = 0.9f * hl_m[b][k] + 0.1f * gww;
+                                    hl_v[b][k] = 0.999f * hl_v[b][k] + 0.001f * gww * gww;
+                                    const float mhat_w = hl_m[b][k] * bc1_f;
+                                    const float vhat_w = hl_v[b][k] * bc2_f;
+                                    const float upd = lr_cur * mhat_w / (std::sqrt(vhat_w) + 1.0e-6f)
+                                                    + lr_cur * cfg.fm_l2_reg * hl_w[b][k];
+                                    hl_w[b][k] = std::clamp(hl_w[b][k] - upd, -4.0f, 4.0f);
+                                }
+                            }
+                        }
+                    }
+                };
+
                 for (int ep = 0; ep < cfg.fm_epochs; ++ep) {
                     build_epoch_order(fm_order);
                     for (size_t b0 = 0; b0 < fm_order.size(); b0 += step_sz) {
@@ -5293,88 +5446,367 @@ public:
                             }
                         });
 
-                        if (++fm_gen == 0u) {
-                            std::fill(fm_stamps.begin(), fm_stamps.end(), 0u);
-                            fm_gen = 1u;
-                        }
-                        fm_touched.clear();
-                        for (int t = 0; t < n_threads; ++t) {
-                            for (const auto& rec : t_fm_grads[static_cast<size_t>(t)]) {
-                                const uint32_t r = rec.row;
-                                double* dst = fm_acc.data() + static_cast<size_t>(r) * kRank;
-                                if (fm_stamps[r] != fm_gen) {
-                                    fm_stamps[r] = fm_gen;
-                                    for (int f = 0; f < kRank; ++f) dst[f] = static_cast<double>(rec.g[f]);
-                                    fm_touched.push_back(r);
-                                } else {
-                                    for (int f = 0; f < kRank; ++f) dst[f] += static_cast<double>(rec.g[f]);
-                                }
-                            }
-                        }
-                        const float inv_bn = 1.0f / static_cast<float>(std::max<size_t>(1u, bn));
-                        for (uint32_t r : fm_touched) {
-                            auto& rw = fm_rows[r];
-                            ++rw.step;
-                            const float bc1_f = static_cast<float>(1.0 / (1.0 - std::pow(0.9, static_cast<double>(rw.step))));
-                            const float bc2_f = static_cast<float>(1.0 / (1.0 - std::pow(0.999, static_cast<double>(rw.step))));
-                            const bool is_bias  = (r >= row_bias);
-                            const bool is_alpha = (r >= row_alpha && r < row_bias);
-                            const float wd      = is_bias ? 0.0f : cfg.fm_l2_reg;
-                            const float lim     = is_bias ? 16.0f : (is_alpha ? 4.0f : 1.984f);
-                            const double* gsrc  = fm_acc.data() + static_cast<size_t>(r) * kRank;
-                            for (int f = 0; f < kRank; ++f) {
-                                const float g = static_cast<float>(gsrc[f]) * inv_bn;
-                                rw.m[f] = 0.9f * rw.m[f] + 0.1f * g;
-                                rw.v[f] = 0.999f * rw.v[f] + 0.001f * g * g;
-                                const float mhat = rw.m[f] * bc1_f;
-                                const float vhat = rw.v[f] * bc2_f;
-                                const float upd  = lr * mhat / (std::sqrt(vhat) + 1.0e-6f) + lr * wd * rw.w[f];
-                                rw.w[f] = std::clamp(rw.w[f] - upd, -lim, lim);
-                            }
-                        }
+                        apply_fm_hl_updates(lr, bn);
+                    }
+                }
 
-                        if (use_hl) {
-                            double gw[kHlBins][kHDim]{};
-                            double gb[kHlBins]{};
-                            bool any_hl = false;
-                            for (int t = 0; t < n_threads; ++t) {
-                                for (const auto& hg : t_hl_grads[static_cast<size_t>(t)]) {
-                                    any_hl = true;
-                                    for (int b = 0; b < kHlBins; ++b) {
-                                        const double dl = static_cast<double>(hg.dl[b]);
-                                        gb[b] += dl;
-                                        for (int k = 0; k < kHDim; ++k) {
-                                            gw[b][k] += dl * static_cast<double>(hg.h[k]);
-                                        }
-                                    }
-                                }
-                            }
-                            if (any_hl) {
-                                ++hl_step;
-                                const float bc1_f = static_cast<float>(1.0 / (1.0 - std::pow(0.9, static_cast<double>(hl_step))));
-                                const float bc2_f = static_cast<float>(1.0 / (1.0 - std::pow(0.999, static_cast<double>(hl_step))));
-                                for (int b = 0; b < kHlBins; ++b) {
-                                    const float gbb = static_cast<float>(gb[b]) * inv_bn;
-                                    hl_bm[b] = 0.9f * hl_bm[b] + 0.1f * gbb;
-                                    hl_bv[b] = 0.999f * hl_bv[b] + 0.001f * gbb * gbb;
-                                    const float mhat_b = hl_bm[b] * bc1_f;
-                                    const float vhat_b = hl_bv[b] * bc2_f;
-                                    hl_b[b]  = std::clamp(
-                                        hl_b[b] - lr * mhat_b / (std::sqrt(vhat_b) + 1.0e-6f), -16.0f, 16.0f);
-                                    for (int k = 0; k < kHDim; ++k) {
-                                        const float gww = static_cast<float>(gw[b][k]) * inv_bn;
-                                        hl_m[b][k] = 0.9f * hl_m[b][k] + 0.1f * gww;
-                                        hl_v[b][k] = 0.999f * hl_v[b][k] + 0.001f * gww * gww;
-                                        const float mhat_w = hl_m[b][k] * bc1_f;
-                                        const float vhat_w = hl_v[b][k] * bc2_f;
-                                        const float upd = lr * mhat_w / (std::sqrt(vhat_w) + 1.0e-6f)
-                                                        + lr * cfg.fm_l2_reg * hl_w[b][k];
-                                        hl_w[b][k] = std::clamp(hl_w[b][k] - upd, -4.0f, 4.0f);
-                                    }
+                // Phase 2.5 (E30-A): LP-FT Stage-3 Joint fine-tuning (D4-canonical linear + FM + HL-Gauss)
+                struct JointLinStage {
+                    std::vector<float>    w_canon, w_anchor, w_m, w_v;
+                    std::vector<uint32_t> w_step;
+                    std::array<float, kSurplusStates>    surplus{}, surplus_anchor{}, surplus_m{}, surplus_v{};
+                    std::array<uint32_t, kSurplusStates> surplus_step{};
+                    std::array<float, kParityStates>     parity{}, parity_anchor{}, parity_m{}, parity_v{};
+                    std::array<uint32_t, kParityStates>  parity_step{};
+                    std::array<float, kPotMobStates>     potmob{}, potmob_anchor{}, potmob_m{}, potmob_v{};
+                    std::array<uint32_t, kPotMobStates>  potmob_step{};
+                    std::array<float, kEdgeStabStates>   estab{}, estab_anchor{}, estab_m{}, estab_v{};
+                    std::array<uint32_t, kEdgeStabStates> estab_step{};
+                    float    bias = 0.0f, bias_anchor = 0.0f, bias_m = 0.0f, bias_v = 0.0f;
+                    uint32_t bias_step = 0u;
+                };
+                const bool do_joint = (cfg.fm_joint_epochs > 0 && !train_idx.empty());
+                std::vector<JointLinStage> j_lin;
+                auto apply_jlin_to_stage = [&](int st, bool use_anchor) {
+                    const HierParentMap& hmap = *lifted_hmap;
+                    const auto& jl = j_lin[static_cast<size_t>(st)];
+                    auto& dst = stages[static_cast<size_t>(st)];
+                    const auto& wc = use_anchor ? jl.w_anchor : jl.w_canon;
+                    for (uint32_t raw = 0u; raw < static_cast<uint32_t>(kTotalStates); ++raw) {
+                        dst.w[raw] = wc[hmap.raw_to_canon[raw]];
+                    }
+                    dst.surplus = use_anchor ? jl.surplus_anchor : jl.surplus;
+                    const auto& pa = use_anchor ? jl.parity_anchor : jl.parity;
+                    for (size_t i = 0; i < static_cast<size_t>(kParityStates); ++i) {
+                        dst.parity[i] = pa[kParityCanon[i]];
+                    }
+                    dst.potmob = use_anchor ? jl.potmob_anchor : jl.potmob;
+                    dst.estab  = use_anchor ? jl.estab_anchor  : jl.estab;
+                    dst.bias   = use_anchor ? jl.bias_anchor   : jl.bias;
+                };
+
+                if (do_joint) {
+                    if (!lifted_hmap) {
+                        lifted_hmap = std::make_unique<HierParentMap>(build_hier_parent_map());
+                    }
+                    const HierParentMap& hmap = *lifted_hmap;
+                    const uint32_t C_c = hmap.C_c;
+                    std::vector<uint32_t> canon_rep(C_c, 0u);
+                    {
+                        std::vector<uint8_t> seen_rep(C_c, 0u);
+                        for (int tid = 0; tid < kNumTypes; ++tid) {
+                            const auto& ts = tbl.types[static_cast<size_t>(tid)];
+                            for (uint32_t s = 0; s < ts.state_count; ++s) {
+                                const uint32_t raw = ts.w_offset + s;
+                                const uint32_t cid = hmap.raw_to_canon[raw];
+                                if (!seen_rep[cid]) {
+                                    seen_rep[cid]  = 1u;
+                                    canon_rep[cid] = raw;
                                 }
                             }
                         }
                     }
+
+                    j_lin.resize(static_cast<size_t>(n_stages));
+                    trainer_pool->run([&](int tid) {
+                        for (int st = tid; st < n_stages; st += n_threads) {
+                            const auto& src = stages[static_cast<size_t>(st)];
+                            auto& jl = j_lin[static_cast<size_t>(st)];
+                            jl.w_canon.resize(C_c, 0.0f);
+                            jl.w_anchor.resize(C_c, 0.0f);
+                            jl.w_m.assign(C_c, 0.0f);
+                            jl.w_v.assign(C_c, 0.0f);
+                            jl.w_step.assign(C_c, 0u);
+                            for (uint32_t cid = 0u; cid < C_c; ++cid) {
+                                const float v = src.w[canon_rep[cid]];
+                                jl.w_canon[cid]  = v;
+                                jl.w_anchor[cid] = v;
+                            }
+                            jl.surplus        = src.surplus;
+                            jl.surplus_anchor = src.surplus;
+                            for (size_t i = 0; i < static_cast<size_t>(kParityStates); ++i) {
+                                const float v = src.parity[kParityCanon[i]];
+                                jl.parity[i]        = v;
+                                jl.parity_anchor[i] = v;
+                            }
+                            jl.potmob        = src.potmob;
+                            jl.potmob_anchor = src.potmob;
+                            jl.estab         = src.estab;
+                            jl.estab_anchor  = src.estab;
+                            jl.bias          = src.bias;
+                            jl.bias_anchor   = src.bias;
+                        }
+                    });
+
+                    auto forward_joint_lin = [&](int st_id, const uint16_t eff[kNumPatterns],
+                                                 uint8_t dp, uint8_t par_i, uint8_t pot_i, uint8_t est_i) noexcept -> float {
+                        const auto& jl = j_lin[static_cast<size_t>(st_id)];
+                        float sum = jl.bias + jl.surplus[dp] + jl.parity[par_i] + jl.potmob[pot_i] + jl.estab[est_i];
+                        for (int p = 0; p < kNumPatterns; ++p) {
+                            sum += jl.w_canon[hmap.raw_to_canon[tbl.w_off[static_cast<size_t>(p)] + eff[p]]];
+                        }
+                        return sum;
+                    };
+
+                    struct JointLinGradRec {
+                        uint8_t  kind;
+                        uint32_t idx;
+                        float    g;
+                    };
+                    std::vector<std::vector<std::vector<JointLinGradRec>>> t_jlin_grads(
+                        static_cast<size_t>(n_threads),
+                        std::vector<std::vector<JointLinGradRec>>(static_cast<size_t>(n_stages)));
+
+                    struct JLinScratch {
+                        std::vector<double>   w_sum;
+                        std::vector<uint32_t> w_cnt;
+                        std::vector<uint32_t> w_stamp;
+                        std::vector<uint32_t> w_touched;
+                        uint32_t              w_gen = 0u;
+                    };
+                    std::vector<JLinScratch> j_scratch(static_cast<size_t>(n_threads));
+                    for (auto& sc : j_scratch) {
+                        sc.w_sum.assign(C_c, 0.0);
+                        sc.w_cnt.assign(C_c, 0u);
+                        sc.w_stamp.assign(C_c, 0u);
+                        sc.w_touched.reserve(4096u);
+                    }
+
+                    const size_t j_total_batches = static_cast<size_t>(cfg.fm_joint_epochs) * batches_per_ep;
+                    size_t j_global_batch = 0u;
+
+                    for (int ep = 0; ep < cfg.fm_joint_epochs; ++ep) {
+                        build_epoch_order(fm_order);
+                        for (size_t b0 = 0; b0 < fm_order.size(); b0 += step_sz) {
+                            const size_t b1 = std::min(fm_order.size(), b0 + step_sz);
+                            const size_t bn = b1 - b0;
+                            const double prog = (j_total_batches > 1u)
+                                ? (static_cast<double>(j_global_batch) / static_cast<double>(j_total_batches - 1u))
+                                : 0.0;
+                            const float cos_f  = static_cast<float>(0.5 * (1.0 + std::cos(3.14159265358979323846 * prog)));
+                            const float lr_fm  = cfg.fm_joint_lr_end + (cfg.fm_joint_lr_start - cfg.fm_joint_lr_end) * cos_f;
+                            const float lr_lin = lr_fm * cfg.fm_joint_lin_lr_ratio;
+                            ++j_global_batch;
+
+                            trainer_pool->run([&](int tid) {
+                                auto& fg_out = t_fm_grads[static_cast<size_t>(tid)];
+                                auto& hg_out = t_hl_grads[static_cast<size_t>(tid)];
+                                fg_out.clear();
+                                hg_out.clear();
+                                auto& jg_st = t_jlin_grads[static_cast<size_t>(tid)];
+                                for (int st = 0; st < n_stages; ++st) jg_st[static_cast<size_t>(st)].clear();
+
+                                const size_t s0 = b0 + (bn * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
+                                const size_t s1 = b0 + (bn * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
+                                uint16_t eff[kNumPatterns];
+                                uint32_t frows[20];
+                                for (size_t i = s0; i < s1; ++i) {
+                                    const uint64_t gidx = fm_order[i];
+                                    const Sample32& s = at_merged(gidx);
+                                    double target_d = 0.0, wt_d = 0.0;
+                                    if (!filter_and_weight_sample(gidx, s, target_d, wt_d)) continue;
+                                    const float wt = static_cast<float>(wt_d);
+                                    const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
+                                    const int st_id = stage_of(ply);
+                                    const uint8_t dp = static_cast<uint8_t>(std::clamp(bb::popcount(s.P), 0, kSurplusStates - 1));
+                                    const uint8_t par_i = kParityCanon[EvalT::quad_parity_mask(s.P, s.O)];
+                                    const uint8_t pot_i = EvalT::potmob_diff_idx(s.P, s.O);
+                                    const uint8_t est_i = EvalT::edge_stab_diff_idx(s.P, s.O);
+                                    EvalT::extract_indices(s.P, s.O, eff);
+
+                                    const float pred_lin = forward_joint_lin(st_id, eff, dp, par_i, pot_i, est_i);
+                                    extract_fm_rows(st_id, eff, dp, par_i, pot_i, est_i, frows);
+                                    const uint32_t r_a = row_alpha + static_cast<uint32_t>(st_id);
+                                    const uint32_t r_b = row_bias  + static_cast<uint32_t>(st_id);
+
+                                    float S[kRank], Q[kRank];
+                                    for (int f = 0; f < kRank; ++f) {
+                                        S[f] = fm_rows[r_b].w[f];
+                                        Q[f] = 0.0f;
+                                    }
+                                    for (int j = 0; j < 20; ++j) {
+                                        const float* vj = fm_rows[frows[j]].w;
+                                        for (int f = 0; f < kRank; ++f) {
+                                            const float vf = vj[f];
+                                            S[f] += vf;
+                                            Q[f] += vf * vf;
+                                        }
+                                    }
+                                    float s_clamped[kRank];
+                                    for (int f = 0; f < kRank; ++f) s_clamped[f] = std::clamp(S[f], -16.0f, 16.0f);
+                                    float fm_out_tmp = 0.0f;
+                                    for (int f = 0; f < kRank; ++f) {
+                                        fm_out_tmp += fm_rows[r_a].w[f] * (s_clamped[f] * s_clamped[f] - Q[f]);
+                                    }
+                                    fm_out_tmp *= 0.5f;
+                                    const float pred = pred_lin + fm_out_tmp;
+                                    const float target_f = static_cast<float>(target_d);
+                                    const int bk = sample_ts_bound_kind(s);
+                                    if ((bk == 1 && pred >= target_f) || (bk == -1 && pred <= target_f)) continue;
+                                    const float g_val = wt * loss_grad_scalar(st_id, pred, target_f);
+
+                                    float hl_S[kRank]{}, hl_Q[kRank]{};
+                                    const float* hl_S_ptr = nullptr;
+                                    const float* hl_Q_ptr = nullptr;
+                                    if (use_hl) {
+                                        FmHlGrad hgr{};
+                                        float out_dh[kHDim]{};
+                                        bool d_in_rng[kRank]{};
+                                        for (int f = 0; f < kRank; ++f) {
+                                            hgr.h[f] = s_clamped[f];
+                                            const float raw_d = 0.5f * (s_clamped[f] * s_clamped[f] - Q[f]);
+                                            d_in_rng[f] = (raw_d > -32.0f && raw_d < 32.0f);
+                                            hgr.h[kRank + f] = std::clamp(raw_d, -32.0f, 32.0f);
+                                        }
+                                        (void)detail::eval_hl_gauss_33_loss_grad<kHDim>(
+                                            hgr.h, target_f, wt * cfg.fm_hl_weight, hl_w, hl_b, hgr.dl, out_dh);
+                                        for (int f = 0; f < kRank; ++f) {
+                                            const float dh_d = d_in_rng[f] ? out_dh[kRank + f] : 0.0f;
+                                            hl_S[f] = out_dh[f] + dh_d * s_clamped[f];
+                                            hl_Q[f] = -0.5f * dh_d;
+                                        }
+                                        hl_S_ptr = hl_S;
+                                        hl_Q_ptr = hl_Q;
+                                        hg_out.push_back(hgr);
+                                    }
+
+                                    float g_alpha[kRank], g_S[kRank], g_Q[kRank];
+                                    detail::eval_fm_loss_and_grads<kRank>(
+                                        S, Q, fm_rows[r_a].w, g_val, hl_S_ptr, hl_Q_ptr,
+                                        fm_out_tmp, s_clamped, g_alpha, g_S, g_Q);
+
+                                    FmRowGrad ga{}; ga.row = r_a;
+                                    FmRowGrad gb{}; gb.row = r_b;
+                                    for (int f = 0; f < kRank; ++f) {
+                                        ga.g[f] = g_alpha[f];
+                                        gb.g[f] = g_S[f];
+                                    }
+                                    fg_out.push_back(ga);
+                                    fg_out.push_back(gb);
+                                    for (int j = 0; j < 20; ++j) {
+                                        FmRowGrad gv{};
+                                        gv.row = frows[j];
+                                        const float* vj = fm_rows[gv.row].w;
+                                        for (int f = 0; f < kRank; ++f) {
+                                            gv.g[f] = g_S[f] + 2.0f * vj[f] * g_Q[f];
+                                        }
+                                        fg_out.push_back(gv);
+                                    }
+
+                                    auto& jg_out = jg_st[static_cast<size_t>(st_id)];
+                                    for (int p = 0; p < kNumPatterns; ++p) {
+                                        jg_out.push_back(JointLinGradRec{
+                                            0u, hmap.raw_to_canon[tbl.w_off[static_cast<size_t>(p)] + eff[p]], g_val});
+                                    }
+                                    jg_out.push_back(JointLinGradRec{1u, static_cast<uint32_t>(dp), g_val});
+                                    jg_out.push_back(JointLinGradRec{2u, static_cast<uint32_t>(par_i), g_val});
+                                    jg_out.push_back(JointLinGradRec{3u, static_cast<uint32_t>(pot_i), g_val});
+                                    jg_out.push_back(JointLinGradRec{4u, static_cast<uint32_t>(est_i), g_val});
+                                    jg_out.push_back(JointLinGradRec{5u, 0u, g_val});
+                                }
+                            });
+
+                            apply_fm_hl_updates(lr_fm, bn);
+
+                            trainer_pool->run([&](int tid) {
+                                auto& sc = j_scratch[static_cast<size_t>(tid)];
+                                for (int st = tid; st < n_stages; st += n_threads) {
+                                    bool any_st = false;
+                                    for (int t = 0; t < n_threads; ++t) {
+                                        if (!t_jlin_grads[static_cast<size_t>(t)][static_cast<size_t>(st)].empty()) {
+                                            any_st = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!any_st) continue;
+
+                                    if (++sc.w_gen == 0u) {
+                                        std::fill(sc.w_stamp.begin(), sc.w_stamp.end(), 0u);
+                                        sc.w_gen = 1u;
+                                    }
+                                    sc.w_touched.clear();
+                                    double   sp_sum[kSurplusStates]{};   uint32_t sp_cnt[kSurplusStates]{};
+                                    double   pa_sum[kParityStates]{};    uint32_t pa_cnt[kParityStates]{};
+                                    double   po_sum[kPotMobStates]{};    uint32_t po_cnt[kPotMobStates]{};
+                                    double   es_sum[kEdgeStabStates]{};  uint32_t es_cnt[kEdgeStabStates]{};
+                                    double   b_sum = 0.0;                uint32_t b_cnt = 0u;
+
+                                    for (int t = 0; t < n_threads; ++t) {
+                                        for (const auto& rec : t_jlin_grads[static_cast<size_t>(t)][static_cast<size_t>(st)]) {
+                                            const double gd = static_cast<double>(rec.g);
+                                            switch (rec.kind) {
+                                                case 0u: {
+                                                    const uint32_t cid = rec.idx;
+                                                    if (sc.w_stamp[cid] != sc.w_gen) {
+                                                        sc.w_stamp[cid] = sc.w_gen;
+                                                        sc.w_sum[cid]   = gd;
+                                                        sc.w_cnt[cid]   = 1u;
+                                                        sc.w_touched.push_back(cid);
+                                                    } else {
+                                                        sc.w_sum[cid] += gd;
+                                                        sc.w_cnt[cid] += 1u;
+                                                    }
+                                                    break;
+                                                }
+                                                case 1u: sp_sum[rec.idx] += gd; sp_cnt[rec.idx] += 1u; break;
+                                                case 2u: pa_sum[rec.idx] += gd; pa_cnt[rec.idx] += 1u; break;
+                                                case 3u: po_sum[rec.idx] += gd; po_cnt[rec.idx] += 1u; break;
+                                                case 4u: es_sum[rec.idx] += gd; es_cnt[rec.idx] += 1u; break;
+                                                default: b_sum           += gd; b_cnt           += 1u; break;
+                                            }
+                                        }
+                                    }
+
+                                    auto& jl = j_lin[static_cast<size_t>(st)];
+                                    for (uint32_t cid : sc.w_touched) {
+                                        const float g_avg = static_cast<float>(sc.w_sum[cid] / static_cast<double>(sc.w_cnt[cid]))
+                                                          + cfg.fm_joint_anchor_reg * (jl.w_canon[cid] - jl.w_anchor[cid]);
+                                        adamw_update(jl.w_canon[cid], jl.w_m[cid], jl.w_v[cid], jl.w_step[cid],
+                                                     g_avg, lr_lin, 0.0f, 31.5f);
+                                    }
+                                    for (int i = 0; i < kSurplusStates; ++i) {
+                                        if (sp_cnt[i] == 0u) continue;
+                                        const float g_avg = static_cast<float>(sp_sum[i] / static_cast<double>(sp_cnt[i]))
+                                                          + cfg.fm_joint_anchor_reg * (jl.surplus[i] - jl.surplus_anchor[i]);
+                                        adamw_update(jl.surplus[i], jl.surplus_m[i], jl.surplus_v[i], jl.surplus_step[i],
+                                                     g_avg, lr_lin, 0.0f, 31.5f);
+                                    }
+                                    for (int i = 0; i < kParityStates; ++i) {
+                                        if (pa_cnt[i] == 0u) continue;
+                                        const float g_avg = static_cast<float>(pa_sum[i] / static_cast<double>(pa_cnt[i]))
+                                                          + cfg.fm_joint_anchor_reg * (jl.parity[i] - jl.parity_anchor[i]);
+                                        adamw_update(jl.parity[i], jl.parity_m[i], jl.parity_v[i], jl.parity_step[i],
+                                                     g_avg, lr_lin, 0.0f, 31.5f);
+                                    }
+                                    for (int i = 0; i < kPotMobStates; ++i) {
+                                        if (po_cnt[i] == 0u) continue;
+                                        const float g_avg = static_cast<float>(po_sum[i] / static_cast<double>(po_cnt[i]))
+                                                          + cfg.fm_joint_anchor_reg * (jl.potmob[i] - jl.potmob_anchor[i]);
+                                        adamw_update(jl.potmob[i], jl.potmob_m[i], jl.potmob_v[i], jl.potmob_step[i],
+                                                     g_avg, lr_lin, 0.0f, 31.5f);
+                                    }
+                                    for (int i = 0; i < kEdgeStabStates; ++i) {
+                                        if (es_cnt[i] == 0u) continue;
+                                        const float g_avg = static_cast<float>(es_sum[i] / static_cast<double>(es_cnt[i]))
+                                                          + cfg.fm_joint_anchor_reg * (jl.estab[i] - jl.estab_anchor[i]);
+                                        adamw_update(jl.estab[i], jl.estab_m[i], jl.estab_v[i], jl.estab_step[i],
+                                                     g_avg, lr_lin, 0.0f, 31.5f);
+                                    }
+                                    if (b_cnt > 0u) {
+                                        const float g_avg = static_cast<float>(b_sum / static_cast<double>(b_cnt));
+                                        adamw_update(jl.bias, jl.bias_m, jl.bias_v, jl.bias_step,
+                                                     g_avg, lr_lin, 0.0f, 31.5f);
+                                    }
+                                }
+                            });
+                        }
+                    }
+
+                    trainer_pool->run([&](int tid) {
+                        for (int st = tid; st < n_stages; st += n_threads) {
+                            apply_jlin_to_stage(st, false);
+                        }
+                    });
                 }
 
                 // Evaluate per-stage FM validation MAE for stage gating
@@ -5443,10 +5875,14 @@ public:
                             fm_rows[row_alpha + static_cast<uint32_t>(st)].w[f] = 0.0f;
                             fm_rows[row_bias  + static_cast<uint32_t>(st)].w[f] = 0.0f;
                         }
+                        if (do_joint) apply_jlin_to_stage(st, true);
                     }
                 }
                 rep.fm_stages_enabled = en_cnt;
                 rep.fm_val_mae_discs  = (tot_fm_n > 0u) ? (tot_fm_abs / static_cast<double>(tot_fm_n)) : 0.0;
+                if (do_joint) rep.fm_joint_val_mae_discs = rep.fm_val_mae_discs;
+                j_lin.clear();
+                j_lin.shrink_to_fit();
 
                 if (en_cnt > 0) {
                     auto fm_ptr = std::make_unique<typename EvalT::template FoldedFmTableT<kRank>>();
@@ -7213,6 +7649,32 @@ public:
             qvr.mid20_30_mae      = (mid_n > 0) ? (mid_abs / static_cast<double>(mid_n)) : 0.0;
             qvr.pair_acc          = (p_tot > 0) ? (static_cast<double>(p_ok) / static_cast<double>(p_tot)) : 0.0;
             rep.quant_val         = qvr;
+        }
+
+        // Post-quantization 1-ply eval jitter audit (ply 12..41, max 2048 deterministic strided samples)
+        if (!val_idx.empty()) {
+            const size_t vn = val_idx.size();
+            const size_t buckets = std::min<size_t>(vn, 2048u);
+            std::vector<detail::EvalJitterPos> jpos;
+            jpos.reserve(buckets);
+            for (size_t b = 0; b < buckets; ++b) {
+                const size_t i0 = (b * vn) / buckets;
+                const size_t i1 = ((b + 1u) * vn) / buckets;
+                for (size_t i = i0; i < i1; ++i) {
+                    const Sample32& s = at_merged(val_idx[i]);
+                    const int ply = static_cast<int>(s.ply);
+                    if (ply < 12 || ply > 41) continue;
+                    if (bb::get_moves(s.P, s.O) == 0ULL) continue;
+                    jpos.push_back(detail::EvalJitterPos{s.P, s.O, ply});
+                    break;
+                }
+            }
+            if (!jpos.empty()) {
+                EvalT qeval_jit(qw, cfg.train_nl_head || has_built_fm, false);
+                const auto js = detail::compute_eval_jitter_1ply(qeval_jit, jpos);
+                rep.eval_jitter_discs   = js.mean_all;
+                rep.eval_jitter_eg19_26 = js.mean_eg19_26;
+            }
         }
 
         rep.saved           = qw->save(out_path);

@@ -3257,6 +3257,11 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.fm_lr_end            = static_cast<float>(ap.get_double("--fm-lr-end", 0.001));
     cfg.fm_l2_reg            = static_cast<float>(ap.get_double("--fm-l2", 5.0e-4));
     cfg.fm_hl_weight         = static_cast<float>(ap.get_double("--fm-hl-weight", 0.15));
+    cfg.fm_joint_epochs       = std::max(0, ap.get_int("--fm-joint-epochs", 0));
+    cfg.fm_joint_lr_start     = static_cast<float>(ap.get_double("--fm-joint-lr", 0.002));
+    cfg.fm_joint_lr_end       = static_cast<float>(ap.get_double("--fm-joint-lr-end", 0.0003));
+    cfg.fm_joint_lin_lr_ratio = static_cast<float>(std::clamp(ap.get_double("--fm-joint-lin-ratio", 0.20), 0.01, 1.0));
+    cfg.fm_joint_anchor_reg   = static_cast<float>(std::clamp(ap.get_double("--fm-joint-anchor", 5.0e-4), 0.0, 0.1));
     cfg.seed                 = ap.get_u64("--seed", 0xC0DE6401ULL);
 
     p2c::train::P2CorePipelineReport rep{};
@@ -3291,6 +3296,12 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     }
     if (cfg.train_folded_fm) {
         std::printf(" FM(k=%d en=%d/%d valMAE=%.3f)", cfg.fm_rank, rep.fm_stages_enabled, report_stages, rep.fm_val_mae_discs);
+    }
+    if (cfg.fm_joint_epochs > 0) {
+        std::printf(" Joint(ep=%d valMAE=%.3f)", cfg.fm_joint_epochs, rep.fm_joint_val_mae_discs);
+    }
+    if (rep.eval_jitter_discs > 0.0) {
+        std::printf(" Jitter(all=%.3f eg19_26=%.3f)", rep.eval_jitter_discs, rep.eval_jitter_eg19_26);
     }
     std::printf(" saved=%d (%.1fs)\n", rep.saved ? 1 : 0, rep.elapsed_sec);
     return rep.saved ? 0 : 1;
@@ -3806,6 +3817,8 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     const std::string mo_p     = ap.get_str("--eg-mo", "");
     const std::string mid_mo_p = ap.get_str("--mid-mo", "");
     const std::string params_p = ap.get_str("--params-file", "");
+    const std::string jitter_ring_p = ap.get_str("--jitter-ring", "");
+    const int jitter_samples        = std::max(1, ap.get_int("--jitter-samples", 2048));
     if (!params_p.empty()) {
         p2c::search::SearchConfig probe{};
         if (!p2c::search::load_search_params_file(params_p, probe)) {
@@ -3872,6 +3885,33 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
     double mae_sum = 0.0;
     uint64_t eval_nodes = 0, exact_nodes = 0;
     double eval_ms = 0.0, exact_ms = 0.0;
+
+    std::vector<p2c::train::detail::EvalJitterPos> jitter_pos;
+    if (!jitter_ring_p.empty()) {
+        p2c::train::MmapRingBufferV2 jring;
+        if (!jring.open(jitter_ring_p, 0ULL, false, true) || jring.size() == 0) {
+            std::fprintf(stderr, "Error: failed to open --jitter-ring '%s'\n", jitter_ring_p.c_str());
+            return 1;
+        }
+        const uint64_t jn = jring.size();
+        const size_t buckets = std::min<size_t>(static_cast<size_t>(jn), static_cast<size_t>(jitter_samples));
+        jitter_pos.reserve(buckets);
+        for (size_t b = 0; b < buckets; ++b) {
+            const uint64_t i0 = (static_cast<uint64_t>(b) * jn) / static_cast<uint64_t>(buckets);
+            const uint64_t i1 = (static_cast<uint64_t>(b + 1u) * jn) / static_cast<uint64_t>(buckets);
+            for (uint64_t i = i0; i < i1; ++i) {
+                const p2c::train::Sample32& s = jring.at_logical(i);
+                if ((s.flags & p2c::S32_OFFPOLICY_TRUNC) != 0u) continue;
+                const int ply = static_cast<int>(s.ply);
+                if (ply < 12 || ply > 41) continue;
+                if (p2c::bb::get_moves(s.P, s.O) == 0ULL) continue;
+                jitter_pos.push_back(p2c::train::detail::EvalJitterPos{s.P, s.O, ply});
+                break;
+            }
+        }
+        jring.close();
+    }
+    p2c::train::detail::EvalJitterStats jitter_stats{};
 
     bool ok = dispatch_eval(mk, weights, [&](const auto& ev) {
         using EvalT = std::decay_t<decltype(ev)>;
@@ -3969,6 +4009,9 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             }
             std::fflush(stdout);
         }
+        if (!jitter_ring_p.empty()) {
+            jitter_stats = p2c::train::detail::compute_eval_jitter_1ply(ev, jitter_pos);
+        }
     }, pwl_p, fg_p);
     if (!ok) return 1;
     std::printf("--------------------------------------------------------------------\n");
@@ -3980,8 +4023,17 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
         std::printf("Exact Summary: PASS=%d/%zu | ExactNodes=%llu (%.2fs, %.2f MNPS)\n",
                     exact_pass, count, static_cast<unsigned long long>(exact_nodes),
                     exact_ms / 1000.0, mnps);
-        if (exact_pass != static_cast<int>(count)) return 2;
     }
+    if (!jitter_ring_p.empty()) {
+        const std::string jlabel = weights.empty() ? ap.get_str("--model", "cand_a_auto") : weights;
+        std::printf("EvalJitter[%s]: n=%llu all=%.4f eg19_26=%.4f (n_eg=%llu) discs\n",
+                    jlabel.c_str(),
+                    static_cast<unsigned long long>(jitter_stats.count_all),
+                    jitter_stats.mean_all,
+                    jitter_stats.mean_eg19_26,
+                    static_cast<unsigned long long>(jitter_stats.count_eg));
+    }
+    if (run_exact && exact_pass != static_cast<int>(count)) return 2;
     return 0;
 }
 

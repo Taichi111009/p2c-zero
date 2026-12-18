@@ -7092,6 +7092,221 @@ int main() {
             std::printf("[PASS] Phase E28 Folded-FM train (FM+HL numgrad, folding id, AdamW+PCG 1T==4T exact, en=%d, QuantRMS=%.4f, Search OK)\n",
                         rep1.fm_stages_enabled, rep1.quant_rms_discs);
         }
+
+        // Phase E30-A: LP-FT Stage-3 Joint fine-tuning + 1-ply eval jitter audit
+        {
+            const std::string ring_p  = "/tmp/p2c_test_e30_ring.ring";
+            const std::string out_b0  = "/tmp/p2c_test_e30_base0.p2z";
+            const std::string out_j1  = "/tmp/p2c_test_e30_joint_1t.p2z";
+            const std::string out_j4  = "/tmp/p2c_test_e30_joint_4t.p2z";
+            const std::string out_pj1 = "/tmp/p2c_test_e30_pcg_joint_1t.p2z";
+            const std::string out_pj4 = "/tmp/p2c_test_e30_pcg_joint_4t.p2z";
+            std::remove(ring_p.c_str());
+            std::remove(out_b0.c_str());
+            std::remove(out_j1.c_str());
+            std::remove(out_j4.c_str());
+            std::remove(out_pj1.c_str());
+            std::remove(out_pj4.c_str());
+
+            MmapRingBufferV2 ring;
+            P2C_CHECK(ring.open(ring_p, 4096ULL, true));
+            std::vector<Sample32> batch;
+            std::mt19937_64 rng_e(0xE30AE2E0ULL);
+            for (int i = 0; i < 1200; ++i) {
+                Board b = Board::initial();
+                int ply = 0;
+                const int steps = (i < 1000) ? (12 + static_cast<int>(rng_e() % 14ULL))
+                                             : (34 + static_cast<int>(rng_e() % 8ULL));
+                for (int k = 0; k < steps; ++k) {
+                    const uint64_t mv = bb::get_moves(b.P, b.O);
+                    if (mv == 0ULL) break;
+                    int cands[64], nc = 0;
+                    uint64_t tmp = mv;
+                    while (tmp) { cands[nc++] = bb::ctz(tmp); tmp &= (tmp - 1ULL); }
+                    const int sq = cands[rng_e() % static_cast<uint64_t>(nc)];
+                    b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                    ++ply;
+                }
+                if (b.P == 0ULL && b.O == 0ULL) continue;
+                if (ply < 12 || ply > 41) continue;
+                const int dp = bb::popcount(b.P);
+                const int do_c = bb::popcount(b.O);
+                const uint8_t pm = p2c::eval::P2CoreV3Eval::quad_parity_mask(b.P, b.O);
+                const int po = static_cast<int>(p2c::eval::P2CoreV3Eval::potmob_diff_idx(b.P, b.O));
+                const int es = static_cast<int>(p2c::eval::P2CoreV3Eval::edge_stab_diff_idx(b.P, b.O));
+                const int p_sign = (bb::popcount(static_cast<uint64_t>(pm)) >= 2) ? 1 : -1;
+                const double y = std::clamp(
+                    (dp - do_c) * 0.4 + p_sign * (po - 32) * 0.25 + (es - 16) * (po - 32) * 0.04,
+                    -32.0, 32.0);
+                Sample32 s{};
+                s.P = b.P; s.O = b.O;
+                s.ply = static_cast<uint8_t>(std::clamp(ply, 0, 59));
+                s.depth_eff = 2u;
+                s.weight_q8 = 256u;
+                s.root_q_q8 = discs_to_q8(y);
+                s.leaf_val_q8 = s.root_q_q8;
+                s.td_anchor_q8 = s.root_q_q8;
+                s.lambda_q8 = 128u;
+                batch.push_back(s);
+            }
+            ring.append_samples(batch, {});
+
+            // 1. Unit check of compute_eval_jitter_1ply on constant zero evaluator
+            {
+                struct ZeroEval {
+                    p2c::eval::EvalOutput evaluate_stateless(uint64_t, uint64_t, int) const noexcept {
+                        return p2c::eval::EvalOutput{0, 0};
+                    }
+                };
+                std::vector<p2c::train::detail::EvalJitterPos> zpos;
+                zpos.push_back(p2c::train::detail::EvalJitterPos{Board::initial().P, Board::initial().O, 0});
+                for (const auto& s : batch) {
+                    if (s.ply <= 20 && bb::get_moves(s.P, s.O) != 0ULL) {
+                        zpos.push_back(p2c::train::detail::EvalJitterPos{s.P, s.O, static_cast<int>(s.ply)});
+                        if (zpos.size() >= 32u) break;
+                    }
+                }
+                const auto zs = p2c::train::detail::compute_eval_jitter_1ply(ZeroEval{}, zpos);
+                P2C_CHECK(zs.count_all > 0u && zs.mean_all == 0.0);
+            }
+
+            auto read_all = [](const std::string& p) -> std::vector<uint8_t> {
+                std::FILE* fp = std::fopen(p.c_str(), "rb");
+                if (!fp) return {};
+                std::fseek(fp, 0, SEEK_END);
+                const long sz = std::ftell(fp);
+                std::fseek(fp, 0, SEEK_SET);
+                std::vector<uint8_t> buf(static_cast<size_t>(std::max(0L, sz)));
+                if (sz > 0) {
+                    const size_t nr = std::fread(buf.data(), 1, buf.size(), fp);
+                    P2C_CHECK(nr == buf.size());
+                }
+                std::fclose(fp);
+                return buf;
+            };
+
+            P2CoreTrainConfig tcfg{};
+            tcfg.num_stages      = 22;
+            tcfg.phase1_epochs   = 2;
+            tcfg.train_nl_head   = false;
+            tcfg.train_folded_fm = true;
+            tcfg.fm_rank         = 16;
+            tcfg.fm_epochs       = 3;
+            tcfg.fm_hl_weight    = 0.15f;
+            tcfg.enable_qat      = true;
+            tcfg.qat_epochs      = 1;
+            tcfg.train_sigma     = false;
+            tcfg.batch_size      = 256;
+            tcfg.seed            = 0xE30A0001ULL;
+            tcfg.fm_joint_epochs = 0;
+            tcfg.num_threads     = 1;
+
+            // 2. Baseline fm_joint_epochs=0 backward compatibility
+            const auto rep0 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, out_b0, tcfg);
+            P2C_CHECK(rep0.saved && rep0.fm_stages_enabled > 0);
+            P2C_CHECK(rep0.fm_joint_val_mae_discs == 0.0);
+            P2C_CHECK(rep0.eval_jitter_discs > 0.0);
+            const auto b0_bytes = read_all(out_b0);
+            P2C_CHECK(!b0_bytes.empty());
+
+            // 3. LP-FT Joint (fm_joint_epochs=2, fm_rank=16) 1T == 4T byte-exact
+            tcfg.fm_joint_epochs = 2;
+            tcfg.num_threads     = 1;
+            const auto rep1 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, out_j1, tcfg);
+            tcfg.num_threads     = 4;
+            const auto rep4 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, out_j4, tcfg);
+            P2C_CHECK(rep1.saved && rep4.saved);
+            P2C_CHECK(rep1.quant_rms_discs < 0.25);
+            P2C_CHECK(rep1.fm_stages_enabled > 0);
+            P2C_CHECK(rep1.fm_joint_val_mae_discs > 0.0);
+            P2C_CHECK(rep1.eval_jitter_discs > 0.0);
+            const auto b1 = read_all(out_j1);
+            const auto b4 = read_all(out_j4);
+            P2C_CHECK(!b1.empty() && b1 == b4);
+            P2C_CHECK(b1 != b0_bytes);
+
+            auto w_ld = std::make_shared<p2c::eval::P2CoreV3Eval::Weights>();
+            P2C_CHECK(w_ld->load(out_j1));
+            P2C_CHECK(w_ld->has_folded_fm16());
+            {
+                p2c::eval::P2CoreV3Eval ev(w_ld, true, false);
+                auto flip_h = [](uint64_t x) noexcept -> uint64_t {
+                    x = ((x >> 1) & 0x5555555555555555ULL) | ((x & 0x5555555555555555ULL) << 1);
+                    x = ((x >> 2) & 0x3333333333333333ULL) | ((x & 0x3333333333333333ULL) << 2);
+                    x = ((x >> 4) & 0x0F0F0F0F0F0F0F0FULL) | ((x & 0x0F0F0F0F0F0F0F0FULL) << 4);
+                    return x;
+                };
+                auto flip_v = [](uint64_t x) noexcept -> uint64_t { return __builtin_bswap64(x); };
+                auto transpose = [](uint64_t x) noexcept -> uint64_t {
+                    uint64_t t = (x ^ (x >> 7)) & 0x00AA00AA00AA00AAULL;
+                    x ^= t ^ (t << 7);
+                    t = (x ^ (x >> 14)) & 0x0000CCCC0000CCCCULL;
+                    x ^= t ^ (t << 14);
+                    t = (x ^ (x >> 28)) & 0x00000000F0F0F0F0ULL;
+                    x ^= t ^ (t << 28);
+                    return x;
+                };
+                std::vector<p2c::train::detail::EvalJitterPos> jpos;
+                for (size_t i = 0; i < batch.size() && i < 20u; ++i) {
+                    const uint64_t P = batch[i].P;
+                    const uint64_t O = batch[i].O;
+                    const int ply = static_cast<int>(batch[i].ply);
+                    const int16_t ref_sc = ev.evaluate_stateless(P, O, ply).score;
+                    const uint64_t Pt = transpose(P);
+                    const uint64_t Ot = transpose(O);
+                    const uint64_t d4P[8] = {P, flip_h(P), flip_v(P), flip_h(flip_v(P)),
+                                             Pt, flip_h(Pt), flip_v(Pt), flip_h(flip_v(Pt))};
+                    const uint64_t d4O[8] = {O, flip_h(O), flip_v(O), flip_h(flip_v(O)),
+                                             Ot, flip_h(Ot), flip_v(Ot), flip_h(flip_v(Ot))};
+                    for (int d = 0; d < 8; ++d) {
+                        P2C_CHECK(ev.evaluate_stateless(d4P[d], d4O[d], ply).score == ref_sc);
+                    }
+                    if (bb::get_moves(P, O) != 0ULL) {
+                        jpos.push_back(p2c::train::detail::EvalJitterPos{P, O, ply});
+                    }
+                }
+                const auto js = p2c::train::detail::compute_eval_jitter_1ply(ev, jpos);
+                P2C_CHECK(js.count_all > 0u && std::isfinite(js.mean_all) && js.mean_all >= 0.0);
+                P2C_CHECK(std::isfinite(js.mean_eg19_26) && js.mean_eg19_26 >= 0.0);
+
+                p2c::search::TranspositionTable tt(1);
+                p2c::search::SearchEngine<p2c::eval::P2CoreV3Eval> eng(tt, nullptr, ev);
+                p2c::search::SearchConfig scfg{};
+                scfg.max_depth = 4;
+                scfg.endgame_exact_empties = 0;
+                scfg.num_threads = 1;
+                const Board b0 = Board::initial();
+                const auto sr = eng.search(b0.P, b0.O, 0, scfg);
+                P2C_CHECK(sr.best_move >= 0 && sr.best_move < 64);
+            }
+
+            // 4. PCG path (use_pcg=true) + Joint (fm_joint_epochs=1) 1T == 4T byte-exact
+            tcfg.use_pcg         = true;
+            tcfg.pcg_outer       = 2;
+            tcfg.pcg_inner       = 4;
+            tcfg.fm_epochs       = 2;
+            tcfg.fm_joint_epochs = 1;
+            tcfg.num_threads     = 1;
+            const auto rp1 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, out_pj1, tcfg);
+            tcfg.num_threads     = 4;
+            const auto rp4 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, out_pj4, tcfg);
+            P2C_CHECK(rp1.saved && rp4.saved);
+            P2C_CHECK(rp1.quant_rms_discs < 0.25);
+            P2C_CHECK(rp1.fm_joint_val_mae_discs > 0.0);
+            const auto bp1 = read_all(out_pj1);
+            const auto bp4 = read_all(out_pj4);
+            P2C_CHECK(!bp1.empty() && bp1 == bp4);
+
+            ring.close();
+            std::remove(ring_p.c_str());
+            std::remove(out_b0.c_str());
+            std::remove(out_j1.c_str());
+            std::remove(out_j4.c_str());
+            std::remove(out_pj1.c_str());
+            std::remove(out_pj4.c_str());
+            std::printf("[PASS] Phase E30-A LP-FT Joint FT & 1-ply eval jitter (1T==4T AdamW+PCG exact, D4 sym, jValMAE=%.3f, jitter=%.3f/%.3f)\n",
+                        rep1.fm_joint_val_mae_discs, rep1.eval_jitter_discs, rep1.eval_jitter_eg19_26);
+        }
     }
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
