@@ -2980,6 +2980,245 @@ int main() {
         std::printf("[PASS] Phase E28 Folded-FM (k=8, 265,856 B, 4k D4 sym, NEON==Scalar bit-exact, extreme sat, .p2z & dual-flag reject)\n");
     }
 
+    // Phase E30-B: Folded-FM v2 (k=16 & k=8) — 3904 B StageV2, NEON==Scalar bit-exact, extreme sat, .p2z & orphan-flag reject
+    {
+        static_assert(sizeof(P2CoreV3Eval::FoldedFmV2Head)  == 3904u, "FoldedFmV2Head size");
+        static_assert(sizeof(P2CoreV3Eval::FoldedFmV2Head8) == 3904u, "FoldedFmV2Head8 size");
+
+        std::mt19937_64 rng_v2(0xE30B0001ULL);
+        std::vector<Board> v2_boards;
+        v2_boards.reserve(300);
+        for (int i = 0; i < 300; ++i) {
+            Board b = Board::initial();
+            const int steps = static_cast<int>(rng_v2() % 40ULL) + 4;
+            for (int k = 0; k < steps; ++k) {
+                const uint64_t m = bb::get_moves(b.P, b.O);
+                if (m == 0ULL) {
+                    if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                int cands[64], nc = 0;
+                uint64_t tmp = m;
+                while (tmp) { cands[nc++] = bb::ctz(tmp); tmp &= (tmp - 1ULL); }
+                const int sq = cands[rng_v2() % static_cast<uint64_t>(nc)];
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+            v2_boards.push_back(b);
+        }
+
+        auto run_v2_eval_suite = [&](auto rank_tag) {
+            constexpr int kRank = decltype(rank_tag)::value;
+            constexpr int kHalf = kRank / 2;
+            auto w = std::make_shared<P2CoreV3Eval::Weights>(60);
+            for (int st = 0; st < 60; ++st) {
+                w->stages[static_cast<size_t>(st)].linear_bias = static_cast<int32_t>((st - 30) * 19);
+                w->stages[static_cast<size_t>(st)].surplus[32] = 110;
+            }
+            auto fill_fm = [&](auto& fm, auto& v2h) {
+                fm.enabled = 1u;
+                v2h.enabled = 1u;
+                for (int st = 0; st < 60; ++st) fm.stage_enabled[st] = 1u;
+                for (int ft = 0; ft < P2CoreV3Eval::kFmNumTypes; ++ft) {
+                    for (int s = 0; s < P2CoreV3Eval::kFmStatesPerType; ++s) {
+                        for (int f = 0; f < kRank; ++f) {
+                            fm.v_pat[ft][s][f] = static_cast<int8_t>(static_cast<int>(rng_v2() % 65ULL) - 32);
+                        }
+                    }
+                }
+                for (int f = 0; f < kRank; ++f) {
+                    for (int k = 0; k < 65; ++k) fm.v_surplus[k][f] = static_cast<int8_t>(static_cast<int>(rng_v2() % 41ULL) - 20);
+                    for (int k = 0; k < 16; ++k) fm.v_parity[k][f]  = static_cast<int8_t>(static_cast<int>(rng_v2() % 41ULL) - 20);
+                    for (int k = 0; k < 65; ++k) fm.v_potmob[k][f]  = static_cast<int8_t>(static_cast<int>(rng_v2() % 41ULL) - 20);
+                    for (int k = 0; k < 33; ++k) fm.v_estab[k][f]   = static_cast<int8_t>(static_cast<int>(rng_v2() % 41ULL) - 20);
+                }
+                for (int st = 0; st < 60; ++st) {
+                    for (int f = 0; f < kRank; ++f) {
+                        fm.alpha[st][f]   = static_cast<int16_t>(static_cast<int>(rng_v2() % 2049ULL) - 1024);
+                        fm.fm_bias[st][f] = static_cast<int16_t>(static_cast<int>(rng_v2() % 513ULL) - 256);
+                        v2h.stages[st].beta[f] = static_cast<int16_t>(static_cast<int>(rng_v2() % 4097ULL) - 2048);
+                    }
+                    for (int j = 0; j < kHalf; ++j) {
+                        v2h.stages[st].gamma[j] = static_cast<int16_t>(static_cast<int>(rng_v2() % 4097ULL) - 2048);
+                    }
+                }
+            };
+            if constexpr (kRank == 8) {
+                w->fm_table8.resize(1);
+                w->fm_v2_head8.resize(1);
+                fill_fm(w->fm_table8[0], w->fm_v2_head8[0]);
+                P2C_CHECK(w->has_folded_fm8_v2() && w->has_folded_fm_v2() && !w->has_folded_fm16_v2());
+            } else {
+                w->fm_table.resize(1);
+                w->fm_v2_head.resize(1);
+                fill_fm(w->fm_table[0], w->fm_v2_head[0]);
+                P2C_CHECK(w->has_folded_fm16_v2() && w->has_folded_fm_v2() && !w->has_folded_fm8_v2());
+            }
+            w->symmetrize();
+
+            P2CoreV3Eval ev(w, true, false);
+            for (const auto& b : v2_boards) {
+                const int ply = std::clamp(bb::popcount(b.P | b.O) - 4, 0, 59);
+                const EvalOutput ref0 = ev.evaluate_scalar_ref(b.P, b.O, ply);
+                ev.reset(b.P, b.O);
+                const EvalOutput eo_inc = ev.evaluate(b.P, b.O, ply);
+                const EvalOutput eo_stl = ev.evaluate_stateless(b.P, b.O, ply);
+                const int16_t sc_only   = ev.evaluate_score_only(ply);
+                P2C_CHECK(eo_inc.score == ref0.score && eo_inc.sigma == ref0.sigma);
+                P2C_CHECK(eo_stl.score == ref0.score && eo_stl.sigma == ref0.sigma);
+                P2C_CHECK(sc_only == ref0.score);
+
+                for (int sym = 0; sym < 8; ++sym) {
+                    const uint64_t tP = transform_bb(b.P, sym);
+                    const uint64_t tO = transform_bb(b.O, sym);
+                    const EvalOutput eo_sym = ev.evaluate_stateless(tP, tO, ply);
+                    P2C_CHECK(eo_sym.score == ref0.score);
+                }
+
+                const uint64_t mv = bb::get_moves(b.P, b.O);
+                if (mv != 0ULL) {
+                    const int sq = bb::ctz(mv);
+                    const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+                    const uint64_t cP = b.O ^ fl;
+                    const uint64_t cO = b.P ^ (fl | (1ULL << sq));
+                    const int cply = std::min(ply + 1, 59);
+                    const EvalOutput cref = ev.evaluate_scalar_ref(cP, cO, cply);
+                    P2CoreV3Eval::PreInvertedState pst{};
+                    ev.prepare_d1_state(pst);
+                    const EvalOutput cd1 = ev.evaluate_d1_child(
+                        pst, sq, fl, cP, cO, cply, -p2c::SCORE_MAX, p2c::SCORE_MAX, 0, false, ~0ULL);
+                    P2C_CHECK(cd1.score == cref.score);
+
+                    P2CoreV3Eval::PreInvertedState d2st{};
+                    ev.prepare_d2_state(d2st);
+                    const int16_t d2_sc = ev.eval_score_from_d2_state(ply, d2st);
+                    P2C_CHECK(d2_sc == ref0.score);
+                }
+            }
+
+            // Extreme saturation check (all-positive and alternating signs)
+            for (int mode = 0; mode < 2; ++mode) {
+                auto ws = std::make_shared<P2CoreV3Eval::Weights>(60);
+                auto fill_sat = [&](auto& fm, auto& v2h) {
+                    fm.enabled = 1u;
+                    v2h.enabled = 1u;
+                    for (int st = 0; st < 60; ++st) fm.stage_enabled[st] = 1u;
+                    for (int f = 0; f < kRank; ++f) {
+                        const int sgn = (mode == 0) ? 1 : ((f & 1) ? -1 : 1);
+                        const int8_t vv = static_cast<int8_t>(127 * sgn);
+                        for (int ft = 0; ft < P2CoreV3Eval::kFmNumTypes; ++ft) {
+                            for (int s = 0; s < P2CoreV3Eval::kFmStatesPerType; ++s) fm.v_pat[ft][s][f] = vv;
+                        }
+                        for (int k = 0; k < 65; ++k) fm.v_surplus[k][f] = vv;
+                        for (int k = 0; k < 16; ++k) fm.v_parity[k][f]  = vv;
+                        for (int k = 0; k < 65; ++k) fm.v_potmob[k][f]  = vv;
+                        for (int k = 0; k < 33; ++k) fm.v_estab[k][f]   = vv;
+                        for (int st = 0; st < 60; ++st) {
+                            fm.alpha[st][f]        = static_cast<int16_t>(4096 * sgn);
+                            fm.fm_bias[st][f]      = static_cast<int16_t>(1024 * sgn);
+                            v2h.stages[st].beta[f] = static_cast<int16_t>(4096 * sgn);
+                        }
+                    }
+                    for (int st = 0; st < 60; ++st) {
+                        for (int j = 0; j < kHalf; ++j) {
+                            const int sgn = (mode == 0) ? 1 : ((j & 1) ? -1 : 1);
+                            v2h.stages[st].gamma[j] = static_cast<int16_t>(4096 * sgn);
+                        }
+                    }
+                };
+                if constexpr (kRank == 8) {
+                    ws->fm_table8.resize(1);
+                    ws->fm_v2_head8.resize(1);
+                    fill_sat(ws->fm_table8[0], ws->fm_v2_head8[0]);
+                } else {
+                    ws->fm_table.resize(1);
+                    ws->fm_v2_head.resize(1);
+                    fill_sat(ws->fm_table[0], ws->fm_v2_head[0]);
+                }
+                P2CoreV3Eval evs(ws, true, false);
+                for (int idx = 0; idx < 20; ++idx) {
+                    const auto& b = v2_boards[static_cast<size_t>(idx)];
+                    const int ply = std::clamp(bb::popcount(b.P | b.O) - 4, 0, 59);
+                    const EvalOutput r0 = evs.evaluate_scalar_ref(b.P, b.O, ply);
+                    evs.reset(b.P, b.O);
+                    const EvalOutput r1 = evs.evaluate(b.P, b.O, ply);
+                    const EvalOutput r2 = evs.evaluate_stateless(b.P, b.O, ply);
+                    P2C_CHECK(r0.score == r1.score && r0.score == r2.score);
+                }
+            }
+
+            // .p2z round-trip, tail corruption, orphan v2 flag reject, and gamma=beta=0 equivalence to v1
+            const std::string p_v2 = (kRank == 8) ? "/tmp/p2c_test_e30b_v2_k8.p2z" : "/tmp/p2c_test_e30b_v2_k16.p2z";
+            P2C_CHECK(w->save(p_v2));
+            auto w_ld = std::make_shared<P2CoreV3Eval::Weights>();
+            P2C_CHECK(w_ld->load(p_v2));
+            if constexpr (kRank == 8) {
+                P2C_CHECK(w_ld->has_folded_fm8_v2() && w_ld->has_folded_fm_v2() && !w_ld->has_folded_fm16_v2());
+                P2C_CHECK(std::memcmp(w->fm_v2_head8.data(), w_ld->fm_v2_head8.data(),
+                                      sizeof(P2CoreV3Eval::FoldedFmV2Head8)) == 0);
+            } else {
+                P2C_CHECK(w_ld->has_folded_fm16_v2() && w_ld->has_folded_fm_v2() && !w_ld->has_folded_fm8_v2());
+                P2C_CHECK(std::memcmp(w->fm_v2_head.data(), w_ld->fm_v2_head.data(),
+                                      sizeof(P2CoreV3Eval::FoldedFmV2Head)) == 0);
+            }
+
+            // Tail corruption
+            {
+                std::FILE* fp = std::fopen(p_v2.c_str(), "r+b");
+                P2C_CHECK(fp != nullptr);
+                P2C_CHECK(std::fseek(fp, -16, SEEK_END) == 0);
+                uint8_t b0 = 0;
+                P2C_CHECK(std::fread(&b0, 1, 1, fp) == 1);
+                b0 ^= 0x3Cu;
+                P2C_CHECK(std::fseek(fp, -16, SEEK_END) == 0);
+                P2C_CHECK(std::fwrite(&b0, 1, 1, fp) == 1);
+                std::fclose(fp);
+                auto w_cor = std::make_shared<P2CoreV3Eval::Weights>();
+                P2C_CHECK(!w_cor->load(p_v2));
+            }
+            // Orphan kV3FlagFoldedFmV2 (without kV3FlagFoldedFm / kV3FlagFoldedFm8)
+            {
+                P2C_CHECK(w->save(p_v2));
+                std::FILE* fp = std::fopen(p_v2.c_str(), "r+b");
+                P2C_CHECK(fp != nullptr);
+                P2CoreV3Eval::P2CoreHeader hdr{};
+                P2C_CHECK(std::fread(&hdr, sizeof(hdr), 1, fp) == 1);
+                hdr.reserved[0] = static_cast<uint8_t>((hdr.reserved[0] & ~(P2CoreV3Eval::kV3FlagFoldedFm | P2CoreV3Eval::kV3FlagFoldedFm8)) | P2CoreV3Eval::kV3FlagFoldedFmV2);
+                P2C_CHECK(std::fseek(fp, 0, SEEK_SET) == 0);
+                P2C_CHECK(std::fwrite(&hdr, sizeof(hdr), 1, fp) == 1);
+                std::fclose(fp);
+                auto w_orph = std::make_shared<P2CoreV3Eval::Weights>();
+                P2C_CHECK(!w_orph->load(p_v2));
+            }
+            // Zero gamma/beta equivalence to v1
+            {
+                auto w_zero = std::make_shared<P2CoreV3Eval::Weights>(*w);
+                auto w_v1   = std::make_shared<P2CoreV3Eval::Weights>(*w);
+                if constexpr (kRank == 8) {
+                    std::fill(std::begin(w_zero->fm_v2_head8[0].stages), std::end(w_zero->fm_v2_head8[0].stages),
+                              P2CoreV3Eval::FoldedFmV2Head8::StageV2{});
+                    w_v1->fm_v2_head8.clear();
+                } else {
+                    std::fill(std::begin(w_zero->fm_v2_head[0].stages), std::end(w_zero->fm_v2_head[0].stages),
+                              P2CoreV3Eval::FoldedFmV2Head::StageV2{});
+                    w_v1->fm_v2_head.clear();
+                }
+                P2CoreV3Eval ez(w_zero, true, false), ev1(w_v1, true, false);
+                for (int idx = 0; idx < 40; ++idx) {
+                    const auto& b = v2_boards[static_cast<size_t>(idx)];
+                    const int ply = std::clamp(bb::popcount(b.P | b.O) - 4, 0, 59);
+                    P2C_CHECK(ez.evaluate_stateless(b.P, b.O, ply).score == ev1.evaluate_stateless(b.P, b.O, ply).score);
+                    P2C_CHECK(ez.evaluate_scalar_ref(b.P, b.O, ply).score == ev1.evaluate_scalar_ref(b.P, b.O, ply).score);
+                }
+            }
+            std::remove(p_v2.c_str());
+        };
+
+        run_v2_eval_suite(std::integral_constant<int, 16>{});
+        run_v2_eval_suite(std::integral_constant<int, 8>{});
+        std::printf("[PASS] Phase E30-B Folded-FM v2 (k=16 & k=8, 3904 B, NEON==Scalar bit-exact, sat, .p2z & orphan-flag reject)\n");
+    }
+
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;
 }

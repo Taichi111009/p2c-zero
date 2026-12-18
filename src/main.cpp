@@ -3262,6 +3262,8 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.fm_joint_lr_end       = static_cast<float>(ap.get_double("--fm-joint-lr-end", 0.0003));
     cfg.fm_joint_lin_lr_ratio = static_cast<float>(std::clamp(ap.get_double("--fm-joint-lin-ratio", 0.20), 0.01, 1.0));
     cfg.fm_joint_anchor_reg   = static_cast<float>(std::clamp(ap.get_double("--fm-joint-anchor", 5.0e-4), 0.0, 0.1));
+    cfg.fm_v2_head            = ap.has_flag("--fm-v2-head");
+    cfg.fm_joint_pair_weight  = static_cast<float>(std::clamp(ap.get_double("--fm-joint-pair-weight", 0.30), 0.0, 4.0));
     cfg.seed                 = ap.get_u64("--seed", 0xC0DE6401ULL);
 
     p2c::train::P2CorePipelineReport rep{};
@@ -3295,10 +3297,14 @@ inline int cmd_train_p2core(const ArgParser& ap) {
         std::printf(" Shifts(A=%.2f B=%.2f C=%.2f)", rep.avg_shift_a, rep.avg_shift_b, rep.avg_shift_c);
     }
     if (cfg.train_folded_fm) {
-        std::printf(" FM(k=%d en=%d/%d valMAE=%.3f)", cfg.fm_rank, rep.fm_stages_enabled, report_stages, rep.fm_val_mae_discs);
+        std::printf(" FM(k=%d%s en=%d/%d valMAE=%.3f)",
+                    cfg.fm_rank, cfg.fm_v2_head ? " v2" : "",
+                    rep.fm_stages_enabled, report_stages, rep.fm_val_mae_discs);
     }
     if (cfg.fm_joint_epochs > 0) {
-        std::printf(" Joint(ep=%d valMAE=%.3f)", cfg.fm_joint_epochs, rep.fm_joint_val_mae_discs);
+        std::printf(" Joint(ep=%d pw=%.2f valMAE=%.3f)",
+                    cfg.fm_joint_epochs, static_cast<double>(cfg.fm_joint_pair_weight),
+                    rep.fm_joint_val_mae_discs);
     }
     if (rep.eval_jitter_discs > 0.0) {
         std::printf(" Jitter(all=%.3f eg19_26=%.3f)", rep.eval_jitter_discs, rep.eval_jitter_eg19_26);
