@@ -3026,6 +3026,7 @@ int main() {
             if (mode == 1) {
                 w->fm_table.resize(1);
                 auto& fm = w->fm_table[0];
+                fm.enabled = 1u;
                 for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
                     fm.stage_enabled[st] = (st % 10 == 3) ? 0u : 1u;
                     for (int f = 0; f < 16; ++f) {
@@ -3049,9 +3050,11 @@ int main() {
                 for (int i = 0; i < P2CoreV3Eval::kEdgeStabStates; ++i)
                     for (int f = 0; f < 16; ++f) fm.v_estab[i][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 61ULL) - 30);
                 P2CoreV3Eval::symmetrize_folded_fm(fm);
+                P2C_CHECK(w->has_folded_fm16());
             } else if (mode == 2) {
                 w->fm_table8.resize(1);
                 auto& fm = w->fm_table8[0];
+                fm.enabled = 1u;
                 for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
                     fm.stage_enabled[st] = (st % 10 == 7) ? 0u : 1u;
                     for (int f = 0; f < 8; ++f) {
@@ -3075,11 +3078,15 @@ int main() {
                 for (int i = 0; i < P2CoreV3Eval::kEdgeStabStates; ++i)
                     for (int f = 0; f < 8; ++f) fm.v_estab[i][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 61ULL) - 30);
                 P2CoreV3Eval::symmetrize_folded_fm(fm);
+                P2C_CHECK(w->has_folded_fm8());
             }
             return w;
         };
 
         uint64_t total_moves_checked = 0;
+        uint64_t fm16_diff_hits = 0;
+        uint64_t fm8_diff_hits = 0;
+        uint64_t fm_disabled_hits = 0;
         bool saw_single_move_board = false;
         for (int mode = 0; mode < 4; ++mode) {
             auto w = make_v3_weights(mode, 0xE29000ULL + static_cast<uint64_t>(mode) * 777ULL);
@@ -3132,16 +3139,15 @@ int main() {
                     P2C_CHECK(eo_cached.sigma == 0u);
                     P2C_CHECK(eo_cached.score == eo_d1.score);
                     P2C_CHECK(eo_cached.score == eo_ref.score);
+                    if (mode == 1 && cache.fm_mode == 1u && cache.state == 2u) ++fm16_diff_hits;
+                    if (mode == 2 && cache.fm_mode == 2u && cache.state == 2u) ++fm8_diff_hits;
+                    if ((mode == 1 || mode == 2) && cache.fm_mode == 0u && cache.state >= 1u) ++fm_disabled_hits;
                     ++total_moves_checked;
                 }
             }
         }
-        // Explicit 1-move board check & P2CoreEval (PatternVer==1) fallback check
-        if (!saw_single_move_board) {
-            const uint64_t P1 = 0x7FFFFFFFFFFFFFFEULL;
-            const uint64_t O1 = 0x0000000000000000ULL | (1ULL << 1);
-            (void)P1; (void)O1;
-        }
+        P2C_CHECK(fm16_diff_hits > 0 && fm8_diff_hits > 0 && fm_disabled_hits > 0);
+        P2C_CHECK(saw_single_move_board);
         {
             auto w1 = std::make_shared<P2CoreEval::Weights>(P2CoreEval::kDefaultStages);
             w1->stages[0].w[100] = 55;
@@ -3163,8 +3169,11 @@ int main() {
                 P2C_CHECK(eo_c.score == eo_d.score);
             }
         }
-        std::printf("[PASS] Phase E29-Fast d=1 LPR cache (4 V3 modes + V1 fallback, %llu moves 0-bit exact)\n",
-                    static_cast<unsigned long long>(total_moves_checked));
+        std::printf("[PASS] Phase E29-Fast d=1 LPR cache (4 V3 modes + V1 fallback, %llu moves 0-bit exact, fm16_diff=%llu fm8_diff=%llu fm_dis=%llu)\n",
+                    static_cast<unsigned long long>(total_moves_checked),
+                    static_cast<unsigned long long>(fm16_diff_hits),
+                    static_cast<unsigned long long>(fm8_diff_hits),
+                    static_cast<unsigned long long>(fm_disabled_hits));
     }
 
     std::printf("All test_eval CI checks PASSED!\n");

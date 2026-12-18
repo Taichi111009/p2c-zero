@@ -4082,6 +4082,8 @@ static void test_phase_e29_d1_lpr_search_zero_diff(const std::vector<XotOpening>
                   "P2CoreV3Eval must expose D1EvalCache");
     static_assert(!p2c::search::detail::has_d1_eval_cache_v<UncachedV3Eval>,
                   "UncachedV3Eval must disable D1EvalCache");
+    static_assert(p2c::search::detail::has_reg_diff_v<UncachedV3Eval>,
+                  "UncachedV3Eval must keep reg-diff path");
 
     MpcTable mpc;
     CHECK(mpc.load_csv("data/mpc_default.csv"));
@@ -4127,6 +4129,7 @@ static void test_phase_e29_d1_lpr_search_zero_diff(const std::vector<XotOpening>
         if (mode == 1) {
             w->fm_table.resize(1);
             auto& fm = w->fm_table[0];
+            fm.enabled = 1u;
             for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
                 fm.stage_enabled[st] = 1u;
                 for (int f = 0; f < 16; ++f) {
@@ -4141,10 +4144,20 @@ static void test_phase_e29_d1_lpr_search_zero_diff(const std::vector<XotOpening>
                     }
                 }
             }
+            for (int i = 0; i < P2CoreV3Eval::kSurplusStates; ++i)
+                for (int f = 0; f < 16; ++f) fm.v_surplus[i][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 61ULL) - 30);
+            for (int i = 0; i < P2CoreV3Eval::kParityStates; ++i)
+                for (int f = 0; f < 16; ++f) fm.v_parity[i][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 61ULL) - 30);
+            for (int i = 0; i < P2CoreV3Eval::kPotMobStates; ++i)
+                for (int f = 0; f < 16; ++f) fm.v_potmob[i][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 61ULL) - 30);
+            for (int i = 0; i < P2CoreV3Eval::kEdgeStabStates; ++i)
+                for (int f = 0; f < 16; ++f) fm.v_estab[i][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 61ULL) - 30);
             P2CoreV3Eval::symmetrize_folded_fm(fm);
+            CHECK(w->has_folded_fm16());
         } else if (mode == 2) {
             w->fm_table8.resize(1);
             auto& fm = w->fm_table8[0];
+            fm.enabled = 1u;
             for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
                 fm.stage_enabled[st] = 1u;
                 for (int f = 0; f < 8; ++f) {
@@ -4159,7 +4172,16 @@ static void test_phase_e29_d1_lpr_search_zero_diff(const std::vector<XotOpening>
                     }
                 }
             }
+            for (int i = 0; i < P2CoreV3Eval::kSurplusStates; ++i)
+                for (int f = 0; f < 8; ++f) fm.v_surplus[i][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 61ULL) - 30);
+            for (int i = 0; i < P2CoreV3Eval::kParityStates; ++i)
+                for (int f = 0; f < 8; ++f) fm.v_parity[i][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 61ULL) - 30);
+            for (int i = 0; i < P2CoreV3Eval::kPotMobStates; ++i)
+                for (int f = 0; f < 8; ++f) fm.v_potmob[i][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 61ULL) - 30);
+            for (int i = 0; i < P2CoreV3Eval::kEdgeStabStates; ++i)
+                for (int f = 0; f < 8; ++f) fm.v_estab[i][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 61ULL) - 30);
             P2CoreV3Eval::symmetrize_folded_fm(fm);
+            CHECK(w->has_folded_fm8());
         }
 
         const bool use_nl = (mode != 0);
