@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
@@ -280,6 +281,22 @@ struct alignas(64) RingBufferHeaderV2 {
 };
 static_assert(sizeof(RingBufferHeaderV2) == 64, "RingBufferHeaderV2 must be 64 bytes");
 
+struct alignas(8) Ownership16 {
+    uint64_t final_P = 0ULL; // Terminal discs of this sample's side-to-move (0 & 0 = invalid/off-policy)
+    uint64_t final_O = 0ULL; // Terminal discs of this sample's opponent
+    bool valid() const noexcept { return (final_P | final_O) != 0ULL && (final_P & final_O) == 0ULL; }
+};
+static_assert(sizeof(Ownership16) == 16, "Ownership16 must be exactly 16 bytes");
+
+struct alignas(64) OwnershipHeader {
+    char     magic[8];   // "P2COWN1\0"
+    uint32_t version;    // 1
+    uint32_t reserved0;  // 0
+    uint64_t capacity;   // Must match RingBufferHeaderV2::capacity
+    uint8_t  reserved[40];
+};
+static_assert(sizeof(OwnershipHeader) == 64, "OwnershipHeader must be 64 bytes");
+
 class MmapRingBufferV2 {
 public:
     MmapRingBufferV2() = default;
@@ -294,7 +311,8 @@ public:
     // Open or create persistent mmap v2 ring holding even capacity of Sample32 slots.
     // When requested_capacity == 0 && !truncate_existing, infers capacity from existing file size.
     bool open(const std::string& path, uint64_t requested_capacity,
-              bool truncate_existing = false, bool read_only = false) {
+              bool truncate_existing = false, bool read_only = false,
+              bool enable_ownership = false) {
         close();
 
         uint64_t cap = requested_capacity & ~1ULL;
@@ -313,6 +331,8 @@ public:
         if (fd_ < 0) return false;
 
         const uint64_t expected_bytes = sizeof(RingBufferHeaderV2) + cap * sizeof(Sample32);
+        const std::string own_path = path + ".own";
+        const uint64_t own_expected_bytes = sizeof(OwnershipHeader) + cap * sizeof(Ownership16);
 
         struct stat st{};
         if (::fstat(fd_, &st) != 0) {
@@ -344,6 +364,33 @@ public:
                 hdr_->write_pos >= cap) {
                 close();
                 return false;
+            }
+            // Optional .own sidecar in read-only mode (missing/mismatched -> has_ownership() == false)
+            own_fd_ = ::open(own_path.c_str(), O_RDONLY);
+            if (own_fd_ >= 0) {
+                struct stat own_st{};
+                if (::fstat(own_fd_, &own_st) == 0 &&
+                    static_cast<uint64_t>(own_st.st_size) == own_expected_bytes) {
+                    void* optr = ::mmap(nullptr, static_cast<size_t>(own_expected_bytes),
+                                        PROT_READ, MAP_PRIVATE, own_fd_, 0);
+                    if (optr != MAP_FAILED) {
+                        own_mapped_ = optr;
+                        own_mapped_bytes_ = static_cast<size_t>(own_expected_bytes);
+                        own_hdr_ = reinterpret_cast<OwnershipHeader*>(optr);
+                        own_data_ = reinterpret_cast<Ownership16*>(
+                            reinterpret_cast<uint8_t*>(optr) + sizeof(OwnershipHeader)
+                        );
+                        if (std::memcmp(own_hdr_->magic, "P2COWN1\0", 8) != 0 ||
+                            own_hdr_->version != 1u ||
+                            own_hdr_->capacity != cap) {
+                            close_ownership();
+                        }
+                    } else {
+                        close_ownership();
+                    }
+                } else {
+                    close_ownership();
+                }
             }
             return true;
         }
@@ -394,10 +441,71 @@ public:
             close();
             return false;
         }
+
+        if (init_new && !enable_ownership) {
+            std::remove(own_path.c_str());
+        }
+        bool open_own = enable_ownership;
+        if (!open_own && !init_new) {
+            struct stat probe_st{};
+            if (::stat(own_path.c_str(), &probe_st) == 0) {
+                open_own = true;
+            }
+        }
+        if (open_own) {
+            own_fd_ = ::open(own_path.c_str(), O_RDWR | O_CREAT, 0644);
+            struct stat own_st{};
+            bool ok = (own_fd_ >= 0) && (::fstat(own_fd_, &own_st) == 0);
+            const bool own_init_new = ok && (init_new || (own_st.st_size == 0));
+            if (ok && !own_init_new && static_cast<uint64_t>(own_st.st_size) != own_expected_bytes) {
+                ok = false;
+            }
+            if (ok && own_init_new) {
+                if (::ftruncate(own_fd_, 0) != 0 ||
+                    ::ftruncate(own_fd_, static_cast<off_t>(own_expected_bytes)) != 0) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                void* optr = ::mmap(nullptr, static_cast<size_t>(own_expected_bytes),
+                                    PROT_READ | PROT_WRITE, MAP_SHARED, own_fd_, 0);
+                if (optr == MAP_FAILED) {
+                    ok = false;
+                } else {
+                    own_mapped_ = optr;
+                    own_mapped_bytes_ = static_cast<size_t>(own_expected_bytes);
+                    own_hdr_ = reinterpret_cast<OwnershipHeader*>(optr);
+                    own_data_ = reinterpret_cast<Ownership16*>(
+                        reinterpret_cast<uint8_t*>(optr) + sizeof(OwnershipHeader)
+                    );
+                    if (own_init_new) {
+                        OwnershipHeader ofresh{};
+                        std::memcpy(ofresh.magic, "P2COWN1\0", 8);
+                        ofresh.version   = 1u;
+                        ofresh.reserved0 = 0u;
+                        ofresh.capacity  = cap;
+                        *own_hdr_ = ofresh;
+                        sync();
+                    } else if (std::memcmp(own_hdr_->magic, "P2COWN1\0", 8) != 0 ||
+                               own_hdr_->version != 1u ||
+                               own_hdr_->capacity != cap) {
+                        ok = false;
+                    }
+                }
+            }
+            if (!ok) {
+                if (enable_ownership) {
+                    close();
+                    return false;
+                }
+                close_ownership();
+            }
+        }
         return true;
     }
 
     void close() noexcept {
+        close_ownership();
         if (mapped_ != nullptr && mapped_ != MAP_FAILED) {
             if (!read_only_) {
                 ::msync(mapped_, mapped_bytes_, MS_SYNC);
@@ -419,9 +527,17 @@ public:
         if (mapped_ != nullptr && !read_only_) {
             ::msync(mapped_, mapped_bytes_, MS_SYNC);
         }
+        if (own_mapped_ != nullptr && !read_only_) {
+            ::msync(own_mapped_, own_mapped_bytes_, MS_SYNC);
+        }
     }
 
     bool is_open() const noexcept { return mapped_ != nullptr; }
+    bool has_ownership() const noexcept { return own_data_ != nullptr; }
+
+    Ownership16 ownership_at_logical(uint64_t logical_idx) const noexcept {
+        return own_data_ ? own_data_[logical_to_physical(logical_idx)] : Ownership16{};
+    }
 
     uint64_t capacity() const noexcept { return hdr_ ? hdr_->capacity : 0ULL; }
     uint64_t write_pos() const noexcept { return hdr_ ? hdr_->write_pos : 0ULL; }
@@ -438,7 +554,8 @@ public:
 
     // Thread-safe atomic append of singles and aligned (2k, 2k+1) PV1/PV2 pairs.
     void append_samples(const std::vector<Sample32>& singles,
-                        const std::vector<std::pair<Sample32, Sample32>>& pairs) {
+                        const std::vector<std::pair<Sample32, Sample32>>& pairs,
+                        const std::vector<Ownership16>* single_owns = nullptr) {
         if (!is_open() || read_only_ || (singles.empty() && pairs.empty())) return;
 
         std::lock_guard<std::mutex> lk(mtx_);
@@ -457,16 +574,24 @@ public:
             // Align to even slot boundary so each pair sits at contiguous (2k, 2k+1)
             if ((wp & 1ULL) != 0ULL) {
                 if (single_idx < singles.size()) {
-                    Sample32 s = singles[single_idx++];
+                    const size_t sidx = single_idx++;
+                    Sample32 s = singles[sidx];
                     s.flags = static_cast<uint8_t>(s.flags & ~(S32_PAIR_FIRST | S32_PAIR_SECOND));
                     s.pair_salt = 0u;
                     data_[wp] = s;
+                    if (own_data_ != nullptr) {
+                        own_data_[wp] = (single_owns != nullptr && sidx < single_owns->size())
+                            ? (*single_owns)[sidx] : Ownership16{};
+                    }
                 } else {
                     Sample32 pad{};
                     pad.weight_q8 = 0u;
                     pad.flags = S32_NONE;
                     pad.pair_salt = 0u;
                     data_[wp] = pad;
+                    if (own_data_ != nullptr) {
+                        own_data_[wp] = Ownership16{};
+                    }
                 }
                 advance_wp();
             }
@@ -487,6 +612,10 @@ public:
                 // Because cap is even and wp is even, wp + 1 < cap always holds.
                 data_[wp] = s1;
                 data_[wp + 1ULL] = s2;
+                if (own_data_ != nullptr) {
+                    own_data_[wp] = Ownership16{};
+                    own_data_[wp + 1ULL] = Ownership16{};
+                }
                 wp += 2ULL;
                 if (wp >= cap) wp = 0ULL;
                 written += 2ULL;
@@ -494,10 +623,15 @@ public:
         }
 
         while (single_idx < singles.size()) {
-            Sample32 s = singles[single_idx++];
+            const size_t sidx = single_idx++;
+            Sample32 s = singles[sidx];
             s.flags = static_cast<uint8_t>(s.flags & ~(S32_PAIR_FIRST | S32_PAIR_SECOND));
             s.pair_salt = 0u;
             data_[wp] = s;
+            if (own_data_ != nullptr) {
+                own_data_[wp] = (single_owns != nullptr && sidx < single_owns->size())
+                    ? (*single_owns)[sidx] : Ownership16{};
+            }
             advance_wp();
         }
 
@@ -623,12 +757,34 @@ public:
     }
 
 private:
+    void close_ownership() noexcept {
+        if (own_mapped_ != nullptr && own_mapped_ != MAP_FAILED) {
+            if (!read_only_) {
+                ::msync(own_mapped_, own_mapped_bytes_, MS_SYNC);
+            }
+            ::munmap(own_mapped_, own_mapped_bytes_);
+        }
+        if (own_fd_ >= 0) {
+            ::close(own_fd_);
+        }
+        own_fd_ = -1;
+        own_mapped_ = nullptr;
+        own_mapped_bytes_ = 0;
+        own_hdr_ = nullptr;
+        own_data_ = nullptr;
+    }
+
     int fd_ = -1;
     bool read_only_ = false;
     void* mapped_ = nullptr;
     size_t mapped_bytes_ = 0;
     RingBufferHeaderV2* hdr_ = nullptr;
     Sample32* data_ = nullptr;
+    int own_fd_ = -1;
+    void* own_mapped_ = nullptr;
+    size_t own_mapped_bytes_ = 0;
+    OwnershipHeader* own_hdr_ = nullptr;
+    Ownership16* own_data_ = nullptr;
     std::mutex mtx_;
 };
 

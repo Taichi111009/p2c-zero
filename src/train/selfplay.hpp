@@ -884,6 +884,7 @@ struct DcrSelfPlayConfig {
     int      ts_per_move       = 0;     // E25-3: TreeStrap(alpha-beta) interior nodes per deep/mid move (0 = OFF)
     int      ts_min_depth      = 4;     // E25-3: min search depth for TreeStrap collector
     int      ts_max_per_game   = 24;    // E25-3: cap TreeStrap samples per game
+    bool     record_ownership  = false; // E31: record 64-sq terminal ownership into .own sidecar
     std::shared_ptr<const eval::EndgameMoEval> mo_eval;
     std::shared_ptr<const eval::MidMoEval>     mid_mo_eval;
 };
@@ -903,6 +904,7 @@ struct DcrSelfPlayStats {
     uint64_t pass_samples      = 0;
     uint64_t ts_samples        = 0;
     uint64_t rgsc_inserts      = 0;
+    uint64_t own_samples       = 0;
     double   elapsed_sec       = 0.0;
     std::vector<PfspTracker::Entry> pfsp_snapshot;
 
@@ -982,13 +984,18 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
                           Rng64& rng,
                           std::vector<Sample32>& out_singles,
                           std::vector<std::pair<Sample32, Sample32>>& out_pairs,
+                          std::vector<Ownership16>& out_single_owns,
                           DcrSelfPlayStats& worker_stats,
                           PfspTracker* pfsp = nullptr,
                           search::TreeStrapCollector* ts_col_ptr = nullptr) {
     out_singles.clear();
     out_pairs.clear();
+    out_single_owns.clear();
     out_singles.reserve(64);
     out_pairs.reserve(16);
+    out_single_owns.reserve(64);
+    std::vector<std::pair<size_t, bool>> exact_onpolicy_slots;
+    exact_onpolicy_slots.reserve(32);
 
     std::vector<DcrTraceEntry> trace;
     trace.reserve(64);
@@ -2252,6 +2259,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
                 es.gen_id       = cfg.gen_id;
                 es.pair_salt    = 0u;
                 out_singles.push_back(es);
+                exact_onpolicy_slots.emplace_back(out_singles.size() - 1u, stm_is_black);
                 ++worker_stats.exact_samples;
             }
 
@@ -2358,6 +2366,19 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
         backfill_dcr_td_lambda(trace, eg_anchor_diff, eg_anchor_stm, static_cast<double>(cfg.td_lambda));
     }
 
+    out_single_owns.assign(out_singles.size(), Ownership16{});
+    const bool has_terminal = !early_aborted && ((b.P | b.O) != 0ULL) && ((b.P & b.O) == 0ULL);
+    const uint64_t term_B = stm_is_black ? b.P : b.O;
+    const uint64_t term_W = stm_is_black ? b.O : b.P;
+    if (cfg.record_ownership && has_terminal) {
+        for (const auto& slot : exact_onpolicy_slots) {
+            out_single_owns[slot.first] = slot.second
+                ? Ownership16{term_B, term_W}
+                : Ownership16{term_W, term_B};
+            ++worker_stats.own_samples;
+        }
+    }
+
     if (!early_aborted && use_pool && cfg.use_pfsp && pfsp != nullptr) {
         const double champ_diff = static_cast<double>(
             (pool_plays_black == eg_anchor_stm) ? -eg_anchor_diff : eg_anchor_diff);
@@ -2417,6 +2438,14 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
         rs.gen_id       = cfg.gen_id;
         rs.pair_salt    = 0u;
         out_singles.push_back(rs);
+        if (cfg.record_ownership && has_terminal && ((te.flags & S32_OFFPOLICY_TRUNC) == 0u)) {
+            out_single_owns.push_back(te.stm_is_black
+                ? Ownership16{term_B, term_W}
+                : Ownership16{term_W, term_B});
+            ++worker_stats.own_samples;
+        } else {
+            out_single_owns.push_back(Ownership16{});
+        }
         ++worker_stats.deep_root_samples;
     }
 }
@@ -2467,6 +2496,7 @@ inline DcrSelfPlayStats run_selfplay_dcr(const Eval& base_eval,
             auto worker_ts_col = std::make_unique<search::TreeStrapCollector>();
             std::vector<Sample32> singles;
             std::vector<std::pair<Sample32, Sample32>> pairs;
+            std::vector<Ownership16> single_owns;
             DcrSelfPlayStats st{};
 
             while (true) {
@@ -2475,11 +2505,11 @@ inline DcrSelfPlayStats run_selfplay_dcr(const Eval& base_eval,
 
                 detail::play_dcr_game<Eval>(
                     champ_engine, tt, tt_gen, base_eval, pool_engines, pool_tt.get(),
-                    mpc, fork_queue, cfg, rng, singles, pairs, st, pfsp_tracker.get(),
+                    mpc, fork_queue, cfg, rng, singles, pairs, single_owns, st, pfsp_tracker.get(),
                     worker_ts_col.get()
                 );
                 if (!singles.empty() || !pairs.empty()) {
-                    ring_v2.append_samples(singles, pairs);
+                    ring_v2.append_samples(singles, pairs, cfg.record_ownership ? &single_owns : nullptr);
                     st.samples_written += static_cast<uint64_t>(singles.size() + pairs.size() * 2u);
                 }
                 ++st.games_completed;
@@ -2508,6 +2538,7 @@ inline DcrSelfPlayStats run_selfplay_dcr(const Eval& base_eval,
         total.pass_samples      += s.pass_samples;
         total.ts_samples        += s.ts_samples;
         total.rgsc_inserts      += s.rgsc_inserts;
+        total.own_samples       += s.own_samples;
     }
     if (pfsp_tracker != nullptr) {
         total.pfsp_snapshot = pfsp_tracker->snapshot();

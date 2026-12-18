@@ -7566,6 +7566,442 @@ int main() {
             std::printf("[PASS] Phase E30-B Folded-FM v2 & Joint PairRank (k=16 & k=8 1T==4T exact, numgrad+fold id, pw!=0 diff, QuantRMS=%.4f/%.4f)\n",
                         r16_1.quant_rms_discs, r8_1.quant_rms_discs);
         }
+
+        // Phase E31: .own sidecar, D4-equivariant Dual Ownership aux head, selfplay recording, and 5-ring extra3 E2E
+        {
+            // 1. .own sidecar round-trip across odd-boundary + wrap-around, missing-.own compat, append, stale cleanup
+            {
+                const std::string rp = "/tmp/p2c_test_e31_own.ring";
+                const std::string op = rp + ".own";
+                std::remove(rp.c_str());
+                std::remove(op.c_str());
+
+                MmapRingBufferV2 r;
+                P2C_CHECK(r.open(rp, 10ULL, true, false, true));
+                P2C_CHECK(r.has_ownership());
+
+                auto mk_s = [](uint64_t P, uint64_t O, uint8_t ply) {
+                    Sample32 s{};
+                    s.P = P; s.O = O; s.ply = ply; s.weight_q8 = 255u;
+                    return s;
+                };
+                // Write 3 singles -> wp = 3 (odd)
+                std::vector<Sample32> s1 = {
+                    mk_s(0x01ULL, 0x02ULL, 10),
+                    mk_s(0x04ULL, 0x08ULL, 11),
+                    mk_s(0x10ULL, 0x20ULL, 12),
+                };
+                std::vector<Ownership16> o1 = {
+                    Ownership16{0x0F0F0F0F00000000ULL, 0x00000000F0F0F0F0ULL},
+                    Ownership16{0x0ULL, 0x0ULL},
+                    Ownership16{0x5555555500000000ULL, 0x00000000AAAAAAAAULL},
+                };
+                r.append_samples(s1, {}, &o1);
+
+                // Write 1 pair + 0 singles -> triggers odd-boundary padding at wp=3, pair at (4,5) -> wp=6
+                std::pair<Sample32, Sample32> pr = {
+                    mk_s(0x40ULL, 0x80ULL, 20),
+                    mk_s(0x100ULL, 0x200ULL, 20),
+                };
+                pr.first.root_q_q8 = 512; pr.second.root_q_q8 = -512;
+                r.append_samples({}, {pr}, nullptr);
+
+                // Write 6 more singles -> wraps around capacity 10 (total_written = 12)
+                std::vector<Sample32> s2;
+                std::vector<Ownership16> o2;
+                for (int i = 0; i < 6; ++i) {
+                    s2.push_back(mk_s(1ULL << (i + 16), 1ULL << (i + 32), static_cast<uint8_t>(30 + i)));
+                    o2.push_back(Ownership16{0x1111ULL << i, 0x2222ULL << (i + 16)});
+                }
+                r.append_samples(s2, {}, &o2);
+                r.sync();
+                r.close();
+
+                MmapRingBufferV2 rr;
+                P2C_CHECK(rr.open(rp, 0ULL, false, true));
+                P2C_CHECK(rr.has_ownership());
+                P2C_CHECK(rr.size() == 10ULL && rr.is_wrapped());
+                // Logical slots 0..9 correspond to physical [2,3,4,5,6,7,8,9,0,1]:
+                //   0 (phys 2): s1[2] -> valid o1[2]
+                //   1 (phys 3): padding -> !valid
+                //   2,3 (phys 4,5): pair -> !valid
+                //   4..9 (phys 6..9,0,1): s2[0..5] -> valid o2[0..5]
+                const Ownership16 lo0 = rr.ownership_at_logical(0);
+                P2C_CHECK(lo0.valid() && lo0.final_P == o1[2].final_P && lo0.final_O == o1[2].final_O);
+                P2C_CHECK(!rr.ownership_at_logical(1).valid());
+                P2C_CHECK(!rr.ownership_at_logical(2).valid());
+                P2C_CHECK(!rr.ownership_at_logical(3).valid());
+                for (int i = 0; i < 6; ++i) {
+                    const Ownership16 loi = rr.ownership_at_logical(static_cast<uint64_t>(4 + i));
+                    P2C_CHECK(loi.valid() && loi.final_P == o2[static_cast<size_t>(i)].final_P && loi.final_O == o2[static_cast<size_t>(i)].final_O);
+                }
+                rr.close();
+
+                // Missing .own backward compatibility
+                std::remove(op.c_str());
+                P2C_CHECK(rr.open(rp, 0ULL, false, true));
+                P2C_CHECK(!rr.has_ownership());
+                P2C_CHECK(!rr.ownership_at_logical(0).valid());
+                rr.close();
+
+                // Append .own to existing .ring without .own
+                MmapRingBufferV2 ra;
+                P2C_CHECK(ra.open(rp, 0ULL, false, false, true));
+                P2C_CHECK(ra.has_ownership());
+                std::vector<Sample32> s3 = { mk_s(0x800ULL, 0x1000ULL, 40) };
+                std::vector<Ownership16> o3 = { Ownership16{0x00FFULL, 0xFF00ULL} };
+                ra.append_samples(s3, {}, &o3);
+                ra.sync();
+                ra.close();
+                P2C_CHECK(rr.open(rp, 0ULL, false, true));
+                P2C_CHECK(rr.has_ownership());
+                const Ownership16 lo_last = rr.ownership_at_logical(9);
+                P2C_CHECK(lo_last.valid() && lo_last.final_P == 0x00FFULL && lo_last.final_O == 0xFF00ULL);
+                rr.close();
+
+                // Truncate without ownership removes stale .own
+                MmapRingBufferV2 rt;
+                P2C_CHECK(rt.open(rp, 10ULL, true, false, false));
+                P2C_CHECK(!rt.has_ownership());
+                rt.close();
+                P2C_CHECK(rr.open(rp, 0ULL, false, true));
+                P2C_CHECK(!rr.has_ownership());
+                rr.close();
+
+                std::remove(rp.c_str());
+                std::remove(op.c_str());
+            }
+
+            // 2. Ownership aux head finite-difference gradients (<1e-3) & D4 8-symmetry invariance (<1e-5)
+            auto check_own_grads = [&](auto rank_tag) {
+                constexpr int kRank = decltype(rank_tag)::value;
+                constexpr int kHDim = 2 * kRank;
+                const auto& ltbl = detail::own_local_table();
+                std::mt19937_64 rng_o(0xE3100001ULL + static_cast<uint64_t>(kRank));
+                auto randf = [&](double lo, double hi) {
+                    const double u = static_cast<double>(rng_o() >> 11) * (1.0 / 9007199254740992.0);
+                    return static_cast<float>(lo + (hi - lo) * u);
+                };
+                float s_cl[kRank], q_sum[kRank], v_buf[16][kRank];
+                const float* v_inst[16];
+                float gw[detail::kOwnGlobalOrbits][kHDim], gb[detail::kOwnGlobalOrbits];
+                float lw[5][5][kHDim], lb[5][5];
+                for (int f = 0; f < kRank; ++f) {
+                    s_cl[f]  = randf(-1.5, 1.5);
+                    q_sum[f] = randf(0.1, 2.0);
+                }
+                for (int k = 0; k < 16; ++k) {
+                    for (int f = 0; f < kRank; ++f) v_buf[k][f] = randf(-0.8, 0.8);
+                    v_inst[k] = v_buf[k];
+                }
+                for (int o = 0; o < detail::kOwnGlobalOrbits; ++o) {
+                    gb[o] = randf(-0.5, 0.5);
+                    for (int m = 0; m < kHDim; ++m) gw[o][m] = randf(-0.3, 0.3);
+                }
+                for (int ft = 0; ft < 5; ++ft) {
+                    for (int o = 0; o < detail::kOwnLocalNumOrbs[ft]; ++o) {
+                        lb[ft][o] = randf(-0.5, 0.5);
+                        for (int m = 0; m < kHDim; ++m) lw[ft][o][m] = randf(-0.3, 0.3);
+                    }
+                }
+                // Build valid disjoint terminal ownership
+                uint64_t term_P = 0x00FF0F0F55331100ULL;
+                uint64_t term_O = 0xFF00F0F0AACCEEFFULL & ~term_P;
+                Ownership16 own{term_P, term_O};
+                const float wt = 0.85f;
+
+                detail::OwnAuxGradAcc<kRank> acc{};
+                float gS[kRank], gQ[kRank], ggv[16][kRank];
+                (void)detail::eval_fm_ownership_aux_loss_grad<kRank>(
+                    s_cl, q_sum, v_inst, own, wt, ltbl, gw, gb, lw, lb, acc, gS, gQ, ggv);
+
+                // Smooth MSE loss matching the exact gradient in eval_fm_ownership_aux_loss_grad
+                auto eval_mse = [&](const float sc_a[kRank], const float q_a[kRank], const float vb_a[16][kRank],
+                                    const float gw_a[detail::kOwnGlobalOrbits][kHDim], const float gb_a[detail::kOwnGlobalOrbits],
+                                    const float lw_a[5][5][kHDim], const float lb_a[5][5]) -> double {
+                    double h_g[kHDim];
+                    for (int f = 0; f < kRank; ++f) {
+                        h_g[f] = sc_a[f];
+                        h_g[kRank + f] = std::clamp(0.5 * (static_cast<double>(sc_a[f]) * sc_a[f] - q_a[f]), -32.0, 32.0);
+                    }
+                    double lg = 0.0;
+                    for (int o = 0; o < detail::kOwnGlobalOrbits; ++o) {
+                        const uint64_t mask = detail::kOwnGlobalOrbitMasks[o];
+                        const double y = static_cast<double>(bb::popcount(own.final_P & mask) - bb::popcount(own.final_O & mask))
+                                       * detail::kOwnGlobalOrbitInvCnt[o];
+                        double z = gb_a[o];
+                        for (int m = 0; m < kHDim; ++m) z += gw_a[o][m] * h_g[m];
+                        const double p = std::tanh(z);
+                        lg += 0.5 * detail::kOwnGlobalOrbitWeights[o] * (p - y) * (p - y);
+                    }
+                    double ll = 0.0;
+                    for (int k = 0; k < 16; ++k) {
+                        const auto& ins = ltbl.inst[k];
+                        const int ft = static_cast<int>(ins.ft);
+                        for (int o = 0; o < static_cast<int>(ins.num_orbs); ++o) {
+                            const uint64_t mask = ins.orb_mask[o];
+                            const double y = static_cast<double>(bb::popcount(own.final_P & mask) - bb::popcount(own.final_O & mask))
+                                           * ins.inv_cnt[o];
+                            double z = lb_a[ft][o];
+                            for (int f = 0; f < kRank; ++f) z += lw_a[ft][o][f] * vb_a[k][f] + lw_a[ft][o][kRank + f] * sc_a[f];
+                            const double p = std::tanh(z);
+                            ll += 0.5 * (1.0 / 64.0) * (p - y) * (p - y);
+                        }
+                    }
+                    return static_cast<double>(wt) * (0.5 * lg + 0.5 * ll);
+                };
+
+                constexpr float eps = 1.0e-3f;
+                for (int f = 0; f < kRank; ++f) {
+                    { float p[kRank]; std::memcpy(p, s_cl, sizeof(p)); p[f] += eps; const double fp = eval_mse(p, q_sum, v_buf, gw, gb, lw, lb); p[f] -= 2.0f * eps; const double fm = eval_mse(p, q_sum, v_buf, gw, gb, lw, lb); P2C_CHECK(std::abs((fp - fm) / (2.0 * eps) - gS[f]) < 1e-3); }
+                    { float p[kRank]; std::memcpy(p, q_sum, sizeof(p)); p[f] += eps; const double fp = eval_mse(s_cl, p, v_buf, gw, gb, lw, lb); p[f] -= 2.0f * eps; const double fm = eval_mse(s_cl, p, v_buf, gw, gb, lw, lb); P2C_CHECK(std::abs((fp - fm) / (2.0 * eps) - gQ[f]) < 1e-3); }
+                }
+                for (int k = 0; k < 16; ++k) {
+                    for (int f = 0; f < kRank; f += 4) {
+                        float p[16][kRank]; std::memcpy(p, v_buf, sizeof(p));
+                        p[k][f] += eps; const double fp = eval_mse(s_cl, q_sum, p, gw, gb, lw, lb);
+                        p[k][f] -= 2.0f * eps; const double fm = eval_mse(s_cl, q_sum, p, gw, gb, lw, lb);
+                        P2C_CHECK(std::abs((fp - fm) / (2.0 * eps) - ggv[k][f]) < 1e-3);
+                    }
+                }
+                for (int o = 0; o < detail::kOwnGlobalOrbits; ++o) {
+                    { float p[detail::kOwnGlobalOrbits]; std::memcpy(p, gb, sizeof(p)); p[o] += eps; const double fp = eval_mse(s_cl, q_sum, v_buf, gw, p, lw, lb); p[o] -= 2.0f * eps; const double fm = eval_mse(s_cl, q_sum, v_buf, gw, p, lw, lb); P2C_CHECK(std::abs((fp - fm) / (2.0 * eps) - acc.d_gb[o]) < 1e-3); }
+                    for (int m = 0; m < kHDim; m += 5) {
+                        float p[detail::kOwnGlobalOrbits][kHDim]; std::memcpy(p, gw, sizeof(p));
+                        p[o][m] += eps; const double fp = eval_mse(s_cl, q_sum, v_buf, p, gb, lw, lb);
+                        p[o][m] -= 2.0f * eps; const double fm = eval_mse(s_cl, q_sum, v_buf, p, gb, lw, lb);
+                        P2C_CHECK(std::abs((fp - fm) / (2.0 * eps) - acc.d_gw[o][m]) < 1e-3);
+                    }
+                }
+                for (int ft = 0; ft < 5; ++ft) {
+                    for (int o = 0; o < detail::kOwnLocalNumOrbs[ft]; ++o) {
+                        { float p[5][5]; std::memcpy(p, lb, sizeof(p)); p[ft][o] += eps; const double fp = eval_mse(s_cl, q_sum, v_buf, gw, gb, lw, p); p[ft][o] -= 2.0f * eps; const double fm = eval_mse(s_cl, q_sum, v_buf, gw, gb, lw, p); P2C_CHECK(std::abs((fp - fm) / (2.0 * eps) - acc.d_lb[ft][o]) < 1e-3); }
+                        for (int m = 0; m < kHDim; m += 7) {
+                            float p[5][5][kHDim]; std::memcpy(p, lw, sizeof(p));
+                            p[ft][o][m] += eps; const double fp = eval_mse(s_cl, q_sum, v_buf, gw, gb, p, lb);
+                            p[ft][o][m] -= 2.0f * eps; const double fm = eval_mse(s_cl, q_sum, v_buf, gw, gb, p, lb);
+                            P2C_CHECK(std::abs((fp - fm) / (2.0 * eps) - acc.d_lw[ft][o][m]) < 1e-3);
+                        }
+                    }
+                }
+
+                // D4 8-symmetry invariance check using canonical 8-cell embeddings
+                if constexpr (kRank == 16) {
+                    const auto& c8 = p2c::eval::P2CoreV3Eval::fm_canon8_tables();
+                    std::array<std::vector<std::array<float, kRank>>, 5> emb_tbl;
+                    for (int ft = 0; ft < 5; ++ft) {
+                        emb_tbl[static_cast<size_t>(ft)].assign(6561, {});
+                        for (int s = 0; s < 6561; ++s) {
+                            const uint16_t c = c8[static_cast<size_t>(ft)][static_cast<size_t>(s)];
+                            if (c == s) {
+                                for (int f = 0; f < kRank; ++f) emb_tbl[static_cast<size_t>(ft)][static_cast<size_t>(s)][f] = randf(-0.2, 0.2);
+                            }
+                        }
+                        for (int s = 0; s < 6561; ++s) {
+                            const uint16_t c = c8[static_cast<size_t>(ft)][static_cast<size_t>(s)];
+                            emb_tbl[static_cast<size_t>(ft)][static_cast<size_t>(s)] = emb_tbl[static_cast<size_t>(ft)][static_cast<size_t>(c)];
+                        }
+                    }
+                    const uint64_t bP = 0x0000182408000000ULL, bO = 0x0000001830000000ULL;
+                    auto eval_board_own = [&](uint64_t P, uint64_t O, Ownership16 o_in) -> double {
+                        uint16_t eff[p2c::eval::P2CoreV3Eval::kNumPatterns];
+                        p2c::eval::P2CoreV3Eval::extract_indices(P, O, eff);
+                        const float* vi[16];
+                        int kk = 0;
+                        for (int p = 0;  p < 4;  ++p) vi[kk++] = emb_tbl[0][p2c::eval::P2CoreV3Eval::fast_mod_6561(eff[p])].data();
+                        for (int p = 12; p < 16; ++p) vi[kk++] = emb_tbl[1][p2c::eval::P2CoreV3Eval::fast_mod_6561(eff[p])].data();
+                        for (int p = 32; p < 36; ++p) vi[kk++] = emb_tbl[2][p2c::eval::P2CoreV3Eval::fast_mod_6561(eff[p])].data();
+                        for (int p = 44; p < 46; ++p) vi[kk++] = emb_tbl[3][p2c::eval::P2CoreV3Eval::fast_mod_6561(eff[p])].data();
+                        for (int p = 46; p < 48; ++p) vi[kk++] = emb_tbl[4][eff[p]].data();
+                        float S[kRank]{}, Q[kRank]{};
+                        for (int k = 0; k < 16; ++k) {
+                            for (int f = 0; f < kRank; ++f) { S[f] += vi[k][f]; Q[f] += vi[k][f] * vi[k][f]; }
+                        }
+                        detail::OwnAuxGradAcc<kRank> dacc{};
+                        float dS[kRank], dQ[kRank], dgv[16][kRank];
+                        return detail::eval_fm_ownership_aux_loss_grad<kRank>(
+                            S, Q, vi, o_in, 0.0f, ltbl, gw, gb, lw, lb, dacc, dS, dQ, dgv);
+                    };
+                    const double ref_m = eval_board_own(bP, bO, own);
+                    for (int sym = 1; sym < 8; ++sym) {
+                        const uint64_t tP = p2c::eval::transform_bb(bP, sym);
+                        const uint64_t tO = p2c::eval::transform_bb(bO, sym);
+                        const Ownership16 town{p2c::eval::transform_bb(own.final_P, sym), p2c::eval::transform_bb(own.final_O, sym)};
+                        P2C_CHECK(std::abs(eval_board_own(tP, tO, town) - ref_m) < 1e-5);
+                    }
+                }
+            };
+            check_own_grads(std::integral_constant<int, 16>{});
+            check_own_grads(std::integral_constant<int, 8>{});
+
+            // 3. run_selfplay_dcr() ownership recording smoke
+            {
+                const std::string sp_ring = "/tmp/p2c_test_e31_sp.ring";
+                const std::string sp_own  = sp_ring + ".own";
+                std::remove(sp_ring.c_str());
+                std::remove(sp_own.c_str());
+                MmapRingBufferV2 sr;
+                P2C_CHECK(sr.open(sp_ring, 4096ULL, true, false, true));
+                DcrSelfPlayConfig dcfg{};
+                dcfg.num_threads          = 2;
+                dcfg.num_games            = 6;
+                dcfg.tt_mb_per_thread     = 4;
+                dcfg.d_fast               = 2;
+                dcfg.d_deep               = 3;
+                dcfg.eg_anchor_empties    = 6;
+                dcfg.deviate_prob         = 0.35f;
+                dcfg.record_ownership     = true;
+                dcfg.seed                 = 0xE315E1F0ULL;
+                p2c::eval::NullEval nev;
+                const auto st = run_selfplay_dcr(nev, {}, nullptr, sr, nullptr, dcfg);
+                sr.sync();
+                P2C_CHECK(st.own_samples > 0u);
+                P2C_CHECK(sr.has_ownership());
+                uint64_t seen_valid = 0u;
+                for (uint64_t i = 0; i < sr.size(); ++i) {
+                    const Sample32& s = sr.at_logical(i);
+                    const Ownership16 o = sr.ownership_at_logical(i);
+                    if (o.valid()) {
+                        P2C_CHECK((o.final_P & o.final_O) == 0ULL && (o.final_P | o.final_O) != 0ULL);
+                        P2C_CHECK((s.flags & p2c::S32_OFFPOLICY_TRUNC) == 0u);
+                        ++seen_valid;
+                    }
+                }
+                P2C_CHECK(seen_valid == st.own_samples);
+                sr.close();
+                std::remove(sp_ring.c_str());
+                std::remove(sp_own.c_str());
+            }
+
+            // 4. E2E train_from_ring_v2 (5-ring extra3 + Ownership aux head) 1T==4T exact & HL=0 guard
+            {
+                const std::string rp1   = "/tmp/p2c_test_e31_p1.ring";
+                const std::string rp3   = "/tmp/p2c_test_e31_e3.ring";
+                const std::string out1  = "/tmp/p2c_test_e31_1t.p2z";
+                const std::string out4  = "/tmp/p2c_test_e31_4t.p2z";
+                const std::string out0  = "/tmp/p2c_test_e31_w0.p2z";
+                const std::string outhl = "/tmp/p2c_test_e31_hl0.p2z";
+                std::remove(rp1.c_str()); std::remove((rp1 + ".own").c_str());
+                std::remove(rp3.c_str()); std::remove((rp3 + ".own").c_str());
+
+                std::mt19937_64 rng_e(0xE31E2E01ULL);
+                auto gen_ring = [&](const std::string& p, int n, bool with_own) {
+                    MmapRingBufferV2 r;
+                    P2C_CHECK(r.open(p, 2048ULL, true, false, with_own));
+                    std::vector<Sample32> ss;
+                    std::vector<Ownership16> oo;
+                    for (int i = 0; i < n; ++i) {
+                        Board b = Board::initial();
+                        const int steps = static_cast<int>(rng_e() % 42ULL);
+                        for (int k = 0; k < steps; ++k) {
+                            const uint64_t m = bb::get_moves(b.P, b.O);
+                            if (m == 0ULL) {
+                                if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                                b = apply_pass(b);
+                                continue;
+                            }
+                            int cands[64], nc = 0;
+                            uint64_t tmp = m;
+                            while (tmp) { cands[nc++] = bb::ctz(tmp); tmp &= (tmp - 1ULL); }
+                            const int sq = cands[rng_e() % static_cast<uint64_t>(nc)];
+                            b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                        }
+                        Sample32 s{};
+                        s.P = b.P; s.O = b.O;
+                        s.ply = static_cast<uint8_t>(std::clamp(bb::popcount(b.P | b.O) - 4, 0, 59));
+                        s.weight_q8 = 255u;
+                        const double diff = static_cast<double>(bb::popcount(b.P) - bb::popcount(b.O)) * 1.3;
+                        s.root_q_q8 = static_cast<int16_t>(std::clamp<int32_t>(static_cast<int32_t>(std::lround(diff * 256.0)), -32767, 32767));
+                        s.leaf_val_q8 = s.root_q_q8;
+                        ss.push_back(s);
+                        if (with_own) {
+                            const uint64_t tP = b.P | (rng_e() & ~(b.P | b.O));
+                            const uint64_t tO = ~(tP);
+                            oo.push_back(Ownership16{tP, tO});
+                        }
+                    }
+                    r.append_samples(ss, {}, with_own ? &oo : nullptr);
+                    r.sync();
+                    r.close();
+                };
+                gen_ring(rp1, 700, true);
+                gen_ring(rp3, 250, true);
+
+                MmapRingBufferV2 r1, r3;
+                P2C_CHECK(r1.open(rp1, 0ULL, false, true));
+                P2C_CHECK(r3.open(rp3, 0ULL, false, true));
+                P2C_CHECK(r1.has_ownership() && r3.has_ownership());
+
+                auto read_all = [](const std::string& p) {
+                    std::ifstream ifs(p, std::ios::binary);
+                    return std::vector<char>((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                };
+
+                P2CoreTrainConfig tcfg{};
+                tcfg.num_stages      = 22;
+                tcfg.phase1_epochs   = 2;
+                tcfg.batch_size      = 128;
+                tcfg.train_nl_head   = false;
+                tcfg.enable_qat      = true;
+                tcfg.qat_epochs      = 1;
+                tcfg.train_sigma     = false;
+                tcfg.train_folded_fm = true;
+                tcfg.fm_rank         = 16;
+                tcfg.fm_epochs       = 2;
+                tcfg.fm_hl_weight    = 0.15f;
+                tcfg.fm_joint_epochs = 1;
+                tcfg.fm_own_weight   = 0.25f;
+                tcfg.extra3_weight   = 0.80f;
+                tcfg.seed            = 0xE31E2E02ULL;
+
+                tcfg.num_threads = 1;
+                const auto rep1 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(r1, out1, tcfg, nullptr, nullptr, nullptr, &r3);
+                tcfg.num_threads = 4;
+                const auto rep4 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(r1, out4, tcfg, nullptr, nullptr, nullptr, &r3);
+                P2C_CHECK(rep1.saved && rep4.saved);
+                P2C_CHECK(rep1.own_sample_count > 0u);
+                P2C_CHECK(rep1.fm_own_val_mae > 0.0 && rep1.fm_own_val_mae < 2.0);
+                P2C_CHECK(rep1.quant_rms_discs < 0.25);
+                const auto b1 = read_all(out1);
+                const auto b4 = read_all(out4);
+                P2C_CHECK(!b1.empty() && b1 == b4);
+
+                // Diff vs fm_own_weight = 0.0f
+                tcfg.fm_own_weight = 0.0f;
+                tcfg.num_threads   = 1;
+                const auto rep0 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(r1, out0, tcfg, nullptr, nullptr, nullptr, &r3);
+                P2C_CHECK(rep0.saved);
+                const auto b0 = read_all(out0);
+                P2C_CHECK(!b0.empty() && b0 != b1);
+
+                // HL=0 + Own=0.25 must still update S/Q/v_inst and differ from HL=0 + Own=0
+                tcfg.fm_hl_weight  = 0.0f;
+                tcfg.fm_own_weight = 0.25f;
+                const auto rephl = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(r1, outhl, tcfg, nullptr, nullptr, nullptr, &r3);
+                tcfg.fm_own_weight = 0.0f;
+                const auto rephl0 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(r1, out0, tcfg, nullptr, nullptr, nullptr, &r3);
+                P2C_CHECK(rephl.saved && rephl0.saved);
+                P2C_CHECK(read_all(outhl) != read_all(out0));
+
+                // D4 8-symmetry on exported weights
+                auto w_ld = std::make_shared<p2c::eval::P2CoreV3Eval::Weights>();
+                P2C_CHECK(w_ld->load(out1));
+                p2c::eval::P2CoreV3Eval ev(w_ld, true, false);
+                const Board tb = Board::initial();
+                const int16_t rs = ev.evaluate_stateless(tb.P, tb.O, 0).score;
+                for (int sym = 0; sym < 8; ++sym) {
+                    P2C_CHECK(ev.evaluate_stateless(p2c::eval::transform_bb(tb.P, sym), p2c::eval::transform_bb(tb.O, sym), 0).score == rs);
+                }
+
+                r1.close(); r3.close();
+                std::remove(rp1.c_str()); std::remove((rp1 + ".own").c_str());
+                std::remove(rp3.c_str()); std::remove((rp3 + ".own").c_str());
+                std::remove(out1.c_str()); std::remove(out4.c_str());
+                std::remove(out0.c_str()); std::remove(outhl.c_str());
+                std::printf("[PASS] Phase E31 .own sidecar, Dual Ownership aux head & 5-ring extra3 (1T==4T exact, numgrad+D4, ownValMAE=%.3f, QuantRMS=%.4f)\n",
+                            rep1.fm_own_val_mae, rep1.quant_rms_discs);
+            }
+        }
     }
     std::printf("All test_train CI checks PASSED!\n");
     return 0;

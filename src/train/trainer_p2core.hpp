@@ -101,6 +101,10 @@ struct P2CoreTrainConfig {
     uint64_t extra2_tail_window   = 0ULL;
     float    extra2_weight        = 1.0f;
     bool     extra2_skip_d4_leaves = false;
+    // Phase E31: 3rd extra ring (5-ring integration)
+    uint64_t extra3_tail_window   = 0ULL;
+    float    extra3_weight        = 1.0f;
+    bool     extra3_skip_d4_leaves = false;
     bool     no_d4_leaf_boost     = false;
     // Phase E17: opening DAG ring integration
     float    dag_weight           = 1.0f;
@@ -143,6 +147,8 @@ struct P2CoreTrainConfig {
     // Phase E30-B: Stage-modulated Pairwise Bilinear (gamma) + Linear (beta) + Joint PairRank
     bool     fm_v2_head            = false;
     float    fm_joint_pair_weight  = 0.30f;   // PairRank loss weight during Phase 2.5 Joint FT (0 = off)
+    // Phase E31: D4-equivariant Dual Ownership Auxiliary Head (Global 10-orbit + Local 64-target, 0 ns inference)
+    float    fm_own_weight         = 0.0f;    // 0 = disabled (exact backward compatibility); recommended 0.25f
     uint64_t seed                 = 0xC0DE6401ULL;
 };
 
@@ -208,6 +214,8 @@ struct P2CorePipelineReport {
     double          fm_joint_val_mae_discs = 0.0; // Val MAE right after Phase 2.5 (0 if skipped)
     double          eval_jitter_discs      = 0.0; // Final quantized 1-ply eval jitter (ply 12..41, discs)
     double          eval_jitter_eg19_26    = 0.0; // Final quantized 1-ply eval jitter (19..26e / ply 34..41)
+    uint64_t        own_sample_count       = 0;   // Valid ownership samples in merged rings
+    double          fm_own_val_mae         = 0.0; // Post-FM/Joint val ownership MAE (in [0, 2], 0 if disabled)
 };
 
 namespace detail {
@@ -359,6 +367,213 @@ inline void eval_fm_v2_loss_and_grads(const float v_sum[Rank],
         }
     }
     out_fm = 0.5f * y_a + y_g + y_b;
+}
+
+// Phase E31: D4-equivariant Dual Ownership Auxiliary Head (Global 10-orbit + Local 16-inst/64-orbit)
+static constexpr int kOwnGlobalOrbits = 10;
+static constexpr uint64_t kOwnGlobalOrbitMasks[kOwnGlobalOrbits] = {
+    0x8100000000000081ULL, 0x4281000000008142ULL, 0x2400810000810024ULL,
+    0x1800008181000018ULL, 0x0042000000004200ULL, 0x0024420000422400ULL,
+    0x0018004242001800ULL, 0x0000240000240000ULL, 0x0000182424180000ULL,
+    0x0000001818000000ULL
+};
+static constexpr float kOwnGlobalOrbitWeights[kOwnGlobalOrbits] = {
+    4.0f/64.0f, 8.0f/64.0f, 8.0f/64.0f, 8.0f/64.0f, 4.0f/64.0f,
+    8.0f/64.0f, 8.0f/64.0f, 4.0f/64.0f, 8.0f/64.0f, 4.0f/64.0f
+};
+static constexpr float kOwnGlobalOrbitInvCnt[kOwnGlobalOrbits] = {
+    1.0f/4.0f, 1.0f/8.0f, 1.0f/8.0f, 1.0f/8.0f, 1.0f/4.0f,
+    1.0f/8.0f, 1.0f/8.0f, 1.0f/4.0f, 1.0f/8.0f, 1.0f/4.0f
+};
+static constexpr int kOwnLocalNumOrbs[5] = {4, 5, 4, 4, 2};
+
+struct OwnLocalTable {
+    struct Inst {
+        uint8_t  ft = 0u;
+        uint8_t  num_orbs = 0u;
+        uint64_t orb_mask[5]{};
+        float    inv_cnt[5]{};
+    };
+    Inst inst[16]{};
+};
+
+inline const OwnLocalTable& own_local_table() noexcept {
+    static const OwnLocalTable lt = []() {
+        OwnLocalTable t{};
+        // Explicitly use P2CoreV3Eval::tables() so V1/V2 trainer instantiations compile cleanly.
+        const auto& v3t = p2c::eval::P2CoreV3Eval::tables();
+        static constexpr int kPatIds[16] = {
+            0, 1, 2, 3,
+            12, 13, 14, 15,
+            32, 33, 34, 35,
+            44, 45,
+            46, 47
+        };
+        static constexpr uint8_t kFtIds[16] = {
+            0, 0, 0, 0,
+            1, 1, 1, 1,
+            2, 2, 2, 2,
+            3, 3,
+            4, 4
+        };
+        for (int k = 0; k < 16; ++k) {
+            const auto& pd = v3t.pats[static_cast<size_t>(kPatIds[k])];
+            const uint8_t ft = kFtIds[k];
+            auto& dst = t.inst[k];
+            dst.ft = ft;
+            dst.num_orbs = static_cast<uint8_t>(kOwnLocalNumOrbs[ft]);
+            auto add_orb = [&](int oid, std::initializer_list<int> idxs) {
+                uint64_t m = 0ULL;
+                for (int ci : idxs) m |= (1ULL << pd.cells[ci]);
+                dst.orb_mask[oid] = m;
+                dst.inv_cnt[oid] = 1.0f / static_cast<float>(bb::popcount(m));
+            };
+            if (ft == 1u) {
+                add_orb(0, {0});
+                add_orb(1, {1, 3});
+                add_orb(2, {2, 6});
+                add_orb(3, {4});
+                add_orb(4, {5, 7});
+            } else if (ft == 4u) {
+                add_orb(0, {0, 1, 6, 7});
+                add_orb(1, {2, 3, 4, 5});
+            } else {
+                add_orb(0, {0, 7});
+                add_orb(1, {1, 6});
+                add_orb(2, {2, 5});
+                add_orb(3, {3, 4});
+            }
+        }
+        return t;
+    }();
+    return lt;
+}
+
+template <int Rank>
+struct OwnAuxGradAcc {
+    double d_gw[kOwnGlobalOrbits][2 * Rank]{};
+    double d_gb[kOwnGlobalOrbits]{};
+    double d_lw[5][5][2 * Rank]{};
+    double d_lb[5][5]{};
+    bool   any = false;
+
+    void clear() noexcept {
+        if (!any) return;
+        for (int o = 0; o < kOwnGlobalOrbits; ++o) {
+            d_gb[o] = 0.0;
+            for (int m = 0; m < 2 * Rank; ++m) d_gw[o][m] = 0.0;
+        }
+        for (int ft = 0; ft < 5; ++ft) {
+            for (int o = 0; o < 5; ++o) {
+                d_lb[ft][o] = 0.0;
+                for (int m = 0; m < 2 * Rank; ++m) d_lw[ft][o][m] = 0.0;
+            }
+        }
+        any = false;
+    }
+};
+
+template <int Rank>
+inline double eval_fm_ownership_aux_loss_grad(const float s_clamped[Rank],
+                                              const float q_sum[Rank],
+                                              const float* v_inst[16],
+                                              const Ownership16& own,
+                                              float weight,
+                                              const OwnLocalTable& ltbl,
+                                              const float own_gw[kOwnGlobalOrbits][2 * Rank],
+                                              const float own_gb[kOwnGlobalOrbits],
+                                              const float own_lw[5][5][2 * Rank],
+                                              const float own_lb[5][5],
+                                              OwnAuxGradAcc<Rank>& acc,
+                                              float out_own_S[Rank],
+                                              float out_own_Q[Rank],
+                                              float out_own_gv[16][Rank]) noexcept {
+    constexpr int kHDim = 2 * Rank;
+    for (int f = 0; f < Rank; ++f) {
+        out_own_S[f] = 0.0f;
+        out_own_Q[f] = 0.0f;
+    }
+    for (int k = 0; k < 16; ++k) {
+        for (int f = 0; f < Rank; ++f) out_own_gv[k][f] = 0.0f;
+    }
+
+    const bool do_grad = (weight > 0.0f);
+    // Global 10-Orbit head
+    float h_g[kHDim];
+    bool d_in_rng[Rank];
+    for (int f = 0; f < Rank; ++f) {
+        h_g[f] = s_clamped[f];
+        const float raw_d = 0.5f * (s_clamped[f] * s_clamped[f] - q_sum[f]);
+        d_in_rng[f] = (raw_d > -32.0f && raw_d < 32.0f);
+        h_g[Rank + f] = std::clamp(raw_d, -32.0f, 32.0f);
+    }
+    const float w_g = 0.5f * weight;
+    float dh_g[kHDim]{};
+    double g_mae = 0.0;
+    for (int o = 0; o < kOwnGlobalOrbits; ++o) {
+        const uint64_t mask = kOwnGlobalOrbitMasks[o];
+        const float y = static_cast<float>(bb::popcount(own.final_P & mask) - bb::popcount(own.final_O & mask))
+                      * kOwnGlobalOrbitInvCnt[o];
+        float z = own_gb[o];
+        for (int m = 0; m < kHDim; ++m) z += own_gw[o][m] * h_g[m];
+        const float p = std::tanh(z);
+        g_mae += static_cast<double>(kOwnGlobalOrbitWeights[o]) * std::abs(static_cast<double>(p - y));
+        if (do_grad) {
+            const float dl = w_g * kOwnGlobalOrbitWeights[o] * (p - y) * (1.0f - p * p);
+            acc.d_gb[o] += static_cast<double>(dl);
+            for (int m = 0; m < kHDim; ++m) {
+                acc.d_gw[o][m] += static_cast<double>(dl * h_g[m]);
+                dh_g[m] += dl * own_gw[o][m];
+            }
+        }
+    }
+    if (do_grad) {
+        acc.any = true;
+        for (int f = 0; f < Rank; ++f) {
+            out_own_S[f] += dh_g[f] + (d_in_rng[f] ? (dh_g[Rank + f] * s_clamped[f]) : 0.0f);
+            out_own_Q[f] += d_in_rng[f] ? (-0.5f * dh_g[Rank + f]) : 0.0f;
+        }
+    }
+
+    // Local 16-Instance (64 total spatial orbits) head
+    const float w_l = 0.5f * weight * (1.0f / 64.0f);
+    double l_mae_sum = 0.0;
+    for (int k = 0; k < 16; ++k) {
+        const auto& ins = ltbl.inst[k];
+        const int ft = static_cast<int>(ins.ft);
+        const int no = static_cast<int>(ins.num_orbs);
+        const float* vk = v_inst[k];
+        float h_k[kHDim];
+        for (int f = 0; f < Rank; ++f) {
+            h_k[f]        = vk[f];
+            h_k[Rank + f] = s_clamped[f];
+        }
+        float dh_k[kHDim]{};
+        for (int o = 0; o < no; ++o) {
+            const uint64_t mask = ins.orb_mask[o];
+            const float y = static_cast<float>(bb::popcount(own.final_P & mask) - bb::popcount(own.final_O & mask))
+                          * ins.inv_cnt[o];
+            float z = own_lb[ft][o];
+            for (int m = 0; m < kHDim; ++m) z += own_lw[ft][o][m] * h_k[m];
+            const float p = std::tanh(z);
+            l_mae_sum += std::abs(static_cast<double>(p - y));
+            if (do_grad) {
+                const float dl = w_l * (p - y) * (1.0f - p * p);
+                acc.d_lb[ft][o] += static_cast<double>(dl);
+                for (int m = 0; m < kHDim; ++m) {
+                    acc.d_lw[ft][o][m] += static_cast<double>(dl * h_k[m]);
+                    dh_k[m] += dl * own_lw[ft][o][m];
+                }
+            }
+        }
+        if (do_grad) {
+            for (int f = 0; f < Rank; ++f) {
+                out_own_gv[k][f] += dh_k[f];
+                out_own_S[f]     += dh_k[Rank + f];
+            }
+        }
+    }
+    return 0.5 * g_mae + 0.5 * (l_mae_sum * (1.0 / 64.0));
 }
 
 struct EvalJitterPos {
@@ -1339,7 +1554,8 @@ public:
                                             const P2CoreTrainConfig& cfg,
                                             const MmapRingBufferV2* extra_ring = nullptr,
                                             const MmapRingBufferV2* dag_ring = nullptr,
-                                            const MmapRingBufferV2* extra_ring2 = nullptr) {
+                                            const MmapRingBufferV2* extra_ring2 = nullptr,
+                                            const MmapRingBufferV2* extra_ring3 = nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
         P2CorePipelineReport rep{};
 
@@ -1356,15 +1572,29 @@ public:
         const uint64_t N2b_eff = (N2b > start2b) ? (N2b - start2b) : 0ULL;
         const uint64_t N123 = N12 + N2b_eff;
 
+        const uint64_t N2c = (extra_ring3 != nullptr) ? extra_ring3->size() : 0ULL;
+        const uint64_t start2c = (N2c > 0ULL && cfg.extra3_tail_window > 0ULL && N2c > cfg.extra3_tail_window)
+            ? (N2c - cfg.extra3_tail_window) : 0ULL;
+        const uint64_t N2c_eff = (N2c > start2c) ? (N2c - start2c) : 0ULL;
+        const uint64_t N1234 = N123 + N2c_eff;
+
         const uint64_t N3 = (dag_ring != nullptr) ? dag_ring->size() : 0ULL;
-        const uint64_t total_n = N123 + N3;
+        const uint64_t total_n = N1234 + N3;
         if (total_n < 16ULL) return rep;
 
         auto at_merged = [&](uint64_t gidx) -> const Sample32& {
-            if (gidx < N1)   return ring.at_logical(gidx);
-            if (gidx < N12)  return extra_ring->at_logical(start2 + (gidx - N1));
-            if (gidx < N123) return extra_ring2->at_logical(start2b + (gidx - N12));
-            return dag_ring->at_logical(gidx - N123);
+            if (gidx < N1)    return ring.at_logical(gidx);
+            if (gidx < N12)   return extra_ring->at_logical(start2 + (gidx - N1));
+            if (gidx < N123)  return extra_ring2->at_logical(start2b + (gidx - N12));
+            if (gidx < N1234) return extra_ring3->at_logical(start2c + (gidx - N123));
+            return dag_ring->at_logical(gidx - N1234);
+        };
+        auto ownership_at_merged = [&](uint64_t gidx) noexcept -> Ownership16 {
+            if (gidx < N1)    return ring.ownership_at_logical(gidx);
+            if (gidx < N12)   return extra_ring->ownership_at_logical(start2 + (gidx - N1));
+            if (gidx < N123)  return extra_ring2->ownership_at_logical(start2b + (gidx - N12));
+            if (gidx < N1234) return extra_ring3->ownership_at_logical(start2c + (gidx - N123));
+            return dag_ring->ownership_at_logical(gidx - N1234);
         };
         auto is_extra_idx = [&](uint64_t gidx) noexcept -> bool {
             return gidx >= N1 && gidx < N12;
@@ -1372,8 +1602,11 @@ public:
         auto is_extra2_idx = [&](uint64_t gidx) noexcept -> bool {
             return gidx >= N12 && gidx < N123;
         };
+        auto is_extra3_idx = [&](uint64_t gidx) noexcept -> bool {
+            return gidx >= N123 && gidx < N1234;
+        };
         auto is_dag_idx = [&](uint64_t gidx) noexcept -> bool {
-            return gidx >= N123;
+            return gidx >= N1234;
         };
 
         // Build P2-HPF parent projection tables for all 9/10-cell pattern types (types 0..6):
@@ -1481,24 +1714,27 @@ public:
             return static_cast<float>(bs.hub_ratio) * d_hub + static_cast<float>(bs.wdl_ratio) * d_wdl;
         };
 
-        const uint64_t recent_start = (cfg.recent_window > 0 && N123 > cfg.recent_window)
-            ? (N123 - cfg.recent_window) : 0ULL;
+        const uint64_t recent_start = (cfg.recent_window > 0 && N1234 > cfg.recent_window)
+            ? (N1234 - cfg.recent_window) : 0ULL;
 
         for (uint64_t i = 0; i < total_n; ++i) {
             const Sample32& s = at_merged(i);
             if (s.weight_q8 == 0u || (s.P == 0ULL && s.O == 0ULL)) continue;
             const bool from_extra  = is_extra_idx(i);
             const bool from_extra2 = is_extra2_idx(i);
+            const bool from_extra3 = is_extra3_idx(i);
             const bool from_dag    = is_dag_idx(i);
             const uint64_t phys = from_dag
-                ? dag_ring->logical_to_physical(i - N123)
-                : (from_extra2
-                    ? extra_ring2->logical_to_physical(start2b + (i - N12))
-                    : (from_extra
-                        ? extra_ring->logical_to_physical(start2 + (i - N1))
-                        : ring.logical_to_physical(i)));
-            const uint64_t ring_base = from_dag ? N123 : (from_extra2 ? N12 : (from_extra ? N1 : 0ULL));
-            const uint64_t ring_end  = from_dag ? total_n : (from_extra2 ? N123 : (from_extra ? N12 : N1));
+                ? dag_ring->logical_to_physical(i - N1234)
+                : (from_extra3
+                    ? extra_ring3->logical_to_physical(start2c + (i - N123))
+                    : (from_extra2
+                        ? extra_ring2->logical_to_physical(start2b + (i - N12))
+                        : (from_extra
+                            ? extra_ring->logical_to_physical(start2 + (i - N1))
+                            : ring.logical_to_physical(i))));
+            const uint64_t ring_base = from_dag ? N1234 : (from_extra3 ? N123 : (from_extra2 ? N12 : (from_extra ? N1 : 0ULL)));
+            const uint64_t ring_end  = from_dag ? total_n : (from_extra3 ? N1234 : (from_extra2 ? N123 : (from_extra ? N12 : N1)));
             const bool has_prev_in_ring = (i > ring_base);
             const bool has_next_in_ring = (i + 1ULL < ring_end);
 
@@ -1522,8 +1758,10 @@ public:
                                          static_cast<int>(s.ply) < cfg.dag_replace_ply);
             const bool skip_single = (from_extra && cfg.extra_skip_d4_leaves && ((s.flags & S32_IS_LEAF_RESEARCH) != 0u)) ||
                                      (from_extra2 && cfg.extra2_skip_d4_leaves && ((s.flags & S32_IS_LEAF_RESEARCH) != 0u)) ||
+                                     (from_extra3 && cfg.extra3_skip_d4_leaves && ((s.flags & S32_IS_LEAF_RESEARCH) != 0u)) ||
                                      (!is_val && replace_by_dag);
             if (!skip_single) {
+                if (ownership_at_merged(i).valid()) ++rep.own_sample_count;
                 if (is_val) {
                     val_idx.push_back(i);
                 } else {
@@ -1545,7 +1783,7 @@ public:
                 }
             }
         }
-        std::printf("TrainP2CoreData: primary=%llu extra=%llu (skip_d4=%d extra_w=%.2f) extra2=%llu (skip_d4=%d extra2_w=%.2f) dag=%llu (dag_w=%.2f replace_ply=%d) train=%llu val=%llu pairs=%llu\n",
+        std::printf("TrainP2CoreData: primary=%llu extra=%llu (skip_d4=%d extra_w=%.2f) extra2=%llu (skip_d4=%d extra2_w=%.2f) extra3=%llu (skip_d4=%d extra3_w=%.2f) dag=%llu (dag_w=%.2f replace_ply=%d) train=%llu val=%llu pairs=%llu own=%llu\n",
                     static_cast<unsigned long long>(N1),
                     static_cast<unsigned long long>(N2_eff),
                     cfg.extra_skip_d4_leaves ? 1 : 0,
@@ -1553,12 +1791,16 @@ public:
                     static_cast<unsigned long long>(N2b_eff),
                     cfg.extra2_skip_d4_leaves ? 1 : 0,
                     static_cast<double>(cfg.extra2_weight),
+                    static_cast<unsigned long long>(N2c_eff),
+                    cfg.extra3_skip_d4_leaves ? 1 : 0,
+                    static_cast<double>(cfg.extra3_weight),
                     static_cast<unsigned long long>(N3),
                     static_cast<double>(cfg.dag_weight),
                     cfg.dag_replace_ply,
                     static_cast<unsigned long long>(train_idx.size()),
                     static_cast<unsigned long long>(val_idx.size()),
-                    static_cast<unsigned long long>(train_pairs.size() + val_pairs.size()));
+                    static_cast<unsigned long long>(train_pairs.size() + val_pairs.size()),
+                    static_cast<unsigned long long>(rep.own_sample_count));
         if (train_idx.empty() || val_idx.empty()) return rep;
         rep.train_count = train_idx.size();
         rep.val_count   = val_idx.size();
@@ -2062,6 +2304,8 @@ public:
                 wt *= static_cast<double>(cfg.extra_weight);
             } else if (is_extra2_idx(idx)) {
                 wt *= static_cast<double>(cfg.extra2_weight);
+            } else if (is_extra3_idx(idx)) {
+                wt *= static_cast<double>(cfg.extra3_weight);
             } else if (is_dag_idx(idx)) {
                 wt *= static_cast<double>(cfg.dag_weight);
             }
@@ -2255,6 +2499,7 @@ public:
                         float pw = cfg.pcg_pair_weight * ((ply >= 24 && ply <= 44) ? 1.5f : 1.0f);
                         if (is_extra_idx(idx))       pw *= cfg.extra_weight;
                         else if (is_extra2_idx(idx)) pw *= cfg.extra2_weight;
+                        else if (is_extra3_idx(idx)) pw *= cfg.extra3_weight;
                         else if (is_dag_idx(idx))    pw *= cfg.dag_weight;
                         if (is_old)                  pw *= cfg.old_weight;
                         if (pw <= 0.0f) continue;
@@ -4677,6 +4922,7 @@ public:
                             float pw = cfg.pair_weight;
                             if (is_extra_idx(idx))       pw *= cfg.extra_weight;
                             else if (is_extra2_idx(idx)) pw *= cfg.extra2_weight;
+                            else if (is_extra3_idx(idx)) pw *= cfg.extra3_weight;
                             else if (is_dag_idx(idx))    pw *= cfg.dag_weight;
                             if (is_old)                  pw *= cfg.old_weight;
                             if (pw <= 0.0f) continue;
@@ -5288,6 +5534,46 @@ public:
                     }
                 }
 
+                const bool use_own = (cfg.fm_own_weight > 0.0f && rep.own_sample_count > 0u);
+                const detail::OwnLocalTable& own_ltbl = detail::own_local_table();
+                float own_gw[detail::kOwnGlobalOrbits][kHDim]{};
+                float own_gm[detail::kOwnGlobalOrbits][kHDim]{};
+                float own_gv_m[detail::kOwnGlobalOrbits][kHDim]{};
+                float own_gb[detail::kOwnGlobalOrbits]{};
+                float own_gbm[detail::kOwnGlobalOrbits]{};
+                float own_gbv[detail::kOwnGlobalOrbits]{};
+                float own_lw[5][5][kHDim]{};
+                float own_lm[5][5][kHDim]{};
+                float own_lv[5][5][kHDim]{};
+                float own_lb[5][5]{};
+                float own_lbm[5][5]{};
+                float own_lbv[5][5]{};
+                uint32_t own_step = 0u;
+                std::vector<detail::OwnAuxGradAcc<kRank>> t_own_acc;
+                if (use_own) {
+                    t_own_acc.resize(static_cast<size_t>(n_threads));
+                    uint64_t rng_st = cfg.seed ^ 0x4F574E3634ULL;
+                    auto next_u64 = [&]() noexcept -> uint64_t {
+                        uint64_t z = (rng_st += 0x9E3779B97F4A7C15ULL);
+                        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                        return z ^ (z >> 31);
+                    };
+                    auto rand_n05 = [&]() noexcept -> float {
+                        const double u1 = std::max(1e-12, (static_cast<double>(next_u64() >> 11) + 0.5) * (1.0 / 9007199254740992.0));
+                        const double u2 = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
+                        return static_cast<float>(0.05 * std::sqrt(-2.0 * std::log(u1)) * std::cos(6.2831853071795864769 * u2));
+                    };
+                    for (int o = 0; o < detail::kOwnGlobalOrbits; ++o) {
+                        for (int m = 0; m < kHDim; ++m) own_gw[o][m] = rand_n05();
+                    }
+                    for (int ft = 0; ft < 5; ++ft) {
+                        for (int o = 0; o < detail::kOwnLocalNumOrbs[ft]; ++o) {
+                            for (int m = 0; m < kHDim; ++m) own_lw[ft][o][m] = rand_n05();
+                        }
+                    }
+                }
+
                 auto extract_fm_rows = [&](int st_id, const uint16_t eff[kNumPatterns],
                                            uint8_t dp, uint8_t par_i, uint8_t pot_i, uint8_t est_i,
                                            uint32_t out_rows[20]) noexcept {
@@ -5413,6 +5699,64 @@ public:
                             }
                         }
                     }
+
+                    if (use_own) {
+                        detail::OwnAuxGradAcc<kRank> own_sum{};
+                        for (int t = 0; t < n_threads; ++t) {
+                            const auto& oa = t_own_acc[static_cast<size_t>(t)];
+                            if (!oa.any) continue;
+                            own_sum.any = true;
+                            for (int o = 0; o < detail::kOwnGlobalOrbits; ++o) {
+                                own_sum.d_gb[o] += oa.d_gb[o];
+                                for (int m = 0; m < kHDim; ++m) own_sum.d_gw[o][m] += oa.d_gw[o][m];
+                            }
+                            for (int ft = 0; ft < 5; ++ft) {
+                                for (int o = 0; o < detail::kOwnLocalNumOrbs[ft]; ++o) {
+                                    own_sum.d_lb[ft][o] += oa.d_lb[ft][o];
+                                    for (int m = 0; m < kHDim; ++m) own_sum.d_lw[ft][o][m] += oa.d_lw[ft][o][m];
+                                }
+                            }
+                        }
+                        if (own_sum.any) {
+                            ++own_step;
+                            const float bc1_f = static_cast<float>(1.0 / (1.0 - std::pow(0.9, static_cast<double>(own_step))));
+                            const float bc2_f = static_cast<float>(1.0 / (1.0 - std::pow(0.999, static_cast<double>(own_step))));
+                            for (int o = 0; o < detail::kOwnGlobalOrbits; ++o) {
+                                const float gbb = static_cast<float>(own_sum.d_gb[o]) * inv_bn;
+                                own_gbm[o] = 0.9f * own_gbm[o] + 0.1f * gbb;
+                                own_gbv[o] = 0.999f * own_gbv[o] + 0.001f * gbb * gbb;
+                                own_gb[o]  = std::clamp(
+                                    own_gb[o] - lr_cur * (own_gbm[o] * bc1_f) / (std::sqrt(own_gbv[o] * bc2_f) + 1.0e-6f),
+                                    -16.0f, 16.0f);
+                                for (int m = 0; m < kHDim; ++m) {
+                                    const float gww = static_cast<float>(own_sum.d_gw[o][m]) * inv_bn;
+                                    own_gm[o][m]   = 0.9f * own_gm[o][m] + 0.1f * gww;
+                                    own_gv_m[o][m] = 0.999f * own_gv_m[o][m] + 0.001f * gww * gww;
+                                    const float upd = lr_cur * (own_gm[o][m] * bc1_f) / (std::sqrt(own_gv_m[o][m] * bc2_f) + 1.0e-6f)
+                                                    + lr_cur * cfg.fm_l2_reg * own_gw[o][m];
+                                    own_gw[o][m] = std::clamp(own_gw[o][m] - upd, -4.0f, 4.0f);
+                                }
+                            }
+                            for (int ft = 0; ft < 5; ++ft) {
+                                for (int o = 0; o < detail::kOwnLocalNumOrbs[ft]; ++o) {
+                                    const float gbb = static_cast<float>(own_sum.d_lb[ft][o]) * inv_bn;
+                                    own_lbm[ft][o] = 0.9f * own_lbm[ft][o] + 0.1f * gbb;
+                                    own_lbv[ft][o] = 0.999f * own_lbv[ft][o] + 0.001f * gbb * gbb;
+                                    own_lb[ft][o]  = std::clamp(
+                                        own_lb[ft][o] - lr_cur * (own_lbm[ft][o] * bc1_f) / (std::sqrt(own_lbv[ft][o] * bc2_f) + 1.0e-6f),
+                                        -16.0f, 16.0f);
+                                    for (int m = 0; m < kHDim; ++m) {
+                                        const float gww = static_cast<float>(own_sum.d_lw[ft][o][m]) * inv_bn;
+                                        own_lm[ft][o][m] = 0.9f * own_lm[ft][o][m] + 0.1f * gww;
+                                        own_lv[ft][o][m] = 0.999f * own_lv[ft][o][m] + 0.001f * gww * gww;
+                                        const float upd = lr_cur * (own_lm[ft][o][m] * bc1_f) / (std::sqrt(own_lv[ft][o][m] * bc2_f) + 1.0e-6f)
+                                                        + lr_cur * cfg.fm_l2_reg * own_lw[ft][o][m];
+                                        own_lw[ft][o][m] = std::clamp(own_lw[ft][o][m] - upd, -4.0f, 4.0f);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 };
 
                 auto forward_fm_only = [&](int st_id, const uint32_t frows[20],
@@ -5463,7 +5807,8 @@ public:
                 auto push_fm_backward = [&](std::vector<FmRowGrad>& fg_out, int st_id, const uint32_t frows[20],
                                             const float S[kRank], const float Q[kRank], const float C[kHalf],
                                             float g_val, const float* hl_S_ptr, const float* hl_Q_ptr,
-                                            float s_clamped[kRank]) {
+                                            float s_clamped[kRank],
+                                            const float (*own_gv)[kRank] = nullptr) {
                     const uint32_t r_a = row_alpha + static_cast<uint32_t>(st_id);
                     const uint32_t r_b = row_bias  + static_cast<uint32_t>(st_id);
                     float fm_out_tmp = 0.0f;
@@ -5508,6 +5853,11 @@ public:
                                 gv.g[jh + kHalf] += vj[jh]         * g_C[jh];
                             }
                         }
+                        if (own_gv != nullptr && j < 16) {
+                            for (int f = 0; f < kRank; ++f) {
+                                gv.g[f] += own_gv[j][f];
+                            }
+                        }
                         fg_out.push_back(gv);
                     }
                 };
@@ -5529,6 +5879,7 @@ public:
                             auto& hg_out = t_hl_grads[static_cast<size_t>(tid)];
                             fg_out.clear();
                             hg_out.clear();
+                            if (use_own) t_own_acc[static_cast<size_t>(tid)].clear();
                             const size_t s0 = b0 + (bn * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
                             const size_t s1 = b0 + (bn * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
                             uint16_t eff[kNumPatterns];
@@ -5559,9 +5910,8 @@ public:
                                 if ((bk == 1 && pred >= target_f) || (bk == -1 && pred <= target_f)) continue;
                                 const float g_val = wt * loss_grad_scalar(st_id, pred, target_f);
 
-                                float hl_S[kRank]{}, hl_Q[kRank]{};
-                                const float* hl_S_ptr = nullptr;
-                                const float* hl_Q_ptr = nullptr;
+                                float aux_S[kRank]{}, aux_Q[kRank]{};
+                                bool has_aux_sq = false;
                                 if (use_hl) {
                                     FmHlGrad hgr{};
                                     float out_dh[kHDim]{};
@@ -5576,15 +5926,37 @@ public:
                                         hgr.h, target_f, wt * cfg.fm_hl_weight, hl_w, hl_b, hgr.dl, out_dh);
                                     for (int f = 0; f < kRank; ++f) {
                                         const float dh_d = d_in_rng[f] ? out_dh[kRank + f] : 0.0f;
-                                        hl_S[f] = out_dh[f] + dh_d * s_clamped[f];
-                                        hl_Q[f] = -0.5f * dh_d;
+                                        aux_S[f] += out_dh[f] + dh_d * s_clamped[f];
+                                        aux_Q[f] += -0.5f * dh_d;
                                     }
-                                    hl_S_ptr = hl_S;
-                                    hl_Q_ptr = hl_Q;
+                                    has_aux_sq = true;
                                     hg_out.push_back(hgr);
                                 }
+                                float own_gv[16][kRank];
+                                const float (*own_gv_ptr)[kRank] = nullptr;
+                                if (use_own) {
+                                    const Ownership16 own = ownership_at_merged(gidx);
+                                    if (own.valid()) {
+                                        const float* v_inst[16];
+                                        for (int k = 0; k < 16; ++k) v_inst[k] = fm_rows[frows[k]].w;
+                                        float own_S[kRank], own_Q[kRank];
+                                        (void)detail::eval_fm_ownership_aux_loss_grad<kRank>(
+                                            s_clamped, Q, v_inst, own, wt * cfg.fm_own_weight, own_ltbl,
+                                            own_gw, own_gb, own_lw, own_lb, t_own_acc[static_cast<size_t>(tid)],
+                                            own_S, own_Q, own_gv);
+                                        for (int f = 0; f < kRank; ++f) {
+                                            aux_S[f] += own_S[f];
+                                            aux_Q[f] += own_Q[f];
+                                        }
+                                        has_aux_sq = true;
+                                        own_gv_ptr = own_gv;
+                                    }
+                                }
 
-                                push_fm_backward(fg_out, st_id, frows, S, Q, C, g_val, hl_S_ptr, hl_Q_ptr, s_clamped);
+                                push_fm_backward(fg_out, st_id, frows, S, Q, C, g_val,
+                                                 has_aux_sq ? aux_S : nullptr,
+                                                 has_aux_sq ? aux_Q : nullptr,
+                                                 s_clamped, own_gv_ptr);
                             }
                         });
 
@@ -5754,6 +6126,7 @@ public:
                                 auto& hg_out = t_hl_grads[static_cast<size_t>(tid)];
                                 fg_out.clear();
                                 hg_out.clear();
+                                if (use_own) t_own_acc[static_cast<size_t>(tid)].clear();
                                 auto& jg_st = t_jlin_grads[static_cast<size_t>(tid)];
                                 for (int st = 0; st < n_stages; ++st) jg_st[static_cast<size_t>(st)].clear();
                                 if (do_jpair) {
@@ -5791,9 +6164,8 @@ public:
                                     if ((bk == 1 && pred >= target_f) || (bk == -1 && pred <= target_f)) continue;
                                     const float g_val = wt * loss_grad_scalar(st_id, pred, target_f);
 
-                                    float hl_S[kRank]{}, hl_Q[kRank]{};
-                                    const float* hl_S_ptr = nullptr;
-                                    const float* hl_Q_ptr = nullptr;
+                                    float aux_S[kRank]{}, aux_Q[kRank]{};
+                                    bool has_aux_sq = false;
                                     if (use_hl) {
                                         FmHlGrad hgr{};
                                         float out_dh[kHDim]{};
@@ -5808,15 +6180,37 @@ public:
                                             hgr.h, target_f, wt * cfg.fm_hl_weight, hl_w, hl_b, hgr.dl, out_dh);
                                         for (int f = 0; f < kRank; ++f) {
                                             const float dh_d = d_in_rng[f] ? out_dh[kRank + f] : 0.0f;
-                                            hl_S[f] = out_dh[f] + dh_d * s_clamped[f];
-                                            hl_Q[f] = -0.5f * dh_d;
+                                            aux_S[f] += out_dh[f] + dh_d * s_clamped[f];
+                                            aux_Q[f] += -0.5f * dh_d;
                                         }
-                                        hl_S_ptr = hl_S;
-                                        hl_Q_ptr = hl_Q;
+                                        has_aux_sq = true;
                                         hg_out.push_back(hgr);
                                     }
+                                    float own_gv[16][kRank];
+                                    const float (*own_gv_ptr)[kRank] = nullptr;
+                                    if (use_own) {
+                                        const Ownership16 own = ownership_at_merged(gidx);
+                                        if (own.valid()) {
+                                            const float* v_inst[16];
+                                            for (int k = 0; k < 16; ++k) v_inst[k] = fm_rows[frows[k]].w;
+                                            float own_S[kRank], own_Q[kRank];
+                                            (void)detail::eval_fm_ownership_aux_loss_grad<kRank>(
+                                                s_clamped, Q, v_inst, own, wt * cfg.fm_own_weight, own_ltbl,
+                                                own_gw, own_gb, own_lw, own_lb, t_own_acc[static_cast<size_t>(tid)],
+                                                own_S, own_Q, own_gv);
+                                            for (int f = 0; f < kRank; ++f) {
+                                                aux_S[f] += own_S[f];
+                                                aux_Q[f] += own_Q[f];
+                                            }
+                                            has_aux_sq = true;
+                                            own_gv_ptr = own_gv;
+                                        }
+                                    }
 
-                                    push_fm_backward(fg_out, st_id, frows, S, Q, C, g_val, hl_S_ptr, hl_Q_ptr, s_clamped);
+                                    push_fm_backward(fg_out, st_id, frows, S, Q, C, g_val,
+                                                     has_aux_sq ? aux_S : nullptr,
+                                                     has_aux_sq ? aux_Q : nullptr,
+                                                     s_clamped, own_gv_ptr);
 
                                     auto& jg_out = jg_st[static_cast<size_t>(st_id)];
                                     for (int p = 0; p < kNumPatterns; ++p) {
@@ -5873,6 +6267,7 @@ public:
                                         float pw = cfg.fm_joint_pair_weight * ((ply >= 24 && ply <= 44) ? 1.5f : 1.0f);
                                         if (is_extra_idx(idx))       pw *= cfg.extra_weight;
                                         else if (is_extra2_idx(idx)) pw *= cfg.extra2_weight;
+                                        else if (is_extra3_idx(idx)) pw *= cfg.extra3_weight;
                                         else if (is_dag_idx(idx))    pw *= cfg.dag_weight;
                                         if (is_old)                  pw *= cfg.old_weight;
                                         if (pw <= 0.0f) continue;
@@ -6153,6 +6548,63 @@ public:
                 rep.fm_stages_enabled = en_cnt;
                 rep.fm_val_mae_discs  = (tot_fm_n > 0u) ? (tot_fm_abs / static_cast<double>(tot_fm_n)) : 0.0;
                 if (do_joint) rep.fm_joint_val_mae_discs = rep.fm_val_mae_discs;
+                if (use_own && !val_idx.empty()) {
+                    std::vector<uint64_t> own_val_ids;
+                    own_val_ids.reserve(std::min<size_t>(val_idx.size(), 16384u));
+                    const size_t stride_o = std::max<size_t>(1u, val_idx.size() / 16384u);
+                    for (size_t i = 0; i < val_idx.size() && own_val_ids.size() < 16384u; i += stride_o) {
+                        if (ownership_at_merged(val_idx[i]).valid()) {
+                            own_val_ids.push_back(val_idx[i]);
+                        }
+                    }
+                    if (!own_val_ids.empty()) {
+                        std::vector<double>   t_omae(static_cast<size_t>(n_threads), 0.0);
+                        std::vector<uint64_t> t_ocnt(static_cast<size_t>(n_threads), 0u);
+                        const size_t ov_n = own_val_ids.size();
+                        trainer_pool->run([&](int tid) {
+                            detail::OwnAuxGradAcc<kRank> dummy_acc{};
+                            uint16_t eff[kNumPatterns];
+                            uint32_t frows[20];
+                            float S[kRank], Q[kRank], C[kHalf]{}, sc[kRank];
+                            float dummy_S[kRank], dummy_Q[kRank], dummy_gv[16][kRank];
+                            const float* v_inst[16];
+                            const size_t i0 = (ov_n * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
+                            const size_t i1 = (ov_n * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
+                            double sum_m = 0.0;
+                            uint64_t cnt_m = 0u;
+                            for (size_t i = i0; i < i1; ++i) {
+                                const uint64_t gidx = own_val_ids[i];
+                                const Sample32& s = at_merged(gidx);
+                                const Ownership16 own = ownership_at_merged(gidx);
+                                if (!own.valid()) continue;
+                                const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
+                                const int st_id = stage_of(ply);
+                                const uint8_t dp = static_cast<uint8_t>(std::clamp(bb::popcount(s.P), 0, kSurplusStates - 1));
+                                const uint8_t par_i = kParityCanon[EvalT::quad_parity_mask(s.P, s.O)];
+                                const uint8_t pot_i = EvalT::potmob_diff_idx(s.P, s.O);
+                                const uint8_t est_i = EvalT::edge_stab_diff_idx(s.P, s.O);
+                                EvalT::extract_indices(s.P, s.O, eff);
+                                extract_fm_rows(st_id, eff, dp, par_i, pot_i, est_i, frows);
+                                (void)forward_fm_only(st_id, frows, S, Q, C, sc);
+                                for (int k = 0; k < 16; ++k) v_inst[k] = fm_rows[frows[k]].w;
+                                sum_m += detail::eval_fm_ownership_aux_loss_grad<kRank>(
+                                    sc, Q, v_inst, own, 0.0f, own_ltbl,
+                                    own_gw, own_gb, own_lw, own_lb, dummy_acc,
+                                    dummy_S, dummy_Q, dummy_gv);
+                                ++cnt_m;
+                            }
+                            t_omae[static_cast<size_t>(tid)] = sum_m;
+                            t_ocnt[static_cast<size_t>(tid)] = cnt_m;
+                        });
+                        double tot_om = 0.0;
+                        uint64_t tot_oc = 0u;
+                        for (int t = 0; t < n_threads; ++t) {
+                            tot_om += t_omae[static_cast<size_t>(t)];
+                            tot_oc += t_ocnt[static_cast<size_t>(t)];
+                        }
+                        if (tot_oc > 0u) rep.fm_own_val_mae = tot_om / static_cast<double>(tot_oc);
+                    }
+                }
                 j_lin.clear();
                 j_lin.shrink_to_fit();
 
@@ -6789,6 +7241,7 @@ public:
                                             float pw = cfg.qat_pair_weight * ((ply >= 24 && ply <= 44) ? 1.5f : 1.0f);
                                             if (is_extra_idx(idx))       pw *= cfg.extra_weight;
                                             else if (is_extra2_idx(idx)) pw *= cfg.extra2_weight;
+                                            else if (is_extra3_idx(idx)) pw *= cfg.extra3_weight;
                                             else if (is_dag_idx(idx))    pw *= cfg.dag_weight;
                                             if (is_old)                  pw *= cfg.old_weight;
                                             if (pw <= 0.0f) continue;
