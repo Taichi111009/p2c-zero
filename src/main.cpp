@@ -3730,6 +3730,8 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.corr_hist_scale        = scli.corr_hist_scale;
     cfg.use_ua_mpc             = scli.use_ua_mpc;
     cfg.ua_mpc_strength        = scli.ua_mpc_strength;
+    cfg.use_ua_mpc             = scli.use_ua_mpc;
+    cfg.ua_mpc_strength        = scli.ua_mpc_strength;
     cfg.edax_restart_per_game  = ap.has_flag("--edax-restart-per-game");
     cfg.forfeit_on_time        = ap.has_flag("--forfeit-on-time");
     cfg.mo_eval                = mo_eval;
@@ -4893,6 +4895,8 @@ inline int cmd_spsa_tune(const ArgParser& ap) {
     cfg.etc_min_depth          = scli.etc_min_depth;
     cfg.use_corr_hist          = scli.use_corr_hist;
     cfg.corr_hist_scale        = scli.corr_hist_scale;
+    cfg.use_ua_mpc             = scli.use_ua_mpc;
+    cfg.ua_mpc_strength        = scli.ua_mpc_strength;
     cfg.mo_eval                = mo_eval;
     cfg.mid_mo_eval            = mid_mo_eval;
     cfg.w_wdl                  = ap.get_double("--w-wdl", 0.85);
@@ -4940,8 +4944,8 @@ inline int cmd_spsa_tune(const ArgParser& ap) {
     init_scfg.etc_min_depth          = cfg.etc_min_depth;
     init_scfg.use_corr_hist          = cfg.use_corr_hist;
     init_scfg.corr_hist_scale        = cfg.corr_hist_scale;
-    init_scfg.use_ua_mpc             = scli.use_ua_mpc;
-    init_scfg.ua_mpc_strength        = scli.ua_mpc_strength;
+    init_scfg.use_ua_mpc             = cfg.use_ua_mpc;
+    init_scfg.ua_mpc_strength        = cfg.ua_mpc_strength;
     if (!cfg.init_params_file.empty()) {
         if (!p2c::search::load_search_params_file(cfg.init_params_file, init_scfg)) {
             std::fprintf(stderr, "Error: failed to load --init-params-file '%s'\n", cfg.init_params_file.c_str());

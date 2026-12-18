@@ -4069,7 +4069,85 @@ static void test_phase_e26_ua_mpc(const std::vector<XotOpening>& openings) {
         verify_eval(P2CoreV3Eval(p2_w, false, false));
     }
 
-    std::printf("[PASS] Phase E26 UA-MPC (Faithful NLL, D4 invariance, CSV/KV, 0-diff & 1T/4T search)\n");
+    // 6. SPSA smoke test with UA-MPC ON (loop + Holdout Monitor)
+    {
+        MpcTable mpc_ua;
+        CHECK(mpc_ua.load_csv("data/mpc_default.csv"));
+        MpcTable::UaMpcParams um{};
+        um.scale_min = 0.80f;
+        um.scale_max = 1.50f;
+        um.w = {-0.20f, 0.35f, -0.25f, 0.20f, 0.15f, 0.30f, 0.25f, -0.15f, 0.10f, -0.10f, 0.15f};
+        um.valid = true;
+        MpcTable::UaMpcParams ue = um;
+        ue.scale_min = 0.82f;
+        ue.scale_max = 1.45f;
+        mpc_ua.set_ua_mid(um);
+        mpc_ua.set_ua_eg(ue);
+        CHECK(mpc_ua.has_ua_mid() && mpc_ua.has_ua_eg());
+
+        std::vector<XotOpening> train_ops(openings.begin(), openings.begin() + std::min<size_t>(4, openings.size()));
+        SearchConfig def_cfg{};
+        def_cfg.use_ua_mpc      = true;
+        def_cfg.ua_mpc_strength = 1.0f;
+        const auto specs = make_spsa_group2_specs(def_cfg);
+
+        SpsaConfig scfg{};
+        scfg.use_ua_mpc          = true;
+        scfg.ua_mpc_strength     = 1.0f;
+        scfg.mpc_enabled         = true;
+        scfg.static_mpc          = true;
+        scfg.iters               = 2;
+        scfg.pairs_per_iter      = 2;
+        scfg.monitor_every       = 2;
+        scfg.monitor_pairs       = 2;
+        scfg.game_time_ms        = 0;
+        scfg.time_limit_ms       = 0;
+        scfg.depth               = 4;
+        scfg.endgame_empties     = 8;
+        scfg.endgame_mpc_empties = 0;
+        scfg.endgame_ladder      = false;
+        scfg.num_threads         = 2;
+        scfg.tt_mb               = 2;
+        scfg.abort_elo_drop      = -1000.0;
+        scfg.verbose             = false;
+        scfg.out_final_params    = "/tmp/p2c_e26_spsa_ua_final.txt";
+        scfg.out_polyak_params   = "/tmp/p2c_e26_spsa_ua_polyak.txt";
+        scfg.trace_csv           = "/tmp/p2c_e26_spsa_ua_trace.csv";
+
+        std::remove(scfg.out_final_params.c_str());
+        std::remove(scfg.out_polyak_params.c_str());
+        std::remove(scfg.trace_csv.c_str());
+
+        const auto res = run_spsa_tune(MobilityEval{}, &mpc_ua, train_ops, openings, specs, scfg);
+        CHECK(res.completed_iters == 2);
+        CHECK(res.total_games == 8);
+        CHECK(!res.aborted_early);
+        CHECK(res.save_ok);
+        CHECK(res.final_params.size() == specs.size());
+        CHECK(res.polyak_params.size() == specs.size());
+        CHECK(std::isfinite(res.last_monitor_elo));
+
+        {
+            std::ifstream f_fin(scfg.out_final_params);
+            std::ifstream f_pol(scfg.out_polyak_params);
+            std::ifstream f_csv(scfg.trace_csv);
+            CHECK(static_cast<bool>(f_fin));
+            CHECK(static_cast<bool>(f_pol));
+            CHECK(static_cast<bool>(f_csv));
+            int lines = 0;
+            std::string line;
+            while (std::getline(f_csv, line)) {
+                if (!line.empty()) ++lines;
+            }
+            CHECK(lines == 3);
+        }
+
+        std::remove(scfg.out_final_params.c_str());
+        std::remove(scfg.out_polyak_params.c_str());
+        std::remove(scfg.trace_csv.c_str());
+    }
+
+    std::printf("[PASS] Phase E26 UA-MPC (Faithful NLL, D4 invariance, CSV/KV, 0-diff, 1T/4T search & SPSA smoke)\n");
 }
 
 int main() {

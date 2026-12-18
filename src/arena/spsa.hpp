@@ -76,6 +76,8 @@ struct SpsaConfig {
     int        etc_min_depth          = 6;
     bool       use_corr_hist          = false;
     float      corr_hist_scale        = 1.00f;
+    bool       use_ua_mpc             = false;
+    float      ua_mpc_strength        = 1.00f;
     std::shared_ptr<const eval::EndgameMoEval> mo_eval;
     std::shared_ptr<const eval::MidMoEval>     mid_mo_eval;
 
@@ -291,6 +293,8 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
     base_scfg.etc_min_depth          = cfg.etc_min_depth;
     base_scfg.use_corr_hist          = cfg.use_corr_hist;
     base_scfg.corr_hist_scale        = cfg.corr_hist_scale;
+    base_scfg.use_ua_mpc             = cfg.use_ua_mpc;
+    base_scfg.ua_mpc_strength        = cfg.ua_mpc_strength;
     std::vector<std::string> loaded_keys;
     if (!cfg.init_params_file.empty()) {
         (void)search::load_search_params_file(cfg.init_params_file, base_scfg, &loaded_keys);
@@ -600,6 +604,9 @@ inline SpsaResult run_spsa_tune(const Eval& eval,
             acfg.cand_use_corr_hist     = cfg.use_corr_hist;
             acfg.base_use_corr_hist     = cfg.use_corr_hist;
             acfg.corr_hist_scale        = cfg.corr_hist_scale;
+            acfg.cand_use_ua_mpc        = cfg.use_ua_mpc;
+            acfg.base_use_ua_mpc        = cfg.use_ua_mpc;
+            acfg.ua_mpc_strength        = cfg.ua_mpc_strength;
             acfg.cand_mo_eval           = cfg.mo_eval;
             acfg.base_mo_eval           = cfg.mo_eval;
             acfg.cand_mid_mo_eval       = cfg.mid_mo_eval;
