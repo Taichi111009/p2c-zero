@@ -3281,6 +3281,12 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.fm_v2_head            = ap.has_flag("--fm-v2-head");
     cfg.fm_joint_pair_weight  = static_cast<float>(std::clamp(ap.get_double("--fm-joint-pair-weight", 0.30), 0.0, 4.0));
     cfg.fm_own_weight         = static_cast<float>(std::clamp(ap.get_double("--fm-own-weight", 0.0), 0.0, 2.0));
+    cfg.train_dual_screlu     = ap.has_flag("--dual-screlu");
+    cfg.ds_exact_mob          = !ap.has_flag("--no-exact-mob");
+    if (cfg.train_folded_fm && cfg.train_dual_screlu) {
+        std::fprintf(stderr, "Error: --folded-fm and --dual-screlu are mutually exclusive\n");
+        return 1;
+    }
     cfg.seed                 = ap.get_u64("--seed", 0xC0DE6401ULL);
 
     p2c::train::P2CorePipelineReport rep{};
@@ -3316,6 +3322,11 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     if (cfg.train_folded_fm) {
         std::printf(" FM(k=%d%s en=%d/%d valMAE=%.3f)",
                     cfg.fm_rank, cfg.fm_v2_head ? " v2" : "",
+                    rep.fm_stages_enabled, report_stages, rep.fm_val_mae_discs);
+    }
+    if (cfg.train_dual_screlu) {
+        std::printf(" DS(H=16 mob=%d en=%d/%d valMAE=%.3f)",
+                    cfg.ds_exact_mob ? 1 : 0,
                     rep.fm_stages_enabled, report_stages, rep.fm_val_mae_discs);
     }
     if (cfg.fm_joint_epochs > 0) {

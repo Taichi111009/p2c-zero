@@ -3219,6 +3219,252 @@ int main() {
         std::printf("[PASS] Phase E30-B Folded-FM v2 (k=16 & k=8, 3904 B, NEON==Scalar bit-exact, sat, .p2z & orphan-flag reject)\n");
     }
 
+    // Phase E32-A: H=16 Dual-SCReLU Zero-L2 NNUE residual head + toggleable Exact Mobility
+    {
+        static_assert(sizeof(P2CoreV3Eval::DualScreluTable) == 551872u, "DualScreluTable size");
+
+        std::mt19937_64 rng_ds(0xE32A0001ULL);
+        std::vector<Board> ds_boards;
+        ds_boards.reserve(300);
+        for (int i = 0; i < 300; ++i) {
+            Board b = Board::initial();
+            const int steps = static_cast<int>(rng_ds() % 40ULL) + 4;
+            for (int k = 0; k < steps; ++k) {
+                const uint64_t m = bb::get_moves(b.P, b.O);
+                if (m == 0ULL) {
+                    if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                int cands[64], nc = 0;
+                uint64_t tmp = m;
+                while (tmp) { cands[nc++] = bb::ctz(tmp); tmp &= (tmp - 1ULL); }
+                const int sq = cands[rng_ds() % static_cast<uint64_t>(nc)];
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+            ds_boards.push_back(b);
+        }
+
+        auto make_random_ds_weights = [&](uint8_t use_mob_flag) {
+            auto w = std::make_shared<P2CoreV3Eval::Weights>(60);
+            for (int st = 0; st < 60; ++st) {
+                w->stages[static_cast<size_t>(st)].linear_bias = static_cast<int32_t>((st - 30) * 17);
+                w->stages[static_cast<size_t>(st)].surplus[32] = 95;
+            }
+            w->ds_table.resize(1);
+            auto& ds = w->ds_table[0];
+            ds.enabled       = 1u;
+            ds.use_exact_mob = use_mob_flag;
+            for (int st = 0; st < 60; ++st) ds.stage_enabled[st] = (st == 59) ? 0u : 1u;
+            for (int ft = 0; ft < P2CoreV3Eval::kFmNumTypes; ++ft) {
+                for (int s = 0; s < P2CoreV3Eval::kFmStatesPerType; ++s) {
+                    for (int f = 0; f < 16; ++f) {
+                        ds.v_pat[ft][s][f] = static_cast<int8_t>(static_cast<int>(rng_ds() % 65ULL) - 32);
+                    }
+                }
+            }
+            for (int f = 0; f < 16; ++f) {
+                for (int k = 0; k < 65; ++k) ds.v_surplus[k][f] = static_cast<int8_t>(static_cast<int>(rng_ds() % 41ULL) - 20);
+                for (int k = 0; k < 16; ++k) ds.v_parity[k][f]  = static_cast<int8_t>(static_cast<int>(rng_ds() % 41ULL) - 20);
+                for (int k = 0; k < 65; ++k) ds.v_potmob[k][f]  = static_cast<int8_t>(static_cast<int>(rng_ds() % 41ULL) - 20);
+                for (int k = 0; k < 33; ++k) ds.v_estab[k][f]   = static_cast<int8_t>(static_cast<int>(rng_ds() % 41ULL) - 20);
+                for (int k = 0; k < 32; ++k) ds.v_mymob[k][f]   = static_cast<int8_t>(static_cast<int>(rng_ds() % 41ULL) - 20);
+                for (int k = 0; k < 32; ++k) ds.v_oppmob[k][f]  = static_cast<int8_t>(static_cast<int>(rng_ds() % 41ULL) - 20);
+            }
+            for (int st = 0; st < 60; ++st) {
+                auto& sd = ds.stages[st];
+                for (int f = 0; f < 16; ++f) {
+                    sd.bias[f]  = static_cast<int16_t>(static_cast<int>(rng_ds() % 513ULL) - 256);
+                    sd.w_pos[f] = static_cast<int16_t>(static_cast<int>(rng_ds() % 2049ULL) - 1024);
+                    sd.w_neg[f] = static_cast<int16_t>(static_cast<int>(rng_ds() % 2049ULL) - 1024);
+                }
+                for (int m = 0; m < 32; ++m) {
+                    sd.lin_mymob[m]  = static_cast<int16_t>(static_cast<int>(rng_ds() % 1025ULL) - 512);
+                    sd.lin_oppmob[m] = static_cast<int16_t>(static_cast<int>(rng_ds() % 1025ULL) - 512);
+                }
+                for (int d = 0; d < 65; ++d) {
+                    sd.lin_mob_diff[d] = static_cast<int16_t>(static_cast<int>(rng_ds() % 1025ULL) - 512);
+                }
+            }
+            w->symmetrize();
+            P2C_CHECK(w->has_dual_screlu() && !w->has_folded_fm());
+            return w;
+        };
+
+        for (uint8_t mob_mode : {uint8_t{1u}, uint8_t{0u}}) {
+            auto w = make_random_ds_weights(mob_mode);
+            P2CoreV3Eval ev(w, true, false);
+            for (const auto& b : ds_boards) {
+                const int ply = std::clamp(bb::popcount(b.P | b.O) - 4, 0, 59);
+                const EvalOutput ref0 = ev.evaluate_scalar_ref(b.P, b.O, ply);
+                ev.reset(b.P, b.O);
+                const EvalOutput eo_inc = ev.evaluate(b.P, b.O, ply);
+                const EvalOutput eo_stl = ev.evaluate_stateless(b.P, b.O, ply);
+                const int16_t sc_only   = ev.evaluate_score_only(ply);
+                const uint64_t mv = bb::get_moves(b.P, b.O);
+                const EvalOutput eo_wm  = ev.evaluate_with_moves(b.P, b.O, ply, mv);
+                P2C_CHECK(eo_inc.score == ref0.score && eo_inc.sigma == ref0.sigma);
+                P2C_CHECK(eo_stl.score == ref0.score && eo_stl.sigma == ref0.sigma);
+                P2C_CHECK(sc_only == ref0.score);
+                P2C_CHECK(eo_wm.score == ref0.score && eo_wm.sigma == ref0.sigma);
+
+                for (int sym = 0; sym < 8; ++sym) {
+                    const uint64_t tP = transform_bb(b.P, sym);
+                    const uint64_t tO = transform_bb(b.O, sym);
+                    P2C_CHECK(ev.evaluate_stateless(tP, tO, ply).score == ref0.score);
+                }
+
+                if (mv != 0ULL) {
+                    const int sq = bb::ctz(mv);
+                    const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+                    const uint64_t cP = b.O ^ fl;
+                    const uint64_t cO = b.P ^ (fl | (1ULL << sq));
+                    const int cply = std::min(ply + 1, 59);
+                    const EvalOutput cref = ev.evaluate_scalar_ref(cP, cO, cply);
+                    P2CoreV3Eval::PreInvertedState pst{};
+                    ev.prepare_d1_state(pst);
+                    const EvalOutput cd1_unk = ev.evaluate_d1_child(
+                        pst, sq, fl, cP, cO, cply, -p2c::SCORE_MAX, p2c::SCORE_MAX, 0, false, ~0ULL);
+                    const EvalOutput cd1_pre = ev.evaluate_d1_child(
+                        pst, sq, fl, cP, cO, cply, -p2c::SCORE_MAX, p2c::SCORE_MAX, 0, false, bb::get_moves(cP, cO));
+                    P2C_CHECK(cd1_unk.score == cref.score);
+                    P2C_CHECK(cd1_pre.score == cref.score);
+
+                    P2CoreV3Eval::PreInvertedState d2st{};
+                    ev.prepare_d2_state(d2st);
+                    P2C_CHECK(ev.eval_score_from_d2_state(ply, d2st) == ref0.score);
+                }
+            }
+            // Disabled stage 59 matches no-NL linear score
+            P2CoreV3Eval ev_lin(w, false, false);
+            P2C_CHECK(ev.evaluate_stateless(ds_boards[0].P, ds_boards[0].O, 59).score ==
+                      ev_lin.evaluate_stateless(ds_boards[0].P, ds_boards[0].O, 59).score);
+        }
+
+        // Extreme saturation check: all-positive, all-negative, alternating signs
+        for (int mode = 0; mode < 3; ++mode) {
+            auto ws = std::make_shared<P2CoreV3Eval::Weights>(60);
+            ws->ds_table.resize(1);
+            auto& ds = ws->ds_table[0];
+            ds.enabled       = 1u;
+            ds.use_exact_mob = 1u;
+            for (int st = 0; st < 60; ++st) ds.stage_enabled[st] = 1u;
+            for (int f = 0; f < 16; ++f) {
+                const int sgn = (mode == 0) ? 1 : ((mode == 1) ? -1 : ((f & 1) ? -1 : 1));
+                const int8_t vv = static_cast<int8_t>(127 * sgn);
+                for (int ft = 0; ft < P2CoreV3Eval::kFmNumTypes; ++ft) {
+                    for (int s = 0; s < P2CoreV3Eval::kFmStatesPerType; ++s) ds.v_pat[ft][s][f] = vv;
+                }
+                for (int k = 0; k < 65; ++k) ds.v_surplus[k][f] = vv;
+                for (int k = 0; k < 16; ++k) ds.v_parity[k][f]  = vv;
+                for (int k = 0; k < 65; ++k) ds.v_potmob[k][f]  = vv;
+                for (int k = 0; k < 33; ++k) ds.v_estab[k][f]   = vv;
+                for (int k = 0; k < 32; ++k) ds.v_mymob[k][f]   = vv;
+                for (int k = 0; k < 32; ++k) ds.v_oppmob[k][f]  = vv;
+                for (int st = 0; st < 60; ++st) {
+                    ds.stages[st].bias[f]  = static_cast<int16_t>(1024 * sgn);
+                    ds.stages[st].w_pos[f] = static_cast<int16_t>(4096 * sgn);
+                    ds.stages[st].w_neg[f] = static_cast<int16_t>(-4096 * sgn);
+                }
+            }
+            const int16_t lsgn = static_cast<int16_t>((mode == 1) ? -32767 : 32767);
+            for (int st = 0; st < 60; ++st) {
+                for (int m = 0; m < 32; ++m) {
+                    ds.stages[st].lin_mymob[m]  = (mode == 2 && (m & 1)) ? static_cast<int16_t>(-lsgn) : lsgn;
+                    ds.stages[st].lin_oppmob[m] = (mode == 2 && (m & 1)) ? lsgn : static_cast<int16_t>(-lsgn);
+                }
+                for (int d = 0; d < 65; ++d) {
+                    ds.stages[st].lin_mob_diff[d] = (mode == 2 && (d & 1)) ? static_cast<int16_t>(-lsgn) : lsgn;
+                }
+            }
+            P2CoreV3Eval evs(ws, true, false);
+            for (int idx = 0; idx < 20; ++idx) {
+                const auto& b = ds_boards[static_cast<size_t>(idx)];
+                const int ply = std::clamp(bb::popcount(b.P | b.O) - 4, 0, 59);
+                const EvalOutput r0 = evs.evaluate_scalar_ref(b.P, b.O, ply);
+                evs.reset(b.P, b.O);
+                P2C_CHECK(evs.evaluate(b.P, b.O, ply).score == r0.score);
+                P2C_CHECK(evs.evaluate_stateless(b.P, b.O, ply).score == r0.score);
+            }
+        }
+
+        // Folded-FM equivalence: use_exact_mob=0 and w_pos==w_neg==alpha -> exact 0-bit match with FoldedFmTable
+        {
+            auto w_ds = make_random_ds_weights(0u);
+            auto w_fm = std::make_shared<P2CoreV3Eval::Weights>(60);
+            w_fm->stages = w_ds->stages;
+            w_fm->fm_table.resize(1);
+            auto& ds = w_ds->ds_table[0];
+            auto& fm = w_fm->fm_table[0];
+            fm.enabled = 1u;
+            std::memcpy(fm.v_pat,     ds.v_pat,     sizeof(ds.v_pat));
+            std::memcpy(fm.v_surplus, ds.v_surplus, sizeof(ds.v_surplus));
+            std::memcpy(fm.v_parity,  ds.v_parity,  sizeof(ds.v_parity));
+            std::memcpy(fm.v_potmob,  ds.v_potmob,  sizeof(ds.v_potmob));
+            std::memcpy(fm.v_estab,   ds.v_estab,   sizeof(ds.v_estab));
+            for (int st = 0; st < 60; ++st) {
+                fm.stage_enabled[st] = ds.stage_enabled[st];
+                for (int f = 0; f < 16; ++f) {
+                    ds.stages[st].w_neg[f] = ds.stages[st].w_pos[f];
+                    fm.alpha[st][f]        = ds.stages[st].w_pos[f];
+                    fm.fm_bias[st][f]      = ds.stages[st].bias[f];
+                }
+            }
+            P2CoreV3Eval eds(w_ds, true, false), efm(w_fm, true, false);
+            for (int idx = 0; idx < 40; ++idx) {
+                const auto& b = ds_boards[static_cast<size_t>(idx)];
+                const int ply = std::clamp(bb::popcount(b.P | b.O) - 4, 0, 59);
+                P2C_CHECK(eds.evaluate_stateless(b.P, b.O, ply).score == efm.evaluate_stateless(b.P, b.O, ply).score);
+                P2C_CHECK(eds.evaluate_scalar_ref(b.P, b.O, ply).score == efm.evaluate_scalar_ref(b.P, b.O, ply).score);
+            }
+        }
+
+        // .p2z round-trip, tail corruption, and mutually exclusive flag rejection
+        {
+            auto w_rt = make_random_ds_weights(1u);
+            const std::string p_ds = "/tmp/p2c_test_e32a_ds.p2z";
+            P2C_CHECK(w_rt->save(p_ds));
+            auto w_ld = std::make_shared<P2CoreV3Eval::Weights>();
+            P2C_CHECK(w_ld->load(p_ds));
+            P2C_CHECK(w_ld->has_dual_screlu() && !w_ld->has_folded_fm());
+            P2C_CHECK(std::memcmp(w_rt->ds_table.data(), w_ld->ds_table.data(),
+                                  sizeof(P2CoreV3Eval::DualScreluTable)) == 0);
+
+            // Tail corruption
+            {
+                std::FILE* fp = std::fopen(p_ds.c_str(), "r+b");
+                P2C_CHECK(fp != nullptr);
+                P2C_CHECK(std::fseek(fp, -16, SEEK_END) == 0);
+                uint8_t b0 = 0;
+                P2C_CHECK(std::fread(&b0, 1, 1, fp) == 1);
+                b0 ^= 0xA5u;
+                P2C_CHECK(std::fseek(fp, -16, SEEK_END) == 0);
+                P2C_CHECK(std::fwrite(&b0, 1, 1, fp) == 1);
+                std::fclose(fp);
+                auto w_cor = std::make_shared<P2CoreV3Eval::Weights>();
+                P2C_CHECK(!w_cor->load(p_ds));
+            }
+            // Reject kV3FlagDualScrelu combined with FM flags
+            for (uint8_t bad_flag : {P2CoreV3Eval::kV3FlagFoldedFm,
+                                     P2CoreV3Eval::kV3FlagFoldedFm8,
+                                     P2CoreV3Eval::kV3FlagFoldedFmV2}) {
+                P2C_CHECK(w_rt->save(p_ds));
+                std::FILE* fp = std::fopen(p_ds.c_str(), "r+b");
+                P2C_CHECK(fp != nullptr);
+                P2CoreV3Eval::P2CoreHeader hdr{};
+                P2C_CHECK(std::fread(&hdr, sizeof(hdr), 1, fp) == 1);
+                hdr.reserved[0] |= bad_flag;
+                P2C_CHECK(std::fseek(fp, 0, SEEK_SET) == 0);
+                P2C_CHECK(std::fwrite(&hdr, sizeof(hdr), 1, fp) == 1);
+                std::fclose(fp);
+                auto w_bad = std::make_shared<P2CoreV3Eval::Weights>();
+                P2C_CHECK(!w_bad->load(p_ds));
+            }
+            std::remove(p_ds.c_str());
+        }
+        std::printf("[PASS] Phase E32-A Dual-SCReLU (H=16, 551,872 B, mob=0/1, NEON==Scalar bit-exact, sat, FM eq, .p2z & flag reject)\n");
+    }
+
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;
 }
