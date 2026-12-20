@@ -3465,6 +3465,170 @@ int main() {
         std::printf("[PASS] Phase E32-A Dual-SCReLU (H=16, 551,872 B, mob=0/1, NEON==Scalar bit-exact, sat, FM eq, .p2z & flag reject)\n");
     }
 
+    // Phase E34-A: P2CoreV3 Lazy-NL FastGate (DualScreluTable & FoldedFmTable k=16)
+    {
+        using p2c::eval::P2CoreEval;
+        using p2c::eval::P2CoreV2Eval;
+        using p2c::eval::P2CoreV3Eval;
+        static_assert(P2CoreV3Eval::kHasFastGate, "P2CoreV3Eval must enable kHasFastGate");
+        static_assert(!P2CoreEval::kHasFastGate && !P2CoreV2Eval::kHasFastGate, "v1/v2 must keep kHasFastGate=false");
+
+        Rng64 rng34(0xE34A0001ULL);
+        std::vector<Board> fg_boards;
+        fg_boards.reserve(40);
+        for (int g = 0; g < 80 && fg_boards.size() < 40u; ++g) {
+            Board b = Board::initial();
+            const int steps = 8 + static_cast<int>(rng34.next() % 38u);
+            for (int t = 0; t < steps; ++t) {
+                uint64_t mv = bb::get_moves(b.P, b.O);
+                if (mv == 0ULL) {
+                    if (bb::get_moves(b.O, b.P) == 0ULL) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                const int cnt = bb::popcount(mv);
+                int pick = static_cast<int>(rng34.next() % static_cast<uint64_t>(cnt));
+                uint64_t m = mv;
+                for (int k = 0; k < pick; ++k) m &= (m - 1ULL);
+                const int sq = bb::ctz(m);
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+            if (bb::get_moves(b.P, b.O) != 0ULL) fg_boards.push_back(b);
+        }
+        P2C_CHECK(fg_boards.size() == 40u);
+
+        auto make_v3_base = [&](uint64_t seed) {
+            Rng64 r(seed);
+            auto w = std::make_shared<P2CoreV3Eval::Weights>(P2CoreV3Eval::kMaxStages);
+            for (int st = 0; st < 60; ++st) {
+                auto& tab = w->stages[static_cast<size_t>(st)];
+                tab.linear_bias = static_cast<int32_t>(static_cast<int64_t>(r.next() % 1025ULL) - 512);
+                for (int i = 0; i < P2CoreV3Eval::kSurplusStates; ++i)
+                    tab.surplus[i] = static_cast<int16_t>(static_cast<int64_t>(r.next() % 257ULL) - 128);
+                for (int i = 0; i < P2CoreV3Eval::kParityStates; ++i)
+                    tab.parity_lut[i] = static_cast<int16_t>(static_cast<int64_t>(r.next() % 129ULL) - 64);
+                for (int i = 0; i < P2CoreV3Eval::kPotMobStates; ++i)
+                    tab.potmob_diff[i] = static_cast<int16_t>(static_cast<int64_t>(r.next() % 129ULL) - 64);
+                for (int i = 0; i < P2CoreV3Eval::kEdgeStabStates; ++i)
+                    tab.edge_stab_diff[i] = static_cast<int16_t>(static_cast<int64_t>(r.next() % 129ULL) - 64);
+                for (int k = 0; k < 512; ++k) {
+                    const uint32_t idx = static_cast<uint32_t>(r.next() % P2CoreV3Eval::kV3NumI8States);
+                    tab.w_i8[idx] = static_cast<int8_t>(static_cast<int64_t>(r.next() % 129ULL) - 64);
+                }
+            }
+            return w;
+        };
+
+        auto w_ds = make_v3_base(0xE34AD501ULL);
+        {
+            Rng64 r(0xE34AD502ULL);
+            w_ds->ds_table.resize(1);
+            auto& ds = w_ds->ds_table[0];
+            ds.enabled = 1u;
+            ds.use_exact_mob = 1u;
+            for (int t = 0; t < 5; ++t)
+                for (int s = 0; s < 6561; ++s)
+                    for (int f = 0; f < 16; ++f)
+                        ds.v_pat[t][s][f] = static_cast<int8_t>(static_cast<int64_t>(r.next() % 65ULL) - 32);
+            for (int st = 0; st < 60; ++st) {
+                ds.stage_enabled[st] = 1u;
+                for (int f = 0; f < 16; ++f) {
+                    ds.stages[st].bias[f]  = static_cast<int16_t>(static_cast<int64_t>(r.next() % 65ULL) - 32);
+                    ds.stages[st].w_pos[f] = static_cast<int16_t>(static_cast<int64_t>(r.next() % 129ULL) - 64);
+                    ds.stages[st].w_neg[f] = static_cast<int16_t>(static_cast<int64_t>(r.next() % 129ULL) - 64);
+                }
+            }
+        }
+
+        auto w_fm = make_v3_base(0xE34AF161ULL);
+        {
+            Rng64 r(0xE34AF162ULL);
+            w_fm->fm_table.resize(1);
+            auto& fm = w_fm->fm_table[0];
+            fm.enabled = 1u;
+            for (int t = 0; t < 5; ++t)
+                for (int s = 0; s < 6561; ++s)
+                    for (int f = 0; f < 16; ++f)
+                        fm.v_pat[t][s][f] = static_cast<int8_t>(static_cast<int64_t>(r.next() % 65ULL) - 32);
+            for (int st = 0; st < 60; ++st) {
+                fm.stage_enabled[st] = 1u;
+                for (int f = 0; f < 16; ++f) {
+                    fm.fm_bias[st][f] = static_cast<int16_t>(static_cast<int64_t>(r.next() % 65ULL) - 32);
+                    fm.alpha[st][f]   = static_cast<int16_t>(static_cast<int64_t>(r.next() % 129ULL) - 64);
+                }
+            }
+        }
+
+        auto verify_lazy_nl = [&](const std::shared_ptr<P2CoreV3Eval::Weights>& w) {
+            P2CoreV3Eval ev_full(w, true, false);
+            P2CoreV3Eval ev_lin(w, false, false);
+            for (const auto& b : fg_boards) {
+                const int ply = std::clamp(bb::popcount(b.P | b.O) - 4, 0, 59);
+                const uint64_t mv = bb::get_moves(b.P, b.O);
+                const int16_t full_sc = ev_full.evaluate_scalar_ref(b.P, b.O, ply).score;
+                const int16_t lin_sc  = ev_lin.evaluate_scalar_ref(b.P, b.O, ply).score;
+
+                ev_full.reset(b.P, b.O);
+                ev_lin.reset(b.P, b.O);
+
+                // 1. Large margin -> miss, exact match with full score
+                bool hit1 = true, hit2 = true;
+                const auto o1 = ev_full.evaluate_lazy(b.P, b.O, ply, lin_sc - 1, lin_sc + 1, 20000, hit1);
+                const auto o2 = ev_full.evaluate_lazy_with_moves(b.P, b.O, ply, mv, lin_sc - 1, lin_sc + 1, 20000, hit2);
+                P2C_CHECK(!hit1 && !hit2);
+                P2C_CHECK(o1.score == full_sc && o2.score == full_sc);
+
+                // 2. Far-above & far-below windows -> lazy hit, exact match with linear score
+                const int a_hi = static_cast<int>(lin_sc) + 2000;
+                const int a_lo = static_cast<int>(lin_sc) - 2001;
+                bool h_hi1 = false, h_hi2 = false, h_lo1 = false, h_lo2 = false;
+                const auto r_hi1 = ev_full.evaluate_lazy(b.P, b.O, ply, a_hi, a_hi + 1, 448, h_hi1);
+                const auto r_hi2 = ev_full.evaluate_lazy_with_moves(b.P, b.O, ply, mv, a_hi, a_hi + 1, 448, h_hi2);
+                const auto r_lo1 = ev_full.evaluate_lazy(b.P, b.O, ply, a_lo, a_lo + 1, 448, h_lo1);
+                const auto r_lo2 = ev_full.evaluate_lazy_with_moves(b.P, b.O, ply, mv, a_lo, a_lo + 1, 448, h_lo2);
+                P2C_CHECK(h_hi1 && h_hi2 && h_lo1 && h_lo2);
+                P2C_CHECK(r_hi1.score == lin_sc && r_hi2.score == lin_sc);
+                P2C_CHECK(r_lo1.score == lin_sc && r_lo2.score == lin_sc);
+                P2C_CHECK(r_hi1.sigma == 0u && r_lo2.sigma == 0u);
+
+                // 3. Negative margin safely clamped to 0
+                bool h_neg = false;
+                const auto r_neg = ev_full.evaluate_lazy(b.P, b.O, ply, a_hi, a_hi + 1, -500, h_neg);
+                P2C_CHECK(h_neg && r_neg.score == lin_sc);
+
+                // 4. use_nl_head_ == false -> always out_lazy_hit == false
+                bool h_lin1 = true, h_lin2 = true;
+                const auto rl1 = ev_lin.evaluate_lazy(b.P, b.O, ply, a_hi, a_hi + 1, 0, h_lin1);
+                const auto rl2 = ev_lin.evaluate_lazy_with_moves(b.P, b.O, ply, mv, a_lo, a_lo + 1, 0, h_lin2);
+                P2C_CHECK(!h_lin1 && !h_lin2 && rl1.score == lin_sc && rl2.score == lin_sc);
+
+                // 5. evaluate_d1_child (use_fg=false, use_fg=true miss/hit/neg-margin)
+                P2CoreV3Eval::PreInvertedState d1_st{};
+                ev_full.prepare_d1_state(d1_st);
+                const int sq = bb::ctz(mv);
+                const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+                const uint64_t cP = b.O ^ fl;
+                const uint64_t cO = b.P ^ fl ^ (1ULL << sq);
+                const int cply = std::min(ply + 1, 59);
+                const uint64_t cmv = bb::get_moves(cP, cO);
+                const int16_t c_full = ev_full.evaluate_scalar_ref(cP, cO, cply).score;
+                const int16_t c_lin  = ev_lin.evaluate_scalar_ref(cP, cO, cply).score;
+
+                const auto d1_off = ev_full.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false, cmv);
+                P2C_CHECK(d1_off.score == c_full);
+                const auto d1_miss = ev_full.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, c_lin - 1, c_lin + 1, 20000, true, cmv);
+                P2C_CHECK(d1_miss.score == c_full);
+                const auto d1_hi = ev_full.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, c_lin + 2000, c_lin + 2001, 448, true, cmv);
+                const auto d1_lo = ev_full.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, c_lin - 2001, c_lin - 2000, 448, true, cmv);
+                const auto d1_neg = ev_full.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, c_lin + 2000, c_lin + 2001, -500, true, cmv);
+                P2C_CHECK(d1_hi.score == c_lin && d1_lo.score == c_lin && d1_neg.score == c_lin);
+            }
+        };
+        verify_lazy_nl(w_ds);
+        verify_lazy_nl(w_fm);
+        std::printf("[PASS] Phase E34-A P2CoreV3 Lazy-NL FastGate (Dual-SCReLU + Folded-FM16, d1/lazy/with_moves/neg-margin/lin-off bit-exact)\n");
+    }
+
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;
 }

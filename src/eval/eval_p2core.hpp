@@ -87,7 +87,7 @@ public:
 
     static constexpr bool kIncremental        = true;
     static constexpr bool kHasSigma           = true;
-    static constexpr bool kHasFastGate        = false;
+    static constexpr bool kHasFastGate        = (PatternVer == 3);
     static constexpr bool kHasRegDiff         = true;
     static constexpr bool kHasCascadeFastGate = false;
     static constexpr bool kHasMoDelta         = true;
@@ -1759,8 +1759,8 @@ public:
     //   - Bit-exact match with evaluate() score (PV/NWS 100% consistent)
     EvalOutput evaluate_d1_child(const PreInvertedState& st, int sq, uint64_t flipped,
                                  uint64_t cP, uint64_t cO, int child_ply,
-                                 int /*alpha*/, int /*beta*/, int /*fg_margin*/,
-                                 bool /*use_fg*/, uint64_t c_moves = ~0ULL) const noexcept {
+                                 int alpha, int beta, int fg_margin,
+                                 bool use_fg, uint64_t c_moves = ~0ULL) const noexcept {
         uint8_t nf = 0u;
 #if defined(__ARM_NEON) || defined(__aarch64__)
         uint16x8_t v[kNumNeonRegs];
@@ -1774,7 +1774,19 @@ public:
         const uint8_t child_pmask = kHasGlobalFeats
             ? static_cast<uint8_t>(st.parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)])
             : 0u;
-        const int16_t sc = eval_score_from_regs(child_ply, v, child_disc_p, child_disc_o, cP, cO, child_pmask, c_moves);
+        int16_t sc;
+        if constexpr (PatternVer == 3) {
+            if (use_fg) {
+                bool lazy_hit = false;
+                sc = eval_score_from_regs_lazy(child_ply, v, child_disc_p, child_disc_o, cP, cO, child_pmask,
+                                               alpha, beta, fg_margin, lazy_hit, c_moves);
+            } else {
+                sc = eval_score_from_regs(child_ply, v, child_disc_p, child_disc_o, cP, cO, child_pmask, c_moves);
+            }
+        } else {
+            (void)alpha; (void)beta; (void)fg_margin; (void)use_fg;
+            sc = eval_score_from_regs(child_ply, v, child_disc_p, child_disc_o, cP, cO, child_pmask, c_moves);
+        }
         return EvalOutput{sc, 0u};
 #else
         alignas(16) uint16_t eff[kNumPatterns];
@@ -1788,7 +1800,19 @@ public:
         const uint8_t child_pmask = kHasGlobalFeats
             ? static_cast<uint8_t>(st.parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)])
             : 0u;
-        const int16_t sc = eval_score_from_eff(child_ply, eff, child_disc_p, child_disc_o, cP, cO, child_pmask, c_moves);
+        int16_t sc;
+        if constexpr (PatternVer == 3) {
+            if (use_fg) {
+                bool lazy_hit = false;
+                sc = eval_score_from_eff_lazy(child_ply, eff, child_disc_p, child_disc_o, cP, cO, child_pmask,
+                                              alpha, beta, fg_margin, lazy_hit, c_moves);
+            } else {
+                sc = eval_score_from_eff(child_ply, eff, child_disc_p, child_disc_o, cP, cO, child_pmask, c_moves);
+            }
+        } else {
+            (void)alpha; (void)beta; (void)fg_margin; (void)use_fg;
+            sc = eval_score_from_eff(child_ply, eff, child_disc_p, child_disc_o, cP, cO, child_pmask, c_moves);
+        }
         return EvalOutput{sc, 0u};
 #endif
     }
@@ -2075,11 +2099,66 @@ public:
         return EvalOutput{eval_linear_from_eff(ply, eff, p_cnt), 0u};
     }
 
-    EvalOutput evaluate_lazy(uint64_t P, uint64_t O, int ply,
-                             int /*alpha*/, int /*beta*/, int /*margin*/,
-                             bool& out_lazy_hit) const noexcept {
+    EvalOutput evaluate_lazy_with_moves(uint64_t P, uint64_t O, int ply,
+                                        uint64_t mP_known,
+                                        int alpha, int beta, int margin,
+                                        bool& out_lazy_hit) const noexcept {
+        if constexpr (PatternVer == 3) {
+            if (use_nl_head_) {
+                const EvalFrame& cur = stack_[sp_];
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                uint16x8_t v[kNumNeonRegs];
+                if (cur.stm == 0u) {
+                    for (int k = 0; k < kNumNeonRegs; ++k) {
+                        v[k] = vld1q_u16(cur.idx + k * 8);
+                    }
+                } else {
+                    const uint16_t* mp = tables().max_idx_arr.data();
+                    for (int k = 0; k < kNumNeonRegs; ++k) {
+                        const int off = k * 8;
+                        v[k] = vsubq_u16(vld1q_u16(mp + off), vld1q_u16(cur.idx + off));
+                    }
+                }
+                const int16_t sc = eval_score_from_regs_lazy(
+                    ply, v, cur.p_cnt, cur.o_cnt, cur.cur_P, cur.cur_O, cur.parity,
+                    alpha, beta, margin, out_lazy_hit, mP_known);
+                if (out_lazy_hit) return EvalOutput{sc, 0u};
+                const uint16_t sig = use_sigma_ ? compute_sigma_from_regs(ply, v) : 0u;
+                return EvalOutput{sc, sig};
+#else
+                alignas(16) uint16_t eff[kNumPatterns];
+                compute_current_eff(eff);
+                const int16_t sc = eval_score_from_eff_lazy(
+                    ply, eff, cur.p_cnt, cur.o_cnt, cur.cur_P, cur.cur_O, cur.parity,
+                    alpha, beta, margin, out_lazy_hit, mP_known);
+                if (out_lazy_hit) return EvalOutput{sc, 0u};
+                uint16_t sig = 0u;
+                if (use_sigma_) {
+                    const auto& tbl = tables();
+                    const uint8_t* vp = weights_->var_ptr(stage_idx(ply));
+                    uint32_t var_sum = 0u;
+                    for (int i = 0; i < kVarInsts; ++i) {
+                        const uint8_t p = tbl.var_pat_idx[static_cast<size_t>(i)];
+                        var_sum += static_cast<uint32_t>(vp[tbl.var_off[static_cast<size_t>(i)] + eff[p]]);
+                    }
+                    if (var_sum > 0u) {
+                        const uint32_t lut_i = std::clamp<uint32_t>((var_sum + 4u) >> 3, 1u, 255u);
+                        sig = p2core_sqrt_lut()[lut_i];
+                    }
+                }
+                return EvalOutput{sc, sig};
+#endif
+            }
+        }
+        (void)alpha; (void)beta; (void)margin;
         out_lazy_hit = false;
-        return evaluate(P, O, ply);
+        return evaluate_with_moves(P, O, ply, mP_known);
+    }
+
+    EvalOutput evaluate_lazy(uint64_t P, uint64_t O, int ply,
+                             int alpha, int beta, int margin,
+                             bool& out_lazy_hit) const noexcept {
+        return evaluate_lazy_with_moves(P, O, ply, ~0ULL, alpha, beta, margin, out_lazy_hit);
     }
 
     // Helper for training / diagnostics: extract exact 64 effective indices from (P, O)
@@ -3063,6 +3142,61 @@ private:
             return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
         }
     }
+
+    // Phase E34-A: Lazy-NL FastGate (NEON) — skips 531 KiB NL head on out-of-window NWS leaves
+    inline int16_t eval_score_from_regs_lazy(int ply, const uint16x8_t v[kNumNeonRegs],
+                                             uint8_t disc_p, uint8_t disc_o,
+                                             uint64_t P, uint64_t O,
+                                             uint8_t pmask,
+                                             int alpha, int beta, int fg_margin,
+                                             bool& out_lazy_hit,
+                                             uint64_t pre_my_moves = ~0ULL) const noexcept {
+        if constexpr (PatternVer == 3) {
+            const bool use_ds   = use_nl_head_ && weights_->has_dual_screlu();
+            const bool use_fm8  = use_nl_head_ && !use_ds && weights_->has_folded_fm8();
+            const bool use_fm16 = use_nl_head_ && !use_ds && !use_fm8 && weights_->has_folded_fm16();
+            if (use_ds || use_fm8 || use_fm16) {
+                const int st_id = stage_idx(ply);
+                const auto& tab = weights_->stages[static_cast<size_t>(st_id)];
+                int32_t total_q3 = v3_linear_q3_from_regs(tab, v, disc_p);
+                uint8_t pot_idx = 32u, stab_idx = 16u;
+                compute_pot_and_estab_idx_neon(P, O, pot_idx, stab_idx);
+                total_q3 += static_cast<int32_t>(tab.parity_lut[pmask])
+                          + static_cast<int32_t>(tab.potmob_diff[pot_idx])
+                          + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
+                const int32_t lin_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
+                const int32_t safe_margin = std::max(0, fg_margin);
+                if (lin_sc >= beta + safe_margin || lin_sc <= alpha - safe_margin) {
+                    out_lazy_hit = true;
+                    return static_cast<int16_t>(lin_sc);
+                }
+                out_lazy_hit = false;
+                if (use_ds) {
+                    const auto& ds = weights_->ds_table[0];
+                    uint8_t my_mob = 0u, opp_mob = 0u;
+                    if (ds.use_exact_mob != 0u) {
+                        const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                        my_mob  = mob_idx(my_mv);
+                        opp_mob = mob_idx(bb::get_moves(O, P));
+                    }
+                    total_q3 += eval_dual_screlu_q3_from_regs(
+                        ds, st_id, v, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                } else if (use_fm8) {
+                    total_q3 += eval_folded_fm_q3_from_regs(
+                        weights_->fm_table8[0], st_id, v, disc_p, pmask, pot_idx, stab_idx,
+                        weights_->fm_v2_ptr8());
+                } else {
+                    total_q3 += eval_folded_fm_q3_from_regs(
+                        weights_->fm_table[0], st_id, v, disc_p, pmask, pot_idx, stab_idx,
+                        weights_->fm_v2_ptr16());
+                }
+                return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
+            }
+        }
+        (void)alpha; (void)beta; (void)fg_margin;
+        out_lazy_hit = false;
+        return eval_score_from_regs(ply, v, disc_p, disc_o, P, O, pmask, pre_my_moves);
+    }
 #endif
 
     inline void compute_d1_eff(const PreInvertedState& st, int sq, uint64_t flipped,
@@ -3321,6 +3455,65 @@ private:
             const int32_t total_q3 = lin_q3 + eval_nl_head(tab, g);
             return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
         }
+    }
+
+    // Phase E34-A: Lazy-NL FastGate (Scalar) — bit-exact with eval_score_from_regs_lazy
+    inline int16_t eval_score_from_eff_lazy(int ply, const uint16_t eff[kNumPatterns],
+                                            uint8_t disc_p, uint8_t disc_o,
+                                            uint64_t P, uint64_t O,
+                                            uint8_t pmask,
+                                            int alpha, int beta, int fg_margin,
+                                            bool& out_lazy_hit,
+                                            uint64_t pre_my_moves = ~0ULL) const noexcept {
+        if constexpr (PatternVer == 3) {
+            const bool use_ds   = use_nl_head_ && weights_->has_dual_screlu();
+            const bool use_fm8  = use_nl_head_ && !use_ds && weights_->has_folded_fm8();
+            const bool use_fm16 = use_nl_head_ && !use_ds && !use_fm8 && weights_->has_folded_fm16();
+            if (use_ds || use_fm8 || use_fm16) {
+                const int st_id = stage_idx(ply);
+                const auto& tab = weights_->stages[static_cast<size_t>(st_id)];
+                int32_t total_q3 = v3_linear_q3_from_eff(tab, eff, disc_p);
+                uint8_t pot_idx = 32u, stab_idx = 16u;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                compute_pot_and_estab_idx_neon(P, O, pot_idx, stab_idx);
+#else
+                compute_pot_and_estab_idx_scalar(P, O, pot_idx, stab_idx);
+#endif
+                total_q3 += static_cast<int32_t>(tab.parity_lut[pmask])
+                          + static_cast<int32_t>(tab.potmob_diff[pot_idx])
+                          + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
+                const int32_t lin_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
+                const int32_t safe_margin = std::max(0, fg_margin);
+                if (lin_sc >= beta + safe_margin || lin_sc <= alpha - safe_margin) {
+                    out_lazy_hit = true;
+                    return static_cast<int16_t>(lin_sc);
+                }
+                out_lazy_hit = false;
+                if (use_ds) {
+                    const auto& ds = weights_->ds_table[0];
+                    uint8_t my_mob = 0u, opp_mob = 0u;
+                    if (ds.use_exact_mob != 0u) {
+                        const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                        my_mob  = mob_idx(my_mv);
+                        opp_mob = mob_idx(bb::get_moves(O, P));
+                    }
+                    total_q3 += eval_dual_screlu_q3_from_eff(
+                        ds, st_id, eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                } else if (use_fm8) {
+                    total_q3 += eval_folded_fm_q3_from_eff(
+                        weights_->fm_table8[0], st_id, eff, disc_p, pmask, pot_idx, stab_idx,
+                        weights_->fm_v2_ptr8());
+                } else {
+                    total_q3 += eval_folded_fm_q3_from_eff(
+                        weights_->fm_table[0], st_id, eff, disc_p, pmask, pot_idx, stab_idx,
+                        weights_->fm_v2_ptr16());
+                }
+                return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
+            }
+        }
+        (void)alpha; (void)beta; (void)fg_margin;
+        out_lazy_hit = false;
+        return eval_score_from_eff(ply, eff, disc_p, disc_o, P, O, pmask, pre_my_moves);
     }
 
     inline EvalOutput eval_full_with_sigma(int ply, const uint16_t eff[kNumPatterns],

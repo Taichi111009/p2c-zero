@@ -205,7 +205,8 @@ inline std::vector<uint8_t> build_eg_ladder_stages(int empties, bool has_eg_mpc,
             : std::vector<uint8_t>{5, 3, 2, kLadderStageWld};
     }
     if (empties <= 24) return {5, 3, 2, kLadderStageWld};
-    return {5, 4, 3};
+    if (empties <= 26) return {5, 4, 3};
+    return {5, 4};
 }
 
 // E16-C2 / E22-C: Odd-boundary symmetric game-clock allocator (Black & White w_sum = 22.45 exact match).
@@ -1318,7 +1319,7 @@ public:
             last_real_mid_ms_  = 0.0;
             last_real_mid_ply_ = -1;
         }
-        const int ladder_start_empties = std::max(25, std::min(cfg.endgame_mpc_empties, 26));
+        const int ladder_start_empties = std::max(25, std::min(cfg.endgame_mpc_empties, 28));
         const bool use_eg_ladder = ladder_timed && (empties <= ladder_start_empties);
 
         const int eff_exact_eg = use_eg_ladder
@@ -2499,7 +2500,7 @@ private:
             const int rem_for_sd = (cfg.remaining_game_ms > 0)
                 ? cfg.remaining_game_ms
                 : std::max(cfg.time_limit_ms, cfg.soft_time_limit_ms * 6);
-            const int ladder_start_empties = std::max(25, std::min(cfg.endgame_mpc_empties, 26));
+            const int ladder_start_empties = std::max(25, std::min(cfg.endgame_mpc_empties, 28));
             const bool use_eg_ladder = ladder_timed && (empties <= ladder_start_empties);
 
             const int eff_exact_eg = use_eg_ladder

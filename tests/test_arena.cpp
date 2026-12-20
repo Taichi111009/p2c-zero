@@ -1913,6 +1913,8 @@ static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOp
     CHECK((build_eg_ladder_stages(24, true) == std::vector<uint8_t>{5, 3, 2, kLadderStageWld}));
     CHECK((build_eg_ladder_stages(25, true) == std::vector<uint8_t>{5, 4, 3}));
     CHECK((build_eg_ladder_stages(26, true) == std::vector<uint8_t>{5, 4, 3}));
+    CHECK((build_eg_ladder_stages(27, true) == std::vector<uint8_t>{5, 4}));
+    CHECK((build_eg_ladder_stages(28, true) == std::vector<uint8_t>{5, 4}));
     CHECK((build_eg_ladder_stages(22, false) == std::vector<uint8_t>{kLadderStageExact}));
 
     // 2. Calibrated estimate_solvable_depth & budget concentration
@@ -4223,6 +4225,120 @@ static void test_phase_e33a_clock_and_26e_ladder(const std::vector<XotOpening>& 
                 s21, s22, r.best_move, ms);
 }
 
+static void test_phase_e34a_lazy_nl_and_28e_ladder(const std::vector<XotOpening>& openings) {
+    // 1. 28e eg_ladder promotion smoke test (endgame_mpc_empties=28, legal move, zero overrun)
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+    TranspositionTable tt(8);
+    SearchEngine<eval::MobilityEval> eng(tt, &mpc, eval::MobilityEval{});
+
+    Board b28 = openings[0].board;
+    int ply28 = openings[0].ply;
+    while (b28.empties() > 28) {
+        uint64_t m = bb::get_moves(b28.P, b28.O);
+        if (m == 0ULL) {
+            b28 = apply_pass(b28);
+            continue;
+        }
+        int sq = bb::ctz(m);
+        b28 = apply_move(b28, sq, bb::calc_flip(b28.P, b28.O, sq));
+        ++ply28;
+    }
+    CHECK(b28.empties() == 28);
+    uint64_t moves28 = bb::get_moves(b28.P, b28.O);
+    if (moves28 == 0ULL) {
+        b28 = apply_pass(b28);
+        moves28 = bb::get_moves(b28.P, b28.O);
+    }
+    CHECK(moves28 != 0ULL);
+
+    SearchConfig sc28{};
+    sc28.max_depth = 60;
+    sc28.endgame_exact_empties = 18;
+    sc28.endgame_wld_empties = 0;
+    sc28.endgame_mpc_empties = 28;
+    sc28.endgame_ladder = true;
+    sc28.mpc_enabled = true;
+    sc28.multi_stage_mpc = true;
+    sc28.remaining_game_ms = 600;
+    compute_move_time_budget(sc28.remaining_game_ms, b28.empties(), sc28.soft_time_limit_ms, sc28.time_limit_ms);
+    const auto t0 = std::chrono::steady_clock::now();
+    const SearchResult r28 = eng.search(b28.P, b28.O, ply28, sc28);
+    const double ms28 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(r28.best_move >= 0 && r28.best_move < 64);
+    CHECK(((moves28 >> r28.best_move) & 1ULL) != 0ULL);
+    CHECK(ms28 < static_cast<double>(sc28.time_limit_ms) + 250.0);
+
+    // 2. P2CoreV3Eval (DualScreluTable) SearchEngine d=6 FastGate smoke (1T & 4T)
+    auto wv3 = std::make_shared<eval::P2CoreV3Eval::Weights>(eval::P2CoreV3Eval::kMaxStages);
+    uint64_t rng = 0xE34A5EEDULL;
+    auto next_u64 = [&]() -> uint64_t {
+        uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+    for (int st = 0; st < 60; ++st) {
+        auto& tab = wv3->stages[static_cast<size_t>(st)];
+        for (int i = 0; i < eval::P2CoreV3Eval::kSurplusStates; ++i)
+            tab.surplus[i] = static_cast<int16_t>((i - 32) * 24);
+        for (int k = 0; k < 256; ++k) {
+            const uint32_t idx = static_cast<uint32_t>(next_u64() % eval::P2CoreV3Eval::kV3NumI8States);
+            tab.w_i8[idx] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 65ULL) - 32);
+        }
+    }
+    wv3->ds_table.resize(1);
+    auto& ds = wv3->ds_table[0];
+    ds.enabled = 1u;
+    ds.use_exact_mob = 1u;
+    for (int t = 0; t < 5; ++t)
+        for (int s = 0; s < 6561; ++s)
+            for (int f = 0; f < 16; ++f)
+                ds.v_pat[t][s][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 17ULL) - 8);
+    for (int st = 0; st < 60; ++st) {
+        ds.stage_enabled[st] = 1u;
+        for (int f = 0; f < 16; ++f) {
+            ds.stages[st].w_pos[f] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 17ULL) - 8);
+            ds.stages[st].w_neg[f] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 17ULL) - 8);
+        }
+    }
+
+    const Board& bp = openings[1].board;
+    const int plyp  = openings[1].ply;
+    const uint64_t mvp = bb::get_moves(bp.P, bp.O);
+    CHECK(mvp != 0ULL);
+
+    TranspositionTable tt_v3(8);
+    SearchEngine<eval::P2CoreV3Eval> eng_v3(tt_v3, &mpc, eval::P2CoreV3Eval(wv3, true, false));
+    SearchConfig cfg_off{};
+    cfg_off.max_depth = 6;
+    cfg_off.num_threads = 1;
+    cfg_off.mpc_enabled = false;
+    cfg_off.fast_gate = false;
+    tt_v3.clear();
+    const SearchResult r_off = eng_v3.search(bp.P, bp.O, plyp, cfg_off);
+    CHECK(r_off.best_move >= 0 && r_off.best_move < 64 && (((mvp >> r_off.best_move) & 1ULL) != 0ULL));
+    CHECK(std::abs(r_off.score) <= SCORE_MAX);
+
+    SearchConfig cfg_fg1 = cfg_off;
+    cfg_fg1.fast_gate = true;
+    cfg_fg1.fast_gate_mult = 0.70f;
+    tt_v3.clear();
+    const SearchResult r_fg1 = eng_v3.search(bp.P, bp.O, plyp, cfg_fg1);
+    CHECK(r_fg1.best_move == r_off.best_move);
+    CHECK(std::abs(r_fg1.score) <= SCORE_MAX);
+
+    SearchConfig cfg_fg4 = cfg_fg1;
+    cfg_fg4.num_threads = 4;
+    tt_v3.clear();
+    const SearchResult r_fg4 = eng_v3.search(bp.P, bp.O, plyp, cfg_fg4);
+    CHECK(r_fg4.best_move == r_off.best_move);
+    CHECK(std::abs(r_fg4.score) <= SCORE_MAX);
+
+    std::printf("[PASS] Phase E34-A Lazy-NL FastGate & 28e ladder (28e move=%d in %.1fms, d6 1T/4T move=%d sc=%d/%d/%d)\n",
+                r28.best_move, ms28, r_fg1.best_move, r_off.score, r_fg1.score, r_fg4.score);
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -4268,6 +4384,7 @@ int main() {
     test_score_max_immediate_cutoff();
     test_phase_e26_ua_mpc(openings);
     test_phase_e33a_clock_and_26e_ladder(openings);
+    test_phase_e34a_lazy_nl_and_28e_ladder(openings);
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;
 }
