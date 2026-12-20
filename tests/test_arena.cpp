@@ -1911,10 +1911,10 @@ static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOp
     CHECK((build_eg_ladder_stages(22, true, 519) == std::vector<uint8_t>{5, 3, 2, kLadderStageWld}));
     CHECK((build_eg_ladder_stages(23, true) == std::vector<uint8_t>{5, 3, 2, kLadderStageWld}));
     CHECK((build_eg_ladder_stages(24, true) == std::vector<uint8_t>{5, 3, 2, kLadderStageWld}));
-    CHECK((build_eg_ladder_stages(25, true) == std::vector<uint8_t>{5, 4, 3, 2}));
-    CHECK((build_eg_ladder_stages(26, true) == std::vector<uint8_t>{5, 4, 3, 2}));
-    CHECK((build_eg_ladder_stages(27, true) == std::vector<uint8_t>{5, 4, 3}));
-    CHECK((build_eg_ladder_stages(28, true) == std::vector<uint8_t>{5, 4, 3}));
+    CHECK((build_eg_ladder_stages(25, true) == std::vector<uint8_t>{5, 4, 3}));
+    CHECK((build_eg_ladder_stages(26, true) == std::vector<uint8_t>{5, 4, 3}));
+    CHECK((build_eg_ladder_stages(27, true) == std::vector<uint8_t>{5, 4}));
+    CHECK((build_eg_ladder_stages(28, true) == std::vector<uint8_t>{5, 4}));
     CHECK((build_eg_ladder_stages(29, true) == std::vector<uint8_t>{5, 4}));
     CHECK((build_eg_ladder_stages(30, true) == std::vector<uint8_t>{5, 4}));
     CHECK((build_eg_ladder_stages(22, false) == std::vector<uint8_t>{kLadderStageExact}));

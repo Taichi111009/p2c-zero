@@ -184,8 +184,8 @@ inline double exact_borrow_budget_ms(int empties, int rem_ms, double hard_cap) n
     return std::max(hard_cap, cap);
 }
 
-// E34-C: Endgame selectivity ladder (<=17 Exact, 18..19 {5,Exact}, 20..22 WLD/Exact,
-//        23..24 {5,3,2,WLD}, 25..26 {5,4,3,2}, 27..28 {5,4,3}, >=29 {5,4}).
+// E34-D: Endgame selectivity ladder (<=17 Exact, 18..19 {5,Exact}, 20..22 WLD/Exact,
+//        23..24 {5,3,2,WLD}, 25..26 {5,4,3}, >=27 {5,4}).
 inline std::vector<uint8_t> build_eg_ladder_stages(int empties, bool has_eg_mpc, int rem_ms = 1000) {
     if (!has_eg_mpc || empties <= 17) return {kLadderStageExact};
     if (empties <= 19) return {5, kLadderStageExact};
@@ -205,8 +205,7 @@ inline std::vector<uint8_t> build_eg_ladder_stages(int empties, bool has_eg_mpc,
             : std::vector<uint8_t>{5, 3, 2, kLadderStageWld};
     }
     if (empties <= 24) return {5, 3, 2, kLadderStageWld};
-    if (empties <= 26) return {5, 4, 3, 2};
-    if (empties <= 28) return {5, 4, 3};
+    if (empties <= 26) return {5, 4, 3};
     return {5, 4};
 }
 
