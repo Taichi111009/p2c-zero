@@ -178,8 +178,8 @@ inline constexpr int  kGlobalTTMinEmpties   = 11;
 inline constexpr int  kGlobalTTMinEmptiesST = 11;
 inline constexpr int  kLocalTTMinEmpties    = 5;
 inline constexpr int  kLocalTTMaxEmpties    = 10;
-inline constexpr bool kUseLocalTT5NWS       = true; // A/B flag for 5e NWS LocalTT
-inline constexpr int  kEtcMinEmpties        = 12;   // lowered from 14
+inline constexpr bool kUseLocalTT5NWS       = false; // E33-A: disable 5e NWS LocalTT overhead
+inline constexpr int  kEtcMinEmpties        = 14;    // E33-A: skip 12-13e DRAM ETC
 inline constexpr int  kMoEvalMinEmpties     = 13;   // lowered from 15 (0-ply EGMO3)
 inline constexpr int  kMo1PlyMinEmpties     = 18;   // 18..20e top-4, 21+e top-6
 inline constexpr int  kWarmupMaxDepthCap    = 14;
@@ -2001,14 +2001,7 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
                 const int s2 = static_cast<int>((child_el >> 16) & 0xFFULL);
                 const int s3 = static_cast<int>((child_el >> 24) & 0xFFULL);
                 if constexpr (IsNWS) {
-                    const uint32_t child_qc = qcnt16 - QUADRANT_DEC[sq];
-                    const uint32_t d  = child_qc ^ 0x1111u;
-                    uint32_t nz       = d | (d >> 2);
-                    nz                = (nz | (nz >> 1)) & 0x1111u;
-                    const uint32_t ln = nz ^ 0x1111u;
-                    const uint32_t child_lone_mask = ((ln & 0x0001u)) | ((ln & 0x0010u) >> 3)
-                                                   | ((ln & 0x0100u) >> 6) | ((ln & 0x1000u) >> 9);
-                    sc = last4_nws(cP, cO, alpha, s0, s1, s2, s3, c_par, false, nodes, child_lone_mask);
+                    sc = last4_nws(cP, cO, alpha, s0, s1, s2, s3, c_par, false, nodes, 0u);
                 } else {
                     sc = last4_min(cP, cO, alpha, beta, s0, s1, s2, s3, c_par, false, nodes);
                 }
@@ -2373,21 +2366,21 @@ inline int solve_local_endgame_7_10_impl(uint64_t P, uint64_t O, int alpha, int 
                     continue;
                 }
                 const uint64_t cO = P ^ fl ^ (1ULL << sq);
-                uint64_t c_key = 0ULL;
-                if (child_emp >= kLocalTTMinEmpties && local_tt != nullptr) {
-                    c_key = hash_board(cP, cO);
-                    local_tt->prefetch(c_key, child_emp);
-                }
 
                 if (empties == 7) {
                     const uint64_t opp_moves = bb::get_moves(cP, cO);
                     if ((opp_moves == 0ULL) || ((opp_moves & (opp_moves - 1)) == 0ULL && (opp_moves & kCornerMask) == 0ULL)) {
-                        if (try_child(sq, cP, cO, opp_moves, c_key)) {
+                        if (try_child(sq, cP, cO, opp_moves, 0ULL)) {
                             if (aborted) return SCORE_ABORT;
                             cutoff = true;
                             break;
                         }
                         continue;
+                    }
+                    uint64_t c_key = 0ULL;
+                    if (local_tt != nullptr) {
+                        c_key = hash_board(cP, cO);
+                        local_tt->prefetch(c_key, 6);
                     }
                     const int opp_mob   = bb::popcount(opp_moves) + bb::popcount_corners(opp_moves);
                     const uint32_t qbit = QUADRANT_BIT[sq];
@@ -2398,12 +2391,17 @@ inline int solve_local_endgame_7_10_impl(uint64_t P, uint64_t O, int alpha, int 
                     uint64_t pot_bb = 0ULL;
                     const uint64_t opp_moves = bb::get_moves_and_potential(cP, cO, pot_bb);
                     if ((opp_moves == 0ULL) || ((opp_moves & (opp_moves - 1)) == 0ULL && (opp_moves & kCornerMask) == 0ULL)) {
-                        if (try_child(sq, cP, cO, opp_moves, c_key)) {
+                        if (try_child(sq, cP, cO, opp_moves, 0ULL)) {
                             if (aborted) return SCORE_ABORT;
                             cutoff = true;
                             break;
                         }
                         continue;
+                    }
+                    uint64_t c_key = 0ULL;
+                    if (child_emp >= kLocalTTMinEmpties && local_tt != nullptr) {
+                        c_key = hash_board(cP, cO);
+                        local_tt->prefetch(c_key, child_emp);
                     }
                     const int opp_mob = bb::popcount(opp_moves) + bb::popcount_corners(opp_moves);
                     const int pot_mob = bb::popcount(pot_bb) + bb::popcount_corners(pot_bb);
@@ -3047,6 +3045,11 @@ inline int solve_endgame_tt_abort_impl(uint64_t P, uint64_t O, int alpha, int be
     if (tt_m1_trusted && tt_m1 < 64 && ((moves >> tt_m1) & 1ULL)) {
         moves &= ~(1ULL << tt_m1);
         cutoff = try_move(tt_m1);
+        if (aborted) return SCORE_ABORT;
+    }
+    if (!cutoff && tt_m1_trusted && tt_m2 < 64 && tt_m2 != tt_m1 && ((moves >> tt_m2) & 1ULL)) {
+        moves &= ~(1ULL << tt_m2);
+        cutoff = try_move(tt_m2);
         if (aborted) return SCORE_ABORT;
     }
 

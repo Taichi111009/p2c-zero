@@ -1905,11 +1905,14 @@ static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOp
     CHECK((build_eg_ladder_stages(19, true) == std::vector<uint8_t>{5, kLadderStageExact}));
     CHECK((build_eg_ladder_stages(20, true, 150) == std::vector<uint8_t>{5, kLadderStageExact}));
     CHECK((build_eg_ladder_stages(20, true, 149) == std::vector<uint8_t>{5, 3, kLadderStageExact}));
-    CHECK((build_eg_ladder_stages(21, true) == std::vector<uint8_t>{5, 3, kLadderStageWld, kLadderStageExact}));
-    CHECK((build_eg_ladder_stages(22, true) == std::vector<uint8_t>{5, 3, kLadderStageWld, kLadderStageExact}));
-    CHECK((build_eg_ladder_stages(23, true) == std::vector<uint8_t>{5, 4, 3, 2, kLadderStageWld}));
-    CHECK((build_eg_ladder_stages(24, true) == std::vector<uint8_t>{5, 4, 3, 2, kLadderStageWld}));
+    CHECK((build_eg_ladder_stages(21, true, 220) == std::vector<uint8_t>{5, 3, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(21, true, 219) == std::vector<uint8_t>{5, 3, kLadderStageWld}));
+    CHECK((build_eg_ladder_stages(22, true, 520) == std::vector<uint8_t>{5, 3, kLadderStageWld, kLadderStageExact}));
+    CHECK((build_eg_ladder_stages(22, true, 519) == std::vector<uint8_t>{5, 3, 2, kLadderStageWld}));
+    CHECK((build_eg_ladder_stages(23, true) == std::vector<uint8_t>{5, 3, 2, kLadderStageWld}));
+    CHECK((build_eg_ladder_stages(24, true) == std::vector<uint8_t>{5, 3, 2, kLadderStageWld}));
     CHECK((build_eg_ladder_stages(25, true) == std::vector<uint8_t>{5, 4, 3}));
+    CHECK((build_eg_ladder_stages(26, true) == std::vector<uint8_t>{5, 4, 3}));
     CHECK((build_eg_ladder_stages(22, false) == std::vector<uint8_t>{kLadderStageExact}));
 
     // 2. Calibrated estimate_solvable_depth & budget concentration
@@ -1936,10 +1939,10 @@ static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOp
     CHECK(can_borrow_exact(19, 120));
     CHECK(!can_borrow_exact(20, 149));
     CHECK(can_borrow_exact(20, 150));
-    CHECK(!can_borrow_exact(21, 259));
-    CHECK(can_borrow_exact(21, 260));
-    CHECK(!can_borrow_exact(22, 479));
-    CHECK(can_borrow_exact(22, 480));
+    CHECK(!can_borrow_exact(21, 219));
+    CHECK(can_borrow_exact(21, 220));
+    CHECK(!can_borrow_exact(22, 519));
+    CHECK(can_borrow_exact(22, 520));
     CHECK(!can_borrow_exact(23, 5000));
 
     // 3. Skip-level ladder + 50% time borrowing + zero overrun + exact TT partial proof commit
@@ -3147,9 +3150,10 @@ static void test_phase_e23a_clock_and_borrow() {
     compute_move_time_budget(3000, 52, s52, h52);
     compute_move_time_budget(3000, 51, s51, h51);
     compute_move_time_budget(3000, 48, s48, h48);
-    CHECK(s52 == 119);
-    CHECK(s51 == 126);
-    CHECK(s52 <= s48 + 5);
+    CHECK(s52 == 178);
+    CHECK(s51 == 182);
+    CHECK(s52 > s48);
+    CHECK(s51 >= s52 && s51 * 100 <= s52 * 120);
 
     SearchConfig hi_open{};
     hi_open.tm_w_open = 1.20f;
@@ -4150,6 +4154,66 @@ static void test_phase_e26_ua_mpc(const std::vector<XotOpening>& openings) {
     std::printf("[PASS] Phase E26 UA-MPC (Faithful NLL, D4 invariance, CSV/KV, 0-diff, 1T/4T search & SPSA smoke)\n");
 }
 
+static void test_phase_e33a_clock_and_26e_ladder(const std::vector<XotOpening>& openings) {
+    // 1. E33-A clock budget invariants for Black (52..18e) & White (51..17e) at rem=3000
+    for (int e = 17; e <= 52; ++e) {
+        int s = 0, h = 0;
+        compute_move_time_budget(3000, e, s, h);
+        CHECK(s >= 5 && s <= h && h <= 3000);
+    }
+    int s21 = 0, h21 = 0, s22 = 0, h22 = 0;
+    compute_move_time_budget(312, 21, s21, h21);
+    compute_move_time_budget(357, 22, s22, h22);
+    CHECK(s21 >= 190 && s21 <= h21 && h21 <= 312);
+    CHECK(s22 >= 195 && s22 <= h22 && h22 <= 357);
+
+    // 2. 26e eg_ladder promotion smoke test (legal move, zero overrun)
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+    TranspositionTable tt(8);
+    SearchEngine<eval::MobilityEval> eng(tt, &mpc, eval::MobilityEval{});
+
+    Board b = openings[0].board;
+    int ply = openings[0].ply;
+    while (b.empties() > 26) {
+        uint64_t m = bb::get_moves(b.P, b.O);
+        if (m == 0ULL) {
+            b = apply_pass(b);
+            continue;
+        }
+        int sq = bb::ctz(m);
+        b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+        ++ply;
+    }
+    CHECK(b.empties() == 26);
+    uint64_t moves26 = bb::get_moves(b.P, b.O);
+    if (moves26 == 0ULL) {
+        b = apply_pass(b);
+        moves26 = bb::get_moves(b.P, b.O);
+    }
+    CHECK(moves26 != 0ULL);
+
+    SearchConfig sc{};
+    sc.max_depth = 60;
+    sc.endgame_exact_empties = 18;
+    sc.endgame_wld_empties = 0;
+    sc.endgame_mpc_empties = 26;
+    sc.endgame_ladder = true;
+    sc.mpc_enabled = true;
+    sc.multi_stage_mpc = true;
+    sc.remaining_game_ms = 600;
+    compute_move_time_budget(sc.remaining_game_ms, b.empties(), sc.soft_time_limit_ms, sc.time_limit_ms);
+    const auto t0 = std::chrono::steady_clock::now();
+    const SearchResult r = eng.search(b.P, b.O, ply, sc);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(r.best_move >= 0 && r.best_move < 64);
+    CHECK(((moves26 >> r.best_move) & 1ULL) != 0ULL);
+    CHECK(ms < static_cast<double>(sc.time_limit_ms) + 250.0);
+
+    std::printf("[PASS] Phase E33-A clock & 26e ladder (s21(312)=%dms s22(357)=%dms, 26e move=%d in %.1fms)\n",
+                s21, s22, r.best_move, ms);
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -4194,6 +4258,7 @@ int main() {
     test_spsa_edax_6_bugfixes(openings);
     test_score_max_immediate_cutoff();
     test_phase_e26_ua_mpc(openings);
+    test_phase_e33a_clock_and_26e_ladder(openings);
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;
 }

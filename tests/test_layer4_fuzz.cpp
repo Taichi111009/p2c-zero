@@ -1222,10 +1222,75 @@ static void test_pre_e26_search_regressions() {
     std::printf("[PASS] Pre-E26 search regressions (MPC rounding guard, d1 forced pass, history gravity, no-TT 13e)\n");
 }
 
+static void test_e33a_endgame_exact_integrity() {
+    SplitMix64 rng(0xE33A1016ULL);
+    p2c::search::AbortGuard abort_guard{};
+    TranspositionTable tt = TranspositionTable::with_buckets(16384);
+    p2c::search::LocalEndgameTT local_tt;
+
+    int tested = 0;
+    for (int trial = 0; trial < 30; ++trial) {
+        const int target_emp = 10 + (trial % 7); // 10e..16e (30 positions)
+        Board b{};
+        bool found = false;
+        for (int attempt = 0; attempt < 256 && !found; ++attempt) {
+            Board cur = Board::initial();
+            int consec_pass = 0;
+            while (cur.empties() > target_emp && consec_pass < 2) {
+                uint64_t mv = bb::get_moves(cur.P, cur.O);
+                if (mv == 0ULL) {
+                    cur = apply_pass(cur);
+                    ++consec_pass;
+                    continue;
+                }
+                consec_pass = 0;
+                const int cnt = bb::popcount(mv);
+                int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                uint64_t m = mv;
+                for (int k = 0; k < pick; ++k) m &= (m - 1);
+                const int sq = bb::ctz(m);
+                cur = apply_move(cur, sq, bb::calc_flip(cur.P, cur.O, sq));
+            }
+            if (cur.empties() == target_emp && bb::get_moves(cur.P, cur.O) != 0ULL) {
+                b = cur;
+                found = true;
+            }
+        }
+        P2C_CHECK(found);
+
+        const uint8_t par = compute_parity(b.P, b.O);
+        uint64_t n_nott = 0, n_tt_st = 0, n_tt_mt = 0;
+        const int sc_nott = p2c::search::detail::solve_endgame_no_tt_abort(
+            b.P, b.O, -64, 64, par, target_emp, n_nott, abort_guard);
+
+        tt.clear();
+        local_tt.clear();
+        const int sc_tt_st = p2c::search::detail::solve_endgame_tt_abort<true>(
+            b.P, b.O, -64, 64, par, target_emp, tt, 1, n_tt_st, abort_guard, 0, &local_tt);
+        // Second call with populated TT exercises tt_m1 / tt_m2 pre-ETC path
+        const int sc_tt_st2 = p2c::search::detail::solve_endgame_tt_abort<true>(
+            b.P, b.O, -64, 64, par, target_emp, tt, 1, n_tt_st, abort_guard, 0, &local_tt);
+
+        tt.clear();
+        local_tt.clear();
+        const int sc_tt_mt = p2c::search::detail::solve_endgame_tt_abort<false>(
+            b.P, b.O, -64, 64, par, target_emp, tt, 1, n_tt_mt, abort_guard, 0, &local_tt);
+
+        P2C_CHECK(sc_tt_st == sc_nott);
+        P2C_CHECK(sc_tt_st2 == sc_nott);
+        P2C_CHECK(sc_tt_mt == sc_nott);
+        ++tested;
+    }
+    P2C_CHECK(tested == 30);
+    std::printf("[PASS] Phase E33-A endgame exact integrity (%d random 10e..16e positions, no-TT == TT-ST == TT-MT)\n",
+                tested);
+}
+
 int main() {
     test_e16a_endgame_helpers();
     test_e16b_egmo3_endgame_exact();
     test_pre_e26_search_regressions();
+    test_e33a_endgame_exact_integrity();
     test_mpc_eg_d2_and_csv();
     test_e13b_midgame_exact_p2core();
     test_exact_endgame_trigger();

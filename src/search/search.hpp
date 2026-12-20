@@ -166,8 +166,8 @@ inline bool can_borrow_exact(int empties, int rem_ms, float borrow_scale = 1.0f)
     if (empties == 18) return rem_ms >= thr(25);
     if (empties == 19) return rem_ms >= thr(120);
     if (empties == 20) return rem_ms >= thr(150);
-    if (empties == 21) return rem_ms >= thr(260);
-    if (empties == 22) return rem_ms >= thr(480);
+    if (empties == 21) return rem_ms >= thr(220);
+    if (empties == 22) return rem_ms >= thr(520);
     return false;
 }
 
@@ -194,8 +194,17 @@ inline std::vector<uint8_t> build_eg_ladder_stages(int empties, bool has_eg_mpc,
             ? std::vector<uint8_t>{5, kLadderStageExact}
             : std::vector<uint8_t>{5, 3, kLadderStageExact};
     }
-    if (empties <= 22) return {5, 3, kLadderStageWld, kLadderStageExact};
-    if (empties <= 24) return {5, 4, 3, 2, kLadderStageWld};
+    if (empties == 21) {
+        return (rem_ms >= 220)
+            ? std::vector<uint8_t>{5, 3, kLadderStageExact}
+            : std::vector<uint8_t>{5, 3, kLadderStageWld};
+    }
+    if (empties == 22) {
+        return (rem_ms >= 520)
+            ? std::vector<uint8_t>{5, 3, kLadderStageWld, kLadderStageExact}
+            : std::vector<uint8_t>{5, 3, 2, kLadderStageWld};
+    }
+    if (empties <= 24) return {5, 3, 2, kLadderStageWld};
     return {5, 4, 3};
 }
 
@@ -228,31 +237,35 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
 
     auto weight_for = [&](int e) noexcept -> double {
         const bool odd = ((e & 1) != 0);
-        if (e >= 45) return w_open;                       // (52,51)..(46,45)
-        if (e >= 31) return 1.25;                         // (44,43)..(32,31)
-        if (e >= 27) return w_mid_late;                   // (30,29),(28,27)
-        if (e >= 25) return odd ? 1.25 : 1.80;            // 25e fast ladder vs 26e midgame
-        if (e >= 23) return 2.00 * eg_scale;              // (24,23)
-        if (e >= 21) return (odd ? 1.95 : 2.10) * eg_scale; // (22,21)
-        if (e >= 19) return odd ? 0.50 : 1.00;            // 19e (~16ms) vs 20e (~42ms)
-        return odd ? 0.05 : 0.15;                         // 17e (~0ms)  vs 18e (~0ms)
+        if (e >= 51) return w_open * 1.45;                // Cold-TT opening boost (52e, 51e)
+        if (e >= 45) return w_open * 1.15;                // Early opening (50..45e)
+        if (e >= 31) return 1.25;                         // Midgame (44..31e)
+        if (e >= 27) return w_mid_late;                   // Late midgame (30..27e)
+        if (e >= 25) return odd ? 1.25 : 1.35;            // 26e now enters eg_ladder alongside 25e
+        if (e >= 23) return 1.80 * eg_scale;              // (24,23)
+        if (e >= 21) return (odd ? 1.75 : 1.85) * eg_scale; // (22,21)
+        if (e >= 19) return odd ? 0.25 : 0.55;            // Actual usage ~12ms (19e) / ~42ms (20e)
+        return odd ? 0.03 : 0.08;                         // Actual usage ~1ms (17e) / ~3ms (18e)
     };
 
-    double w_sum = 0.05;
+    double w_sum = 0.03;
     for (int e = emp_c; e >= 17; e -= 2) {
         w_sum += weight_for(e);
     }
 
-    const double raw_soft = static_cast<double>(usable) * (weight_for(emp_c) / w_sum);
-    const int soft_cap    = std::max(5, static_cast<int>(static_cast<double>(usable) * 0.45));
-    const int soft        = std::clamp(static_cast<int>(std::lround(raw_soft)), 5, soft_cap);
+    const double raw_soft  = static_cast<double>(usable) * (weight_for(emp_c) / w_sum);
+    const double soft_frac = (emp_c >= 23)
+        ? 0.45
+        : ((emp_c == 22) ? 0.58 : ((emp_c == 21) ? 0.65 : 0.72));
+    const int soft_cap     = std::max(5, static_cast<int>(static_cast<double>(usable) * soft_frac));
+    const int soft         = std::clamp(static_cast<int>(std::lround(raw_soft)), 5, soft_cap);
 
     const double hard_mult = ((emp_c <= 22) ? 2.4 : 2.0) * hard_scale;
     const double hard_frac = (emp_c >= 25)
         ? 0.45
         : ((emp_c == 24 || emp_c == 23)
-               ? 0.50
-               : ((emp_c == 22 || emp_c == 21) ? 0.56 : 0.72));
+               ? 0.52
+               : ((emp_c == 22) ? 0.66 : ((emp_c == 21) ? 0.74 : 0.80)));
     const int hard_cap     = std::max(soft, static_cast<int>(static_cast<double>(usable) * hard_frac));
     const int hard         = std::clamp(static_cast<int>(std::lround(static_cast<double>(soft) * hard_mult)), soft, hard_cap);
 
@@ -1297,7 +1310,7 @@ public:
             last_real_mid_ms_  = 0.0;
             last_real_mid_ply_ = -1;
         }
-        const int ladder_start_empties = 25;
+        const int ladder_start_empties = std::max(25, std::min(cfg.endgame_mpc_empties, 26));
         const bool use_eg_ladder = ladder_timed && (empties <= ladder_start_empties);
 
         const int eff_exact_eg = use_eg_ladder
@@ -2480,7 +2493,7 @@ private:
             const int rem_for_sd = (cfg.remaining_game_ms > 0)
                 ? cfg.remaining_game_ms
                 : std::max(cfg.time_limit_ms, cfg.soft_time_limit_ms * 6);
-            const int ladder_start_empties = 25;
+            const int ladder_start_empties = std::max(25, std::min(cfg.endgame_mpc_empties, 26));
             const bool use_eg_ladder = ladder_timed && (empties <= ladder_start_empties);
 
             const int eff_exact_eg = use_eg_ladder
