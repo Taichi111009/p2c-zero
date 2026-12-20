@@ -26,6 +26,8 @@ struct ArenaConfig {
     int        game_time_ms             = 0;
     int        endgame_empties          = 12;
     int        endgame_mpc_empties      = 0;
+    int        cand_endgame_mpc_empties = -1;    // < 0: inherit endgame_mpc_empties
+    int        base_endgame_mpc_empties = -1;    // < 0: inherit endgame_mpc_empties
     float      endgame_mpc_t            = 1.85f;
     int        endgame_mpc_leaf_exact   = 12;
     int        cand_endgame_wld_empties = 0;
@@ -37,6 +39,8 @@ struct ArenaConfig {
     bool       cand_fast_gate           = false;
     bool       base_fast_gate           = false;
     float      fast_gate_mult           = 2.5f;
+    float      cand_fast_gate_mult      = -1.0f; // < 0: inherit fast_gate_mult
+    float      base_fast_gate_mult      = -1.0f; // < 0: inherit fast_gate_mult
     bool       cand_fast_move_order     = false;
     bool       base_fast_move_order     = false;
     bool       cand_midgame_lmr_v2      = false;
@@ -221,7 +225,8 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
         scfg.time_limit_ms         = cfg.time_limit_ms;
         scfg.endgame_exact_empties  = cfg.endgame_empties;
         scfg.endgame_wld_empties    = is_cand ? cfg.cand_endgame_wld_empties : cfg.base_endgame_wld_empties;
-        scfg.endgame_mpc_empties    = cfg.endgame_mpc_empties;
+        const int side_eg_mpc = is_cand ? cfg.cand_endgame_mpc_empties : cfg.base_endgame_mpc_empties;
+        scfg.endgame_mpc_empties    = (side_eg_mpc >= 0) ? side_eg_mpc : cfg.endgame_mpc_empties;
         scfg.endgame_mpc_t          = cfg.endgame_mpc_t;
         scfg.endgame_mpc_leaf_exact = cfg.endgame_mpc_leaf_exact;
         scfg.num_threads            = threads;
@@ -231,7 +236,8 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
         scfg.multi_stage_mpc       = is_cand ? cfg.cand_multi_stage_mpc : cfg.base_multi_stage_mpc;
         scfg.static_mpc            = is_cand ? cfg.cand_static_mpc : cfg.base_static_mpc;
         scfg.fast_gate             = is_cand ? cfg.cand_fast_gate : cfg.base_fast_gate;
-        scfg.fast_gate_mult        = cfg.fast_gate_mult;
+        const float side_fg_mult = is_cand ? cfg.cand_fast_gate_mult : cfg.base_fast_gate_mult;
+        scfg.fast_gate_mult        = (side_fg_mult >= 0.0f) ? side_fg_mult : cfg.fast_gate_mult;
         scfg.fast_move_order       = is_cand ? cfg.cand_fast_move_order : cfg.base_fast_move_order;
         scfg.midgame_lmr_v2        = is_cand ? cfg.cand_midgame_lmr_v2 : cfg.base_midgame_lmr_v2;
         scfg.endgame_ladder        = is_cand ? cfg.cand_endgame_ladder : cfg.base_endgame_ladder;

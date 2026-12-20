@@ -1915,6 +1915,8 @@ static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOp
     CHECK((build_eg_ladder_stages(26, true) == std::vector<uint8_t>{5, 4, 3}));
     CHECK((build_eg_ladder_stages(27, true) == std::vector<uint8_t>{5, 4}));
     CHECK((build_eg_ladder_stages(28, true) == std::vector<uint8_t>{5, 4}));
+    CHECK((build_eg_ladder_stages(29, true) == std::vector<uint8_t>{5, 4}));
+    CHECK((build_eg_ladder_stages(30, true) == std::vector<uint8_t>{5, 4}));
     CHECK((build_eg_ladder_stages(22, false) == std::vector<uint8_t>{kLadderStageExact}));
 
     // 2. Calibrated estimate_solvable_depth & budget concentration
@@ -3152,8 +3154,8 @@ static void test_phase_e23a_clock_and_borrow() {
     compute_move_time_budget(3000, 52, s52, h52);
     compute_move_time_budget(3000, 51, s51, h51);
     compute_move_time_budget(3000, 48, s48, h48);
-    CHECK(s52 == 166);
-    CHECK(s51 == 171);
+    CHECK(s52 == 169);
+    CHECK(s51 == 177);
     CHECK(s52 > s48);
     CHECK(s51 >= s52 && s51 * 100 <= s52 * 120);
 
@@ -4166,8 +4168,8 @@ static void test_phase_e33a_clock_and_26e_ladder(const std::vector<XotOpening>& 
     int s21 = 0, h21 = 0, s22 = 0, h22 = 0;
     compute_move_time_budget(312, 21, s21, h21);
     compute_move_time_budget(357, 22, s22, h22);
-    CHECK(s21 >= 160 && s21 <= h21 && (312 - h21) >= 119);
-    CHECK(s22 >= 170 && s22 <= h22 && (357 - h22) >= 157);
+    CHECK(s21 >= 165 && s21 <= h21 && (312 - h21) >= 110);
+    CHECK(s22 >= 170 && s22 <= h22 && (357 - h22) >= 145);
 
     // E33-B tail safety floor checks at 20..22e
     int s20_low = 0, h20_low = 0, s21_low = 0, h21_low = 0, s22_low = 0, h22_low = 0;
@@ -4339,6 +4341,108 @@ static void test_phase_e34a_lazy_nl_and_28e_ladder(const std::vector<XotOpening>
                 r28.best_move, ms28, r_fg1.best_move, r_off.score, r_fg1.score, r_fg4.score);
 }
 
+
+static void test_phase_e34b_clock_30e_and_arena_overrides(const std::vector<XotOpening>& openings) {
+    // 1. fast_gate_mult KV roundtrip & clamping verification
+    {
+        SearchConfig cfg{};
+        double v = 0.0;
+        CHECK(apply_search_param_kv(cfg, "fast_gate_mult", 0.65));
+        CHECK(get_search_param_kv(cfg, "fast_gate_mult", v));
+        CHECK(std::abs(v - 0.65) < 1e-5);
+
+        CHECK(apply_search_param_kv(cfg, "fast_gate_mult", -1.0));
+        CHECK(get_search_param_kv(cfg, "fast_gate_mult", v));
+        CHECK(std::abs(v - 0.25) < 1e-5);
+
+        CHECK(apply_search_param_kv(cfg, "fast_gate_mult", 9.9));
+        CHECK(get_search_param_kv(cfg, "fast_gate_mult", v));
+        CHECK(std::abs(v - 3.50) < 1e-5);
+    }
+
+    // 2. 30e eg_ladder promotion smoke test (endgame_mpc_empties=30, legal move, zero overrun)
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+    TranspositionTable tt(8);
+    SearchEngine<eval::MobilityEval> eng(tt, &mpc, eval::MobilityEval{});
+
+    Board b30 = openings[0].board;
+    int ply30 = openings[0].ply;
+    while (b30.empties() > 30) {
+        uint64_t m = bb::get_moves(b30.P, b30.O);
+        if (m == 0ULL) {
+            b30 = apply_pass(b30);
+            continue;
+        }
+        int sq = bb::ctz(m);
+        b30 = apply_move(b30, sq, bb::calc_flip(b30.P, b30.O, sq));
+        ++ply30;
+    }
+    CHECK(b30.empties() == 30);
+    uint64_t moves30 = bb::get_moves(b30.P, b30.O);
+    if (moves30 == 0ULL) {
+        b30 = apply_pass(b30);
+        moves30 = bb::get_moves(b30.P, b30.O);
+    }
+    CHECK(moves30 != 0ULL);
+
+    SearchConfig sc30{};
+    sc30.max_depth = 60;
+    sc30.endgame_exact_empties = 18;
+    sc30.endgame_wld_empties = 0;
+    sc30.endgame_mpc_empties = 30;
+    sc30.endgame_ladder = true;
+    sc30.mpc_enabled = true;
+    sc30.multi_stage_mpc = true;
+    sc30.remaining_game_ms = 800;
+    compute_move_time_budget(sc30.remaining_game_ms, b30.empties(), sc30.soft_time_limit_ms, sc30.time_limit_ms);
+    const auto t0 = std::chrono::steady_clock::now();
+    const SearchResult r30 = eng.search(b30.P, b30.O, ply30, sc30);
+    const double ms30 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(r30.best_move >= 0 && r30.best_move < 64);
+    CHECK(((moves30 >> r30.best_move) & 1ULL) != 0ULL);
+    CHECK(ms30 < static_cast<double>(sc30.time_limit_ms) + 250.0);
+
+    // 3. ArenaConfig per-side overrides (explicit & -1 inherit fallback) 2-game smoke
+    {
+        ArenaConfig ac{};
+        ac.depth                    = 4;
+        ac.time_limit_ms            = 25;
+        ac.endgame_empties          = 12;
+        ac.endgame_mpc_empties      = 26;
+        ac.cand_endgame_mpc_empties = 30;
+        ac.base_endgame_mpc_empties = 28;
+        ac.cand_endgame_ladder      = true;
+        ac.base_endgame_ladder      = true;
+        ac.cand_fast_gate           = true;
+        ac.base_fast_gate           = true;
+        ac.fast_gate_mult           = 0.70f;
+        ac.cand_fast_gate_mult      = 0.65f;
+        ac.base_fast_gate_mult      = 0.80f;
+        ac.mpc_enabled              = true;
+        ac.num_threads              = 1;
+        ac.tt_mb                    = 4;
+        ac.sprt.max_games           = 2;
+
+        const std::vector<XotOpening> sub_openings(openings.begin(), openings.begin() + 1);
+        const ArenaResult res_ovr = run_xot_arena(eval::MobilityEval{}, &mpc, eval::MobilityEval{}, &mpc, sub_openings, ac);
+        CHECK(res_ovr.sprt.total_games() == 2);
+        CHECK(res_ovr.cand_stats.moves > 0 && res_ovr.base_stats.moves > 0);
+
+        // -1 inherit fallback
+        ac.cand_endgame_mpc_empties = -1;
+        ac.base_endgame_mpc_empties = -1;
+        ac.cand_fast_gate_mult      = -1.0f;
+        ac.base_fast_gate_mult      = -1.0f;
+        const ArenaResult res_inh = run_xot_arena(eval::MobilityEval{}, &mpc, eval::MobilityEval{}, &mpc, sub_openings, ac);
+        CHECK(res_inh.sprt.total_games() == 2);
+        CHECK(res_inh.cand_stats.moves > 0 && res_inh.base_stats.moves > 0);
+    }
+
+    std::printf("[PASS] Phase E34-B clock rebalance, 30e ladder & arena overrides (30e move=%d in %.1fms, KV clamp & 2+2 arena smoke)\n",
+                r30.best_move, ms30);
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -4385,6 +4489,7 @@ int main() {
     test_phase_e26_ua_mpc(openings);
     test_phase_e33a_clock_and_26e_ladder(openings);
     test_phase_e34a_lazy_nl_and_28e_ladder(openings);
+    test_phase_e34b_clock_30e_and_arena_overrides(openings);
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;
 }

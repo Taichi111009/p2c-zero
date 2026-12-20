@@ -238,18 +238,18 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
 
     auto weight_for = [&](int e) noexcept -> double {
         const bool odd = ((e & 1) != 0);
-        if (e >= 51) return w_open * 1.35;                  // Cold-TT opening boost (52e, 51e only)
-        if (e >= 45) return w_open;                         // Early opening (50..45e)
-        if (e >= 31) return 1.25;                           // Midgame (44..31e)
-        if (e >= 27) return w_mid_late;                     // Late midgame (30..27e)
-        if (e >= 25) return odd ? 1.25 : 1.35;              // 26e enters eg_ladder alongside 25e
-        if (e >= 23) return 1.85 * eg_scale;                // (24,23)
-        if (e >= 21) return (odd ? 1.85 : 1.95) * eg_scale; // (22,21)
-        if (e >= 19) return odd ? 0.40 : 0.80;              // Protects 19e/20e exact solve
-        return odd ? 0.05 : 0.12;                           // 17e/18e exact reserve
+        if (e >= 51) return w_open * 1.40;                  // Cold-TT opening boost (52e, 51e)
+        if (e >= 45) return w_open * 1.05;                  // Early opening (50..45e)
+        if (e >= 31) return 1.35;                           // Midgame (44..31e, receives reclaimed clock)
+        if (e >= 29) return w_mid_late;                     // Late midgame (30e, 29e only)
+        if (e >= 25) return odd ? 1.15 : 1.30;              // 28..25e fast eg_ladder
+        if (e >= 23) return (odd ? 1.70 : 1.85) * eg_scale; // (24,23)
+        if (e >= 21) return (odd ? 1.75 : 1.90) * eg_scale; // (22,21)
+        if (e >= 19) return odd ? 0.30 : 0.65;              // Protects 19e/20e exact solve
+        return odd ? 0.04 : 0.10;                           // 17e/18e exact reserve
     };
 
-    double w_sum = 0.05;
+    double w_sum = 0.04;
     for (int e = emp_c; e >= 17; e -= 2) {
         w_sum += weight_for(e);
     }
@@ -257,7 +257,7 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
     const double raw_soft  = static_cast<double>(usable) * (weight_for(emp_c) / w_sum);
     const double soft_frac = (emp_c >= 23)
         ? 0.45
-        : ((emp_c == 22) ? 0.50 : ((emp_c == 21) ? 0.54 : 0.68));
+        : ((emp_c == 22) ? 0.52 : ((emp_c == 21) ? 0.58 : 0.68));
     const int soft_cap     = std::max(5, static_cast<int>(static_cast<double>(usable) * soft_frac));
     const int soft         = std::clamp(static_cast<int>(std::lround(raw_soft)), 5, soft_cap);
 
@@ -266,9 +266,9 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
         ? 0.45
         : ((emp_c == 24 || emp_c == 23)
                ? 0.50
-               : ((emp_c == 22) ? 0.58 : ((emp_c == 21) ? 0.64 : 0.76)));
+               : ((emp_c == 22) ? 0.60 : ((emp_c == 21) ? 0.66 : 0.76)));
     int hard_cap = std::max(soft, static_cast<int>(static_cast<double>(usable) * hard_frac));
-    // Phase E33-B: Tail safety floor at 20..22e to prevent 17..19e exact-solve starvation
+    // Phase E33-B / E34-B: Tail safety floor at 20..22e to prevent 17..19e exact-solve starvation
     if (emp_c == 20 && usable > 65) {
         hard_cap = std::min(hard_cap, std::max(soft, usable - 45));
     } else if (emp_c == 21 && usable > 95) {
@@ -310,6 +310,7 @@ inline bool apply_search_param_kv(SearchConfig& cfg, const std::string& key, dou
     if (key == "eg_1ply_top_k")          { cfg.eg_1ply_top_k          = std::clamp(static_cast<int>(std::lround(val)), 0, 16); return true; }
     if (key == "corr_hist_scale")        { cfg.corr_hist_scale        = static_cast<float>(std::clamp(val, 0.00, 2.00)); return true; }
     if (key == "ua_mpc_strength")        { cfg.ua_mpc_strength        = static_cast<float>(std::clamp(val, 0.00, 2.00)); return true; }
+    if (key == "fast_gate_mult")         { cfg.fast_gate_mult         = static_cast<float>(std::clamp(val, 0.25, 3.50)); return true; }
     return false;
 }
 
@@ -339,6 +340,7 @@ inline bool get_search_param_kv(const SearchConfig& cfg, const std::string& key,
     if (key == "eg_1ply_top_k")          { out_val = static_cast<double>(cfg.eg_1ply_top_k); return true; }
     if (key == "corr_hist_scale")        { out_val = static_cast<double>(cfg.corr_hist_scale); return true; }
     if (key == "ua_mpc_strength")        { out_val = static_cast<double>(cfg.ua_mpc_strength); return true; }
+    if (key == "fast_gate_mult")         { out_val = static_cast<double>(cfg.fast_gate_mult); return true; }
     return false;
 }
 
@@ -1319,7 +1321,7 @@ public:
             last_real_mid_ms_  = 0.0;
             last_real_mid_ply_ = -1;
         }
-        const int ladder_start_empties = std::max(25, std::min(cfg.endgame_mpc_empties, 28));
+        const int ladder_start_empties = std::max(25, std::min(cfg.endgame_mpc_empties, MpcTable::kEgMpcMaxEmpties));
         const bool use_eg_ladder = ladder_timed && (empties <= ladder_start_empties);
 
         const int eff_exact_eg = use_eg_ladder
@@ -2500,7 +2502,7 @@ private:
             const int rem_for_sd = (cfg.remaining_game_ms > 0)
                 ? cfg.remaining_game_ms
                 : std::max(cfg.time_limit_ms, cfg.soft_time_limit_ms * 6);
-            const int ladder_start_empties = std::max(25, std::min(cfg.endgame_mpc_empties, 28));
+            const int ladder_start_empties = std::max(25, std::min(cfg.endgame_mpc_empties, MpcTable::kEgMpcMaxEmpties));
             const bool use_eg_ladder = ladder_timed && (empties <= ladder_start_empties);
 
             const int eff_exact_eg = use_eg_ladder

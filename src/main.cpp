@@ -3595,6 +3595,8 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.game_time_ms        = ap.get_int("--game-time-ms", 0);
     cfg.endgame_empties          = scli.endgame_empties;
     cfg.endgame_mpc_empties      = scli.endgame_mpc_empties;
+    cfg.cand_endgame_mpc_empties = ap.get_int("--cand-endgame-mpc", -1);
+    cfg.base_endgame_mpc_empties = ap.get_int("--base-endgame-mpc", -1);
     cfg.endgame_mpc_t            = scli.endgame_mpc_t;
     cfg.endgame_mpc_leaf_exact   = scli.endgame_mpc_leaf_exact;
     cfg.cand_endgame_wld_empties = ap.get_int("--cand-endgame-wld", scli.endgame_wld_empties);
@@ -3606,6 +3608,8 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.cand_fast_gate           = scli.fast_gate || ap.has_flag("--cand-fast-gate");
     cfg.base_fast_gate           = scli.fast_gate || ap.has_flag("--base-fast-gate");
     cfg.fast_gate_mult           = scli.fast_gate_mult;
+    cfg.cand_fast_gate_mult      = static_cast<float>(ap.get_double("--cand-fast-gate-mult", -1.0));
+    cfg.base_fast_gate_mult      = static_cast<float>(ap.get_double("--base-fast-gate-mult", -1.0));
     cfg.cand_fast_move_order     = scli.fast_move_order || ap.has_flag("--cand-fast-mo");
     cfg.base_fast_move_order     = scli.fast_move_order || ap.has_flag("--base-fast-mo");
     const bool cand_en_lmr       = scli.raw_enable_lmr || ap.has_flag("--cand-mid-lmr") || ap.has_flag("--cand-enable-lmr");
