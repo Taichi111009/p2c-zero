@@ -4443,6 +4443,152 @@ static void test_phase_e34b_clock_30e_and_arena_overrides(const std::vector<XotO
                 r30.best_move, ms30);
 }
 
+static void test_phase_e35a_midgame_fastpaths(const std::vector<XotOpening>& openings) {
+    using p2c::eval::P2CoreV3Eval;
+    auto make_v3_base = [](uint64_t seed) {
+        uint64_t rng = seed;
+        auto next_u64 = [&]() -> uint64_t {
+            uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        auto w = std::make_shared<P2CoreV3Eval::Weights>(P2CoreV3Eval::kMaxStages);
+        for (int st = 0; st < 60; ++st) {
+            auto& tab = w->stages[static_cast<size_t>(st)];
+            tab.linear_bias = static_cast<int32_t>(static_cast<int64_t>(next_u64() % 513ULL) - 256);
+            for (int i = 0; i < P2CoreV3Eval::kSurplusStates; ++i)
+                tab.surplus[i] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 129ULL) - 64);
+            for (int i = 0; i < P2CoreV3Eval::kParityStates; ++i)
+                tab.parity_lut[i] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 65ULL) - 32);
+            for (int i = 0; i < P2CoreV3Eval::kPotMobStates; ++i)
+                tab.potmob_diff[i] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 65ULL) - 32);
+            for (int i = 0; i < P2CoreV3Eval::kEdgeStabStates; ++i)
+                tab.edge_stab_diff[i] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 65ULL) - 32);
+            for (int k = 0; k < 512; ++k) {
+                const uint32_t idx = static_cast<uint32_t>(next_u64() % P2CoreV3Eval::kV3NumI8States);
+                tab.w_i8[idx] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 65ULL) - 32);
+            }
+        }
+        return w;
+    };
+
+    auto w_ds = make_v3_base(0xE35AD501ULL);
+    {
+        uint64_t rng = 0xE35AD502ULL;
+        auto next_u64 = [&]() -> uint64_t {
+            uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        w_ds->ds_table.resize(1);
+        auto& ds = w_ds->ds_table[0];
+        ds.enabled = 1u;
+        ds.use_exact_mob = 1u;
+        for (int t = 0; t < 5; ++t)
+            for (int s = 0; s < 6561; ++s)
+                for (int f = 0; f < 16; ++f)
+                    ds.v_pat[t][s][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 33ULL) - 16);
+        for (int st = 0; st < 60; ++st) {
+            ds.stage_enabled[st] = 1u;
+            for (int f = 0; f < 16; ++f) {
+                ds.stages[st].bias[f]  = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 33ULL) - 16);
+                ds.stages[st].w_pos[f] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 65ULL) - 32);
+                ds.stages[st].w_neg[f] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 65ULL) - 32);
+            }
+        }
+    }
+
+    auto w_fm = make_v3_base(0xE35AF161ULL);
+    {
+        uint64_t rng = 0xE35AF162ULL;
+        auto next_u64 = [&]() -> uint64_t {
+            uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        w_fm->fm_table.resize(1);
+        auto& fm = w_fm->fm_table[0];
+        fm.enabled = 1u;
+        for (int t = 0; t < 5; ++t)
+            for (int s = 0; s < 6561; ++s)
+                for (int f = 0; f < 16; ++f)
+                    fm.v_pat[t][s][f] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 33ULL) - 16);
+        for (int st = 0; st < 60; ++st) {
+            fm.stage_enabled[st] = 1u;
+            for (int f = 0; f < 16; ++f) {
+                fm.fm_bias[st][f] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 33ULL) - 16);
+                fm.alpha[st][f]   = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 65ULL) - 32);
+            }
+        }
+    }
+
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+
+    int p38 = 0;
+    const Board b38 = find_rollout_board(openings, 0, 38, p38);
+    const uint64_t mv38 = bb::get_moves(b38.P, b38.O);
+    CHECK(mv38 != 0ULL);
+
+    auto run_suite = [&](const std::shared_ptr<P2CoreV3Eval::Weights>& w, const char* tag) {
+        TranspositionTable tt1(8), tt4(8);
+        SearchEngine<P2CoreV3Eval> eng1(tt1, &mpc, P2CoreV3Eval(w, true, false));
+        SearchEngine<P2CoreV3Eval> eng4(tt4, &mpc, P2CoreV3Eval(w, true, false));
+
+        // 1. d=8 1T & 4T with fast_gate=true, static_mpc=true, disable_lmr=true
+        SearchConfig sc8{};
+        sc8.max_depth   = 8;
+        sc8.num_threads = 1;
+        sc8.mpc_enabled = true;
+        sc8.static_mpc  = true;
+        sc8.fast_gate   = true;
+        sc8.disable_lmr = true;
+        const SearchResult r8_1t = eng1.search(b38.P, b38.O, p38, sc8);
+        CHECK(r8_1t.completed_depth == 8);
+        CHECK(std::abs(r8_1t.score) <= SCORE_MAX);
+        CHECK(r8_1t.best_move >= 0 && r8_1t.best_move < 64 && (((mv38 >> r8_1t.best_move) & 1ULL) != 0ULL));
+
+        sc8.num_threads = 4;
+        const SearchResult r8_4t = eng4.search(b38.P, b38.O, p38, sc8);
+        CHECK(r8_4t.completed_depth == 8);
+        CHECK(std::abs(r8_4t.score) <= SCORE_MAX);
+        CHECK(r8_4t.best_move >= 0 && r8_4t.best_move < 64 && (((mv38 >> r8_4t.best_move) & 1ULL) != 0ULL));
+
+        // 2. d=6 MPC-off & fast_gate=false deterministic consistency (fresh engines: d2_tt_probe=true vs false)
+        SearchConfig sc6{};
+        sc6.max_depth   = 6;
+        sc6.num_threads = 1;
+        sc6.mpc_enabled = false;
+        sc6.static_mpc  = false;
+        sc6.fast_gate   = false;
+        sc6.disable_lmr = true;
+        sc6.d2_tt_probe = true;
+        TranspositionTable tt6a(8), tt6b(8), tt6c(8);
+        SearchEngine<P2CoreV3Eval> eng6a(tt6a, &mpc, P2CoreV3Eval(w, true, false));
+        SearchEngine<P2CoreV3Eval> eng6b(tt6b, &mpc, P2CoreV3Eval(w, true, false));
+        const SearchResult r6_a = eng6a.search(b38.P, b38.O, p38, sc6);
+        const SearchResult r6_b = eng6b.search(b38.P, b38.O, p38, sc6);
+        CHECK(r6_a.completed_depth == 6 && r6_b.completed_depth == 6);
+        CHECK(r6_a.score == r6_b.score && r6_a.best_move == r6_b.best_move && r6_a.nodes == r6_b.nodes);
+        CHECK(r6_a.best_move >= 0 && r6_a.best_move < 64 && (((mv38 >> r6_a.best_move) & 1ULL) != 0ULL));
+
+        sc6.d2_tt_probe = false;
+        SearchEngine<P2CoreV3Eval> eng6c(tt6c, &mpc, P2CoreV3Eval(w, true, false));
+        const SearchResult r6_no_d2tt = eng6c.search(b38.P, b38.O, p38, sc6);
+        CHECK(r6_no_d2tt.completed_depth == 6 && r6_no_d2tt.score == r6_a.score);
+        CHECK(r6_no_d2tt.best_move >= 0 && r6_no_d2tt.best_move < 64 && (((mv38 >> r6_no_d2tt.best_move) & 1ULL) != 0ULL));
+        std::printf("[PASS] Phase E35-A midgame fastpaths (%s): d=8 1T(%llu)/4T(%llu), d=6 exact=%d mv=%d\n",
+                    tag, static_cast<unsigned long long>(r8_1t.nodes),
+                    static_cast<unsigned long long>(r8_4t.nodes), r6_a.score, r6_a.best_move);
+    };
+
+    run_suite(w_ds, "P2CoreV3-DualSCReLU");
+    run_suite(w_fm, "P2CoreV3-FoldedFM16");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -4490,6 +4636,7 @@ int main() {
     test_phase_e33a_clock_and_26e_ladder(openings);
     test_phase_e34a_lazy_nl_and_28e_ladder(openings);
     test_phase_e34b_clock_30e_and_arena_overrides(openings);
+    test_phase_e35a_midgame_fastpaths(openings);
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;
 }

@@ -169,7 +169,8 @@ constexpr std::array<uint64_t, 64> FLIP_NEIGHBOR_MASK = make_flip_neighbor_masks
 template <typename T>
 class HugePageBuffer {
 public:
-    static constexpr size_t kHugeAlign  = (2u << 20); // 2 MiB
+    static constexpr size_t kHugeAlign    = (2u << 20);  // 2 MiB
+    static constexpr size_t kHugeMinBytes = (256u << 10); // 256 KiB
     static constexpr size_t kCacheAlign = 64u;
 
     HugePageBuffer() noexcept = default;
@@ -373,7 +374,7 @@ private:
         void* ptr = nullptr;
         out_hp = false;
         out_bytes = 0;
-        if (raw_bytes >= kHugeAlign) {
+        if (raw_bytes >= kHugeMinBytes) {
             if (raw_bytes > std::numeric_limits<size_t>::max() - (kHugeAlign - 1u)) {
                 throw std::bad_alloc();
             }

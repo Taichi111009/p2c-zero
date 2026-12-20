@@ -130,9 +130,8 @@ public:
         return tbl;
     }
 
-    static const V3Tables& tables_v3() {
-        static const V3Tables tbl = build_tables_v3();
-        return tbl;
+    __attribute__((always_inline)) static inline const V3Tables& tables_v3() noexcept {
+        return kTablesV3;
     }
 
     // v1 storage (preserved for full backward compatibility)
@@ -439,7 +438,7 @@ public:
     }
 
     // Invert STM perspective: idx(O, P) = max_idx - idx(P, O) (used for parent inversion and PASS)
-    static MoState3 invert_v3(const MoState3& st) noexcept {
+    __attribute__((always_inline)) static inline MoState3 invert_v3(const MoState3& st) noexcept {
         const auto& mp = tables_v3().max_idx_pad;
 #if defined(__ARM_NEON) || defined(__aarch64__)
         return MoState3{
@@ -456,7 +455,7 @@ public:
     }
 
     // Advance inverted parent state inv_st = idx(O, P) by move (sq, flipped) -> child STM state idx(cP, cO)
-    static MoState3 step_from_inv_v3(const MoState3& inv_st, int sq, uint64_t flipped) noexcept {
+    __attribute__((always_inline)) static inline MoState3 step_from_inv_v3(const MoState3& inv_st, int sq, uint64_t flipped) noexcept {
         const auto& tbl = tables_v3();
 #if defined(__ARM_NEON) || defined(__aarch64__)
         const uint16_t* sp = tbl.delta_pow3[static_cast<size_t>(sq)].data();
@@ -529,7 +528,7 @@ public:
         return bias_v3[empties & 1];
     }
 
-    static int32_t evaluate_state_v3_with_ptr(const MoState3& st, const int8_t* w, int32_t b) noexcept {
+    __attribute__((always_inline)) static inline int32_t evaluate_state_v3_with_ptr(const MoState3& st, const int8_t* w, int32_t b) noexcept {
         static_assert(kV3NumPatterns == 14, "Unrolled accumulator expects 14 patterns");
         const int8_t* w0 = w + kV3PatOff[0];
         const int8_t* w1 = w + kV3PatOff[4];
@@ -1259,6 +1258,8 @@ private:
         }
         return tbl;
     }
+
+    inline static const V3Tables kTablesV3 = build_tables_v3();
 };
 
 } // namespace p2c::eval

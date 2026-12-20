@@ -405,9 +405,8 @@ public:
         alignas(16) std::array<std::array<uint16_t, kNumPatterns>, 64> delta_pow3_x2{};
     };
 
-    static const PatternTables& tables() noexcept {
-        static const PatternTables tbl = build_tables();
-        return tbl;
+    __attribute__((always_inline)) static inline const PatternTables& tables() noexcept {
+        return kTables;
     }
 
     static const std::array<std::array<uint16_t, kFmStatesPerType>, kFmNumTypes>& fm_canon8_tables() noexcept {
@@ -1139,7 +1138,25 @@ public:
           num_stages_(static_cast<int>(weights_->stages.size())),
           use_nl_head_(use_nl_head),
           use_sigma_(use_sigma) {
+        if constexpr (PatternVer == 3) {
+            const int ns = std::min(num_stages_, kMaxStages);
+            for (int st = 0; st < ns; ++st) {
+                const auto& tab = weights_->stages[static_cast<size_t>(st)];
+                int32_t max_par = 0, max_pot = 0, max_est = 0;
+                for (int i = 0; i < kParityStates; ++i)
+                    max_par = std::max<int32_t>(max_par, std::abs(static_cast<int32_t>(tab.parity_lut[i])));
+                for (int i = 0; i < kPotMobStates; ++i)
+                    max_pot = std::max<int32_t>(max_pot, std::abs(static_cast<int32_t>(tab.potmob_diff[i])));
+                for (int i = 0; i < kEdgeStabStates; ++i)
+                    max_est = std::max<int32_t>(max_est, std::abs(static_cast<int32_t>(tab.edge_stab_diff[i])));
+                stage_max_glob_units_[static_cast<size_t>(st)] = (max_par + max_pot + max_est + 7) >> 3;
+            }
+        }
         reset(0ULL, 0ULL);
+    }
+
+    int32_t stage_max_glob_units(int ply) const noexcept {
+        return stage_max_glob_units_[static_cast<size_t>(stage_idx(ply))];
     }
 
     void set_use_nl_head(bool v) noexcept { use_nl_head_ = v; }
@@ -1909,6 +1926,92 @@ public:
 #endif
     }
 
+    // Phase E35-A: Two-stage Lazy-NL Static-MPC evaluation from prepared d=2 state (NEON == Scalar bit-exact)
+    int16_t eval_score_from_d2_state_lazy(int ply, const PreInvertedState& d2_st,
+                                          int cut_lo, int cut_hi, int fg_margin) const noexcept {
+        if constexpr (PatternVer == 3) {
+            const bool use_ds   = use_nl_head_ && weights_->has_dual_screlu();
+            const bool use_fm8  = use_nl_head_ && !use_ds && weights_->has_folded_fm8();
+            const bool use_fm16 = use_nl_head_ && !use_ds && !use_fm8 && weights_->has_folded_fm16();
+            if (use_ds || use_fm8 || use_fm16) {
+                const int st_id = stage_idx(ply);
+                const auto& tab = weights_->stages[static_cast<size_t>(st_id)];
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                uint16x8_t v[kNumNeonRegs];
+                for (int k = 0; k < kNumNeonRegs; ++k) {
+                    v[k] = vld1q_u16(d2_st.base + k * 8);
+                }
+                int32_t total_q3 = v3_linear_q3_from_regs(tab, v, d2_st.my_discs);
+#else
+                int32_t total_q3 = v3_linear_q3_from_eff(tab, d2_st.base, d2_st.my_discs);
+#endif
+                const int32_t m1 = std::max(0, fg_margin);
+                const int32_t m0 = m1 + stage_max_glob_units_[static_cast<size_t>(st_id)];
+                const int32_t pat_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
+                if (pat_sc <= cut_lo - m0 || pat_sc >= cut_hi + m0 ||
+                    (pat_sc >= cut_lo + m0 && pat_sc <= cut_hi - m0)) {
+                    return static_cast<int16_t>(pat_sc);
+                }
+                uint8_t pot_idx = 32u, stab_idx = 16u;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                compute_pot_and_estab_idx_neon(d2_st.P, d2_st.O, pot_idx, stab_idx);
+#else
+                compute_pot_and_estab_idx_scalar(d2_st.P, d2_st.O, pot_idx, stab_idx);
+#endif
+                total_q3 += static_cast<int32_t>(tab.parity_lut[d2_st.parity])
+                          + static_cast<int32_t>(tab.potmob_diff[pot_idx])
+                          + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
+                const int32_t lin_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
+                if (lin_sc <= cut_lo - m1 || lin_sc >= cut_hi + m1 ||
+                    (lin_sc >= cut_lo + m1 && lin_sc <= cut_hi - m1)) {
+                    return static_cast<int16_t>(lin_sc);
+                }
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                if (use_ds) {
+                    const auto& ds = weights_->ds_table[0];
+                    uint8_t my_mob = 0u, opp_mob = 0u;
+                    if (ds.use_exact_mob != 0u) {
+                        my_mob  = mob_idx(bb::get_moves(d2_st.P, d2_st.O));
+                        opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
+                    }
+                    total_q3 += eval_dual_screlu_q3_from_regs(
+                        ds, st_id, v, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob);
+                } else if (use_fm8) {
+                    total_q3 += eval_folded_fm_q3_from_regs(
+                        weights_->fm_table8[0], st_id, v, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx,
+                        weights_->fm_v2_ptr8());
+                } else {
+                    total_q3 += eval_folded_fm_q3_from_regs(
+                        weights_->fm_table[0], st_id, v, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx,
+                        weights_->fm_v2_ptr16());
+                }
+#else
+                if (use_ds) {
+                    const auto& ds = weights_->ds_table[0];
+                    uint8_t my_mob = 0u, opp_mob = 0u;
+                    if (ds.use_exact_mob != 0u) {
+                        my_mob  = mob_idx(bb::get_moves(d2_st.P, d2_st.O));
+                        opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
+                    }
+                    total_q3 += eval_dual_screlu_q3_from_eff(
+                        ds, st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob);
+                } else if (use_fm8) {
+                    total_q3 += eval_folded_fm_q3_from_eff(
+                        weights_->fm_table8[0], st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx,
+                        weights_->fm_v2_ptr8());
+                } else {
+                    total_q3 += eval_folded_fm_q3_from_eff(
+                        weights_->fm_table[0], st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx,
+                        weights_->fm_v2_ptr16());
+                }
+#endif
+                return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
+            }
+        }
+        (void)cut_lo; (void)cut_hi; (void)fg_margin;
+        return eval_score_from_d2_state(ply, d2_st);
+    }
+
     EvalOutput evaluate_with_moves(uint64_t /*P*/, uint64_t /*O*/, int ply,
                                    uint64_t mP_known) const noexcept {
         if (!use_sigma_) {
@@ -2369,7 +2472,7 @@ private:
     }
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
-    inline void compute_d1_regs(const PreInvertedState& st, int sq, uint64_t flipped,
+    __attribute__((always_inline)) inline void compute_d1_regs(const PreInvertedState& st, int sq, uint64_t flipped,
                                 uint16x8_t v[kNumNeonRegs], uint8_t& out_nf) const noexcept {
         const auto& tbl = tables();
         const uint16_t* dp_sq = tbl.delta_pow3[static_cast<size_t>(sq)].data();
@@ -2475,14 +2578,14 @@ private:
         }
     }
 
-    static inline int32_t sum4_same_type(const int16_t* base, uint64_t q) noexcept {
+    __attribute__((always_inline)) static inline int32_t sum4_same_type(const int16_t* base, uint64_t q) noexcept {
         return static_cast<int32_t>(base[static_cast<uint16_t>(q)])
              + static_cast<int32_t>(base[static_cast<uint16_t>(q >> 16)])
              + static_cast<int32_t>(base[static_cast<uint16_t>(q >> 32)])
              + static_cast<int32_t>(base[static_cast<uint16_t>(q >> 48)]);
     }
 
-    static inline int32_t sum4_same_type_i8(const int8_t* base, uint64_t q) noexcept {
+    __attribute__((always_inline)) static inline int32_t sum4_same_type_i8(const int8_t* base, uint64_t q) noexcept {
         return static_cast<int32_t>(base[static_cast<uint16_t>(q)])
              + static_cast<int32_t>(base[static_cast<uint16_t>(q >> 16)])
              + static_cast<int32_t>(base[static_cast<uint16_t>(q >> 32)])
@@ -2523,7 +2626,7 @@ private:
         return asr32<4>(nl_q3 + 8);
     }
 
-    static inline int32_t v3_linear_q3_from_regs(const StageTableV3& tab,
+    __attribute__((always_inline)) static inline int32_t v3_linear_q3_from_regs(const StageTableV3& tab,
                                                  const uint16x8_t v[kNumNeonRegs],
                                                  uint8_t disc_p) noexcept {
         const int8_t*  w8  = tab.w_i8;
@@ -3159,13 +3262,19 @@ private:
                 const int st_id = stage_idx(ply);
                 const auto& tab = weights_->stages[static_cast<size_t>(st_id)];
                 int32_t total_q3 = v3_linear_q3_from_regs(tab, v, disc_p);
+                const int32_t safe_margin = std::max(0, fg_margin);
+                const int32_t pat_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
+                const int32_t glob_pad = stage_max_glob_units_[static_cast<size_t>(st_id)];
+                if (pat_sc >= beta + safe_margin + glob_pad || pat_sc <= alpha - safe_margin - glob_pad) {
+                    out_lazy_hit = true;
+                    return static_cast<int16_t>(pat_sc);
+                }
                 uint8_t pot_idx = 32u, stab_idx = 16u;
                 compute_pot_and_estab_idx_neon(P, O, pot_idx, stab_idx);
                 total_q3 += static_cast<int32_t>(tab.parity_lut[pmask])
                           + static_cast<int32_t>(tab.potmob_diff[pot_idx])
                           + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
                 const int32_t lin_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
-                const int32_t safe_margin = std::max(0, fg_margin);
                 if (lin_sc >= beta + safe_margin || lin_sc <= alpha - safe_margin) {
                     out_lazy_hit = true;
                     return static_cast<int16_t>(lin_sc);
@@ -3473,6 +3582,13 @@ private:
                 const int st_id = stage_idx(ply);
                 const auto& tab = weights_->stages[static_cast<size_t>(st_id)];
                 int32_t total_q3 = v3_linear_q3_from_eff(tab, eff, disc_p);
+                const int32_t safe_margin = std::max(0, fg_margin);
+                const int32_t pat_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
+                const int32_t glob_pad = stage_max_glob_units_[static_cast<size_t>(st_id)];
+                if (pat_sc >= beta + safe_margin + glob_pad || pat_sc <= alpha - safe_margin - glob_pad) {
+                    out_lazy_hit = true;
+                    return static_cast<int16_t>(pat_sc);
+                }
                 uint8_t pot_idx = 32u, stab_idx = 16u;
 #if defined(__ARM_NEON) || defined(__aarch64__)
                 compute_pot_and_estab_idx_neon(P, O, pot_idx, stab_idx);
@@ -3483,7 +3599,6 @@ private:
                           + static_cast<int32_t>(tab.potmob_diff[pot_idx])
                           + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
                 const int32_t lin_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
-                const int32_t safe_margin = std::max(0, fg_margin);
                 if (lin_sc >= beta + safe_margin || lin_sc <= alpha - safe_margin) {
                     out_lazy_hit = true;
                     return static_cast<int16_t>(lin_sc);
@@ -3764,6 +3879,8 @@ private:
         return tbl;
     }
 
+    inline static const PatternTables kTables = build_tables();
+
     static constexpr int kMaxStackDepth = 96; // 60 plies + generous pass margin
     struct alignas(64) EvalFrame {
         alignas(16) uint16_t idx[kNumPatterns]{};
@@ -3783,6 +3900,7 @@ private:
     EvalFrame stack_[kMaxStackDepth]{};
     int sp_ = 0;
     int overflow_depth_ = 0;
+    std::array<int32_t, kMaxStages> stage_max_glob_units_{};
 };
 
 using P2CoreEval   = P2CoreEvalBase<1>;

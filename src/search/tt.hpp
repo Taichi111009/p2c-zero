@@ -109,7 +109,7 @@ public:
     }
 
     // Lock-free 4T SMP probe
-    bool probe(uint64_t key, TTData& out) const noexcept {
+    __attribute__((always_inline)) inline bool probe(uint64_t key, TTData& out) const noexcept {
         const TTBucket& b = buckets_[bucket_index(key)];
         for (int w = 0; w < 4; ++w) {
             const uint64_t d = __atomic_load_n(&b.data[w], __ATOMIC_ACQUIRE);
@@ -123,7 +123,7 @@ public:
     }
 
     // Single-thread fast path probe (non-atomic, NEON 4-way key compare)
-    bool probe_st(uint64_t key, TTData& out) const noexcept {
+    __attribute__((always_inline)) inline bool probe_st(uint64_t key, TTData& out) const noexcept {
         const TTBucket& b = buckets_[bucket_index(key)];
 #if defined(__ARM_NEON) || defined(__aarch64__)
         const uint64x2_t d01  = vld1q_u64(&b.data[0]);

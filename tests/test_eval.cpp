@@ -1299,7 +1299,15 @@ int main() {
         HugePageBuffer<int16_t> big_moved(std::move(big_copy));
         P2C_CHECK(big_moved.size() == (1u << 20) && big_copy.empty());
 
-        HugePageBuffer<int16_t> small(1024); // < 2 MiB -> 64B cacheline fallback
+        // Phase E35-A: 531 KiB >= 256 KiB THP threshold -> 2 MiB hugepage promotion
+        HugePageBuffer<uint8_t> med(531u << 10);
+        P2C_CHECK(med.size() == (531u << 10));
+        P2C_CHECK((reinterpret_cast<uintptr_t>(med.data()) & ((2u << 20) - 1u)) == 0u);
+#ifdef __linux__
+        P2C_CHECK(med.is_hugepage());
+#endif
+
+        HugePageBuffer<int16_t> small(1024); // < 256 KiB -> 64B cacheline fallback
         P2C_CHECK((reinterpret_cast<uintptr_t>(small.data()) & 63u) == 0u);
         P2C_CHECK(!small.is_hugepage());
         small.assign(512, 42);
@@ -3560,13 +3568,26 @@ int main() {
         }
 
         auto verify_lazy_nl = [&](const std::shared_ptr<P2CoreV3Eval::Weights>& w) {
+            auto w_pat = std::make_shared<P2CoreV3Eval::Weights>(*w);
+            for (auto& tab : w_pat->stages) {
+                std::memset(tab.parity_lut, 0, sizeof(tab.parity_lut));
+                std::memset(tab.potmob_diff, 0, sizeof(tab.potmob_diff));
+                std::memset(tab.edge_stab_diff, 0, sizeof(tab.edge_stab_diff));
+            }
             P2CoreV3Eval ev_full(w, true, false);
             P2CoreV3Eval ev_lin(w, false, false);
+            P2CoreV3Eval ev_pat(w_pat, false, false);
+            int stage1_hits = 0;
+            int d2_stage1_hits = 0;
             for (const auto& b : fg_boards) {
                 const int ply = std::clamp(bb::popcount(b.P | b.O) - 4, 0, 59);
                 const uint64_t mv = bb::get_moves(b.P, b.O);
                 const int16_t full_sc = ev_full.evaluate_scalar_ref(b.P, b.O, ply).score;
                 const int16_t lin_sc  = ev_lin.evaluate_scalar_ref(b.P, b.O, ply).score;
+                const int16_t pat_sc  = ev_pat.evaluate_scalar_ref(b.P, b.O, ply).score;
+                const int32_t gpad    = ev_full.stage_max_glob_units(ply);
+                P2C_CHECK(gpad > 0);
+                P2C_CHECK(std::abs(static_cast<int>(lin_sc) - static_cast<int>(pat_sc)) <= gpad);
 
                 ev_full.reset(b.P, b.O);
                 ev_lin.reset(b.P, b.O);
@@ -3578,23 +3599,44 @@ int main() {
                 P2C_CHECK(!hit1 && !hit2);
                 P2C_CHECK(o1.score == full_sc && o2.score == full_sc);
 
-                // 2. Far-above & far-below windows -> lazy hit, exact match with linear score
-                const int a_hi = static_cast<int>(lin_sc) + 2000;
-                const int a_lo = static_cast<int>(lin_sc) - 2001;
+                // 2. Stage-0 far-above & far-below windows -> lazy hit, exact 0-bit match with pat_sc
+                const int a_hi = std::max<int>(lin_sc, pat_sc) + 2000 + gpad;
+                const int a_lo = std::min<int>(lin_sc, pat_sc) - 2001 - gpad;
                 bool h_hi1 = false, h_hi2 = false, h_lo1 = false, h_lo2 = false;
                 const auto r_hi1 = ev_full.evaluate_lazy(b.P, b.O, ply, a_hi, a_hi + 1, 448, h_hi1);
                 const auto r_hi2 = ev_full.evaluate_lazy_with_moves(b.P, b.O, ply, mv, a_hi, a_hi + 1, 448, h_hi2);
                 const auto r_lo1 = ev_full.evaluate_lazy(b.P, b.O, ply, a_lo, a_lo + 1, 448, h_lo1);
                 const auto r_lo2 = ev_full.evaluate_lazy_with_moves(b.P, b.O, ply, mv, a_lo, a_lo + 1, 448, h_lo2);
                 P2C_CHECK(h_hi1 && h_hi2 && h_lo1 && h_lo2);
-                P2C_CHECK(r_hi1.score == lin_sc && r_hi2.score == lin_sc);
-                P2C_CHECK(r_lo1.score == lin_sc && r_lo2.score == lin_sc);
+                P2C_CHECK(r_hi1.score == pat_sc && r_hi2.score == pat_sc);
+                P2C_CHECK(r_lo1.score == pat_sc && r_lo2.score == pat_sc);
                 P2C_CHECK(r_hi1.sigma == 0u && r_lo2.sigma == 0u);
+
+                // 2b. Stage-1 mid band: Stage-0 misses (inside +/- gpad), Stage-1 hits -> returns lin_sc
+                {
+                    const int fg_m = 100;
+                    int s1_a, s1_b;
+                    if (lin_sc >= pat_sc) {
+                        s1_b = static_cast<int>(lin_sc) - fg_m;
+                        s1_a = s1_b - 1;
+                    } else {
+                        s1_a = static_cast<int>(lin_sc) + fg_m;
+                        s1_b = s1_a + 1;
+                    }
+                    const bool s0_miss = (pat_sc < s1_b + fg_m + gpad) && (pat_sc > s1_a - fg_m - gpad);
+                    if (s0_miss) {
+                        bool hs1 = false, hs1m = false;
+                        const auto rs1  = ev_full.evaluate_lazy(b.P, b.O, ply, s1_a, s1_b, fg_m, hs1);
+                        const auto rs1m = ev_full.evaluate_lazy_with_moves(b.P, b.O, ply, mv, s1_a, s1_b, fg_m, hs1m);
+                        P2C_CHECK(hs1 && hs1m && rs1.score == lin_sc && rs1m.score == lin_sc);
+                        ++stage1_hits;
+                    }
+                }
 
                 // 3. Negative margin safely clamped to 0
                 bool h_neg = false;
                 const auto r_neg = ev_full.evaluate_lazy(b.P, b.O, ply, a_hi, a_hi + 1, -500, h_neg);
-                P2C_CHECK(h_neg && r_neg.score == lin_sc);
+                P2C_CHECK(h_neg && r_neg.score == pat_sc);
 
                 // 4. use_nl_head_ == false -> always out_lazy_hit == false
                 bool h_lin1 = true, h_lin2 = true;
@@ -3602,7 +3644,7 @@ int main() {
                 const auto rl2 = ev_lin.evaluate_lazy_with_moves(b.P, b.O, ply, mv, a_lo, a_lo + 1, 0, h_lin2);
                 P2C_CHECK(!h_lin1 && !h_lin2 && rl1.score == lin_sc && rl2.score == lin_sc);
 
-                // 5. evaluate_d1_child (use_fg=false, use_fg=true miss/hit/neg-margin)
+                // 5. evaluate_d1_child (use_fg=false, use_fg=true miss/Stage-0 hit/neg-margin)
                 P2CoreV3Eval::PreInvertedState d1_st{};
                 ev_full.prepare_d1_state(d1_st);
                 const int sq = bb::ctz(mv);
@@ -3613,20 +3655,56 @@ int main() {
                 const uint64_t cmv = bb::get_moves(cP, cO);
                 const int16_t c_full = ev_full.evaluate_scalar_ref(cP, cO, cply).score;
                 const int16_t c_lin  = ev_lin.evaluate_scalar_ref(cP, cO, cply).score;
+                const int16_t c_pat  = ev_pat.evaluate_scalar_ref(cP, cO, cply).score;
+                const int32_t cgpad  = ev_full.stage_max_glob_units(cply);
 
                 const auto d1_off = ev_full.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false, cmv);
                 P2C_CHECK(d1_off.score == c_full);
                 const auto d1_miss = ev_full.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, c_lin - 1, c_lin + 1, 20000, true, cmv);
                 P2C_CHECK(d1_miss.score == c_full);
-                const auto d1_hi = ev_full.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, c_lin + 2000, c_lin + 2001, 448, true, cmv);
-                const auto d1_lo = ev_full.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, c_lin - 2001, c_lin - 2000, 448, true, cmv);
-                const auto d1_neg = ev_full.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, c_lin + 2000, c_lin + 2001, -500, true, cmv);
-                P2C_CHECK(d1_hi.score == c_lin && d1_lo.score == c_lin && d1_neg.score == c_lin);
+                const auto d1_hi = ev_full.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, std::max<int>(c_lin, c_pat) + 2000 + cgpad, std::max<int>(c_lin, c_pat) + 2001 + cgpad, 448, true, cmv);
+                const auto d1_lo = ev_full.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, std::min<int>(c_lin, c_pat) - 2001 - cgpad, std::min<int>(c_lin, c_pat) - 2000 - cgpad, 448, true, cmv);
+                const auto d1_neg = ev_full.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, std::max<int>(c_lin, c_pat) + 2000 + cgpad, std::max<int>(c_lin, c_pat) + 2001 + cgpad, -500, true, cmv);
+                P2C_CHECK(d1_hi.score == c_pat && d1_lo.score == c_pat && d1_neg.score == c_pat);
+
+                // 6. Phase E35-A: eval_score_from_d2_state_lazy (Stage-0 cut/nocut, Stage-1 mid, NL boundary, lin fallback)
+                P2CoreV3Eval::PreInvertedState d2_st{};
+                ev_full.prepare_d2_state(d2_st);
+                const int16_t d2_ref = ev_full.eval_score_from_d2_state(ply, d2_st);
+                P2C_CHECK(d2_ref == full_sc);
+                const int16_t d2_s0_hi = ev_full.eval_score_from_d2_state_lazy(ply, d2_st, pat_sc - 4000 - gpad, pat_sc - 2000 - gpad, 448);
+                const int16_t d2_s0_lo = ev_full.eval_score_from_d2_state_lazy(ply, d2_st, pat_sc + 2000 + gpad, pat_sc + 4000 + gpad, 448);
+                const int16_t d2_s0_in = ev_full.eval_score_from_d2_state_lazy(ply, d2_st, pat_sc - 2000 - gpad, pat_sc + 2000 + gpad, 448);
+                P2C_CHECK(d2_s0_hi == pat_sc && d2_s0_lo == pat_sc && d2_s0_in == pat_sc);
+                const int16_t d2_nl = ev_full.eval_score_from_d2_state_lazy(ply, d2_st, full_sc - 1, full_sc + 1, 20000);
+                P2C_CHECK(d2_nl == full_sc);
+                // Stage-1 mid band for d2_state_lazy
+                {
+                    const int fg_m = 100;
+                    const int m0 = fg_m + gpad;
+                    int clo, chi;
+                    if (lin_sc >= pat_sc) {
+                        chi = static_cast<int>(lin_sc) - fg_m;
+                        clo = chi - 4000;
+                    } else {
+                        clo = static_cast<int>(lin_sc) + fg_m;
+                        chi = clo + 4000;
+                    }
+                    const bool s0_miss = !(pat_sc <= clo - m0 || pat_sc >= chi + m0 || (pat_sc >= clo + m0 && pat_sc <= chi - m0));
+                    if (s0_miss) {
+                        const int16_t d2_s1 = ev_full.eval_score_from_d2_state_lazy(ply, d2_st, clo, chi, fg_m);
+                        P2C_CHECK(d2_s1 == lin_sc);
+                        ++d2_stage1_hits;
+                    }
+                }
+                const int16_t d2_lin_fb = ev_lin.eval_score_from_d2_state_lazy(ply, d2_st, pat_sc - 4000, pat_sc - 2000, 448);
+                P2C_CHECK(d2_lin_fb == lin_sc);
             }
+            P2C_CHECK(stage1_hits >= 20 && d2_stage1_hits >= 20);
         };
         verify_lazy_nl(w_ds);
         verify_lazy_nl(w_fm);
-        std::printf("[PASS] Phase E34-A P2CoreV3 Lazy-NL FastGate (Dual-SCReLU + Folded-FM16, d1/lazy/with_moves/neg-margin/lin-off bit-exact)\n");
+        std::printf("[PASS] Phase E34-A/E35-A P2CoreV3 Two-Stage Lazy-NL FastGate & d2_state_lazy (Dual-SCReLU + Folded-FM16, Stage-0 pat_sc / Stage-1 lin_sc / NL bit-exact)\n");
     }
 
     std::printf("All test_eval CI checks PASSED!\n");

@@ -760,6 +760,18 @@ struct has_eval_score_from_d2_state<T, std::void_t<
 template <typename T>
 inline constexpr bool has_eval_score_from_d2_state_v = has_eval_score_from_d2_state<T>::value;
 
+// Phase E35-A: SFINAE trait for two-stage Lazy-NL d=2 static-MPC evaluation
+template <typename T, typename = void>
+struct has_eval_score_from_d2_state_lazy : std::false_type {};
+template <typename T>
+struct has_eval_score_from_d2_state_lazy<T, std::void_t<
+    decltype(std::declval<const T&>().eval_score_from_d2_state_lazy(
+        std::declval<int>(), std::declval<const typename T::PreInvertedState&>(),
+        std::declval<int>(), std::declval<int>(), std::declval<int>()))>>
+    : std::true_type {};
+template <typename T>
+inline constexpr bool has_eval_score_from_d2_state_lazy_v = has_eval_score_from_d2_state_lazy<T>::value;
+
 template <typename T, bool = has_reg_diff_v<T>>
 struct pre_inv_state_helper { using type = int; };
 template <typename T>
@@ -2313,7 +2325,7 @@ public:
     }
 
 private:
-    bool tt_probe_fast(uint64_t key, TTData& out, bool single_thread) const noexcept {
+    __attribute__((always_inline)) inline bool tt_probe_fast(uint64_t key, TTData& out, bool single_thread) const noexcept {
         return single_thread ? tt_.probe_st(key, out) : tt_.probe(key, out);
     }
 
@@ -2327,7 +2339,7 @@ private:
         }
     }
 
-    bool pv_tt_probe_fast(uint64_t key, TTData& out, bool single_thread) const noexcept {
+    __attribute__((always_inline)) inline bool pv_tt_probe_fast(uint64_t key, TTData& out, bool single_thread) const noexcept {
         return single_thread ? pv_tt_.probe_st(key, out) : pv_tt_.probe(key, out);
     }
 
@@ -3487,15 +3499,18 @@ private:
                        uint8_t mpc_lvl, const SearchConfig& cfg, Eval& eval,
                        detail::ThreadState& ts,
                        uint8_t prev_sq = MOVE_NONE, uint64_t pre_moves = ~0ULL,
-                       uint8_t mpc_probe_depth = 0, uint64_t pre_key = 0ULL) noexcept {
+                       uint8_t mpc_probe_depth = 0, uint64_t pre_key = 0ULL,
+                       bool tt_already_probed = false,
+                       uint8_t pre_tt_m1 = MOVE_NONE,
+                       uint8_t pre_tt_m2 = MOVE_NONE) noexcept {
         ++ts.nodes;
         if (ts.abort.check(ts.nodes)) return SCORE_ABORT;
 
         const bool st = (cfg.num_threads <= 1);
         const int beta = alpha + 1;
-        uint8_t tt_m1 = MOVE_NONE;
-        uint8_t tt_m2 = MOVE_NONE;
-        if (pre_moves != 0ULL && cfg.d2_tt_probe) {
+        uint8_t tt_m1 = pre_tt_m1;
+        uint8_t tt_m2 = pre_tt_m2;
+        if (!tt_already_probed && pre_moves != 0ULL && cfg.d2_tt_probe) {
             const uint64_t key = (pre_key != 0ULL) ? pre_key : hash_board(P, O);
             TTData td{};
             if (tt_probe_fast(key, td, st)) {
@@ -3539,19 +3554,32 @@ private:
             std::abs(alpha) < SCORE_MAX && std::abs(beta) < SCORE_MAX) {
             MpcEntry me{};
             if (mpc_->get_entry(ply, 2, me)) {
+                const float t_d2 = std::max(cfg.mpc_t_base + cfg.static_mpc_d2_t_offset, 1.30f);
                 int static_sc;
-                uint16_t leaf_sig = 0u;
+                int s_margin;
                 if constexpr (!detail::needs_leaf_moves_v<Eval> && detail::has_d2_to_d1_v<Eval> &&
                               detail::has_eval_score_from_d2_state_v<Eval>) {
-                    static_sc = static_cast<int>(eval.eval_score_from_d2_state(ply, d2_st));
+                    s_margin = mpc_->calc_margin(me, t_d2, ply, empties, 0u, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                    if constexpr (Eval::kHasFastGate && detail::has_eval_score_from_d2_state_lazy_v<Eval>) {
+                        if (cfg.fast_gate && ts.corr_hist == nullptr &&
+                            std::abs(me.a - 1.0f) < 1e-4f && std::abs(me.b) < 1e-4f) {
+                            const float fg_sig = mpc_->fast_gate_sigma(ply / 10);
+                            const int fg_margin = static_cast<int>(std::ceil(cfg.fast_gate_mult * fg_sig));
+                            static_sc = static_cast<int>(eval.eval_score_from_d2_state_lazy(
+                                ply, d2_st, alpha - s_margin, beta + s_margin, fg_margin));
+                        } else {
+                            static_sc = static_cast<int>(eval.eval_score_from_d2_state(ply, d2_st));
+                        }
+                    } else {
+                        static_sc = static_cast<int>(eval.eval_score_from_d2_state(ply, d2_st));
+                    }
+                    static_sc = apply_corr(static_sc, P, O, ply, empties, prev_sq, cfg, ts);
                 } else {
                     const eval::EvalOutput seo = eval.evaluate_with_moves(P, O, ply, moves);
-                    static_sc = static_cast<int>(seo.score);
-                    leaf_sig = Eval::kHasSigma ? seo.sigma : 0u;
+                    static_sc = apply_corr(static_cast<int>(seo.score), P, O, ply, empties, prev_sq, cfg, ts);
+                    const uint16_t leaf_sig = Eval::kHasSigma ? seo.sigma : 0u;
+                    s_margin = mpc_->calc_margin(me, t_d2, ply, empties, leaf_sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
                 }
-                static_sc = apply_corr(static_sc, P, O, ply, empties, prev_sq, cfg, ts);
-                const float t_d2 = std::max(cfg.mpc_t_base + cfg.static_mpc_d2_t_offset, 1.30f);
-                const int s_margin = mpc_->calc_margin(me, t_d2, ply, empties, leaf_sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
                 const int pred = MpcTable::predict_score(me, static_sc);
                 if (beta + s_margin <= SCORE_MAX && pred >= beta + s_margin) {
                     return beta;
@@ -3802,12 +3830,75 @@ private:
             int order_score;
             uint8_t sq;
         };
+        const bb::FlipContextHybrid fctx(P, O);
+        const bool use_eval_mo = (depth >= 5) || (is_pv && depth >= 4);
+        uint64_t rem = moves;
+
+        // Phase E35-A: Non-PV NWS zero-list register fast path (corners -> k0 -> k1 -> cm; <=2 rem direct)
+        if (!is_pv && beta == alpha + 1 && !do_etc && !use_eval_mo) {
+            auto try_fast_sq = [&](int sq) noexcept -> int {
+                const uint64_t fl = fctx.calc_flip_unchecked(sq);
+                const uint64_t cP = O ^ fl;
+                if (cP == 0ULL) {
+                    tt_store_fast(key, static_cast<uint8_t>(std::min(depth, 63)), false, mpc_lvl,
+                                  static_cast<int16_t>(SCORE_MAX), static_cast<int16_t>(SCORE_INF),
+                                  static_cast<uint8_t>(sq), gen_, st);
+                    out_imm_score = SCORE_MAX;
+                    return 2;
+                }
+                const uint64_t cO = P ^ fl ^ (1ULL << sq);
+                if (run_child_move(sq, fl, cP, cO, ~0ULL, false, 0ULL, nullptr)) return 1;
+                return 0;
+            };
+            uint64_t corners = rem & 0x8100000000000081ULL;
+            while (corners) {
+                const int sq = bb::ctz(corners);
+                corners &= (corners - 1ULL);
+                rem &= ~(1ULL << sq);
+                const int rc = try_fast_sq(sq);
+                if (rc == 2) return true;
+                if (rc == 1) return false;
+            }
+            const uint8_t fk0 = ts.killers[ply & 63][0];
+            if (fk0 < 64 && ((rem >> fk0) & 1ULL)) {
+                rem &= ~(1ULL << fk0);
+                const int rc = try_fast_sq(fk0);
+                if (rc == 2) return true;
+                if (rc == 1) return false;
+            }
+            const uint8_t fk1 = ts.killers[ply & 63][1];
+            if (fk1 < 64 && ((rem >> fk1) & 1ULL)) {
+                rem &= ~(1ULL << fk1);
+                const int rc = try_fast_sq(fk1);
+                if (rc == 2) return true;
+                if (rc == 1) return false;
+            }
+            const uint8_t fcm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
+            if (fcm < 64 && ((rem >> fcm) & 1ULL)) {
+                rem &= ~(1ULL << fcm);
+                const int rc = try_fast_sq(fcm);
+                if (rc == 2) return true;
+                if (rc == 1) return false;
+            }
+            if (rem == 0ULL) return false;
+            const uint64_t rem1 = rem & (rem - 1ULL);
+            if ((rem1 & (rem1 - 1ULL)) == 0ULL) {
+                while (rem) {
+                    const int sq = bb::ctz(rem);
+                    rem &= (rem - 1ULL);
+                    const int rc = try_fast_sq(sq);
+                    if (rc == 2) return true;
+                    if (rc == 1) return false;
+                }
+                return false;
+            }
+        }
+
         OrderedMove list[MAX_MOVES];
         int n = 0;
         int etc_bonus[MAX_MOVES];
 
-        const bb::FlipContextHybrid fctx(P, O);
-        uint64_t m = moves;
+        uint64_t m = rem;
         while (m) {
             const int sq = bb::ctz(m);
             m &= (m - 1);
@@ -3907,7 +3998,6 @@ private:
         const uint8_t k0 = ts.killers[ply & 63][0];
         const uint8_t k1 = ts.killers[ply & 63][1];
         const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
-        const bool use_eval_mo = (depth >= 5) || (is_pv && depth >= 4);
         const bool use_eg_mo = (use_eval_mo && depth >= empties && mo_eval_ != nullptr && mo_eval_->loaded);
         const bool use_eg_mo_v3 = (use_eg_mo && mo_eval_->is_v3());
         const bool use_eg_mo_v2 = (use_eg_mo && !use_eg_mo_v3 && mo_eval_->is_v2());
@@ -4691,65 +4781,118 @@ private:
                 child_mo3_local = eval::EndgameMoEval::step_from_inv_v3(get_inv_mo3(), sq, fl);
                 child_mo3_ptr = &child_mo3_local;
             }
-            if constexpr (Eval::kIncremental) {
-                eval.make_move(P, O, sq, fl);
-            }
             const uint8_t sq8 = static_cast<uint8_t>(sq);
-            int sc;
-            if (move_index == 0) {
-                sc = pvs(cP, cO, depth - 1, -beta, -alpha, ply + 1, is_pv, mpc_lvl, cfg, eval, ts,
-                         sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr);
-                if (std::abs(sc) >= SCORE_ABORT) {
-                    aborted = true;
+            int sc = 0;
+            // Phase E35-A: d=3 -> d=2 NWS pre-make TT probe & direct pvs_depth2_nws dispatch
+            if (!is_pv && beta == alpha + 1 && depth == 3 && depth < empties &&
+                ts.ts_collector == nullptr && cfg.disable_lmr) {
+                const int child_alpha = -alpha - 1;
+                const int child_beta  = -alpha;
+                const int child_empties = empties - 1;
+                bool child_tt_hit = false;
+                int child_tt_sc = 0;
+                uint8_t c_tt_m1 = MOVE_NONE, c_tt_m2 = MOVE_NONE;
+                const bool pre_d2_probe = (cfg.d2_tt_probe && c_moves != 0ULL);
+                if (pre_d2_probe) {
+                    TTData ctd{};
+                    if (tt_probe_fast(child_key, ctd, st)) {
+                        c_tt_m1 = ctd.best_move;
+                        c_tt_m2 = ctd.second_move;
+                        if (ctd.is_exact && ctd.mpc_level == 0 && ctd.depth >= child_empties) {
+                            const int lo = (ctd.score_lo <= -SCORE_INF) ? -SCORE_INF : static_cast<int>(ctd.score_lo) * SCORE_UNIT;
+                            const int hi = (ctd.score_hi >=  SCORE_INF) ?  SCORE_INF : static_cast<int>(ctd.score_hi) * SCORE_UNIT;
+                            if (lo >= child_beta)       { child_tt_hit = true; child_tt_sc = lo; }
+                            else if (hi <= child_alpha) { child_tt_hit = true; child_tt_sc = hi; }
+                            else if (lo == hi)          { child_tt_hit = true; child_tt_sc = lo; }
+                        } else if (!ctd.is_exact && ctd.depth >= 2 && ctd.mpc_level <= mpc_lvl) {
+                            if (ctd.score_lo >= child_beta)                                    { child_tt_hit = true; child_tt_sc = ctd.score_lo; }
+                            else if (ctd.score_hi <= child_alpha)                              { child_tt_hit = true; child_tt_sc = ctd.score_hi; }
+                            else if (ctd.mpc_level == mpc_lvl && ctd.score_lo == ctd.score_hi) { child_tt_hit = true; child_tt_sc = ctd.score_lo; }
+                        }
+                    }
+                }
+                if (child_tt_hit) {
+                    ++ts.nodes;
+                    if (ts.abort.check(ts.nodes)) {
+                        aborted = true;
+                    } else {
+                        sc = -child_tt_sc;
+                    }
                 } else {
-                    sc = -sc;
+                    if constexpr (Eval::kIncremental) {
+                        eval.make_move(P, O, sq, fl);
+                    }
+                    sc = pvs_depth2_nws(cP, cO, child_alpha, ply + 1, child_empties, mpc_lvl, cfg, eval, ts,
+                                        sq8, c_moves, mpc_probe_depth, child_key,
+                                        pre_d2_probe, c_tt_m1, c_tt_m2);
+                    if constexpr (Eval::kIncremental) {
+                        eval.unmake_move(P, O, sq, fl);
+                    }
+                    if (std::abs(sc) >= SCORE_ABORT) {
+                        aborted = true;
+                    } else {
+                        sc = -sc;
+                    }
                 }
             } else {
-                int red = 0;
-                if (!cfg.disable_lmr && mpc_lvl > 0 && mpc_probe_depth == 0 && !is_pv && depth < empties && move_index >= 3 && depth >= 3) {
-                    const int gap = alpha - static_cast<int>(static_eo.score);
-                    if (cfg.midgame_lmr_v2) {
-                        if (move_index >= 10 && depth >= 7 && gap > 1024) {
-                            red = 3;
-                        } else if (move_index >= 6 && depth >= 5 && gap > 768) {
-                            red = 2;
+                if constexpr (Eval::kIncremental) {
+                    eval.make_move(P, O, sq, fl);
+                }
+                if (move_index == 0) {
+                    sc = pvs(cP, cO, depth - 1, -beta, -alpha, ply + 1, is_pv, mpc_lvl, cfg, eval, ts,
+                             sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr);
+                    if (std::abs(sc) >= SCORE_ABORT) {
+                        aborted = true;
+                    } else {
+                        sc = -sc;
+                    }
+                } else {
+                    int red = 0;
+                    if (!cfg.disable_lmr && mpc_lvl > 0 && mpc_probe_depth == 0 && !is_pv && depth < empties && move_index >= 3 && depth >= 3) {
+                        const int gap = alpha - static_cast<int>(static_eo.score);
+                        if (cfg.midgame_lmr_v2) {
+                            if (move_index >= 10 && depth >= 7 && gap > 1024) {
+                                red = 3;
+                            } else if (move_index >= 6 && depth >= 5 && gap > 768) {
+                                red = 2;
+                            } else if (gap > 512) {
+                                red = 1;
+                            }
                         } else if (gap > 512) {
                             red = 1;
                         }
-                    } else if (gap > 512) {
-                        red = 1;
                     }
-                }
-                const int red_depth = (red > 0) ? std::max(1, depth - 1 - red) : (depth - 1);
-                sc = pvs(cP, cO, red_depth, -alpha - 1, -alpha, ply + 1, false, mpc_lvl, cfg, eval, ts,
-                         sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr);
-                if (std::abs(sc) >= SCORE_ABORT) {
-                    aborted = true;
-                } else {
-                    sc = -sc;
-                    if (red > 0 && sc > alpha) {
-                        // Mandatory full-depth re-search on LMR fail-high
-                        sc = pvs(cP, cO, depth - 1, -alpha - 1, -alpha, ply + 1, false, mpc_lvl, cfg, eval, ts,
-                                 sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr);
-                        if (std::abs(sc) >= SCORE_ABORT) {
-                            aborted = true;
-                        } else {
-                            sc = -sc;
+                    const int red_depth = (red > 0) ? std::max(1, depth - 1 - red) : (depth - 1);
+                    sc = pvs(cP, cO, red_depth, -alpha - 1, -alpha, ply + 1, false, mpc_lvl, cfg, eval, ts,
+                             sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr);
+                    if (std::abs(sc) >= SCORE_ABORT) {
+                        aborted = true;
+                    } else {
+                        sc = -sc;
+                        if (red > 0 && sc > alpha) {
+                            // Mandatory full-depth re-search on LMR fail-high
+                            sc = pvs(cP, cO, depth - 1, -alpha - 1, -alpha, ply + 1, false, mpc_lvl, cfg, eval, ts,
+                                     sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr);
+                            if (std::abs(sc) >= SCORE_ABORT) {
+                                aborted = true;
+                            } else {
+                                sc = -sc;
+                            }
                         }
-                    }
-                    if (!aborted && is_pv && sc > alpha && sc < beta) {
-                        sc = pvs(cP, cO, depth - 1, -beta, -alpha, ply + 1, true, mpc_lvl, cfg, eval, ts,
-                                 sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr);
-                        if (std::abs(sc) >= SCORE_ABORT) {
-                            aborted = true;
-                        } else {
-                            sc = -sc;
+                        if (!aborted && is_pv && sc > alpha && sc < beta) {
+                            sc = pvs(cP, cO, depth - 1, -beta, -alpha, ply + 1, true, mpc_lvl, cfg, eval, ts,
+                                     sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr);
+                            if (std::abs(sc) >= SCORE_ABORT) {
+                                aborted = true;
+                            } else {
+                                sc = -sc;
+                            }
                         }
                     }
                 }
-            }
-            if constexpr (Eval::kIncremental) {
-                eval.unmake_move(P, O, sq, fl);
+                if constexpr (Eval::kIncremental) {
+                    eval.unmake_move(P, O, sq, fl);
+                }
             }
             if (aborted) return true;
 
