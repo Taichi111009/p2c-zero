@@ -178,8 +178,8 @@ inline constexpr int  kGlobalTTMinEmpties   = 11;
 inline constexpr int  kGlobalTTMinEmptiesST = 11;
 inline constexpr int  kLocalTTMinEmpties    = 5;
 inline constexpr int  kLocalTTMaxEmpties    = 10;
-inline constexpr bool kUseLocalTT5NWS       = false; // E33-A: disable 5e NWS LocalTT overhead
-inline constexpr int  kEtcMinEmpties        = 14;    // E33-A: skip 12-13e DRAM ETC
+inline constexpr bool kUseLocalTT5NWS       = true;  // E33-B: restored (ARM64 5e NWS LocalTT net positive)
+inline constexpr int  kEtcMinEmpties        = 12;    // E33-B: restored (ARM64 12-13e ETC net positive)
 inline constexpr int  kMoEvalMinEmpties     = 13;   // lowered from 15 (0-ply EGMO3)
 inline constexpr int  kMo1PlyMinEmpties     = 18;   // 18..20e top-4, 21+e top-6
 inline constexpr int  kWarmupMaxDepthCap    = 14;
@@ -610,10 +610,11 @@ inline int last3_nws(uint64_t P, uint64_t O, int alpha,
         p1 ? (p2 ? sq3 : sq2) : (p2 ? sq3 : sq2)
     };
 
+    const bb::FlipContextHybrid fctx(P, O);
     int best = -65;
 
     if ((O & FLIP_NEIGHBOR_MASK[s[0]]) != 0ULL) {
-        const uint64_t fl0 = bb::calc_flip_unchecked(P, O, s[0]);
+        const uint64_t fl0 = fctx.calc_flip_unchecked(s[0]);
         if (fl0 != 0ULL) {
             best = last2_nws(O ^ fl0, P ^ fl0 ^ (1ULL << s[0]), alpha, s[1], s[2], nodes);
             if (best > alpha) return best;
@@ -621,7 +622,7 @@ inline int last3_nws(uint64_t P, uint64_t O, int alpha,
     }
 
     if ((O & FLIP_NEIGHBOR_MASK[s[1]]) != 0ULL) {
-        const uint64_t fl1 = bb::calc_flip_unchecked(P, O, s[1]);
+        const uint64_t fl1 = fctx.calc_flip_unchecked(s[1]);
         if (fl1 != 0ULL) {
             const int sc = last2_nws(O ^ fl1, P ^ fl1 ^ (1ULL << s[1]), alpha, s[0], s[2], nodes);
             if (sc > best) {
@@ -632,7 +633,7 @@ inline int last3_nws(uint64_t P, uint64_t O, int alpha,
     }
 
     if ((O & FLIP_NEIGHBOR_MASK[s[2]]) != 0ULL) {
-        const uint64_t fl2 = bb::calc_flip_unchecked(P, O, s[2]);
+        const uint64_t fl2 = fctx.calc_flip_unchecked(s[2]);
         if (fl2 != 0ULL) {
             const int sc = last2_nws(O ^ fl2, P ^ fl2 ^ (1ULL << s[2]), alpha, s[0], s[1], nodes);
             return (sc > best) ? sc : best;
@@ -696,10 +697,11 @@ inline int last4_nws(uint64_t P, uint64_t O, int alpha,
         }
     }
 
+    const bb::FlipContextHybrid fctx(P, O);
     int best = 65;
 
     if ((O & FLIP_NEIGHBOR_MASK[o0]) != 0ULL) {
-        const uint64_t fl = bb::calc_flip_unchecked(P, O, o0);
+        const uint64_t fl = fctx.calc_flip_unchecked(o0);
         if (fl != 0ULL) {
             best = last3_nws(O ^ fl, P ^ fl ^ (1ULL << o0), alpha, o1, o2, o3,
                              static_cast<uint8_t>(parity ^ QUADRANT_BIT[o0]), false, nodes);
@@ -708,7 +710,7 @@ inline int last4_nws(uint64_t P, uint64_t O, int alpha,
     }
 
     if ((O & FLIP_NEIGHBOR_MASK[o1]) != 0ULL) {
-        const uint64_t fl = bb::calc_flip_unchecked(P, O, o1);
+        const uint64_t fl = fctx.calc_flip_unchecked(o1);
         if (fl != 0ULL) {
             const int sc = last3_nws(O ^ fl, P ^ fl ^ (1ULL << o1), alpha, o0, o2, o3,
                                      static_cast<uint8_t>(parity ^ QUADRANT_BIT[o1]), false, nodes);
@@ -720,7 +722,7 @@ inline int last4_nws(uint64_t P, uint64_t O, int alpha,
     }
 
     if ((O & FLIP_NEIGHBOR_MASK[o2]) != 0ULL) {
-        const uint64_t fl = bb::calc_flip_unchecked(P, O, o2);
+        const uint64_t fl = fctx.calc_flip_unchecked(o2);
         if (fl != 0ULL) {
             const int sc = last3_nws(O ^ fl, P ^ fl ^ (1ULL << o2), alpha, o0, o1, o3,
                                      static_cast<uint8_t>(parity ^ QUADRANT_BIT[o2]), false, nodes);
@@ -732,7 +734,7 @@ inline int last4_nws(uint64_t P, uint64_t O, int alpha,
     }
 
     if ((O & FLIP_NEIGHBOR_MASK[o3]) != 0ULL) {
-        const uint64_t fl = bb::calc_flip_unchecked(P, O, o3);
+        const uint64_t fl = fctx.calc_flip_unchecked(o3);
         if (fl != 0ULL) {
             const int sc = last3_nws(O ^ fl, P ^ fl ^ (1ULL << o3), alpha, o0, o1, o2,
                                      static_cast<uint8_t>(parity ^ QUADRANT_BIT[o3]), false, nodes);
@@ -1942,17 +1944,6 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
                                     LocalEndgameTT* local_tt = nullptr,
                                     uint64_t pre_key = 0ULL) noexcept {
     static_assert(Empties == 5 || Empties == 6, "Empties must be 5 or 6");
-    int stab_score = 0;
-    if constexpr (IsNWS) {
-        if (stability_cutoff_nws(P, O, alpha, Empties, stab_score)) {
-            return stab_score;
-        }
-    } else {
-        if (stability_cutoff(P, O, alpha, beta, Empties, stab_score)) {
-            return stab_score;
-        }
-    }
-
     ++nodes;
     const bool allow_ltt5 = kUseLocalTT5NWS && (local_tt == nullptr || !local_tt->is_compact());
     const bool use_ltt = (local_tt != nullptr) && !passed && (Empties >= kLocalTTMinEmpties) && (Empties == 6 || !IsNWS || allow_ltt5);
@@ -1973,9 +1964,21 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
         }
     }
 
+    int stab_score = 0;
+    if constexpr (IsNWS) {
+        if (stability_cutoff_nws(P, O, alpha, Empties, stab_score)) {
+            return stab_score;
+        }
+    } else {
+        if (stability_cutoff(P, O, alpha, beta, Empties, stab_score)) {
+            return stab_score;
+        }
+    }
+
     const int a0 = alpha;
     const int b0 = beta;
     const bool lazy = (pre_moves == ~0ULL);
+    const bb::FlipContextHybrid fctx(P, O);
 
     int best = -65;
     uint8_t best_sq = MOVE_NONE;
@@ -1984,7 +1987,7 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
         const int sq = static_cast<int>((el64 >> (idx << 3)) & 0xFFULL);
         if (!lazy && !((pre_moves >> sq) & 1ULL)) return false;
         if (lazy && (O & FLIP_NEIGHBOR_MASK[sq]) == 0ULL) return false;
-        const uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
+        const uint64_t fl = fctx.calc_flip_unchecked(sq);
         if (lazy && fl == 0ULL) return false;
         ++legal_cnt;
         const uint64_t cP = O ^ fl;

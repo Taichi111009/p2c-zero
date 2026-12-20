@@ -1282,8 +1282,56 @@ static void test_e33a_endgame_exact_integrity() {
         ++tested;
     }
     P2C_CHECK(tested == 30);
-    std::printf("[PASS] Phase E33-A endgame exact integrity (%d random 10e..16e positions, no-TT == TT-ST == TT-MT)\n",
-                tested);
+
+    // E33-B: 20 random 5e..9e positions exercising solve_shallow_5_6_packed (probe56-first + FlipContextHybrid)
+    // and last3_nws / last4_nws (FlipContextHybrid)
+    int tested_shallow = 0;
+    for (int trial = 0; trial < 20; ++trial) {
+        const int target_emp = 5 + (trial % 5); // 5e..9e (20 positions)
+        Board b{};
+        bool found = false;
+        for (int attempt = 0; attempt < 256 && !found; ++attempt) {
+            Board cur = Board::initial();
+            int consec_pass = 0;
+            while (cur.empties() > target_emp && consec_pass < 2) {
+                uint64_t mv = bb::get_moves(cur.P, cur.O);
+                if (mv == 0ULL) {
+                    cur = apply_pass(cur);
+                    ++consec_pass;
+                    continue;
+                }
+                consec_pass = 0;
+                const int cnt = bb::popcount(mv);
+                int pick = static_cast<int>(rng.next() % static_cast<uint64_t>(cnt));
+                uint64_t m = mv;
+                for (int k = 0; k < pick; ++k) m &= (m - 1);
+                const int sq = bb::ctz(m);
+                cur = apply_move(cur, sq, bb::calc_flip(cur.P, cur.O, sq));
+            }
+            if (cur.empties() == target_emp && bb::get_moves(cur.P, cur.O) != 0ULL) {
+                b = cur;
+                found = true;
+            }
+        }
+        P2C_CHECK(found);
+
+        const uint8_t par = compute_parity(b.P, b.O);
+        uint64_t n_nott = 0, n_tt_st = 0;
+        const int sc_nott = p2c::search::detail::solve_endgame_no_tt_abort(
+            b.P, b.O, -64, 64, par, target_emp, n_nott, abort_guard);
+        tt.clear();
+        local_tt.clear();
+        const int sc_tt_st = p2c::search::detail::solve_endgame_tt_abort<true>(
+            b.P, b.O, -64, 64, par, target_emp, tt, 1, n_tt_st, abort_guard, 0, &local_tt);
+        const int sc_tt_st2 = p2c::search::detail::solve_endgame_tt_abort<true>(
+            b.P, b.O, -64, 64, par, target_emp, tt, 1, n_tt_st, abort_guard, 0, &local_tt);
+        P2C_CHECK(sc_tt_st == sc_nott);
+        P2C_CHECK(sc_tt_st2 == sc_nott);
+        ++tested_shallow;
+    }
+    P2C_CHECK(tested_shallow == 20);
+    std::printf("[PASS] Phase E33-A/B endgame exact integrity (%d pos 10e..16e + %d pos 5e..9e, no-TT == TT-ST == TT-MT)\n",
+                tested, tested_shallow);
 }
 
 int main() {

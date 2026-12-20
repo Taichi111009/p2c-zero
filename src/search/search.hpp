@@ -237,18 +237,18 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
 
     auto weight_for = [&](int e) noexcept -> double {
         const bool odd = ((e & 1) != 0);
-        if (e >= 51) return w_open * 1.45;                // Cold-TT opening boost (52e, 51e)
-        if (e >= 45) return w_open * 1.15;                // Early opening (50..45e)
-        if (e >= 31) return 1.25;                         // Midgame (44..31e)
-        if (e >= 27) return w_mid_late;                   // Late midgame (30..27e)
-        if (e >= 25) return odd ? 1.25 : 1.35;            // 26e now enters eg_ladder alongside 25e
-        if (e >= 23) return 1.80 * eg_scale;              // (24,23)
-        if (e >= 21) return (odd ? 1.75 : 1.85) * eg_scale; // (22,21)
-        if (e >= 19) return odd ? 0.25 : 0.55;            // Actual usage ~12ms (19e) / ~42ms (20e)
-        return odd ? 0.03 : 0.08;                         // Actual usage ~1ms (17e) / ~3ms (18e)
+        if (e >= 51) return w_open * 1.35;                  // Cold-TT opening boost (52e, 51e only)
+        if (e >= 45) return w_open;                         // Early opening (50..45e)
+        if (e >= 31) return 1.25;                           // Midgame (44..31e)
+        if (e >= 27) return w_mid_late;                     // Late midgame (30..27e)
+        if (e >= 25) return odd ? 1.25 : 1.35;              // 26e enters eg_ladder alongside 25e
+        if (e >= 23) return 1.85 * eg_scale;                // (24,23)
+        if (e >= 21) return (odd ? 1.85 : 1.95) * eg_scale; // (22,21)
+        if (e >= 19) return odd ? 0.40 : 0.80;              // Protects 19e/20e exact solve
+        return odd ? 0.05 : 0.12;                           // 17e/18e exact reserve
     };
 
-    double w_sum = 0.03;
+    double w_sum = 0.05;
     for (int e = emp_c; e >= 17; e -= 2) {
         w_sum += weight_for(e);
     }
@@ -256,7 +256,7 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
     const double raw_soft  = static_cast<double>(usable) * (weight_for(emp_c) / w_sum);
     const double soft_frac = (emp_c >= 23)
         ? 0.45
-        : ((emp_c == 22) ? 0.58 : ((emp_c == 21) ? 0.65 : 0.72));
+        : ((emp_c == 22) ? 0.50 : ((emp_c == 21) ? 0.54 : 0.68));
     const int soft_cap     = std::max(5, static_cast<int>(static_cast<double>(usable) * soft_frac));
     const int soft         = std::clamp(static_cast<int>(std::lround(raw_soft)), 5, soft_cap);
 
@@ -264,10 +264,18 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
     const double hard_frac = (emp_c >= 25)
         ? 0.45
         : ((emp_c == 24 || emp_c == 23)
-               ? 0.52
-               : ((emp_c == 22) ? 0.66 : ((emp_c == 21) ? 0.74 : 0.80)));
-    const int hard_cap     = std::max(soft, static_cast<int>(static_cast<double>(usable) * hard_frac));
-    const int hard         = std::clamp(static_cast<int>(std::lround(static_cast<double>(soft) * hard_mult)), soft, hard_cap);
+               ? 0.50
+               : ((emp_c == 22) ? 0.58 : ((emp_c == 21) ? 0.64 : 0.76)));
+    int hard_cap = std::max(soft, static_cast<int>(static_cast<double>(usable) * hard_frac));
+    // Phase E33-B: Tail safety floor at 20..22e to prevent 17..19e exact-solve starvation
+    if (emp_c == 20 && usable > 65) {
+        hard_cap = std::min(hard_cap, std::max(soft, usable - 45));
+    } else if (emp_c == 21 && usable > 95) {
+        hard_cap = std::min(hard_cap, std::max(soft, usable - 65));
+    } else if (emp_c == 22 && usable > 120) {
+        hard_cap = std::min(hard_cap, std::max(soft, usable - 80));
+    }
+    const int hard = std::clamp(static_cast<int>(std::lround(static_cast<double>(soft) * hard_mult)), soft, hard_cap);
 
     out_soft_ms = soft;
     out_hard_ms = hard;
@@ -1336,15 +1344,13 @@ public:
         int warmup_depth = exact_eg
             ? ((empties <= 12) ? 0 : std::min(6, empties - 2))
             : (ladder_stages
-                   ? ((empties <= 19)
+                   ? ((empties <= 20)
                           ? std::min({cfg.max_depth, 8, std::max(1, empties - 2)})
-                          : (empties == 20
+                          : (empties == 21
                                  ? std::min(cfg.max_depth, 10)
-                                 : (empties == 21
+                                 : (empties == 22
                                         ? std::min(cfg.max_depth, 12)
-                                        : (empties == 22
-                                               ? std::min(cfg.max_depth, 14)
-                                               : std::min(cfg.max_depth, 16)))))
+                                        : std::min(cfg.max_depth, 16))))
                    : (wld_eg ? std::min({cfg.max_depth, 8, std::max(1, empties - 2)})
                              : (sel_eg ? std::min({cfg.max_depth, sel_warmup_cap, std::max(1, empties - 2)})
                                        : std::min(cfg.max_depth, empties))));
@@ -1614,11 +1620,11 @@ public:
             if (ladder_stages) {
                 next_d = d + 2;
                 const double warmup_cap_ms = (empties <= 20)
-                    ? 10.0
+                    ? 6.0
                     : (empties == 21
-                           ? 15.0
+                           ? 10.0
                            : (empties == 22
-                                  ? 20.0
+                                  ? 15.0
                                   : std::max(20.0, cur_soft_ms * 0.35)));
                 if (d < warmup_depth && has_soft && elapsed_ms >= warmup_cap_ms) {
                     break;
@@ -2524,15 +2530,13 @@ private:
             int warmup_depth = exact_eg
                 ? ((empties <= 12) ? 0 : std::min(6, empties - 2))
                 : (ladder_stages
-                       ? ((empties <= 19)
+                       ? ((empties <= 20)
                               ? std::min({cfg.max_depth, 8, std::max(1, empties - 2)})
-                              : (empties == 20
+                              : (empties == 21
                                      ? std::min(cfg.max_depth, 10)
-                                     : (empties == 21
+                                     : (empties == 22
                                             ? std::min(cfg.max_depth, 12)
-                                            : (empties == 22
-                                                   ? std::min(cfg.max_depth, 14)
-                                                   : std::min(cfg.max_depth, 16)))))
+                                            : std::min(cfg.max_depth, 16))))
                        : (wld_eg ? std::min({cfg.max_depth, 8, std::max(1, empties - 2)})
                                  : (sel_eg ? std::min({cfg.max_depth, sel_warmup_cap, std::max(1, empties - 2)})
                                            : target_depth)));
@@ -2829,7 +2833,7 @@ private:
 
             int step = 2;
             const int tid_off = (ts.tid == 0) ? 0 : ((ts.tid == 1) ? 2 : ((ts.tid == 2) ? -2 : 4));
-            int test = (empties >= 20 && ts.abort.has_deadline && std::abs(guess_disc) <= 8)
+            int test = (empties >= 20 && ts.abort.has_deadline && std::abs(guess_disc) <= 4)
                 ? (((guess_disc >= 0) ? 2 : 0) + tid_off)
                 : std::clamp(((guess_disc + tid_off) + 1) & ~1, -62, 64);
             if (lo < hi) {

@@ -3150,8 +3150,8 @@ static void test_phase_e23a_clock_and_borrow() {
     compute_move_time_budget(3000, 52, s52, h52);
     compute_move_time_budget(3000, 51, s51, h51);
     compute_move_time_budget(3000, 48, s48, h48);
-    CHECK(s52 == 178);
-    CHECK(s51 == 182);
+    CHECK(s52 == 166);
+    CHECK(s51 == 171);
     CHECK(s52 > s48);
     CHECK(s51 >= s52 && s51 * 100 <= s52 * 120);
 
@@ -4164,8 +4164,17 @@ static void test_phase_e33a_clock_and_26e_ladder(const std::vector<XotOpening>& 
     int s21 = 0, h21 = 0, s22 = 0, h22 = 0;
     compute_move_time_budget(312, 21, s21, h21);
     compute_move_time_budget(357, 22, s22, h22);
-    CHECK(s21 >= 190 && s21 <= h21 && h21 <= 312);
-    CHECK(s22 >= 195 && s22 <= h22 && h22 <= 357);
+    CHECK(s21 >= 160 && s21 <= h21 && (312 - h21) >= 119);
+    CHECK(s22 >= 170 && s22 <= h22 && (357 - h22) >= 157);
+
+    // E33-B tail safety floor checks at 20..22e
+    int s20_low = 0, h20_low = 0, s21_low = 0, h21_low = 0, s22_low = 0, h22_low = 0;
+    compute_move_time_budget(150, 20, s20_low, h20_low);
+    compute_move_time_budget(220, 21, s21_low, h21_low);
+    compute_move_time_budget(260, 22, s22_low, h22_low);
+    CHECK((150 - h20_low) >= 45);
+    CHECK((220 - h21_low) >= 65);
+    CHECK((260 - h22_low) >= 80);
 
     // 2. 26e eg_ladder promotion smoke test (legal move, zero overrun)
     MpcTable mpc;

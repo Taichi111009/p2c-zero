@@ -420,7 +420,8 @@ inline uint64_t calc_flip_unchecked(uint64_t P, uint64_t O, int sq) noexcept {
         return m & (0ULL - (out << 1));
     };
     const uint64_t f_lo = lo_step(rm.lo[0]) | lo_step(rm.lo[1]) | lo_step(rm.lo[2]) | lo_step(rm.lo[3]);
-    return f_lo | vgetq_lane_u64(f_hi, 0) | vgetq_lane_u64(f_hi, 1);
+    const uint64_t hi_bits = vget_lane_u64(vorr_u64(vget_low_u64(f_hi), vget_high_u64(f_hi)), 0);
+    return f_lo | hi_bits;
 }
 
 // Default selected after Neoverse N1 benchmark (verified in bench_bitboard)
