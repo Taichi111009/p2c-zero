@@ -455,7 +455,7 @@ public:
     }
 
     // Advance inverted parent state inv_st = idx(O, P) by move (sq, flipped) -> child STM state idx(cP, cO)
-    __attribute__((always_inline)) static inline MoState3 step_from_inv_v3(const MoState3& inv_st, int sq, uint64_t flipped) noexcept {
+    static inline MoState3 step_from_inv_v3(const MoState3& inv_st, int sq, uint64_t flipped) noexcept {
         const auto& tbl = tables_v3();
 #if defined(__ARM_NEON) || defined(__aarch64__)
         const uint16_t* sp = tbl.delta_pow3[static_cast<size_t>(sq)].data();
@@ -528,7 +528,7 @@ public:
         return bias_v3[empties & 1];
     }
 
-    __attribute__((always_inline)) static inline int32_t evaluate_state_v3_with_ptr(const MoState3& st, const int8_t* w, int32_t b) noexcept {
+    static inline int32_t evaluate_state_v3_with_ptr(const MoState3& st, const int8_t* w, int32_t b) noexcept {
         static_assert(kV3NumPatterns == 14, "Unrolled accumulator expects 14 patterns");
         const int8_t* w0 = w + kV3PatOff[0];
         const int8_t* w1 = w + kV3PatOff[4];

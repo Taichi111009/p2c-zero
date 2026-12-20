@@ -2325,7 +2325,7 @@ public:
     }
 
 private:
-    __attribute__((always_inline)) inline bool tt_probe_fast(uint64_t key, TTData& out, bool single_thread) const noexcept {
+    inline bool tt_probe_fast(uint64_t key, TTData& out, bool single_thread) const noexcept {
         return single_thread ? tt_.probe_st(key, out) : tt_.probe(key, out);
     }
 
@@ -2339,7 +2339,7 @@ private:
         }
     }
 
-    __attribute__((always_inline)) inline bool pv_tt_probe_fast(uint64_t key, TTData& out, bool single_thread) const noexcept {
+    inline bool pv_tt_probe_fast(uint64_t key, TTData& out, bool single_thread) const noexcept {
         return single_thread ? pv_tt_.probe_st(key, out) : pv_tt_.probe(key, out);
     }
 
@@ -3830,75 +3830,13 @@ private:
             int order_score;
             uint8_t sq;
         };
-        const bb::FlipContextHybrid fctx(P, O);
         const bool use_eval_mo = (depth >= 5) || (is_pv && depth >= 4);
-        uint64_t rem = moves;
-
-        // Phase E35-A: Non-PV NWS zero-list register fast path (corners -> k0 -> k1 -> cm; <=2 rem direct)
-        if (!is_pv && beta == alpha + 1 && !do_etc && !use_eval_mo) {
-            auto try_fast_sq = [&](int sq) noexcept -> int {
-                const uint64_t fl = fctx.calc_flip_unchecked(sq);
-                const uint64_t cP = O ^ fl;
-                if (cP == 0ULL) {
-                    tt_store_fast(key, static_cast<uint8_t>(std::min(depth, 63)), false, mpc_lvl,
-                                  static_cast<int16_t>(SCORE_MAX), static_cast<int16_t>(SCORE_INF),
-                                  static_cast<uint8_t>(sq), gen_, st);
-                    out_imm_score = SCORE_MAX;
-                    return 2;
-                }
-                const uint64_t cO = P ^ fl ^ (1ULL << sq);
-                if (run_child_move(sq, fl, cP, cO, ~0ULL, false, 0ULL, nullptr)) return 1;
-                return 0;
-            };
-            uint64_t corners = rem & 0x8100000000000081ULL;
-            while (corners) {
-                const int sq = bb::ctz(corners);
-                corners &= (corners - 1ULL);
-                rem &= ~(1ULL << sq);
-                const int rc = try_fast_sq(sq);
-                if (rc == 2) return true;
-                if (rc == 1) return false;
-            }
-            const uint8_t fk0 = ts.killers[ply & 63][0];
-            if (fk0 < 64 && ((rem >> fk0) & 1ULL)) {
-                rem &= ~(1ULL << fk0);
-                const int rc = try_fast_sq(fk0);
-                if (rc == 2) return true;
-                if (rc == 1) return false;
-            }
-            const uint8_t fk1 = ts.killers[ply & 63][1];
-            if (fk1 < 64 && ((rem >> fk1) & 1ULL)) {
-                rem &= ~(1ULL << fk1);
-                const int rc = try_fast_sq(fk1);
-                if (rc == 2) return true;
-                if (rc == 1) return false;
-            }
-            const uint8_t fcm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
-            if (fcm < 64 && ((rem >> fcm) & 1ULL)) {
-                rem &= ~(1ULL << fcm);
-                const int rc = try_fast_sq(fcm);
-                if (rc == 2) return true;
-                if (rc == 1) return false;
-            }
-            if (rem == 0ULL) return false;
-            const uint64_t rem1 = rem & (rem - 1ULL);
-            if ((rem1 & (rem1 - 1ULL)) == 0ULL) {
-                while (rem) {
-                    const int sq = bb::ctz(rem);
-                    rem &= (rem - 1ULL);
-                    const int rc = try_fast_sq(sq);
-                    if (rc == 2) return true;
-                    if (rc == 1) return false;
-                }
-                return false;
-            }
-        }
-
         OrderedMove list[MAX_MOVES];
         int n = 0;
         int etc_bonus[MAX_MOVES];
 
-        uint64_t m = rem;
+        const bb::FlipContextHybrid fctx(P, O);
+        uint64_t m = moves;
         while (m) {
             const int sq = bb::ctz(m);
             m &= (m - 1);

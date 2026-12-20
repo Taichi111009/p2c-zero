@@ -2472,7 +2472,7 @@ private:
     }
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
-    __attribute__((always_inline)) inline void compute_d1_regs(const PreInvertedState& st, int sq, uint64_t flipped,
+    inline void compute_d1_regs(const PreInvertedState& st, int sq, uint64_t flipped,
                                 uint16x8_t v[kNumNeonRegs], uint8_t& out_nf) const noexcept {
         const auto& tbl = tables();
         const uint16_t* dp_sq = tbl.delta_pow3[static_cast<size_t>(sq)].data();
@@ -2626,7 +2626,7 @@ private:
         return asr32<4>(nl_q3 + 8);
     }
 
-    __attribute__((always_inline)) static inline int32_t v3_linear_q3_from_regs(const StageTableV3& tab,
+    static inline int32_t v3_linear_q3_from_regs(const StageTableV3& tab,
                                                  const uint16x8_t v[kNumNeonRegs],
                                                  uint8_t disc_p) noexcept {
         const int8_t*  w8  = tab.w_i8;
