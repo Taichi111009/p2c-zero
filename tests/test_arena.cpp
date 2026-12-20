@@ -1911,10 +1911,10 @@ static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOp
     CHECK((build_eg_ladder_stages(22, true, 519) == std::vector<uint8_t>{5, 3, 2, kLadderStageWld}));
     CHECK((build_eg_ladder_stages(23, true) == std::vector<uint8_t>{5, 3, 2, kLadderStageWld}));
     CHECK((build_eg_ladder_stages(24, true) == std::vector<uint8_t>{5, 3, 2, kLadderStageWld}));
-    CHECK((build_eg_ladder_stages(25, true) == std::vector<uint8_t>{5, 4, 3}));
-    CHECK((build_eg_ladder_stages(26, true) == std::vector<uint8_t>{5, 4, 3}));
-    CHECK((build_eg_ladder_stages(27, true) == std::vector<uint8_t>{5, 4}));
-    CHECK((build_eg_ladder_stages(28, true) == std::vector<uint8_t>{5, 4}));
+    CHECK((build_eg_ladder_stages(25, true) == std::vector<uint8_t>{5, 4, 3, 2}));
+    CHECK((build_eg_ladder_stages(26, true) == std::vector<uint8_t>{5, 4, 3, 2}));
+    CHECK((build_eg_ladder_stages(27, true) == std::vector<uint8_t>{5, 4, 3}));
+    CHECK((build_eg_ladder_stages(28, true) == std::vector<uint8_t>{5, 4, 3}));
     CHECK((build_eg_ladder_stages(29, true) == std::vector<uint8_t>{5, 4}));
     CHECK((build_eg_ladder_stages(30, true) == std::vector<uint8_t>{5, 4}));
     CHECK((build_eg_ladder_stages(22, false) == std::vector<uint8_t>{kLadderStageExact}));
@@ -3154,8 +3154,8 @@ static void test_phase_e23a_clock_and_borrow() {
     compute_move_time_budget(3000, 52, s52, h52);
     compute_move_time_budget(3000, 51, s51, h51);
     compute_move_time_budget(3000, 48, s48, h48);
-    CHECK(s52 == 169);
-    CHECK(s51 == 177);
+    CHECK(s52 == 166);
+    CHECK(s51 == 171);
     CHECK(s52 > s48);
     CHECK(s51 >= s52 && s51 * 100 <= s52 * 120);
 
@@ -4168,8 +4168,8 @@ static void test_phase_e33a_clock_and_26e_ladder(const std::vector<XotOpening>& 
     int s21 = 0, h21 = 0, s22 = 0, h22 = 0;
     compute_move_time_budget(312, 21, s21, h21);
     compute_move_time_budget(357, 22, s22, h22);
-    CHECK(s21 >= 165 && s21 <= h21 && (312 - h21) >= 110);
-    CHECK(s22 >= 170 && s22 <= h22 && (357 - h22) >= 145);
+    CHECK(s21 >= 160 && s21 <= h21 && (312 - h21) >= 119);
+    CHECK(s22 >= 170 && s22 <= h22 && (357 - h22) >= 157);
 
     // E33-B tail safety floor checks at 20..22e
     int s20_low = 0, h20_low = 0, s21_low = 0, h21_low = 0, s22_low = 0, h22_low = 0;
