@@ -4915,6 +4915,187 @@ static void test_phase_e37a_sel_eg_wld_first(const std::vector<p2c::arena::XotOp
     }
 }
 
+
+static void test_phase_e37b_stack_canon_and_cut_asym(const std::vector<p2c::arena::XotOpening>& openings) {
+    using namespace p2c;
+    using namespace p2c::eval;
+    using namespace p2c::search;
+
+    // 1. SearchConfig defaults & KV roundtrip + clamping
+    SearchConfig cfg{};
+    CHECK(cfg.cut_asym_mpc == false);
+    CHECK(std::fabs(cfg.cut_mpc_t_delta - 0.12f) < 1e-6f);
+
+    double v = -1.0;
+    CHECK(get_search_param_kv(cfg, "cut_asym_mpc", v) && v == 0.0);
+    CHECK(get_search_param_kv(cfg, "cut_mpc_t_delta", v) && std::fabs(v - 0.12) < 1e-6);
+
+    CHECK(apply_search_param_kv(cfg, "cut_asym_mpc", 1.0) && cfg.cut_asym_mpc);
+    CHECK(apply_search_param_kv(cfg, "cut_mpc_t_delta", 0.99) && std::fabs(cfg.cut_mpc_t_delta - 0.50f) < 1e-6f);
+    CHECK(apply_search_param_kv(cfg, "cut_mpc_t_delta", -0.50) && std::fabs(cfg.cut_mpc_t_delta - 0.00f) < 1e-6f);
+    CHECK(apply_search_param_kv(cfg, "cut_mpc_t_delta", 0.18) && std::fabs(cfg.cut_mpc_t_delta - 0.18f) < 1e-6f);
+
+    // 2. ThreadState::OrderedMove / PlyScratch layout checks
+    static_assert(sizeof(p2c::search::detail::ThreadState::OrderedMove) == 32, "OrderedMove must be 32 bytes");
+    static_assert(alignof(p2c::search::detail::ThreadState::PlyScratch) == 64, "PlyScratch must be 64-byte aligned");
+
+    // 3. Bit-exact search equivalence: P2CoreV3Eval vs P2CoreV3CanonEval (DualScrelu & FoldedFm16)
+    auto make_v3_w = [](uint64_t seed, bool folded_fm) {
+        uint64_t s = seed;
+        auto nxt = [&]() -> uint64_t {
+            uint64_t z = (s += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        auto w = std::make_shared<P2CoreV3Eval::Weights>(P2CoreV3Eval::kMaxStages);
+        for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
+            auto& tab = w->stages[static_cast<size_t>(st)];
+            tab.linear_bias = static_cast<int32_t>(static_cast<int64_t>(nxt() % 257ULL) - 128);
+            for (int i = 0; i < P2CoreV3Eval::kSurplusStates; ++i)
+                tab.surplus[i] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 65ULL) - 32);
+            for (int i = 0; i < P2CoreV3Eval::kParityStates; ++i)
+                tab.parity_lut[i] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 33ULL) - 16);
+            for (int k = 0; k < 512; ++k) {
+                const uint32_t id = static_cast<uint32_t>(nxt() % P2CoreV3Eval::kV3NumI8States);
+                tab.w_i8[id] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 33ULL) - 16);
+            }
+            for (int k = 0; k < 256; ++k) {
+                const uint32_t id = static_cast<uint32_t>(nxt() % P2CoreV3Eval::kV3NumI16States);
+                tab.w_i16[id] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 65ULL) - 32);
+            }
+        }
+        if (folded_fm) {
+            w->fm_table.resize(1);
+            auto& fm = w->fm_table[0];
+            fm.enabled = 1u;
+            for (int ft = 0; ft < P2CoreV3Eval::kFmNumTypes; ++ft)
+                for (int st_i = 0; st_i < P2CoreV3Eval::kFmStatesPerType; ++st_i)
+                    for (int f = 0; f < 16; ++f)
+                        fm.v_pat[ft][st_i][f] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+            for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
+                fm.stage_enabled[st] = 1u;
+                for (int f = 0; f < 16; ++f) {
+                    fm.alpha[st][f]   = static_cast<int16_t>(static_cast<int64_t>(nxt() % 401ULL) - 200);
+                    fm.fm_bias[st][f] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 81ULL) - 40);
+                }
+            }
+        } else {
+            w->ds_table.resize(1);
+            auto& ds = w->ds_table[0];
+            ds.enabled = 1u;
+            ds.use_exact_mob = 1u;
+            for (int ft = 0; ft < P2CoreV3Eval::kFmNumTypes; ++ft)
+                for (int st_i = 0; st_i < P2CoreV3Eval::kFmStatesPerType; ++st_i)
+                    for (int h = 0; h < 16; ++h)
+                        ds.v_pat[ft][st_i][h] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+            for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
+                ds.stage_enabled[st] = 1u;
+                for (int h = 0; h < 16; ++h) {
+                    ds.stages[st].bias[h]  = static_cast<int16_t>(static_cast<int64_t>(nxt() % 121ULL) - 60);
+                    ds.stages[st].w_pos[h] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 401ULL) - 200);
+                    ds.stages[st].w_neg[h] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 401ULL) - 200);
+                }
+            }
+        }
+        w->symmetrize();
+        return w;
+    };
+
+    MpcTable mpc;
+    for (int d = 2; d <= 16; ++d) {
+        const int ds = (d <= 4) ? 1 : ((d <= 8) ? 2 : 4);
+        for (int b = 0; b < 6; ++b) {
+            MpcEntry e{};
+            e.a = 1.0f; e.inv_a = 1.0f; e.b = 0.0f;
+            e.sigma = 220.0f + 15.0f * static_cast<float>(d - ds);
+            e.valid = true;
+            mpc.set_entry(b, d, e);
+        }
+    }
+
+    auto play_to_ply = [](Board b, int target_ply) {
+        int cur_ply = bb::popcount(b.P | b.O) - 4;
+        while (cur_ply < target_ply) {
+            uint64_t mv = bb::get_moves(b.P, b.O);
+            if (!mv) {
+                if (!bb::get_moves(b.O, b.P)) break;
+                b = Board{b.O, b.P};
+                continue;
+            }
+            int sq = bb::ctz(mv);
+            b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            ++cur_ply;
+        }
+        return b;
+    };
+
+    std::vector<Board> test_boards;
+    for (size_t i = 0; i < std::min<size_t>(4, openings.size()); ++i) {
+        test_boards.push_back(play_to_ply(openings[i].board, 14 + static_cast<int>(i * 3)));
+    }
+
+    for (bool fm : {false, true}) {
+        auto w = make_v3_w(fm ? 0xE37BA002ULL : 0xE37BA001ULL, fm);
+        CHECK(w->has_canon_v3());
+        TranspositionTable tt_ref(8), tt_can(8);
+        SearchEngine<P2CoreV3Eval> eng_ref(tt_ref, &mpc, P2CoreV3Eval(w, true, false));
+        SearchEngine<P2CoreV3CanonEval> eng_can(tt_can, &mpc, P2CoreV3CanonEval(w, true, false));
+
+        SearchConfig sc{};
+        sc.max_depth = 8;
+        sc.num_threads = 1;
+        sc.mpc_enabled = true;
+        sc.multi_stage_mpc = true;
+        sc.static_mpc = true;
+        sc.fast_gate = true;
+        sc.cut_asym_mpc = false;
+
+        for (const Board& b : test_boards) {
+            tt_ref.clear();
+            tt_can.clear();
+            const int ply = bb::popcount(b.P | b.O) - 4;
+            const SearchResult r_ref = eng_ref.search(b.P, b.O, ply, sc);
+            const SearchResult r_can = eng_can.search(b.P, b.O, ply, sc);
+            CHECK(r_can.best_move == r_ref.best_move);
+            CHECK(r_can.score == r_ref.score);
+            CHECK(r_can.nodes == r_ref.nodes);
+        }
+
+        // 4. cut_asym_mpc delta==0.0 must be 0-bit identical to cut_asym_mpc==false,
+        //    and cut_asym_mpc==true with delta=0.25 must run cleanly and produce valid moves.
+        uint64_t total_base = 0, total_asym = 0;
+        for (const Board& b : test_boards) {
+            const int ply = bb::popcount(b.P | b.O) - 4;
+            sc.cut_asym_mpc = false;
+            sc.cut_mpc_t_delta = 0.12f;
+            tt_can.clear();
+            eng_can.clear_aux_tt();
+            const SearchResult r_off = eng_can.search(b.P, b.O, ply, sc);
+
+            sc.cut_asym_mpc = true;
+            sc.cut_mpc_t_delta = 0.0f;
+            tt_can.clear();
+            eng_can.clear_aux_tt();
+            const SearchResult r_zero = eng_can.search(b.P, b.O, ply, sc);
+            CHECK(r_zero.best_move == r_off.best_move);
+            CHECK(r_zero.score == r_off.score);
+            CHECK(r_zero.nodes == r_off.nodes);
+
+            sc.cut_asym_mpc = true;
+            sc.cut_mpc_t_delta = 0.25f;
+            tt_can.clear();
+            const SearchResult r_on = eng_can.search(b.P, b.O, ply, sc);
+            CHECK(r_on.best_move >= 0 && r_on.best_move < 64 && ((bb::get_moves(b.P, b.O) >> r_on.best_move) & 1ULL));
+            CHECK(std::abs(r_on.score) <= SCORE_MAX);
+            total_base += r_off.nodes;
+            total_asym += r_on.nodes;
+        }
+        CHECK(total_base > 0 && total_asym > 0);
+    }
+    std::printf("[PASS] Phase E37-B PlyScratch stack arena, P2CoreV3CanonEval bit-exact search, & cut-node asymmetric MPC\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -4965,6 +5146,7 @@ int main() {
     test_phase_e35a_midgame_fastpaths(openings);
     test_phase_e35b_p2core_v4_and_selfplay_fg_mult(openings);
     test_phase_e37a_sel_eg_wld_first(openings);
+    test_phase_e37b_stack_canon_and_cut_asym(openings);
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;
 }

@@ -70,15 +70,18 @@ inline uint64_t p2core_fnv1a64_update(uint64_t h, const void* data, size_t len) 
     return h;
 }
 
-template <int PatternVer = 1>
+template <int PatternVer = 1, bool CanonD4 = false>
 class P2CoreEvalBase {
 public:
     static_assert(PatternVer >= 1 && PatternVer <= 4,
                   "P2CoreEvalBase supports PatternVer 1, 2, 3, or 4");
+    static_assert(!CanonD4 || PatternVer == 3,
+                  "CanonD4 is supported only for PatternVer == 3");
     static constexpr int  kPatternVer         = PatternVer;
+    static constexpr bool kCanonD4            = CanonD4;
     static constexpr bool kHasSurplus         = (PatternVer >= 2);
     static constexpr bool kHasGlobalFeats     = (PatternVer >= 3);
-    static constexpr bool kHasQuadBilinear    = (PatternVer == 3);
+    static constexpr bool kHasQuadBilinear    = (PatternVer == 3 && !CanonD4);
     static constexpr int  kSurplusStates      = 65;
     static constexpr int  kParityStates       = 16;
     static constexpr int  kPotMobStates       = 65;
@@ -188,6 +191,123 @@ public:
         const uint32_t ux = static_cast<uint32_t>(x);
         const uint32_t q  = (ux * 20457u) >> 27;
         return ux - q * 6561u;
+    }
+
+    // Phase E37-B: Zero-LUT D4 triangular canonical compression constants & arithmetic indexers (V3)
+    static constexpr int kV3CanonI8States  = 417960;
+    static constexpr int kV3CanonI16States = 6561 + 19683 + 6561; // 32,805
+    static constexpr std::array<uint32_t, 16> kV3CanonI8Off = {
+        0u, 29646u, 59292u, 89910u, 120528u, 179577u, 209466u, 240084u,
+        269730u, 299376u, 329022u, 0u, 0u, 0u, 358668u, 388314u
+    };
+
+    struct alignas(64) CanonStageTableV3 {
+        int8_t  w_i8[kV3CanonI8States]{};         // 417,960 B
+        int16_t w_i16[kV3CanonI16States]{};       //  65,610 B -> 483,570
+        int16_t surplus[kSurplusStates]{};        //     130 B -> 483,700
+        int16_t parity_lut[kParityStates]{};      //      32 B -> 483,732
+        int16_t potmob_diff[kPotMobStates]{};     //     130 B -> 483,862
+        int16_t edge_stab_diff[kEdgeStabStates]{};//      66 B -> 483,928
+        int32_t linear_bias = 0;                  //       4 B -> 483,932
+        uint8_t stage_shift_a = 7u;               //       1 B
+        uint8_t stage_shift_b = 6u;               //       1 B
+        uint8_t stage_shift_c = 6u;               //       1 B -> 483,935
+        uint8_t tail_pad[33]{};                   //      33 B -> 483,968 B (472.625 KiB)
+    };
+    static_assert(sizeof(CanonStageTableV3) == 483968 && sizeof(CanonStageTableV3) % 64 == 0,
+                  "CanonStageTableV3 must be 483,968 bytes (64B-aligned)");
+
+    __attribute__((always_inline)) static inline uint32_t canon_lr5(uint16_t x) noexcept {
+        const uint32_t L = x & 0xFFu;
+        const uint32_t R = x >> 8;
+        const uint32_t a = (L < R) ? L : R;
+        const uint32_t b = (L < R) ? R : L;
+        return ((b * (b + 1u)) >> 1) + a; // [0, 29645]
+    }
+    __attribute__((always_inline)) static inline uint32_t canon_f4lr3(uint16_t x) noexcept {
+        const uint32_t ux  = static_cast<uint32_t>(x);
+        const uint32_t R   = (ux * 61371u) >> 27;   // exact ux / 2187
+        const uint32_t rem = ux - R * 2187u;        // [0, 2186]
+        const uint32_t L   = (rem * 3237u) >> 18;   // exact rem / 81
+        const uint32_t F   = rem - L * 81u;         // [0, 80]
+        const uint32_t a   = (L < R) ? L : R;
+        const uint32_t b   = (L < R) ? R : L;
+        return ((((b * (b + 1u)) >> 1) + a) * 81u) + F; // [0, 30617]
+    }
+    __attribute__((always_inline)) static inline uint32_t canon_f2lr4(uint16_t x) noexcept {
+        const uint32_t ux  = static_cast<uint32_t>(x);
+        const uint32_t R   = static_cast<uint32_t>((static_cast<uint64_t>(ux) * 92057ULL) >> 26); // exact ux / 729
+        const uint32_t rem = ux - R * 729u;         // [0, 728]
+        const uint32_t L   = (rem * 7282u) >> 16;   // exact rem / 9
+        const uint32_t F   = rem - L * 9u;          // [0, 8]
+        const uint32_t a   = (L < R) ? L : R;
+        const uint32_t b   = (L < R) ? R : L;
+        return ((((b * (b + 1u)) >> 1) + a) * 9u) + F; // [0, 29888]
+    }
+
+    static constexpr std::array<uint8_t, 243> make_canon_mod81() noexcept {
+        std::array<uint8_t, 243> a{};
+        for (int i = 0; i < 243; ++i) a[static_cast<size_t>(i)] = static_cast<uint8_t>(i % 81);
+        return a;
+    }
+    static constexpr std::array<uint16_t, 243> make_canon_rev_mod81() noexcept {
+        std::array<uint16_t, 243> a{};
+        for (int r = 0; r < 243; ++r) {
+            const int d7 = r % 3;
+            const int d6 = (r / 3) % 3;
+            const int d5 = (r / 9) % 3;
+            const int d4 = (r / 27) % 3;
+            a[static_cast<size_t>(r)] = static_cast<uint16_t>(d4 * 81 + d5 * 243 + d6 * 729 + d7 * 2187);
+        }
+        return a;
+    }
+    static constexpr std::array<uint16_t, 81> make_canon_t3_f8() noexcept {
+        std::array<uint16_t, 81> a{};
+        for (int f = 0; f < 81; ++f) {
+            a[static_cast<size_t>(f)] = static_cast<uint16_t>((f % 3) * 1 + ((f / 3) % 3) * 81);
+        }
+        return a;
+    }
+    static constexpr std::array<uint16_t, 27> make_canon_t3_l8() noexcept {
+        std::array<uint16_t, 27> a{};
+        for (int l = 0; l < 27; ++l) {
+            a[static_cast<size_t>(l)] = static_cast<uint16_t>((l % 3) * 3 + ((l / 3) % 3) * 9 + ((l / 9) % 3) * 243);
+        }
+        return a;
+    }
+    static constexpr std::array<uint16_t, 27> make_canon_t3_r8() noexcept {
+        std::array<uint16_t, 27> a{};
+        for (int r = 0; r < 27; ++r) {
+            a[static_cast<size_t>(r)] = static_cast<uint16_t>((r % 3) * 27 + ((r / 3) % 3) * 729 + ((r / 9) % 3) * 2187);
+        }
+        return a;
+    }
+    static inline constexpr std::array<uint8_t,  243> kCanonMod81    = make_canon_mod81();
+    static inline constexpr std::array<uint16_t, 243> kCanonRevMod81 = make_canon_rev_mod81();
+    static inline constexpr std::array<uint16_t,  81> kCanonT3F8     = make_canon_t3_f8();
+    static inline constexpr std::array<uint16_t,  27> kCanonT3L8     = make_canon_t3_l8();
+    static inline constexpr std::array<uint16_t,  27> kCanonT3R8     = make_canon_t3_r8();
+
+    __attribute__((always_inline)) static inline uint32_t fm_idx_lr5(uint16_t x) noexcept {
+        if constexpr (CanonD4) {
+            return static_cast<uint32_t>(kCanonMod81[x & 0xFFu]) + static_cast<uint32_t>(kCanonRevMod81[x >> 8]);
+        } else {
+            return fast_mod_6561(x);
+        }
+    }
+    __attribute__((always_inline)) static inline uint32_t fm_idx_t3(uint16_t x) noexcept {
+        if constexpr (CanonD4) {
+            const uint32_t ux  = static_cast<uint32_t>(x);
+            const uint32_t R   = (ux * 61371u) >> 27;
+            const uint32_t rem = ux - R * 2187u;
+            const uint32_t L   = (rem * 3237u) >> 18;
+            const uint32_t F   = rem - L * 81u;
+            return static_cast<uint32_t>(kCanonT3F8[F])
+                 + static_cast<uint32_t>(kCanonT3L8[L])
+                 + static_cast<uint32_t>(kCanonT3R8[R]);
+        } else {
+            return fast_mod_6561(x);
+        }
     }
     static inline uint8_t mob_idx(uint64_t moves) noexcept {
         const int c = bb::popcount(moves);
@@ -592,7 +712,7 @@ public:
         }
     }
 
-    struct Weights {
+    struct WeightsDef {
         HugePageBuffer<StageTable> stages;
         HugePageBuffer<VarStageTable> var_stages;
         HugePageBuffer<FoldedFmTable> fm_table;
@@ -600,8 +720,9 @@ public:
         HugePageBuffer<FoldedFmV2Head> fm_v2_head;
         HugePageBuffer<FoldedFmV2Head8> fm_v2_head8;
         HugePageBuffer<DualScreluTable> ds_table;
+        HugePageBuffer<CanonStageTableV3> canon_stages;
 
-        explicit Weights(int n_stages = kDefaultStages) {
+        explicit WeightsDef(int n_stages = kDefaultStages) {
             const int ns = (n_stages == kMaxStages) ? kMaxStages : kDefaultStages;
             stages.assign(static_cast<size_t>(ns), StageTable{});
             if constexpr (PatternVer >= 2) {
@@ -619,6 +740,182 @@ public:
 
         bool has_dual_screlu() const noexcept {
             return PatternVer >= 3 && !ds_table.empty() && ds_table[0].enabled != 0u;
+        }
+
+        bool has_canon_v3() const noexcept {
+            return PatternVer == 3 && canon_stages.size() == stages.size() && !canon_stages.empty();
+        }
+
+        bool build_canon_v3() {
+            if constexpr (PatternVer != 3) {
+                canon_stages.clear();
+                return false;
+            } else {
+                const int n_stages = num_stages();
+                if (n_stages <= 0) {
+                    canon_stages.clear();
+                    return false;
+                }
+                static constexpr uint32_t kPow3[11] = {
+                    1u, 3u, 9u, 27u, 81u, 243u, 729u, 2187u, 6561u, 19683u, 59049u
+                };
+                // Reflection swap pairs & canonical class per 10-cell int8 type
+                // cls: 1=LR5, 2=F4LR3, 3=F2LR4, 0=RAW(T4)
+                static constexpr int kTypeCls[16] = {
+                    1, 1, 2, 2, 0, 3, 2, 1, 1, 1, 1, -1, -1, -1, 1, 1
+                };
+                static constexpr int kLr5L[5]    = {0, 1, 2, 3, 8};
+                static constexpr int kLr5R[5]    = {7, 6, 5, 4, 9};
+                static constexpr int kT15L[5]    = {0, 1, 4, 5, 6};
+                static constexpr int kT15R[5]    = {3, 2, 9, 8, 7};
+                static constexpr int kT2F[4]     = {0, 1, 2, 3};
+                static constexpr int kT2L[3]     = {4, 6, 8};
+                static constexpr int kT2R[3]     = {5, 7, 9};
+                static constexpr int kT3F[4]     = {0, 4, 8, 9};
+                static constexpr int kT3L[3]     = {1, 2, 5};
+                static constexpr int kT3R[3]     = {3, 6, 7};
+                static constexpr int kT6F[4]     = {0, 1, 5, 9};
+                static constexpr int kT6L[3]     = {2, 3, 6};
+                static constexpr int kT6R[3]     = {4, 7, 8};
+                static constexpr int kT5F[2]     = {0, 5};
+                static constexpr int kT5L[4]     = {1, 2, 3, 6};
+                static constexpr int kT5R[4]     = {4, 7, 9, 8};
+
+                // Precompute reflection & canon index maps for the 6 distinct mappings
+                struct MapCache {
+                    std::vector<uint32_t> refl;
+                    std::vector<uint32_t> cidx;
+                };
+                auto build_lr5_map = [&](const int Lp[5], const int Rp[5]) -> MapCache {
+                    MapCache mc;
+                    mc.refl.resize(59049u);
+                    mc.cidx.resize(59049u);
+                    uint8_t d[10];
+                    for (uint32_t s = 0; s < 59049u; ++s) {
+                        uint32_t tmp = s;
+                        for (int i = 0; i < 10; ++i) { d[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
+                        uint8_t rd[10];
+                        for (int j = 0; j < 5; ++j) {
+                            rd[Lp[j]] = d[Rp[j]];
+                            rd[Rp[j]] = d[Lp[j]];
+                        }
+                        uint32_t rs = 0u;
+                        for (int i = 0; i < 10; ++i) rs += static_cast<uint32_t>(rd[i]) * kPow3[i];
+                        uint32_t L = 0u, R = 0u;
+                        for (int j = 0; j < 5; ++j) {
+                            L += static_cast<uint32_t>(d[Lp[j]]) * kPow3[j];
+                            R += static_cast<uint32_t>(d[Rp[j]]) * kPow3[j];
+                        }
+                        mc.refl[s] = rs;
+                        mc.cidx[s] = canon_lr5(static_cast<uint16_t>((R << 8) | L));
+                    }
+                    return mc;
+                };
+                auto build_f4lr3_map = [&](const int Fp[4], const int Lp[3], const int Rp[3]) -> MapCache {
+                    MapCache mc;
+                    mc.refl.resize(59049u);
+                    mc.cidx.resize(59049u);
+                    uint8_t d[10];
+                    for (uint32_t s = 0; s < 59049u; ++s) {
+                        uint32_t tmp = s;
+                        for (int i = 0; i < 10; ++i) { d[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
+                        uint8_t rd[10];
+                        for (int j = 0; j < 4; ++j) rd[Fp[j]] = d[Fp[j]];
+                        for (int j = 0; j < 3; ++j) {
+                            rd[Lp[j]] = d[Rp[j]];
+                            rd[Rp[j]] = d[Lp[j]];
+                        }
+                        uint32_t rs = 0u;
+                        for (int i = 0; i < 10; ++i) rs += static_cast<uint32_t>(rd[i]) * kPow3[i];
+                        uint32_t F = 0u, L = 0u, R = 0u;
+                        for (int j = 0; j < 4; ++j) F += static_cast<uint32_t>(d[Fp[j]]) * kPow3[j];
+                        for (int j = 0; j < 3; ++j) {
+                            L += static_cast<uint32_t>(d[Lp[j]]) * kPow3[j];
+                            R += static_cast<uint32_t>(d[Rp[j]]) * kPow3[j];
+                        }
+                        mc.refl[s] = rs;
+                        mc.cidx[s] = canon_f4lr3(static_cast<uint16_t>(F + L * 81u + R * 2187u));
+                    }
+                    return mc;
+                };
+                auto build_f2lr4_map = [&](const int Fp[2], const int Lp[4], const int Rp[4]) -> MapCache {
+                    MapCache mc;
+                    mc.refl.resize(59049u);
+                    mc.cidx.resize(59049u);
+                    uint8_t d[10];
+                    for (uint32_t s = 0; s < 59049u; ++s) {
+                        uint32_t tmp = s;
+                        for (int i = 0; i < 10; ++i) { d[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
+                        uint8_t rd[10];
+                        for (int j = 0; j < 2; ++j) rd[Fp[j]] = d[Fp[j]];
+                        for (int j = 0; j < 4; ++j) {
+                            rd[Lp[j]] = d[Rp[j]];
+                            rd[Rp[j]] = d[Lp[j]];
+                        }
+                        uint32_t rs = 0u;
+                        for (int i = 0; i < 10; ++i) rs += static_cast<uint32_t>(rd[i]) * kPow3[i];
+                        uint32_t F = 0u, L = 0u, R = 0u;
+                        for (int j = 0; j < 2; ++j) F += static_cast<uint32_t>(d[Fp[j]]) * kPow3[j];
+                        for (int j = 0; j < 4; ++j) {
+                            L += static_cast<uint32_t>(d[Lp[j]]) * kPow3[j];
+                            R += static_cast<uint32_t>(d[Rp[j]]) * kPow3[j];
+                        }
+                        mc.refl[s] = rs;
+                        mc.cidx[s] = canon_f2lr4(static_cast<uint16_t>(F + L * 9u + R * 729u));
+                    }
+                    return mc;
+                };
+
+                const MapCache m_lr5 = build_lr5_map(kLr5L, kLr5R);
+                const MapCache m_t15 = build_lr5_map(kT15L, kT15R);
+                const MapCache m_t2  = build_f4lr3_map(kT2F, kT2L, kT2R);
+                const MapCache m_t3  = build_f4lr3_map(kT3F, kT3L, kT3R);
+                const MapCache m_t6  = build_f4lr3_map(kT6F, kT6L, kT6R);
+                const MapCache m_t5  = build_f2lr4_map(kT5F, kT5L, kT5R);
+
+                HugePageBuffer<CanonStageTableV3> tmp;
+                tmp.assign(static_cast<size_t>(n_stages), CanonStageTableV3{});
+                for (int st = 0; st < n_stages; ++st) {
+                    const auto& src_t = stages[static_cast<size_t>(st)];
+                    auto& dst_t       = tmp[static_cast<size_t>(st)];
+                    std::memcpy(dst_t.w_i16, src_t.w_i16, sizeof(dst_t.w_i16));
+                    std::memcpy(dst_t.surplus, src_t.surplus, sizeof(dst_t.surplus));
+                    std::memcpy(dst_t.parity_lut, src_t.parity_lut, sizeof(dst_t.parity_lut));
+                    std::memcpy(dst_t.potmob_diff, src_t.potmob_diff, sizeof(dst_t.potmob_diff));
+                    std::memcpy(dst_t.edge_stab_diff, src_t.edge_stab_diff, sizeof(dst_t.edge_stab_diff));
+                    dst_t.linear_bias   = src_t.linear_bias;
+                    dst_t.stage_shift_a = src_t.stage_shift_a;
+                    dst_t.stage_shift_b = src_t.stage_shift_b;
+                    dst_t.stage_shift_c = src_t.stage_shift_c;
+
+                    for (int tid = 0; tid < 16; ++tid) {
+                        const int cls = kTypeCls[tid];
+                        if (cls < 0) continue;
+                        const int8_t* sw = src_t.w_i8 + kV3I8Off[static_cast<size_t>(tid)];
+                        int8_t* dw       = dst_t.w_i8 + kV3CanonI8Off[static_cast<size_t>(tid)];
+                        if (cls == 0) {
+                            std::memcpy(dw, sw, 59049u);
+                            continue;
+                        }
+                        const MapCache* mc = nullptr;
+                        if (tid == 15)     mc = &m_t15;
+                        else if (cls == 1) mc = &m_lr5;
+                        else if (tid == 2) mc = &m_t2;
+                        else if (tid == 3) mc = &m_t3;
+                        else if (tid == 6) mc = &m_t6;
+                        else               mc = &m_t5;
+                        for (uint32_t s = 0; s < 59049u; ++s) {
+                            if (sw[s] != sw[mc->refl[s]]) {
+                                canon_stages.clear();
+                                return false;
+                            }
+                            dw[mc->cidx[s]] = sw[s];
+                        }
+                    }
+                }
+                canon_stages = std::move(tmp);
+                return true;
+            }
         }
 
         bool has_folded_fm8() const noexcept {
@@ -818,6 +1115,9 @@ public:
                 }
                 if (!ds_table.empty()) {
                     symmetrize_dual_screlu(ds_table[0]);
+                }
+                if constexpr (PatternVer == 3) {
+                    (void)build_canon_v3();
                 }
             }
         }
@@ -1123,9 +1423,18 @@ public:
                 fm_v2_head.clear();
                 fm_v2_head8.clear();
             }
+            if constexpr (PatternVer == 3) {
+                (void)build_canon_v3();
+            }
             return true;
         }
     };
+
+    template <bool IsCanon, typename Self>
+    struct WeightsSelector { using type = typename Self::WeightsDef; };
+    template <typename Self>
+    struct WeightsSelector<true, Self> { using type = typename P2CoreEvalBase<PatternVer, false>::WeightsDef; };
+    using Weights = typename WeightsSelector<CanonD4, P2CoreEvalBase>::type;
 
     // Convert existing EoFmEval::Weights (12 shared pattern types) into P2CoreEval::Weights
     // for zero-training warm-start & direct speed/accuracy A/B benchmarking.
@@ -1198,10 +1507,14 @@ public:
     explicit P2CoreEvalBase(std::shared_ptr<const Weights> weights = nullptr,
                         bool use_nl_head = true,
                         bool use_sigma   = true)
-        : weights_(weights ? std::move(weights) : std::make_shared<Weights>()),
+        : weights_(weights ? std::move(weights) : []() {
+              auto w = std::make_shared<Weights>();
+              if constexpr (CanonD4) (void)w->build_canon_v3();
+              return w;
+          }()),
           num_stages_(static_cast<int>(weights_->stages.size())),
           use_nl_head_(use_nl_head),
-          use_sigma_(use_sigma) {
+          use_sigma_(CanonD4 ? false : use_sigma) {
         if constexpr (PatternVer >= 3) {
             const int ns = std::min(num_stages_, kMaxStages);
             for (int st = 0; st < ns; ++st) {
@@ -1224,7 +1537,7 @@ public:
     }
 
     void set_use_nl_head(bool v) noexcept { use_nl_head_ = v; }
-    void set_use_sigma(bool v) noexcept   { use_sigma_   = v; }
+    void set_use_sigma(bool v) noexcept   { use_sigma_   = CanonD4 ? false : v; }
     bool use_nl_head() const noexcept     { return use_nl_head_; }
     bool use_sigma() const noexcept       { return use_sigma_; }
     const std::shared_ptr<const Weights>& weights() const noexcept { return weights_; }
@@ -1531,15 +1844,16 @@ public:
         return static_cast<int32_t>(std::lround(res * 1024.0));
     }
 
-    template <int Rank>
-    static inline int32_t eval_folded_fm_q3_from_eff(const FoldedFmTableT<Rank>& fm,
+    template <typename FmTable, typename V2Head>
+    static inline int32_t eval_folded_fm_q3_from_eff(const FmTable& fm,
                                                       int st,
                                                       const uint16_t eff[kNumPatterns],
                                                       uint8_t disc_p,
                                                       uint8_t pmask,
                                                       uint8_t pot_idx,
                                                       uint8_t stab_idx,
-                                                      const FoldedFmV2HeadT<Rank>* v2 = nullptr) noexcept {
+                                                      const V2Head* v2 = nullptr) noexcept {
+        constexpr int Rank = static_cast<int>(sizeof(fm.fm_bias[0]) / sizeof(fm.fm_bias[0][0]));
         if (fm.stage_enabled[st] == 0u) return 0;
         int16_t S[Rank];
         for (int f = 0; f < Rank; ++f) S[f] = fm.fm_bias[st][f];
@@ -1554,10 +1868,10 @@ public:
             for (int p = 32; p < 34; ++p) add_vec(fm.v_pat[3][eff[p]]);
             for (int p = 34; p < 36; ++p) add_vec(fm.v_pat[4][eff[p]]);
         } else {
-            for (int p = 0;  p < 4;  ++p) add_vec(fm.v_pat[0][fast_mod_6561(eff[p])]);
-            for (int p = 12; p < 16; ++p) add_vec(fm.v_pat[1][fast_mod_6561(eff[p])]);
-            for (int p = 32; p < 36; ++p) add_vec(fm.v_pat[2][fast_mod_6561(eff[p])]);
-            for (int p = 44; p < 46; ++p) add_vec(fm.v_pat[3][fast_mod_6561(eff[p])]);
+            for (int p = 0;  p < 4;  ++p) add_vec(fm.v_pat[0][fm_idx_lr5(eff[p])]);
+            for (int p = 12; p < 16; ++p) add_vec(fm.v_pat[1][fm_idx_t3(eff[p])]);
+            for (int p = 32; p < 36; ++p) add_vec(fm.v_pat[2][fm_idx_lr5(eff[p])]);
+            for (int p = 44; p < 46; ++p) add_vec(fm.v_pat[3][fm_idx_lr5(eff[p])]);
             for (int p = 46; p < 48; ++p) add_vec(fm.v_pat[4][eff[p]]);
         }
         add_vec(fm.v_surplus[disc_p]);
@@ -1592,7 +1906,8 @@ public:
         return q3;
     }
 
-    static inline int32_t eval_dual_screlu_q3_from_eff(const DualScreluTable& ds,
+    template <typename DsTable>
+    static inline int32_t eval_dual_screlu_q3_from_eff(const DsTable& ds,
                                                        int st,
                                                        const uint16_t eff[kNumPatterns],
                                                        uint8_t disc_p,
@@ -1616,10 +1931,10 @@ public:
             for (int p = 32; p < 34; ++p) add_vec(ds.v_pat[3][eff[p]]);
             for (int p = 34; p < 36; ++p) add_vec(ds.v_pat[4][eff[p]]);
         } else {
-            for (int p = 0;  p < 4;  ++p) add_vec(ds.v_pat[0][fast_mod_6561(eff[p])]);
-            for (int p = 12; p < 16; ++p) add_vec(ds.v_pat[1][fast_mod_6561(eff[p])]);
-            for (int p = 32; p < 36; ++p) add_vec(ds.v_pat[2][fast_mod_6561(eff[p])]);
-            for (int p = 44; p < 46; ++p) add_vec(ds.v_pat[3][fast_mod_6561(eff[p])]);
+            for (int p = 0;  p < 4;  ++p) add_vec(ds.v_pat[0][fm_idx_lr5(eff[p])]);
+            for (int p = 12; p < 16; ++p) add_vec(ds.v_pat[1][fm_idx_t3(eff[p])]);
+            for (int p = 32; p < 36; ++p) add_vec(ds.v_pat[2][fm_idx_lr5(eff[p])]);
+            for (int p = 44; p < 46; ++p) add_vec(ds.v_pat[3][fm_idx_lr5(eff[p])]);
             for (int p = 46; p < 48; ++p) add_vec(ds.v_pat[4][eff[p]]);
         }
         add_vec(ds.v_surplus[disc_p]);
@@ -2015,7 +2330,10 @@ public:
             const bool use_fm16 = use_nl_head_ && !use_ds && !use_fm8 && weights_->has_folded_fm16();
             if (use_ds || use_fm8 || use_fm16) {
                 const int st_id = stage_idx(ply);
-                const auto& tab = weights_->stages[static_cast<size_t>(st_id)];
+                const auto& tab = [&]() -> const auto& {
+                    if constexpr (CanonD4) return weights_->canon_stages[static_cast<size_t>(st_id)];
+                    else return weights_->stages[static_cast<size_t>(st_id)];
+                }();
 #if defined(__ARM_NEON) || defined(__aarch64__)
                 uint16x8_t v[kNumNeonRegs];
                 for (int k = 0; k < kNumNeonRegs; ++k) {
@@ -2175,21 +2493,36 @@ public:
         }
         const auto& tbl = tables();
         uint16_t eff[kNumPatterns]{};
-        for (int p = 0; p < kNumPatterns; ++p) {
-            const auto& pd = tbl.pats[static_cast<size_t>(p)];
-            uint32_t idx = 0u;
-            uint32_t pw  = 1u;
-            for (int c = 0; c < static_cast<int>(pd.num_cells); ++c) {
-                idx += static_cast<uint32_t>(trit[pd.cells[c]]) * pw;
-                pw *= 3u;
+        if constexpr (CanonD4) {
+            for (int p = 0; p < kNumPatterns; ++p) {
+                const auto& pd = tbl.pats[static_cast<size_t>(p)];
+                uint32_t idx = 0u;
+                for (int c = 0; c < static_cast<int>(pd.num_cells); ++c) {
+                    idx += static_cast<uint32_t>(trit[pd.cells[c]]) *
+                           static_cast<uint32_t>(tbl.delta_pow3[pd.cells[c]][static_cast<size_t>(p)]);
+                }
+                eff[p] = static_cast<uint16_t>(idx);
             }
-            eff[p] = static_cast<uint16_t>(idx);
+        } else {
+            for (int p = 0; p < kNumPatterns; ++p) {
+                const auto& pd = tbl.pats[static_cast<size_t>(p)];
+                uint32_t idx = 0u;
+                uint32_t pw  = 1u;
+                for (int c = 0; c < static_cast<int>(pd.num_cells); ++c) {
+                    idx += static_cast<uint32_t>(trit[pd.cells[c]]) * pw;
+                    pw *= 3u;
+                }
+                eff[p] = static_cast<uint16_t>(idx);
+            }
         }
 
         const uint8_t disc_p = kHasSurplus ? static_cast<uint8_t>(bb::popcount(P)) : 0u;
         const uint8_t disc_o = kHasGlobalFeats ? static_cast<uint8_t>(bb::popcount(O)) : 0u;
         const uint8_t pmask  = kHasGlobalFeats ? quad_parity_mask(P, O) : 0u;
-        const auto&   tab    = weights_->stages[static_cast<size_t>(stage_idx(ply))];
+        const auto&   tab    = [&]() -> const auto& {
+            if constexpr (CanonD4) return weights_->canon_stages[static_cast<size_t>(stage_idx(ply))];
+            else return weights_->stages[static_cast<size_t>(stage_idx(ply))];
+        }();
 
         int16_t sc = 0;
         if constexpr (PatternVer >= 3) {
@@ -2673,6 +3006,24 @@ private:
              + static_cast<int32_t>(base[static_cast<uint16_t>(q >> 32)])
              + static_cast<int32_t>(base[static_cast<uint16_t>(q >> 48)]);
     }
+    __attribute__((always_inline)) static inline int32_t sum4_canon_lr5_i8(const int8_t* base, uint64_t q) noexcept {
+        return static_cast<int32_t>(base[canon_lr5(static_cast<uint16_t>(q))])
+             + static_cast<int32_t>(base[canon_lr5(static_cast<uint16_t>(q >> 16))])
+             + static_cast<int32_t>(base[canon_lr5(static_cast<uint16_t>(q >> 32))])
+             + static_cast<int32_t>(base[canon_lr5(static_cast<uint16_t>(q >> 48))]);
+    }
+    __attribute__((always_inline)) static inline int32_t sum4_canon_f4lr3_i8(const int8_t* base, uint64_t q) noexcept {
+        return static_cast<int32_t>(base[canon_f4lr3(static_cast<uint16_t>(q))])
+             + static_cast<int32_t>(base[canon_f4lr3(static_cast<uint16_t>(q >> 16))])
+             + static_cast<int32_t>(base[canon_f4lr3(static_cast<uint16_t>(q >> 32))])
+             + static_cast<int32_t>(base[canon_f4lr3(static_cast<uint16_t>(q >> 48))]);
+    }
+    __attribute__((always_inline)) static inline int32_t sum4_canon_f2lr4_i8(const int8_t* base, uint64_t q) noexcept {
+        return static_cast<int32_t>(base[canon_f2lr4(static_cast<uint16_t>(q))])
+             + static_cast<int32_t>(base[canon_f2lr4(static_cast<uint16_t>(q >> 16))])
+             + static_cast<int32_t>(base[canon_f2lr4(static_cast<uint16_t>(q >> 32))])
+             + static_cast<int32_t>(base[canon_f2lr4(static_cast<uint16_t>(q >> 48))]);
+    }
 
     static inline uint32_t sum4_same_type_u8(const uint8_t* base, uint64_t q) noexcept {
         return static_cast<uint32_t>(base[static_cast<uint16_t>(q)])
@@ -2748,27 +3099,47 @@ private:
             const uint64x2_t q6 = vreinterpretq_u64_u16(v[6]);
             const uint64x2_t q7 = vreinterpretq_u64_u16(v[7]);
 
-            // Group A types: 0, 1, 3, 4 (8 insts), 14 -> shift << tab.stage_shift_a to Q3
-            const int32_t s8_0  = sum4_same_type_i8(w8 + kV3I8Off[0],  vgetq_lane_u64(q0, 0))
-                                + sum4_same_type_i8(w8 + kV3I8Off[1],  vgetq_lane_u64(q0, 1));
-            const int32_t s8_1  = sum4_same_type_i8(w8 + kV3I8Off[3],  vgetq_lane_u64(q1, 1))
-                                + sum4_same_type_i8(w8 + kV3I8Off[14], vgetq_lane_u64(q7, 0));
-            const int32_t s8_2  = sum4_same_type_i8(w8 + kV3I8Off[4],  vgetq_lane_u64(q2, 0))
-                                + sum4_same_type_i8(w8 + kV3I8Off[4],  vgetq_lane_u64(q2, 1));
-            const int32_t sum_i8_a = s8_0 + s8_1 + s8_2;
-
-            // Group B types: 2, 5 -> shift << tab.stage_shift_b to Q3
-            // Group C types: 6, 7, 8, 9, 10 (2 insts), 15 -> shift << tab.stage_shift_c to Q3
             const uint64_t q5_hi = vgetq_lane_u64(q5, 1);
-            const int32_t s16_0 = sum4_same_type_i8(w8 + kV3I8Off[2],  vgetq_lane_u64(q1, 0))
-                                + sum4_same_type_i8(w8 + kV3I8Off[5],  vgetq_lane_u64(q3, 0));
-            const int32_t s16_1 = sum4_same_type_i8(w8 + kV3I8Off[6],  vgetq_lane_u64(q3, 1))
-                                + sum4_same_type_i8(w8 + kV3I8Off[7],  vgetq_lane_u64(q4, 0));
-            const int32_t s16_2 = sum4_same_type_i8(w8 + kV3I8Off[8],  vgetq_lane_u64(q4, 1))
-                                + sum4_same_type_i8(w8 + kV3I8Off[9],  vgetq_lane_u64(q5, 0));
-            const int32_t s16_3 = sum4_same_type_i8(w8 + kV3I8Off[15], vgetq_lane_u64(q7, 1))
-                                + static_cast<int32_t>(w8[kV3I8Off[10] + static_cast<uint16_t>(q5_hi)])
-                                + static_cast<int32_t>(w8[kV3I8Off[10] + static_cast<uint16_t>(q5_hi >> 16)]);
+            int32_t sum_i8_a = 0, s16_0 = 0, s16_1 = 0, s16_2 = 0, s16_3 = 0;
+            if constexpr (CanonD4) {
+                const int32_t s8_0 = sum4_canon_lr5_i8(w8 + kV3CanonI8Off[0],   vgetq_lane_u64(q0, 0))
+                                   + sum4_canon_lr5_i8(w8 + kV3CanonI8Off[1],   vgetq_lane_u64(q0, 1));
+                const int32_t s8_1 = sum4_canon_f4lr3_i8(w8 + kV3CanonI8Off[3], vgetq_lane_u64(q1, 1))
+                                   + sum4_canon_lr5_i8(w8 + kV3CanonI8Off[14],  vgetq_lane_u64(q7, 0));
+                const int32_t s8_2 = sum4_same_type_i8(w8 + kV3CanonI8Off[4],   vgetq_lane_u64(q2, 0))
+                                   + sum4_same_type_i8(w8 + kV3CanonI8Off[4],   vgetq_lane_u64(q2, 1));
+                sum_i8_a = s8_0 + s8_1 + s8_2;
+                s16_0 = sum4_canon_f4lr3_i8(w8 + kV3CanonI8Off[2], vgetq_lane_u64(q1, 0))
+                      + sum4_canon_f2lr4_i8(w8 + kV3CanonI8Off[5], vgetq_lane_u64(q3, 0));
+                s16_1 = sum4_canon_f4lr3_i8(w8 + kV3CanonI8Off[6], vgetq_lane_u64(q3, 1))
+                      + sum4_canon_lr5_i8(w8 + kV3CanonI8Off[7],   vgetq_lane_u64(q4, 0));
+                s16_2 = sum4_canon_lr5_i8(w8 + kV3CanonI8Off[8],   vgetq_lane_u64(q4, 1))
+                      + sum4_canon_lr5_i8(w8 + kV3CanonI8Off[9],   vgetq_lane_u64(q5, 0));
+                s16_3 = sum4_canon_lr5_i8(w8 + kV3CanonI8Off[15],  vgetq_lane_u64(q7, 1))
+                      + static_cast<int32_t>(w8[kV3CanonI8Off[10] + canon_lr5(static_cast<uint16_t>(q5_hi))])
+                      + static_cast<int32_t>(w8[kV3CanonI8Off[10] + canon_lr5(static_cast<uint16_t>(q5_hi >> 16))]);
+            } else {
+                // Group A types: 0, 1, 3, 4 (8 insts), 14 -> shift << tab.stage_shift_a to Q3
+                const int32_t s8_0 = sum4_same_type_i8(w8 + kV3I8Off[0],  vgetq_lane_u64(q0, 0))
+                                   + sum4_same_type_i8(w8 + kV3I8Off[1],  vgetq_lane_u64(q0, 1));
+                const int32_t s8_1 = sum4_same_type_i8(w8 + kV3I8Off[3],  vgetq_lane_u64(q1, 1))
+                                   + sum4_same_type_i8(w8 + kV3I8Off[14], vgetq_lane_u64(q7, 0));
+                const int32_t s8_2 = sum4_same_type_i8(w8 + kV3I8Off[4],  vgetq_lane_u64(q2, 0))
+                                   + sum4_same_type_i8(w8 + kV3I8Off[4],  vgetq_lane_u64(q2, 1));
+                sum_i8_a = s8_0 + s8_1 + s8_2;
+
+                // Group B types: 2, 5 -> shift << tab.stage_shift_b to Q3
+                // Group C types: 6, 7, 8, 9, 10 (2 insts), 15 -> shift << tab.stage_shift_c to Q3
+                s16_0 = sum4_same_type_i8(w8 + kV3I8Off[2],  vgetq_lane_u64(q1, 0))
+                      + sum4_same_type_i8(w8 + kV3I8Off[5],  vgetq_lane_u64(q3, 0));
+                s16_1 = sum4_same_type_i8(w8 + kV3I8Off[6],  vgetq_lane_u64(q3, 1))
+                      + sum4_same_type_i8(w8 + kV3I8Off[7],  vgetq_lane_u64(q4, 0));
+                s16_2 = sum4_same_type_i8(w8 + kV3I8Off[8],  vgetq_lane_u64(q4, 1))
+                      + sum4_same_type_i8(w8 + kV3I8Off[9],  vgetq_lane_u64(q5, 0));
+                s16_3 = sum4_same_type_i8(w8 + kV3I8Off[15], vgetq_lane_u64(q7, 1))
+                      + static_cast<int32_t>(w8[kV3I8Off[10] + static_cast<uint16_t>(q5_hi)])
+                      + static_cast<int32_t>(w8[kV3I8Off[10] + static_cast<uint16_t>(q5_hi >> 16)]);
+            }
             const int32_t sum_i8_b = s16_0;
             const int32_t sum_i8_c = s16_1 + s16_2 + s16_3;
 
@@ -2941,14 +3312,16 @@ private:
         return lin_q3 + static_cast<int32_t>(std::lround(res * 1024.0));
     }
 
-    static inline int32_t eval_folded_fm_q3_from_regs(const FoldedFmTable& fm,
+    template <typename FmTable, typename V2Head,
+              std::enable_if_t<sizeof(FmTable::fm_bias[0]) == 16 * sizeof(int16_t), int> = 0>
+    static inline int32_t eval_folded_fm_q3_from_regs(const FmTable& fm,
                                                        int st,
                                                        const uint16x8_t v[kNumNeonRegs],
                                                        uint8_t disc_p,
                                                        uint8_t pmask,
                                                        uint8_t pot_idx,
                                                        uint8_t stab_idx,
-                                                       const FoldedFmV2Head* v2 = nullptr) noexcept {
+                                                       const V2Head* v2 = nullptr) noexcept {
         if (fm.stage_enabled[st] == 0u) return 0;
         const int8_t *p0, *p1, *p2, *p3, *p4, *p5, *p6, *p7;
         const int8_t *p8, *p9, *p10, *p11, *p12, *p13, *p14, *p15;
@@ -2978,20 +3351,20 @@ private:
             const uint64_t q1_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[1]), 1);
             const uint64_t q4_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 0);
             const uint64_t q5_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[5]), 1);
-            p0  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))];
-            p1  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))];
-            p2  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))];
-            p3  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))];
-            p4  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi))];
-            p5  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 16))];
-            p6  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 32))];
-            p7  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 48))];
-            p8  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo))];
-            p9  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 16))];
-            p10 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 32))];
-            p11 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 48))];
-            p12 = fm.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi))];
-            p13 = fm.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi >> 16))];
+            p0  = fm.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo))];
+            p1  = fm.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 16))];
+            p2  = fm.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 32))];
+            p3  = fm.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 48))];
+            p4  = fm.v_pat[1][fm_idx_t3(static_cast<uint16_t>(q1_hi))];
+            p5  = fm.v_pat[1][fm_idx_t3(static_cast<uint16_t>(q1_hi >> 16))];
+            p6  = fm.v_pat[1][fm_idx_t3(static_cast<uint16_t>(q1_hi >> 32))];
+            p7  = fm.v_pat[1][fm_idx_t3(static_cast<uint16_t>(q1_hi >> 48))];
+            p8  = fm.v_pat[2][fm_idx_lr5(static_cast<uint16_t>(q4_lo))];
+            p9  = fm.v_pat[2][fm_idx_lr5(static_cast<uint16_t>(q4_lo >> 16))];
+            p10 = fm.v_pat[2][fm_idx_lr5(static_cast<uint16_t>(q4_lo >> 32))];
+            p11 = fm.v_pat[2][fm_idx_lr5(static_cast<uint16_t>(q4_lo >> 48))];
+            p12 = fm.v_pat[3][fm_idx_lr5(static_cast<uint16_t>(q5_hi))];
+            p13 = fm.v_pat[3][fm_idx_lr5(static_cast<uint16_t>(q5_hi >> 16))];
             p14 = fm.v_pat[4][static_cast<uint16_t>(q5_hi >> 32)];
             p15 = fm.v_pat[4][static_cast<uint16_t>(q5_hi >> 48)];
         }
@@ -3068,14 +3441,16 @@ private:
         return q3;
     }
 
-    static inline int32_t eval_folded_fm_q3_from_regs(const FoldedFmTable8& fm,
+    template <typename FmTable, typename V2Head,
+              std::enable_if_t<sizeof(FmTable::fm_bias[0]) == 8 * sizeof(int16_t), int> = 0>
+    static inline int32_t eval_folded_fm_q3_from_regs(const FmTable& fm,
                                                        int st,
                                                        const uint16x8_t v[kNumNeonRegs],
                                                        uint8_t disc_p,
                                                        uint8_t pmask,
                                                        uint8_t pot_idx,
                                                        uint8_t stab_idx,
-                                                       const FoldedFmV2Head8* v2 = nullptr) noexcept {
+                                                       const V2Head* v2 = nullptr) noexcept {
         if (fm.stage_enabled[st] == 0u) return 0;
         const int8_t *p0, *p1, *p2, *p3, *p4, *p5, *p6, *p7;
         const int8_t *p8, *p9, *p10, *p11, *p12, *p13, *p14, *p15;
@@ -3105,20 +3480,20 @@ private:
             const uint64_t q1_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[1]), 1);
             const uint64_t q4_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 0);
             const uint64_t q5_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[5]), 1);
-            p0  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))];
-            p1  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))];
-            p2  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))];
-            p3  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))];
-            p4  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi))];
-            p5  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 16))];
-            p6  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 32))];
-            p7  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 48))];
-            p8  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo))];
-            p9  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 16))];
-            p10 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 32))];
-            p11 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 48))];
-            p12 = fm.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi))];
-            p13 = fm.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi >> 16))];
+            p0  = fm.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo))];
+            p1  = fm.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 16))];
+            p2  = fm.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 32))];
+            p3  = fm.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 48))];
+            p4  = fm.v_pat[1][fm_idx_t3(static_cast<uint16_t>(q1_hi))];
+            p5  = fm.v_pat[1][fm_idx_t3(static_cast<uint16_t>(q1_hi >> 16))];
+            p6  = fm.v_pat[1][fm_idx_t3(static_cast<uint16_t>(q1_hi >> 32))];
+            p7  = fm.v_pat[1][fm_idx_t3(static_cast<uint16_t>(q1_hi >> 48))];
+            p8  = fm.v_pat[2][fm_idx_lr5(static_cast<uint16_t>(q4_lo))];
+            p9  = fm.v_pat[2][fm_idx_lr5(static_cast<uint16_t>(q4_lo >> 16))];
+            p10 = fm.v_pat[2][fm_idx_lr5(static_cast<uint16_t>(q4_lo >> 32))];
+            p11 = fm.v_pat[2][fm_idx_lr5(static_cast<uint16_t>(q4_lo >> 48))];
+            p12 = fm.v_pat[3][fm_idx_lr5(static_cast<uint16_t>(q5_hi))];
+            p13 = fm.v_pat[3][fm_idx_lr5(static_cast<uint16_t>(q5_hi >> 16))];
             p14 = fm.v_pat[4][static_cast<uint16_t>(q5_hi >> 32)];
             p15 = fm.v_pat[4][static_cast<uint16_t>(q5_hi >> 48)];
         }
@@ -3170,7 +3545,8 @@ private:
         return q3;
     }
 
-    static inline int32_t eval_dual_screlu_q3_from_regs(const DualScreluTable& ds,
+    template <typename DsTable>
+    static inline int32_t eval_dual_screlu_q3_from_regs(const DsTable& ds,
                                                         int st,
                                                         const uint16x8_t v[kNumNeonRegs],
                                                         uint8_t disc_p,
@@ -3209,20 +3585,20 @@ private:
             const uint64_t q1_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[1]), 1);
             const uint64_t q4_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 0);
             const uint64_t q5_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[5]), 1);
-            p0  = ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))];
-            p1  = ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))];
-            p2  = ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))];
-            p3  = ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))];
-            p4  = ds.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi))];
-            p5  = ds.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 16))];
-            p6  = ds.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 32))];
-            p7  = ds.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 48))];
-            p8  = ds.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo))];
-            p9  = ds.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 16))];
-            p10 = ds.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 32))];
-            p11 = ds.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 48))];
-            p12 = ds.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi))];
-            p13 = ds.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi >> 16))];
+            p0  = ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo))];
+            p1  = ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 16))];
+            p2  = ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 32))];
+            p3  = ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 48))];
+            p4  = ds.v_pat[1][fm_idx_t3(static_cast<uint16_t>(q1_hi))];
+            p5  = ds.v_pat[1][fm_idx_t3(static_cast<uint16_t>(q1_hi >> 16))];
+            p6  = ds.v_pat[1][fm_idx_t3(static_cast<uint16_t>(q1_hi >> 32))];
+            p7  = ds.v_pat[1][fm_idx_t3(static_cast<uint16_t>(q1_hi >> 48))];
+            p8  = ds.v_pat[2][fm_idx_lr5(static_cast<uint16_t>(q4_lo))];
+            p9  = ds.v_pat[2][fm_idx_lr5(static_cast<uint16_t>(q4_lo >> 16))];
+            p10 = ds.v_pat[2][fm_idx_lr5(static_cast<uint16_t>(q4_lo >> 32))];
+            p11 = ds.v_pat[2][fm_idx_lr5(static_cast<uint16_t>(q4_lo >> 48))];
+            p12 = ds.v_pat[3][fm_idx_lr5(static_cast<uint16_t>(q5_hi))];
+            p13 = ds.v_pat[3][fm_idx_lr5(static_cast<uint16_t>(q5_hi >> 16))];
             p14 = ds.v_pat[4][static_cast<uint16_t>(q5_hi >> 32)];
             p15 = ds.v_pat[4][static_cast<uint16_t>(q5_hi >> 48)];
         }
@@ -3291,7 +3667,10 @@ private:
     }
 
     inline int16_t eval_linear_from_regs(int ply, const uint16x8_t v[kNumNeonRegs], uint8_t disc_p) const noexcept {
-        const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
+        const auto& tab = [&]() -> const auto& {
+            if constexpr (CanonD4) return weights_->canon_stages[static_cast<size_t>(stage_idx(ply))];
+            else return weights_->stages[static_cast<size_t>(stage_idx(ply))];
+        }();
         if constexpr (PatternVer >= 3) {
             const int32_t total_q3 = v3_linear_q3_from_regs(tab, v, disc_p);
             return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
@@ -3333,7 +3712,10 @@ private:
                                         uint8_t pmask,
                                         uint64_t pre_my_moves = ~0ULL) const noexcept {
         const int st_id = stage_idx(ply);
-        const auto& tab = weights_->stages[static_cast<size_t>(st_id)];
+        const auto& tab = [&]() -> const auto& {
+            if constexpr (CanonD4) return weights_->canon_stages[static_cast<size_t>(st_id)];
+            else return weights_->stages[static_cast<size_t>(st_id)];
+        }();
         if constexpr (PatternVer >= 3) {
             const bool use_ds   = use_nl_head_ && weights_->has_dual_screlu();
             const bool use_fm8  = use_nl_head_ && !use_ds && weights_->has_folded_fm8();
@@ -3352,22 +3734,22 @@ private:
                 const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
                 if (use_ds) {
                     const auto& ds = weights_->ds_table[0];
-                    __builtin_prefetch(ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))], 0, 1);
-                    __builtin_prefetch(ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))], 0, 1);
-                    __builtin_prefetch(ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))], 0, 1);
-                    __builtin_prefetch(ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))], 0, 1);
+                    __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo))], 0, 1);
+                    __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 16))], 0, 1);
+                    __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 32))], 0, 1);
+                    __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 48))], 0, 1);
                 } else if (use_fm8) {
                     const auto& fm8 = weights_->fm_table8[0];
-                    __builtin_prefetch(fm8.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))], 0, 1);
-                    __builtin_prefetch(fm8.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))], 0, 1);
-                    __builtin_prefetch(fm8.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))], 0, 1);
-                    __builtin_prefetch(fm8.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))], 0, 1);
+                    __builtin_prefetch(fm8.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo))], 0, 1);
+                    __builtin_prefetch(fm8.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 16))], 0, 1);
+                    __builtin_prefetch(fm8.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 32))], 0, 1);
+                    __builtin_prefetch(fm8.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 48))], 0, 1);
                 } else {
                     const auto& fm16 = weights_->fm_table[0];
-                    __builtin_prefetch(fm16.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))], 0, 1);
-                    __builtin_prefetch(fm16.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))], 0, 1);
-                    __builtin_prefetch(fm16.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))], 0, 1);
-                    __builtin_prefetch(fm16.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))], 0, 1);
+                    __builtin_prefetch(fm16.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo))], 0, 1);
+                    __builtin_prefetch(fm16.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 16))], 0, 1);
+                    __builtin_prefetch(fm16.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 32))], 0, 1);
+                    __builtin_prefetch(fm16.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 48))], 0, 1);
                 }
             }
             uint8_t pot_idx = 32u, stab_idx = 16u;
@@ -3447,7 +3829,10 @@ private:
             const bool use_fm16 = use_nl_head_ && !use_ds && !use_fm8 && weights_->has_folded_fm16();
             if (use_ds || use_fm8 || use_fm16) {
                 const int st_id = stage_idx(ply);
-                const auto& tab = weights_->stages[static_cast<size_t>(st_id)];
+                const auto& tab = [&]() -> const auto& {
+                    if constexpr (CanonD4) return weights_->canon_stages[static_cast<size_t>(st_id)];
+                    else return weights_->stages[static_cast<size_t>(st_id)];
+                }();
                 int32_t total_q3 = v3_linear_q3_from_regs(tab, v, disc_p);
                 const int32_t safe_margin = std::max(0, fg_margin);
                 const int32_t pat_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
@@ -3597,21 +3982,40 @@ private:
             for (int p = 34; p < 36; ++p) sum_i16  += w16[kV3I16Off[8] + eff[p]];
             for (int p = 36; p < 40; ++p) sum_i16  += w16[kV3I16Off[9] + eff[p]];
         } else {
-            for (int p = 0;  p < 8;  ++p) sum_i8_a += w8[kV3I8Off[p < 4 ? 0 : 1] + eff[p]];
-            for (int p = 8;  p < 12; ++p) sum_i8_b += w8[kV3I8Off[2]  + eff[p]];
-            for (int p = 12; p < 16; ++p) sum_i8_a += w8[kV3I8Off[3]  + eff[p]];
-            for (int p = 16; p < 24; ++p) sum_i8_a += w8[kV3I8Off[4]  + eff[p]];
-            for (int p = 24; p < 28; ++p) sum_i8_b += w8[kV3I8Off[5]  + eff[p]];
-            for (int p = 28; p < 32; ++p) sum_i8_c += w8[kV3I8Off[6]  + eff[p]];
-            for (int p = 32; p < 36; ++p) sum_i8_c += w8[kV3I8Off[7]  + eff[p]];
-            for (int p = 36; p < 40; ++p) sum_i8_c += w8[kV3I8Off[8]  + eff[p]];
-            for (int p = 40; p < 44; ++p) sum_i8_c += w8[kV3I8Off[9]  + eff[p]];
-            for (int p = 44; p < 46; ++p) sum_i8_c += w8[kV3I8Off[10] + eff[p]];
-            for (int p = 46; p < 48; ++p) sum_i16  += w16[kV3I16Off[11] + eff[p]];
-            for (int p = 48; p < 52; ++p) sum_i16  += w16[kV3I16Off[12] + eff[p]];
-            for (int p = 52; p < 56; ++p) sum_i16  += w16[kV3I16Off[13] + eff[p]];
-            for (int p = 56; p < 60; ++p) sum_i8_a += w8[kV3I8Off[14] + eff[p]];
-            for (int p = 60; p < 64; ++p) sum_i8_c += w8[kV3I8Off[15] + eff[p]];
+            if constexpr (CanonD4) {
+                for (int p = 0;  p < 4;  ++p) sum_i8_a += w8[kV3CanonI8Off[0]  + canon_lr5(eff[p])];
+                for (int p = 4;  p < 8;  ++p) sum_i8_a += w8[kV3CanonI8Off[1]  + canon_lr5(eff[p])];
+                for (int p = 8;  p < 12; ++p) sum_i8_b += w8[kV3CanonI8Off[2]  + canon_f4lr3(eff[p])];
+                for (int p = 12; p < 16; ++p) sum_i8_a += w8[kV3CanonI8Off[3]  + canon_f4lr3(eff[p])];
+                for (int p = 16; p < 24; ++p) sum_i8_a += w8[kV3CanonI8Off[4]  + eff[p]];
+                for (int p = 24; p < 28; ++p) sum_i8_b += w8[kV3CanonI8Off[5]  + canon_f2lr4(eff[p])];
+                for (int p = 28; p < 32; ++p) sum_i8_c += w8[kV3CanonI8Off[6]  + canon_f4lr3(eff[p])];
+                for (int p = 32; p < 36; ++p) sum_i8_c += w8[kV3CanonI8Off[7]  + canon_lr5(eff[p])];
+                for (int p = 36; p < 40; ++p) sum_i8_c += w8[kV3CanonI8Off[8]  + canon_lr5(eff[p])];
+                for (int p = 40; p < 44; ++p) sum_i8_c += w8[kV3CanonI8Off[9]  + canon_lr5(eff[p])];
+                for (int p = 44; p < 46; ++p) sum_i8_c += w8[kV3CanonI8Off[10] + canon_lr5(eff[p])];
+                for (int p = 46; p < 48; ++p) sum_i16  += w16[kV3I16Off[11] + eff[p]];
+                for (int p = 48; p < 52; ++p) sum_i16  += w16[kV3I16Off[12] + eff[p]];
+                for (int p = 52; p < 56; ++p) sum_i16  += w16[kV3I16Off[13] + eff[p]];
+                for (int p = 56; p < 60; ++p) sum_i8_a += w8[kV3CanonI8Off[14] + canon_lr5(eff[p])];
+                for (int p = 60; p < 64; ++p) sum_i8_c += w8[kV3CanonI8Off[15] + canon_lr5(eff[p])];
+            } else {
+                for (int p = 0;  p < 8;  ++p) sum_i8_a += w8[kV3I8Off[p < 4 ? 0 : 1] + eff[p]];
+                for (int p = 8;  p < 12; ++p) sum_i8_b += w8[kV3I8Off[2]  + eff[p]];
+                for (int p = 12; p < 16; ++p) sum_i8_a += w8[kV3I8Off[3]  + eff[p]];
+                for (int p = 16; p < 24; ++p) sum_i8_a += w8[kV3I8Off[4]  + eff[p]];
+                for (int p = 24; p < 28; ++p) sum_i8_b += w8[kV3I8Off[5]  + eff[p]];
+                for (int p = 28; p < 32; ++p) sum_i8_c += w8[kV3I8Off[6]  + eff[p]];
+                for (int p = 32; p < 36; ++p) sum_i8_c += w8[kV3I8Off[7]  + eff[p]];
+                for (int p = 36; p < 40; ++p) sum_i8_c += w8[kV3I8Off[8]  + eff[p]];
+                for (int p = 40; p < 44; ++p) sum_i8_c += w8[kV3I8Off[9]  + eff[p]];
+                for (int p = 44; p < 46; ++p) sum_i8_c += w8[kV3I8Off[10] + eff[p]];
+                for (int p = 46; p < 48; ++p) sum_i16  += w16[kV3I16Off[11] + eff[p]];
+                for (int p = 48; p < 52; ++p) sum_i16  += w16[kV3I16Off[12] + eff[p]];
+                for (int p = 52; p < 56; ++p) sum_i16  += w16[kV3I16Off[13] + eff[p]];
+                for (int p = 56; p < 60; ++p) sum_i8_a += w8[kV3I8Off[14] + eff[p]];
+                for (int p = 60; p < 64; ++p) sum_i8_c += w8[kV3I8Off[15] + eff[p]];
+            }
         }
         return tab.linear_bias + sum_i16
              + static_cast<int32_t>(static_cast<uint32_t>(sum_i8_a) << tab.stage_shift_a)
@@ -3621,7 +4025,10 @@ private:
     }
 
     inline int16_t eval_linear_from_eff(int ply, const uint16_t eff[kNumPatterns], uint8_t disc_p) const noexcept {
-        const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
+        const auto& tab = [&]() -> const auto& {
+            if constexpr (CanonD4) return weights_->canon_stages[static_cast<size_t>(stage_idx(ply))];
+            else return weights_->stages[static_cast<size_t>(stage_idx(ply))];
+        }();
         if constexpr (PatternVer >= 3) {
             const int32_t total_q3 = v3_linear_q3_from_eff(tab, eff, disc_p);
             return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
@@ -3650,7 +4057,10 @@ private:
                                        uint64_t P, uint64_t O,
                                        uint8_t pmask,
                                        uint64_t pre_my_moves = ~0ULL) const noexcept {
-        const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
+        const auto& tab = [&]() -> const auto& {
+            if constexpr (CanonD4) return weights_->canon_stages[static_cast<size_t>(stage_idx(ply))];
+            else return weights_->stages[static_cast<size_t>(stage_idx(ply))];
+        }();
         if constexpr (PatternVer >= 3) {
             int32_t total_q3 = v3_linear_q3_from_eff(tab, eff, disc_p);
             uint8_t pot_idx = 32u, stab_idx = 16u;
@@ -3783,7 +4193,10 @@ private:
             const bool use_fm16 = use_nl_head_ && !use_ds && !use_fm8 && weights_->has_folded_fm16();
             if (use_ds || use_fm8 || use_fm16) {
                 const int st_id = stage_idx(ply);
-                const auto& tab = weights_->stages[static_cast<size_t>(st_id)];
+                const auto& tab = [&]() -> const auto& {
+                    if constexpr (CanonD4) return weights_->canon_stages[static_cast<size_t>(st_id)];
+                    else return weights_->stages[static_cast<size_t>(st_id)];
+                }();
                 int32_t total_q3 = v3_linear_q3_from_eff(tab, eff, disc_p);
                 const int32_t safe_margin = std::max(0, fg_margin);
                 const int32_t pat_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
@@ -4079,11 +4492,77 @@ private:
                     ps.num_cells   = bd.num_cells;
                     ps.has_var     = bd.has_var;
                     ps.state_count = sc;
-                    ps.max_idx     = sc - 1u;
-                    ps.empty_idx   = (sc - 1u) / 2u;
+                    uint16_t cell_w[10]{};
+                    uint32_t pat_max_idx   = sc - 1u;
+                    uint32_t pat_empty_idx = (sc - 1u) / 2u;
+                    for (int i = 0; i < k; ++i) cell_w[i] = static_cast<uint16_t>(pow3_arr[i]);
+                    if constexpr (CanonD4) {
+                        auto assign_lr5 = [&](const int Lp[5], const int Rp[5]) {
+                            static constexpr uint16_t kLw[5] = {1u, 3u, 9u, 27u, 81u};
+                            static constexpr uint16_t kRw[5] = {256u, 768u, 2304u, 6912u, 20736u};
+                            for (int j = 0; j < 5; ++j) {
+                                cell_w[Lp[j]] = kLw[j];
+                                cell_w[Rp[j]] = kRw[j];
+                            }
+                            pat_max_idx   = 0xF2F2u;
+                            pat_empty_idx = 0x7979u;
+                        };
+                        auto assign_f4lr3 = [&](const int Fp[4], const int Lp[3], const int Rp[3]) {
+                            static constexpr uint16_t kFw[4] = {1u, 3u, 9u, 27u};
+                            static constexpr uint16_t kLw[3] = {81u, 243u, 729u};
+                            static constexpr uint16_t kRw[3] = {2187u, 6561u, 19683u};
+                            for (int j = 0; j < 4; ++j) cell_w[Fp[j]] = kFw[j];
+                            for (int j = 0; j < 3; ++j) {
+                                cell_w[Lp[j]] = kLw[j];
+                                cell_w[Rp[j]] = kRw[j];
+                            }
+                            pat_max_idx   = 59048u;
+                            pat_empty_idx = 29524u;
+                        };
+                        if (tid == 0 || tid == 1 || tid == 7 || tid == 8 || tid == 9 || tid == 10 || tid == 14) {
+                            static constexpr int kLp[5] = {0, 1, 2, 3, 8};
+                            static constexpr int kRp[5] = {7, 6, 5, 4, 9};
+                            assign_lr5(kLp, kRp);
+                        } else if (tid == 15) {
+                            static constexpr int kLp[5] = {0, 1, 4, 5, 6};
+                            static constexpr int kRp[5] = {3, 2, 9, 8, 7};
+                            assign_lr5(kLp, kRp);
+                        } else if (tid == 2) {
+                            static constexpr int kFp[4] = {0, 1, 2, 3};
+                            static constexpr int kLp[3] = {4, 6, 8};
+                            static constexpr int kRp[3] = {5, 7, 9};
+                            assign_f4lr3(kFp, kLp, kRp);
+                        } else if (tid == 3) {
+                            static constexpr int kFp[4] = {0, 4, 8, 9};
+                            static constexpr int kLp[3] = {1, 2, 5};
+                            static constexpr int kRp[3] = {3, 6, 7};
+                            assign_f4lr3(kFp, kLp, kRp);
+                        } else if (tid == 6) {
+                            static constexpr int kFp[4] = {0, 1, 5, 9};
+                            static constexpr int kLp[3] = {2, 3, 6};
+                            static constexpr int kRp[3] = {4, 7, 8};
+                            assign_f4lr3(kFp, kLp, kRp);
+                        } else if (tid == 5) {
+                            static constexpr int kFp[2] = {0, 5};
+                            static constexpr int kLp[4] = {1, 2, 3, 6};
+                            static constexpr int kRp[4] = {4, 7, 9, 8};
+                            static constexpr uint16_t kFw[2] = {1u, 3u};
+                            static constexpr uint16_t kLw[4] = {9u, 27u, 81u, 243u};
+                            static constexpr uint16_t kRw[4] = {729u, 2187u, 6561u, 19683u};
+                            for (int j = 0; j < 2; ++j) cell_w[kFp[j]] = kFw[j];
+                            for (int j = 0; j < 4; ++j) {
+                                cell_w[kLp[j]] = kLw[j];
+                                cell_w[kRp[j]] = kRw[j];
+                            }
+                            pat_max_idx   = 59048u;
+                            pat_empty_idx = 29524u;
+                        }
+                    }
+                    ps.max_idx     = pat_max_idx;
+                    ps.empty_idx   = pat_empty_idx;
                     ps.w_offset    = w_cur;
                     ps.var_offset  = bd.has_var ? v_cur : 0u;
-                    tbl.max_idx_arr[static_cast<size_t>(pat_idx)] = static_cast<uint16_t>(sc - 1u);
+                    tbl.max_idx_arr[static_cast<size_t>(pat_idx)] = static_cast<uint16_t>(pat_max_idx);
                     tbl.w_off[static_cast<size_t>(pat_idx)]       = w_cur;
                     if (bd.has_var) {
                         tbl.var_pat_idx[static_cast<size_t>(var_idx)] = static_cast<uint8_t>(pat_idx);
@@ -4096,11 +4575,11 @@ private:
                         const uint8_t cidx = tbl.sq_count[sq]++;
                         if (cidx >= kMaxSqPats) std::abort();
                         tbl.sq_updates[sq][cidx] = SqPatUpdate{
-                            static_cast<uint16_t>(pow3_arr[i]),
+                            cell_w[i],
                             static_cast<uint8_t>(pat_idx)
                         };
-                        tbl.delta_pow3[sq][static_cast<size_t>(pat_idx)] = static_cast<uint16_t>(pow3_arr[i]);
-                        tbl.delta_pow3_x2[sq][static_cast<size_t>(pat_idx)] = static_cast<uint16_t>(pow3_arr[i] << 1);
+                        tbl.delta_pow3[sq][static_cast<size_t>(pat_idx)] = cell_w[i];
+                        tbl.delta_pow3_x2[sq][static_cast<size_t>(pat_idx)] = static_cast<uint16_t>(cell_w[i] << 1);
                     }
                     ++pat_idx;
                 }
@@ -4145,7 +4624,8 @@ private:
 
 using P2CoreEval   = P2CoreEvalBase<1>;
 using P2CoreV2Eval = P2CoreEvalBase<2>;
-using P2CoreV3Eval = P2CoreEvalBase<3>;
-using P2CoreV4Eval = P2CoreEvalBase<4>;
+using P2CoreV3Eval      = P2CoreEvalBase<3>;
+using P2CoreV3CanonEval = P2CoreEvalBase<3, true>;
+using P2CoreV4Eval      = P2CoreEvalBase<4>;
 
 } // namespace p2c::eval

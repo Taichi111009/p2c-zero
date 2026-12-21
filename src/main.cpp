@@ -95,6 +95,7 @@ enum class ModelKind {
     P2CoreV2Lin,
     P2CoreV3,
     P2CoreV3Lin,
+    P2CoreV3D4,
     P2CoreV4,
     P2CoreV4Lin
 };
@@ -116,6 +117,7 @@ inline bool parse_model_kind(const std::string& s, ModelKind& out) {
     if (s == "p2core_v2_lin")          { out = ModelKind::P2CoreV2Lin; return true; }
     if (s == "p2core_v3")              { out = ModelKind::P2CoreV3; return true; }
     if (s == "p2core_v3_lin")          { out = ModelKind::P2CoreV3Lin; return true; }
+    if (s == "p2core_v3_d4")           { out = ModelKind::P2CoreV3D4; return true; }
     if (s == "p2core_v4")              { out = ModelKind::P2CoreV4; return true; }
     if (s == "p2core_v4_lin")          { out = ModelKind::P2CoreV4Lin; return true; }
     return false;
@@ -139,6 +141,7 @@ inline const char* model_kind_name(ModelKind mk) noexcept {
         case ModelKind::P2CoreV2Lin: return "p2core_v2_lin";
         case ModelKind::P2CoreV3:    return "p2core_v3";
         case ModelKind::P2CoreV3Lin: return "p2core_v3_lin";
+        case ModelKind::P2CoreV3D4:  return "p2core_v3_d4";
         case ModelKind::P2CoreV4:    return "p2core_v4";
         case ModelKind::P2CoreV4Lin: return "p2core_v4_lin";
     }
@@ -371,6 +374,19 @@ inline bool dispatch_eval(ModelKind mk, const std::string& weights_path, Fn&& fn
             fn(P2CoreV3Eval(w, use_nl, use_sig));
             return true;
         }
+        case ModelKind::P2CoreV3D4: {
+            auto w = std::make_shared<P2CoreV3Eval::Weights>();
+            if (!weights_path.empty() && !w->load(weights_path)) {
+                std::fprintf(stderr, "Error: failed to load P2CoreV3D4 .p2z from '%s'\n", weights_path.c_str());
+                return false;
+            }
+            if (!w->has_canon_v3() && !w->build_canon_v3()) {
+                std::fprintf(stderr, "Error: P2CoreV3D4 weights failed D4 reflection-symmetry verification for '%s'\n", weights_path.c_str());
+                return false;
+            }
+            fn(P2CoreV3CanonEval(w, true, false));
+            return true;
+        }
         case ModelKind::P2CoreV4:
         case ModelKind::P2CoreV4Lin: {
             auto w = std::make_shared<P2CoreV4Eval::Weights>();
@@ -545,6 +561,18 @@ inline bool append_pool_eval_same_type(ModelKind mk, const std::string& path,
         const bool use_nl  = (mk == ModelKind::P2CoreV3);
         const bool use_sig = false;
         out_pool.emplace_back(w, use_nl, use_sig);
+        return true;
+    } else if constexpr (std::is_same_v<EvalType, P2CoreV3CanonEval>) {
+        auto w = std::make_shared<P2CoreV3Eval::Weights>();
+        if (!w->load(path)) {
+            std::fprintf(stderr, "Error: failed to load pool P2CoreV3D4 .p2z from '%s'\n", path.c_str());
+            return false;
+        }
+        if (!w->has_canon_v3() && !w->build_canon_v3()) {
+            std::fprintf(stderr, "Error: pool P2CoreV3D4 weights failed D4 verification for '%s'\n", path.c_str());
+            return false;
+        }
+        out_pool.emplace_back(w, true, false);
         return true;
     } else if constexpr (std::is_same_v<EvalType, P2CoreV4Eval>) {
         auto w = std::make_shared<P2CoreV4Eval::Weights>();
@@ -1199,7 +1227,7 @@ inline int cmd_calibrate_mpc(const ArgParser& ap) {
     }
 
     p2c::train::MpcCalibConfig mcfg{};
-    const int def_mpc_d       = (mk == ModelKind::EoFm50 || mk == ModelKind::P2Core || mk == ModelKind::P2CoreLin || mk == ModelKind::P2CoreNl || mk == ModelKind::P2CoreSig || mk == ModelKind::P2CoreV2 || mk == ModelKind::P2CoreV2Lin || mk == ModelKind::P2CoreV3 || mk == ModelKind::P2CoreV3Lin || mk == ModelKind::P2CoreV4 || mk == ModelKind::P2CoreV4Lin) ? 16 : 8;
+    const int def_mpc_d       = (mk == ModelKind::EoFm50 || mk == ModelKind::P2Core || mk == ModelKind::P2CoreLin || mk == ModelKind::P2CoreNl || mk == ModelKind::P2CoreSig || mk == ModelKind::P2CoreV2 || mk == ModelKind::P2CoreV2Lin || mk == ModelKind::P2CoreV3 || mk == ModelKind::P2CoreV3Lin || mk == ModelKind::P2CoreV3D4 || mk == ModelKind::P2CoreV4 || mk == ModelKind::P2CoreV4Lin) ? 16 : 8;
     mcfg.max_depth            = ap.get_int("--max-depth", def_mpc_d);
     mcfg.samples_per_bucket   = ap.get_int("--samples-per-bucket", 384);
     mcfg.high_depth_samples   = ap.get_int("--high-depth-samples", 0);
@@ -3525,6 +3553,8 @@ struct CommonSearchCliOpts {
     bool  midgame_lmr_v2         = false;
     bool  endgame_ladder         = false;
     bool  eg_wld_first           = false;
+    bool  cut_asym_mpc           = false;
+    float cut_mpc_t_delta        = 0.12f;
     bool  raw_enable_lmr         = false;
     bool  raw_no_lmr             = false;
     bool  disable_lmr            = true;
@@ -3562,6 +3592,8 @@ static CommonSearchCliOpts parse_common_search_cli(const ArgParser& ap,
     o.midgame_lmr_v2         = ap.has_flag("--mid-lmr");
     o.endgame_ladder         = spsa_defaults ? !ap.has_flag("--no-eg-ladder") : ap.has_flag("--eg-ladder");
     o.eg_wld_first           = ap.has_flag("--eg-wld-first");
+    o.cut_asym_mpc           = ap.has_flag("--cut-asym-mpc");
+    o.cut_mpc_t_delta        = static_cast<float>(std::clamp(ap.get_double("--cut-mpc-delta", 0.12), 0.0, 0.50));
     o.raw_enable_lmr         = o.midgame_lmr_v2 || ap.has_flag("--enable-lmr");
     o.raw_no_lmr             = ap.has_flag("--no-lmr");
     o.disable_lmr            = o.raw_no_lmr ? true : !o.raw_enable_lmr;
@@ -3678,6 +3710,9 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.base_endgame_ladder      = scli.endgame_ladder || ap.has_flag("--base-eg-ladder");
     cfg.cand_eg_wld_first        = scli.eg_wld_first || ap.has_flag("--cand-eg-wld-first");
     cfg.base_eg_wld_first        = scli.eg_wld_first || ap.has_flag("--base-eg-wld-first");
+    cfg.cand_cut_asym_mpc        = scli.cut_asym_mpc || ap.has_flag("--cand-cut-asym-mpc");
+    cfg.base_cut_asym_mpc        = scli.cut_asym_mpc || ap.has_flag("--base-cut-asym-mpc");
+    cfg.cut_mpc_t_delta          = scli.cut_mpc_t_delta;
     cfg.cand_disable_lmr         = (scli.raw_no_lmr || ap.has_flag("--cand-no-lmr")) ? true : !cand_en_lmr;
     cfg.base_disable_lmr         = (scli.raw_no_lmr || ap.has_flag("--base-no-lmr")) ? true : !base_en_lmr;
     cfg.cand_mpc_no_recursive    = scli.mpc_no_recursive || ap.has_flag("--cand-mpc-no-rec");
@@ -3833,6 +3868,8 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.midgame_lmr_v2      = scli.midgame_lmr_v2;
     cfg.endgame_ladder      = scli.endgame_ladder;
     cfg.eg_wld_first        = scli.eg_wld_first;
+    cfg.cut_asym_mpc        = scli.cut_asym_mpc;
+    cfg.cut_mpc_t_delta     = scli.cut_mpc_t_delta;
     cfg.disable_lmr         = scli.disable_lmr;
     cfg.mpc_no_recursive       = scli.mpc_no_recursive;
     cfg.mid_mpc_recursive      = scli.mid_mpc_recursive;
@@ -4056,6 +4093,8 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             sc.midgame_lmr_v2         = scli.midgame_lmr_v2;
             sc.endgame_ladder         = scli.endgame_ladder;
             sc.eg_wld_first           = scli.eg_wld_first;
+            sc.cut_asym_mpc           = scli.cut_asym_mpc;
+            sc.cut_mpc_t_delta        = scli.cut_mpc_t_delta;
             sc.disable_lmr            = scli.disable_lmr;
             sc.mpc_no_recursive       = scli.mpc_no_recursive;
             sc.mid_mpc_recursive      = scli.mid_mpc_recursive;

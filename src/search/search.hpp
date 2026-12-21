@@ -87,6 +87,8 @@ struct SearchConfig {
     bool    use_ua_mpc             = false; // E26: Uncertainty-Aware dynamic MPC scaling
     float   ua_mpc_strength        = 1.00f; // E26: UA-MPC log-variance strength [0.0, 2.0]
     bool    eg_wld_first           = false; // E37-A: WLD-first progressive selectivity + bounded margin decider for 23..28e
+    bool    cut_asym_mpc           = false; // E37-B: Stockfish-style cut-node asymmetric midgame MPC
+    float   cut_mpc_t_delta        = 0.12f; // E37-B: Asymmetric MPC t delta [0.0, 0.50]
 };
 
 struct SearchResult {
@@ -313,6 +315,8 @@ inline bool apply_search_param_kv(SearchConfig& cfg, const std::string& key, dou
     if (key == "ua_mpc_strength")        { cfg.ua_mpc_strength        = static_cast<float>(std::clamp(val, 0.00, 2.00)); return true; }
     if (key == "fast_gate_mult")         { cfg.fast_gate_mult         = static_cast<float>(std::clamp(val, 0.25, 3.50)); return true; }
     if (key == "eg_wld_first")           { cfg.eg_wld_first           = (val >= 0.5); return true; }
+    if (key == "cut_asym_mpc")           { cfg.cut_asym_mpc           = (val >= 0.5); return true; }
+    if (key == "cut_mpc_t_delta")        { cfg.cut_mpc_t_delta        = static_cast<float>(std::clamp(val, 0.00, 0.50)); return true; }
     return false;
 }
 
@@ -344,6 +348,8 @@ inline bool get_search_param_kv(const SearchConfig& cfg, const std::string& key,
     if (key == "ua_mpc_strength")        { out_val = static_cast<double>(cfg.ua_mpc_strength); return true; }
     if (key == "fast_gate_mult")         { out_val = static_cast<double>(cfg.fast_gate_mult); return true; }
     if (key == "eg_wld_first")           { out_val = cfg.eg_wld_first ? 1.0 : 0.0; return true; }
+    if (key == "cut_asym_mpc")           { out_val = cfg.cut_asym_mpc ? 1.0 : 0.0; return true; }
+    if (key == "cut_mpc_t_delta")        { out_val = static_cast<double>(cfg.cut_mpc_t_delta); return true; }
     return false;
 }
 
@@ -657,6 +663,34 @@ struct ThreadState {
     std::array<std::array<uint8_t, 2>, 64> killers{};
     std::array<std::array<int, 64>, 2> history{};
     std::array<std::array<uint8_t, 64>, 2> countermoves{};
+
+    static constexpr int kMaxScratchDepth = 96;
+    struct OrderedMove {
+        uint64_t fl;
+        uint64_t c_moves;
+        uint64_t key;
+        int      order_score;
+        uint8_t  sq;
+        uint8_t  pad[3];
+    };
+    static_assert(sizeof(OrderedMove) == 32, "OrderedMove must be 32 bytes");
+    struct alignas(64) PlyScratch {
+        OrderedMove list[MAX_MOVES];
+        eval::EndgameMoEval::MoState3 child_mo3[MAX_MOVES];
+        int etc_bonus[MAX_MOVES];
+        int base_arr[MAX_MOVES];
+        int idx_arr[MAX_MOVES];
+        uint8_t ord[MAX_MOVES];
+    };
+    std::unique_ptr<PlyScratch[]> scratch_pool;
+    int scratch_depth = 0;
+
+    PlyScratch& ensure_scratch(int sd) {
+        if (__builtin_expect(!scratch_pool, 0)) {
+            scratch_pool = std::make_unique<PlyScratch[]>(kMaxScratchDepth);
+        }
+        return scratch_pool[sd];
+    }
 
     void clear_heuristics() noexcept {
         for (auto& k : killers) k = {MOVE_NONE, MOVE_NONE};
@@ -3463,17 +3497,17 @@ private:
                 const bool root_is_pv = (beta > alpha + 1);
                 const uint64_t n0_before = ts.nodes;
                 sc = pvs(mv.cP, mv.cO, depth - 1, -beta, -alpha, ply + 1, root_is_pv, mpc_lvl, cfg, eval, ts,
-                         mv.sq, ~0ULL, 0, 0.0f, 0ULL, root_child_mo3_ptr);
+                         mv.sq, ~0ULL, 0, 0.0f, 0ULL, root_child_mo3_ptr, !root_is_pv);
                 move0_nodes = ts.nodes - n0_before;
                 if (std::abs(sc) < SCORE_ABORT) sc = -sc;
             } else {
                 sc = pvs(mv.cP, mv.cO, depth - 1, -alpha - 1, -alpha, ply + 1, false, mpc_lvl, cfg, eval, ts,
-                         mv.sq, ~0ULL, 0, 0.0f, 0ULL, root_child_mo3_ptr);
+                         mv.sq, ~0ULL, 0, 0.0f, 0ULL, root_child_mo3_ptr, true);
                 if (std::abs(sc) < SCORE_ABORT) {
                     sc = -sc;
                     if (sc > alpha && sc < beta) {
                         sc = pvs(mv.cP, mv.cO, depth - 1, -beta, -alpha, ply + 1, true, mpc_lvl, cfg, eval, ts,
-                                 mv.sq, ~0ULL, 0, 0.0f, 0ULL, root_child_mo3_ptr);
+                                 mv.sq, ~0ULL, 0, 0.0f, 0ULL, root_child_mo3_ptr, false);
                         if (std::abs(sc) < SCORE_ABORT) sc = -sc;
                     }
                 }
@@ -4256,19 +4290,34 @@ private:
         int& move_index = *ctx.move_index;
         bool& aborted = *ctx.aborted;
         int& out_imm_score = *ctx.out_imm_score;
-        struct OrderedMove {
-            uint64_t cP;
-            uint64_t cO;
-            uint64_t fl;
-            uint64_t c_moves;
-            uint64_t key;
-            int order_score;
-            uint8_t sq;
-        };
+        struct ScratchGuard {
+            detail::ThreadState& ts;
+            bool pushed = false;
+            std::unique_ptr<detail::ThreadState::PlyScratch> heap_fallback;
+            detail::ThreadState::PlyScratch* ptr = nullptr;
+            explicit ScratchGuard(detail::ThreadState& t) noexcept : ts(t) {
+                if (__builtin_expect(ts.scratch_depth < detail::ThreadState::kMaxScratchDepth, 1)) {
+                    ptr = &ts.ensure_scratch(ts.scratch_depth++);
+                    pushed = true;
+                } else {
+                    heap_fallback = std::make_unique<detail::ThreadState::PlyScratch>();
+                    ptr = heap_fallback.get();
+                }
+            }
+            ~ScratchGuard() noexcept {
+                if (pushed) --ts.scratch_depth;
+            }
+        } scratch_guard(ts);
+        auto& scratch = *scratch_guard.ptr;
+        auto* const list      = scratch.list;
+        auto* const child_mo3 = scratch.child_mo3;
+        auto* const etc_bonus = scratch.etc_bonus;
+        auto* const base_arr  = scratch.base_arr;
+        auto* const idx_arr   = scratch.idx_arr;
+        auto* const ord_idx   = scratch.ord;
+
         const bool use_eval_mo = (depth >= 5) || (is_pv && depth >= 4);
-        OrderedMove list[MAX_MOVES];
         int n = 0;
-        int etc_bonus[MAX_MOVES];
 
         const bb::FlipContextHybrid fctx(P, O);
         uint64_t m = moves;
@@ -4290,7 +4339,7 @@ private:
                 ck = hash_board(cP, cO);
                 tt_.prefetch(ck);
             }
-            list[n] = OrderedMove{cP, cO, fl, ~0ULL, ck, 0, static_cast<uint8_t>(sq)};
+            list[n] = detail::ThreadState::OrderedMove{fl, ~0ULL, ck, 0, static_cast<uint8_t>(sq), {0, 0, 0}};
             etc_bonus[n] = 0;
             ++n;
         }
@@ -4388,7 +4437,6 @@ private:
         if (use_eg_mo_v2) {
             eval::EndgameMoEval::prepare_d1_state(P, O, eg_mo_st);
         }
-        eval::EndgameMoEval::MoState3 child_mo3[MAX_MOVES];
         [[maybe_unused]] detail::pre_inv_state_t<Eval> mo_st{};
         [[maybe_unused]] detail::pre_inv_state_t<Eval> mo_d2_st{};
         if (!use_mid_mo) {
@@ -4407,7 +4455,6 @@ private:
         }
         const int sort_alpha = std::max(-SCORE_MAX, alpha - 384);
         const int child_beta_cut = -sort_alpha;
-        int base_arr[MAX_MOVES];
         const int8_t* eg_v3_w = use_eg_mo_v3 ? mo_eval_->stage_weights_v3(empties - 1) : nullptr;
         const int32_t eg_v3_b = use_eg_mo_v3 ? mo_eval_->stage_bias_v3(empties - 1) : 0;
         const int8_t* mid_v3_w = use_mid_mo ? mid_mo_eval_->stage_weights(ply + 1) : nullptr;
@@ -4415,16 +4462,19 @@ private:
 
         for (int i = 0; i < n; ++i) {
             const uint8_t sq = list[i].sq;
-            const uint64_t c_moves = bb::get_moves(list[i].cP, list[i].cO);
+            const uint64_t fl = list[i].fl;
+            const uint64_t cP = O ^ fl;
+            const uint64_t cO = P ^ fl ^ (1ULL << sq);
+            const uint64_t c_moves = bb::get_moves(cP, cO);
             list[i].c_moves = c_moves;
             const int opp_wmob = bb::popcount(c_moves) + bb::popcount_corners(c_moves);
             const int kc_bonus = (sq == k0) ? 48 : ((sq == k1) ? 32 : ((sq == cm) ? 24 : 0));
             int mob_pen;
             if (use_1ply_mo) {
-                const int opp_wpot = bb::get_weighted_potential_mobility(list[i].cP, list[i].cO);
+                const int opp_wpot = bb::get_weighted_potential_mobility(cP, cO);
                 mob_pen = opp_wmob * 12 + opp_wpot * 6;
             } else if (depth >= 5) {
-                const int opp_wpot = bb::get_weighted_potential_mobility(list[i].cP, list[i].cO);
+                const int opp_wpot = bb::get_weighted_potential_mobility(cP, cO);
                 mob_pen = opp_wmob * 24 + opp_wpot * 12;
             } else {
                 mob_pen = opp_wmob * 16;
@@ -4437,13 +4487,13 @@ private:
                 if (use_eg_mo) {
                     int child_eval;
                     if (use_eg_mo_v3) {
-                        const auto c_st = eval::EndgameMoEval::step_from_inv_v3(*shared_inv_mo3, sq, list[i].fl);
+                        const auto c_st = eval::EndgameMoEval::step_from_inv_v3(*shared_inv_mo3, sq, fl);
                         child_mo3[i] = c_st;
                         child_eval = mo_eval_->evaluate_state_v3_with_ptr(c_st, eg_v3_w, eg_v3_b);
                     } else {
                         child_eval = use_eg_mo_v2
-                            ? mo_eval_->evaluate_d1_child(eg_mo_st, sq, list[i].fl, empties - 1)
-                            : mo_eval_->evaluate(list[i].cP, list[i].cO, empties - 1);
+                            ? mo_eval_->evaluate_d1_child(eg_mo_st, sq, fl, empties - 1)
+                            : mo_eval_->evaluate(cP, cO, empties - 1);
                     }
                     ord = -child_eval + (base >> 2);
                 } else if (use_mid_mo) {
@@ -4473,7 +4523,6 @@ private:
             const int top_k = (cfg.mo_1ply_top_k > 0)
                 ? std::min(n, cfg.mo_1ply_top_k + (is_pv ? 1 : 0))
                 : n;
-            int idx_arr[MAX_MOVES];
             for (int i = 0; i < n; ++i) idx_arr[i] = i;
             for (int k = 0; k < top_k; ++k) {
                 int best_j = k;
@@ -4487,20 +4536,23 @@ private:
             int best_parent_eval = -SCORE_INF;
             for (int k = 0; k < top_k; ++k) {
                 const int idx = idx_arr[k];
+                const uint64_t fl = list[idx].fl;
+                const uint64_t cP = O ^ fl;
+                const uint64_t cO = P ^ fl ^ (1ULL << list[idx].sq);
                 const int dyn_beta_cut = (best_parent_eval > -SCORE_INF + 512)
                     ? std::min(child_beta_cut, -best_parent_eval + 384)
                     : child_beta_cut;
                 int child_eval = 0;
                 if (use_mid_mo) {
                     child_eval = eval_1ply_mo_mid3(
-                        list[idx].cP, list[idx].cO, list[idx].c_moves, ply + 1,
+                        cP, cO, list[idx].c_moves, ply + 1,
                         dyn_beta_cut, child_mo3[idx], *mid_mo_eval_, ts
                     );
                 } else if constexpr (detail::has_d2_to_d1_v<Eval> && detail::has_mo_delta_v<Eval>) {
                     detail::pre_inv_state_t<Eval> child_d1_st{};
-                    eval.compute_d2_to_d1_state(mo_d2_st, list[idx].sq, list[idx].fl, child_d1_st);
+                    eval.compute_d2_to_d1_state(mo_d2_st, list[idx].sq, fl, child_d1_st);
                     child_eval = eval_1ply_mo_nott(
-                        list[idx].cP, list[idx].cO, list[idx].c_moves, ply + 1,
+                        cP, cO, list[idx].c_moves, ply + 1,
                         dyn_beta_cut, child_d1_st, eval, ts
                     );
                 }
@@ -4523,7 +4575,6 @@ private:
         // Phase E21-C / E22-B: Gated Top-K 1-ply EGMO3 refinement in selective endgame
         if (use_eg_1ply_mo) {
             const int top_k = std::min(n, std::max(1, cfg.eg_1ply_top_k));
-            int idx_arr[MAX_MOVES];
             for (int i = 0; i < n; ++i) idx_arr[i] = i;
             for (int k = 0; k < top_k; ++k) {
                 int best_j = k;
@@ -4539,11 +4590,14 @@ private:
             int32_t best_opp_eval = SCORE_INF;
             for (int k = 0; k < top_k; ++k) {
                 const int idx = idx_arr[k];
+                const uint64_t fl = list[idx].fl;
+                const uint64_t cP = O ^ fl;
+                const uint64_t cO = P ^ fl ^ (1ULL << list[idx].sq);
                 const int32_t dyn_beta_eg = (best_opp_eval < SCORE_INF - 512)
                     ? std::min(sort_beta_eg, best_opp_eval + 384)
                     : sort_beta_eg;
                 const int32_t child_eval1 = detail::shallow_mo_1ply_ab_v3(
-                    list[idx].cP, list[idx].cO, list[idx].c_moves, empties - 1,
+                    cP, cO, list[idx].c_moves, empties - 1,
                     mo_eval_.get(), child_mo3[idx], sort_alpha_eg, dyn_beta_eg, ts.nodes
                 );
                 if (child_eval1 < best_opp_eval) best_opp_eval = child_eval1;
@@ -4555,20 +4609,22 @@ private:
             }
         }
 
-        uint8_t ord[MAX_MOVES];
-        for (int i = 0; i < n; ++i) ord[i] = static_cast<uint8_t>(i);
+        for (int i = 0; i < n; ++i) ord_idx[i] = static_cast<uint8_t>(i);
         for (int i = 0; i < n; ++i) {
             int best_idx = i;
             for (int j = i + 1; j < n; ++j) {
-                if (list[ord[j]].order_score > list[ord[best_idx]].order_score) {
+                if (list[ord_idx[j]].order_score > list[ord_idx[best_idx]].order_score) {
                     best_idx = j;
                 }
             }
             if (best_idx != i) {
-                std::swap(ord[i], ord[best_idx]);
+                std::swap(ord_idx[i], ord_idx[best_idx]);
             }
-            const int idx = ord[i];
-            if (run_child_move(list[idx].sq, list[idx].fl, list[idx].cP, list[idx].cO,
+            const int idx = ord_idx[i];
+            const uint64_t fl = list[idx].fl;
+            const uint64_t cP = O ^ fl;
+            const uint64_t cO = P ^ fl ^ (1ULL << list[idx].sq);
+            if (run_child_move(list[idx].sq, fl, cP, cO,
                                list[idx].c_moves, do_etc, list[idx].key,
                                has_child_mo3 ? &child_mo3[idx] : nullptr)) {
                 if (aborted) {
@@ -4587,7 +4643,8 @@ private:
             uint8_t prev_sq = MOVE_NONE, uint64_t pre_moves = ~0ULL,
             uint8_t mpc_probe_depth = 0, float mpc_t_override = 0.0f,
             uint64_t pre_key = 0ULL,
-            const eval::EndgameMoEval::MoState3* pre_mo3 = nullptr) noexcept {
+            const eval::EndgameMoEval::MoState3* pre_mo3 = nullptr,
+            bool cut_node = false) noexcept {
         const uint64_t nodes_before = ts.nodes;
         ++ts.nodes;
         if (ts.abort.check(ts.nodes)) return SCORE_ABORT;
@@ -4678,7 +4735,8 @@ private:
                     pass_mo3_ptr = &pass_mo3;
                 }
                 int sc = pvs(O, P, depth, -beta, -alpha, ply, is_pv, mpc_lvl, cfg, eval, ts,
-                             MOVE_NONE, opp_moves, mpc_probe_depth, mpc_t_override, 0ULL, pass_mo3_ptr);
+                             MOVE_NONE, opp_moves, mpc_probe_depth, mpc_t_override, 0ULL, pass_mo3_ptr,
+                             is_pv ? false : !cut_node);
                 if constexpr (Eval::kIncremental) {
                     eval.unmake_pass();
                 }
@@ -4802,7 +4860,8 @@ private:
                 pass_mo3_ptr = &pass_mo3;
             }
             int sc = pvs(O, P, depth, -beta, -alpha, ply, is_pv, mpc_lvl, cfg, eval, ts,
-                         MOVE_NONE, opp_moves, mpc_probe_depth, mpc_t_override, 0ULL, pass_mo3_ptr);
+                         MOVE_NONE, opp_moves, mpc_probe_depth, mpc_t_override, 0ULL, pass_mo3_ptr,
+                         is_pv ? false : !cut_node);
             if constexpr (Eval::kIncremental) {
                 eval.unmake_pass();
             }
@@ -4884,6 +4943,31 @@ private:
                 bool pass_stage1 = true;
                 const bool ua_active = cfg.use_ua_mpc && (cfg.ua_mpc_strength > 0.0f) && mpc_->has_ua(is_eg_mpc);
                 float ua_scale_used = 1.0f;
+                const bool asym_mid_mpc = cfg.cut_asym_mpc && !is_eg_mpc && !is_pv &&
+                                          (mpc_probe_depth == 0) && (cfg.cut_mpc_t_delta > 0.0f);
+                const float t_mid_beta  = asym_mid_mpc
+                    ? (cut_node ? std::max(0.35f, cur_mid_t - cfg.cut_mpc_t_delta) : cur_mid_t)
+                    : cur_mid_t;
+                const float t_mid_alpha = asym_mid_mpc
+                    ? (cur_mid_t + cfg.cut_mpc_t_delta)
+                    : cur_mid_t;
+                int margin_beta = margin;
+                int margin_alpha = margin;
+                auto compute_margins = [&](uint16_t sig) noexcept {
+                    if (is_eg_mpc) {
+                        margin = mpc_->calc_eg_margin(me, cur_eg_t, ply, sig, eg_sigma_mult);
+                        margin_beta = margin;
+                        margin_alpha = margin;
+                    } else if (!asym_mid_mpc) {
+                        margin = mpc_->calc_margin(me, cur_mid_t, ply, empties, sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                        margin_beta = margin;
+                        margin_alpha = margin;
+                    } else {
+                        margin_beta  = mpc_->calc_margin(me, t_mid_beta,  ply, empties, sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                        margin_alpha = mpc_->calc_margin(me, t_mid_alpha, ply, empties, sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                        margin = std::min(margin_beta, margin_alpha);
+                    }
+                };
                 auto check_stage1_ua = [&](int eval_sc1, int base_margin) noexcept -> bool {
                     const int min_m = static_cast<int>(std::floor(static_cast<float>(base_margin) * mpc_->ua_min_scale(is_eg_mpc)));
                     bool may_static_cut = false;
@@ -4907,18 +4991,17 @@ private:
                     has_static_eval = true;
                     if (!eval.use_sigma()) {
                         leaf_sig_used = 0u;
-                        margin = is_eg_mpc
-                            ? mpc_->calc_eg_margin(me, cur_eg_t, ply, 0u, eg_sigma_mult)
-                            : mpc_->calc_margin(me, cur_mid_t, ply, empties, 0u, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                        compute_margins(0u);
                         if (ua_active && !check_stage1_ua(static_cast<int>(sc_only), margin)) {
                             pass_stage1 = false;
                         }
                     } else {
                         const int eval_sc1 = static_cast<int>(sc_only);
                         // Lower-bound margin with leaf_sig=1u (clamped to minimum scale 0.85 / 0.90)
+                        const float t_mid_min = asym_mid_mpc ? std::min(t_mid_beta, t_mid_alpha) : cur_mid_t;
                         int min_margin = is_eg_mpc
                             ? mpc_->calc_eg_margin(me, cur_eg_t, ply, 1u, eg_sigma_mult)
-                            : mpc_->calc_margin(me, cur_mid_t, ply, empties, 1u, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                            : mpc_->calc_margin(me, t_mid_min, ply, empties, 1u, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
                         if (ua_active) {
                             min_margin = static_cast<int>(std::floor(static_cast<float>(min_margin) * mpc_->ua_min_scale(is_eg_mpc)));
                         }
@@ -4938,9 +5021,7 @@ private:
                         } else {
                             leaf_sig_used = eval.evaluate_sigma_only(ply);
                             static_eo.sigma = leaf_sig_used;
-                            margin = is_eg_mpc
-                                ? mpc_->calc_eg_margin(me, cur_eg_t, ply, leaf_sig_used, eg_sigma_mult)
-                                : mpc_->calc_margin(me, cur_mid_t, ply, empties, leaf_sig_used, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                            compute_margins(leaf_sig_used);
                         }
                     }
                 } else {
@@ -4951,9 +5032,7 @@ private:
                         has_static_eval = true;
                     }
                     leaf_sig_used = Eval::kHasSigma ? static_eo.sigma : 0u;
-                    margin = is_eg_mpc
-                        ? mpc_->calc_eg_margin(me, cur_eg_t, ply, leaf_sig_used, eg_sigma_mult)
-                        : mpc_->calc_margin(me, cur_mid_t, ply, empties, leaf_sig_used, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                    compute_margins(leaf_sig_used);
                     if (ua_active && !check_stage1_ua(static_cast<int>(static_eo.score), margin)) {
                         pass_stage1 = false;
                     }
@@ -4982,7 +5061,9 @@ private:
                             is_eg_mpc, P, O,
                             bb::popcount(all_moves), bb::popcount(bb::get_moves(O, P)),
                             empties, static_eo.score, cfg.ua_mpc_strength);
-                        margin = static_cast<int>(std::ceil(static_cast<float>(margin) * ua_scale_used));
+                        margin_beta  = static_cast<int>(std::ceil(static_cast<float>(margin_beta)  * ua_scale_used));
+                        margin_alpha = static_cast<int>(std::ceil(static_cast<float>(margin_alpha) * ua_scale_used));
+                        margin = std::min(margin_beta, margin_alpha);
                     }
 
                     // Disable TreeStrap collector during shallow MPC probes; cap recursion to 1 strict level
@@ -5001,11 +5082,11 @@ private:
                             const float sigma_in = mpc_->mid_sigma_units(ply, ds, eg_d2_shallow_depth(ds));
                             const float rec_var_w = is_eg_mpc ? cfg.rec_var_w_eg : 0.25f;
                             me.sigma = std::sqrt(me.sigma * me.sigma + rec_var_w * sigma_in * sigma_in);
-                            margin = is_eg_mpc
-                                ? mpc_->calc_eg_margin(me, cur_eg_t, ply, leaf_sig_used, eg_sigma_mult)
-                                : mpc_->calc_margin(me, cur_mid_t, ply, empties, leaf_sig_used, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                            compute_margins(leaf_sig_used);
                             if (ua_active) {
-                                margin = static_cast<int>(std::ceil(static_cast<float>(margin) * ua_scale_used));
+                                margin_beta  = static_cast<int>(std::ceil(static_cast<float>(margin_beta)  * ua_scale_used));
+                                margin_alpha = static_cast<int>(std::ceil(static_cast<float>(margin_alpha) * ua_scale_used));
+                                margin = std::min(margin_beta, margin_alpha);
                             }
                         }
                     }
@@ -5014,7 +5095,7 @@ private:
                     bool mpc_done = false;
 
                     auto try_beta_probe = [&]() -> bool {
-                        const int bound_b = beta + margin;
+                        const int bound_b = beta + margin_beta;
                         if (bound_b > SCORE_MAX) return false;
                         const int t_b = (me.a == 1.0f && me.b == 0.0f)
                             ? bound_b
@@ -5022,7 +5103,7 @@ private:
                         if (t_b > SCORE_MAX) return false;
                         const int probe_b = std::clamp(t_b, -SCORE_MAX + 1, SCORE_MAX);
                         const int sc = pvs(P, O, ds, probe_b - 1, probe_b, ply, false, probe_mpc_lvl, cfg, eval, ts,
-                                           MOVE_NONE, moves, next_probe_depth, child_t, key, pre_mo3);
+                                           MOVE_NONE, moves, next_probe_depth, child_t, key, pre_mo3, cut_node);
                         if (std::abs(sc) >= SCORE_ABORT) {
                             mpc_ret = SCORE_ABORT;
                             mpc_done = true;
@@ -5037,7 +5118,7 @@ private:
                     };
 
                     auto try_alpha_probe = [&]() -> bool {
-                        const int bound_a = alpha - margin;
+                        const int bound_a = alpha - margin_alpha;
                         if (bound_a < -SCORE_MAX) return false;
                         const int t_a = (me.a == 1.0f && me.b == 0.0f)
                             ? bound_a
@@ -5045,7 +5126,7 @@ private:
                         if (t_a < -SCORE_MAX) return false;
                         const int probe_a = std::clamp(t_a, -SCORE_MAX, SCORE_MAX - 1);
                         const int sc = pvs(P, O, ds, probe_a, probe_a + 1, ply, false, probe_mpc_lvl, cfg, eval, ts,
-                                           MOVE_NONE, moves, next_probe_depth, child_t, key, pre_mo3);
+                                           MOVE_NONE, moves, next_probe_depth, child_t, key, pre_mo3, cut_node);
                         if (std::abs(sc) >= SCORE_ABORT) {
                             mpc_ret = SCORE_ABORT;
                             mpc_done = true;
@@ -5061,8 +5142,8 @@ private:
 
                     // E18-A non-whiff pre-gate (EG-MPC: 1.00, midgame: 0.55) with exclusive direction branch
                     const int eval_sc = static_cast<int>(static_eo.score);
-                    const bool can_beta  = (beta + margin <= SCORE_MAX) && (eval_sc >= beta + margin - gate_pad);
-                    const bool can_alpha = (alpha - margin >= -SCORE_MAX) && (eval_sc <= alpha - margin + gate_pad);
+                    const bool can_beta  = (beta + margin_beta <= SCORE_MAX) && (eval_sc >= beta + margin_beta - gate_pad);
+                    const bool can_alpha = (alpha - margin_alpha >= -SCORE_MAX) && (eval_sc <= alpha - margin_alpha + gate_pad);
                     bool mpc_probed = false;
                     if (eval_sc >= beta) {
                         if (can_beta) {
@@ -5212,8 +5293,9 @@ private:
                     eval.make_move(P, O, sq, fl);
                 }
                 if (move_index == 0) {
+                    const bool child_cut = is_pv ? false : !cut_node;
                     sc = pvs(cP, cO, depth - 1, -beta, -alpha, ply + 1, is_pv, mpc_lvl, cfg, eval, ts,
-                             sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr);
+                             sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr, child_cut);
                     if (std::abs(sc) >= SCORE_ABORT) {
                         aborted = true;
                     } else {
@@ -5236,8 +5318,9 @@ private:
                         }
                     }
                     const int red_depth = (red > 0) ? std::max(1, depth - 1 - red) : (depth - 1);
+                    const bool child_cut = is_pv ? true : !cut_node;
                     sc = pvs(cP, cO, red_depth, -alpha - 1, -alpha, ply + 1, false, mpc_lvl, cfg, eval, ts,
-                             sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr);
+                             sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr, child_cut);
                     if (std::abs(sc) >= SCORE_ABORT) {
                         aborted = true;
                     } else {
@@ -5245,7 +5328,7 @@ private:
                         if (red > 0 && sc > alpha) {
                             // Mandatory full-depth re-search on LMR fail-high
                             sc = pvs(cP, cO, depth - 1, -alpha - 1, -alpha, ply + 1, false, mpc_lvl, cfg, eval, ts,
-                                     sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr);
+                                     sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr, child_cut);
                             if (std::abs(sc) >= SCORE_ABORT) {
                                 aborted = true;
                             } else {
@@ -5254,7 +5337,7 @@ private:
                         }
                         if (!aborted && is_pv && sc > alpha && sc < beta) {
                             sc = pvs(cP, cO, depth - 1, -beta, -alpha, ply + 1, true, mpc_lvl, cfg, eval, ts,
-                                     sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr);
+                                     sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr, false);
                             if (std::abs(sc) >= SCORE_ABORT) {
                                 aborted = true;
                             } else {
@@ -5296,7 +5379,7 @@ private:
         if (is_pv && depth >= 8 && depth < empties && tt_m1 == MOVE_NONE && ts.ts_collector == nullptr) {
             const int d_iid = std::max(4, depth - 4);
             const int iid_sc = pvs(P, O, d_iid, alpha, beta, ply, true, mpc_lvl, cfg, eval, ts,
-                                   prev_sq, moves, mpc_probe_depth, mpc_t_override, key, pre_mo3);
+                                   prev_sq, moves, mpc_probe_depth, mpc_t_override, key, pre_mo3, false);
             if (std::abs(iid_sc) >= SCORE_ABORT) return SCORE_ABORT;
             TTData itd{};
             if (pv_tt_probe_fast(key, itd, st) && itd.best_move < 64 && ((moves >> itd.best_move) & 1ULL)) {

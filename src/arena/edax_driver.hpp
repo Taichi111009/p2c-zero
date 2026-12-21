@@ -452,6 +452,8 @@ struct EdaxBenchConfig {
     bool        midgame_lmr_v2      = false;
     bool        endgame_ladder      = false;
     bool        eg_wld_first        = false;
+    bool        cut_asym_mpc        = false;
+    float       cut_mpc_t_delta     = 0.12f;
     bool        disable_lmr           = true;
     bool        mpc_no_recursive      = false;
     bool        mid_mpc_recursive      = false;
@@ -856,6 +858,8 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
             scfg.midgame_lmr_v2        = cfg.midgame_lmr_v2;
             scfg.endgame_ladder        = cfg.endgame_ladder;
             scfg.eg_wld_first          = cfg.eg_wld_first;
+            scfg.cut_asym_mpc          = cfg.cut_asym_mpc;
+            scfg.cut_mpc_t_delta       = cfg.cut_mpc_t_delta;
             scfg.disable_lmr           = cfg.disable_lmr;
             scfg.mpc_no_recursive      = cfg.mpc_no_recursive;
             scfg.mid_mpc_recursive      = cfg.mid_mpc_recursive;

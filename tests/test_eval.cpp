@@ -3972,6 +3972,273 @@ int main() {
         std::printf("[PASS] Phase E35-B P2CoreV4Eval (40 pats, 5 NEON regs, 387520 B/stage, D4, inc/d1/d2->d1 bit-exact, 2-stage Lazy-NL, .p2z v4 roundtrip & v3 reject)\n");
     }
 
+
+    // =========================================================================
+    // Phase E37-B: Zero-LUT D4 Triangular Canonical Compression (P2CoreV3CanonEval)
+    // =========================================================================
+    {
+        static_assert(std::is_same_v<P2CoreV3CanonEval::Weights, P2CoreV3Eval::Weights>,
+                      "P2CoreV3CanonEval::Weights must alias P2CoreV3Eval::Weights");
+        static_assert(sizeof(P2CoreV3Eval::CanonStageTableV3) == 483968,
+                      "CanonStageTableV3 must be 483968 bytes");
+        static_assert(alignof(P2CoreV3Eval::CanonStageTableV3) == 64,
+                      "CanonStageTableV3 must be 64-byte aligned");
+
+        auto make_v3_weights = [](uint64_t seed, int n_stages, bool use_ds) {
+            uint64_t s = seed;
+            auto nxt = [&]() -> uint64_t {
+                uint64_t z = (s += 0x9E3779B97F4A7C15ULL);
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                return z ^ (z >> 31);
+            };
+            auto w = std::make_shared<P2CoreV3Eval::Weights>(n_stages);
+            for (int st = 0; st < n_stages; ++st) {
+                auto& tab = w->stages[static_cast<size_t>(st)];
+                tab.linear_bias = static_cast<int32_t>(static_cast<int64_t>(nxt() % 401ULL) - 200);
+                for (int i = 0; i < P2CoreV3Eval::kSurplusStates; ++i)
+                    tab.surplus[i] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 121ULL) - 60);
+                for (int i = 0; i < P2CoreV3Eval::kParityStates; ++i)
+                    tab.parity_lut[i] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 81ULL) - 40);
+                for (int i = 0; i < P2CoreV3Eval::kPotMobStates; ++i)
+                    tab.potmob_diff[i] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 81ULL) - 40);
+                for (int i = 0; i < P2CoreV3Eval::kEdgeStabStates; ++i)
+                    tab.edge_stab_diff[i] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 81ULL) - 40);
+                for (int k = 0; k < 2048; ++k) {
+                    const uint32_t id = static_cast<uint32_t>(nxt() % P2CoreV3Eval::kV3NumI8States);
+                    tab.w_i8[id] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 81ULL) - 40);
+                }
+                for (int k = 0; k < 1024; ++k) {
+                    const uint32_t id = static_cast<uint32_t>(nxt() % P2CoreV3Eval::kV3NumI16States);
+                    tab.w_i16[id] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 161ULL) - 80);
+                }
+            }
+            if (use_ds) {
+                w->ds_table.resize(1);
+                auto& ds = w->ds_table[0];
+                ds.enabled = 1u;
+                ds.use_exact_mob = 1u;
+                for (int ft = 0; ft < P2CoreV3Eval::kFmNumTypes; ++ft)
+                    for (int st_i = 0; st_i < P2CoreV3Eval::kFmStatesPerType; ++st_i)
+                        for (int h = 0; h < 16; ++h)
+                            ds.v_pat[ft][st_i][h] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 61ULL) - 30);
+                for (int i = 0; i < P2CoreV3Eval::kSurplusStates; ++i)
+                    for (int h = 0; h < 16; ++h) ds.v_surplus[i][h] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+                for (int i = 0; i < P2CoreV3Eval::kParityStates; ++i)
+                    for (int h = 0; h < 16; ++h) ds.v_parity[i][h] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+                for (int i = 0; i < P2CoreV3Eval::kPotMobStates; ++i)
+                    for (int h = 0; h < 16; ++h) ds.v_potmob[i][h] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+                for (int i = 0; i < P2CoreV3Eval::kEdgeStabStates; ++i)
+                    for (int h = 0; h < 16; ++h) ds.v_estab[i][h] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+                for (int i = 0; i < 32; ++i)
+                    for (int h = 0; h < 16; ++h) {
+                        ds.v_mymob[i][h]  = static_cast<int8_t>(static_cast<int64_t>(nxt() % 31ULL) - 15);
+                        ds.v_oppmob[i][h] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 31ULL) - 15);
+                    }
+                for (int st = 0; st < n_stages; ++st) {
+                    ds.stage_enabled[st] = 1u;
+                    for (int h = 0; h < 16; ++h) {
+                        ds.stages[st].bias[h]  = static_cast<int16_t>(static_cast<int64_t>(nxt() % 121ULL) - 60);
+                        ds.stages[st].w_pos[h] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 601ULL) - 300);
+                        ds.stages[st].w_neg[h] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 601ULL) - 300);
+                    }
+                    for (int m = 0; m < 32; ++m) {
+                        ds.stages[st].lin_mymob[m]  = static_cast<int16_t>((m - 10) * 12);
+                        ds.stages[st].lin_oppmob[m] = static_cast<int16_t>((10 - m) * 12);
+                    }
+                    for (int d = 0; d < 65; ++d)
+                        ds.stages[st].lin_mob_diff[d] = static_cast<int16_t>((d - 32) * 10);
+                }
+            } else {
+                w->fm_table.resize(1);
+                auto& fm = w->fm_table[0];
+                fm.enabled = 1u;
+                for (int ft = 0; ft < P2CoreV3Eval::kFmNumTypes; ++ft)
+                    for (int st_i = 0; st_i < P2CoreV3Eval::kFmStatesPerType; ++st_i)
+                        for (int f = 0; f < 16; ++f)
+                            fm.v_pat[ft][st_i][f] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 61ULL) - 30);
+                for (int i = 0; i < P2CoreV3Eval::kSurplusStates; ++i)
+                    for (int f = 0; f < 16; ++f) fm.v_surplus[i][f] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+                for (int i = 0; i < P2CoreV3Eval::kParityStates; ++i)
+                    for (int f = 0; f < 16; ++f) fm.v_parity[i][f] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+                for (int i = 0; i < P2CoreV3Eval::kPotMobStates; ++i)
+                    for (int f = 0; f < 16; ++f) fm.v_potmob[i][f] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+                for (int i = 0; i < P2CoreV3Eval::kEdgeStabStates; ++i)
+                    for (int f = 0; f < 16; ++f) fm.v_estab[i][f] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+                for (int st = 0; st < n_stages; ++st) {
+                    fm.stage_enabled[st] = 1u;
+                    for (int f = 0; f < 16; ++f) {
+                        fm.alpha[st][f]   = static_cast<int16_t>(static_cast<int64_t>(nxt() % 601ULL) - 300);
+                        fm.fm_bias[st][f] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 121ULL) - 60);
+                    }
+                }
+            }
+            w->symmetrize();
+            P2C_CHECK(w->has_canon_v3());
+            return w;
+        };
+
+        auto w_ds = make_v3_weights(0xE37B0001ULL, 60, true);
+        auto w_fm = make_v3_weights(0xE37B0002ULL, 22, false);
+
+        // .p2z roundtrip must automatically build canon_stages
+        const std::string p_ds = "/tmp/p2c_test_e37b_v3_ds.p2z";
+        const std::string p_fm = "/tmp/p2c_test_e37b_v3_fm.p2z";
+        P2C_CHECK(w_ds->save(p_ds));
+        P2C_CHECK(w_fm->save(p_fm));
+        auto w_ds_ld = std::make_shared<P2CoreV3Eval::Weights>();
+        auto w_fm_ld = std::make_shared<P2CoreV3Eval::Weights>();
+        P2C_CHECK(w_ds_ld->load(p_ds) && w_ds_ld->has_canon_v3());
+        P2C_CHECK(w_fm_ld->load(p_fm) && w_fm_ld->has_canon_v3());
+
+        // Asymmetry rejection check
+        {
+            auto w_bad = std::make_shared<P2CoreV3Eval::Weights>();
+            P2C_CHECK(w_bad->load(p_ds) && w_bad->has_canon_v3());
+            // Type 0 (EDGE2X, LR5): state 1 has distinct reflection rev(1) != 1
+            const int s_asym = 1;
+            const int s_rev = 19683;
+            P2C_CHECK(s_asym != s_rev);
+            const int8_t orig = w_bad->stages[0].w_i8[P2CoreV3Eval::kV3I8Off[0] + s_rev];
+            w_bad->stages[0].w_i8[P2CoreV3Eval::kV3I8Off[0] + s_asym] =
+                static_cast<int8_t>((orig == 127) ? 126 : (orig + 1));
+            P2C_CHECK(!w_bad->build_canon_v3());
+            P2C_CHECK(!w_bad->has_canon_v3());
+        }
+
+        auto verify_canon_suite = [](const std::shared_ptr<P2CoreV3Eval::Weights>& w) {
+            P2CoreV3Eval ev_ref(w, true, false);
+            P2CoreV3CanonEval ev_can(w, true, false);
+            P2CoreV3Eval ev_ref_lin(w, false, false);
+            P2CoreV3CanonEval ev_can_lin(w, false, false);
+            uint64_t rng = 0xE37B9999ULL;
+            auto nxt = [&]() -> uint64_t {
+                uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                return z ^ (z >> 31);
+            };
+            int checked_pos = 0, checked_d1 = 0, checked_d2 = 0, checked_mo = 0;
+
+            for (int g = 0; g < 16; ++g) {
+                Board b = Board::initial();
+                int ply = 0;
+                ev_ref.reset(b.P, b.O);
+                ev_can.reset(b.P, b.O);
+                ev_ref_lin.reset(b.P, b.O);
+                ev_can_lin.reset(b.P, b.O);
+
+                while (true) {
+                    const uint64_t mv = bb::get_moves(b.P, b.O);
+                    if (!mv) {
+                        if (!bb::get_moves(b.O, b.P)) break;
+                        b = Board{b.O, b.P};
+                        ev_ref.make_pass();
+                        ev_can.make_pass();
+                        ev_ref_lin.make_pass();
+                        ev_can_lin.make_pass();
+                        P2C_CHECK(ev_can.evaluate(b.P, b.O, ply).score == ev_ref.evaluate(b.P, b.O, ply).score);
+                        continue;
+                    }
+
+                    const int sc_ref_scalar = ev_ref.evaluate_scalar_ref(b.P, b.O, ply).score;
+                    const int sc_can_scalar = ev_can.evaluate_scalar_ref(b.P, b.O, ply).score;
+                    const int sc_ref_inc    = ev_ref.evaluate(b.P, b.O, ply).score;
+                    const int sc_can_inc    = ev_can.evaluate(b.P, b.O, ply).score;
+                    const int sc_ref_lin    = ev_ref_lin.evaluate(b.P, b.O, ply).score;
+                    const int sc_can_lin    = ev_can_lin.evaluate(b.P, b.O, ply).score;
+                    P2C_CHECK(sc_can_scalar == sc_ref_scalar);
+                    P2C_CHECK(sc_can_inc == sc_ref_inc);
+                    P2C_CHECK(sc_can_inc == sc_ref_scalar);
+                    P2C_CHECK(sc_can_lin == sc_ref_lin);
+                    ++checked_pos;
+
+                    // D4 8-fold symmetry check on a subset of positions
+                    if (g < 3 && (ply % 7 == 0)) {
+                        for (int sym = 0; sym < 8; ++sym) {
+                            const uint64_t sP = transform_bb(b.P, sym);
+                            const uint64_t sO = transform_bb(b.O, sym);
+                            P2C_CHECK(ev_can.evaluate_scalar_ref(sP, sO, ply).score == sc_can_scalar);
+                        }
+                    }
+
+                    // Prepare d1 / d2 states for child bit-exact checks
+                    P2CoreV3Eval::PreInvertedState d1_ref{}, d2_ref{};
+                    P2CoreV3CanonEval::PreInvertedState d1_can{}, d2_can{};
+                    ev_ref.prepare_d1_state(d1_ref);
+                    ev_can.prepare_d1_state(d1_can);
+                    ev_ref.prepare_d2_state(d2_ref);
+                    ev_can.prepare_d2_state(d2_can);
+                    P2C_CHECK(ev_can.eval_score_from_d2_state(ply, d2_can) ==
+                              ev_ref.eval_score_from_d2_state(ply, d2_ref));
+
+                    int mlist[32];
+                    int mc = 0;
+                    uint64_t mm = mv;
+                    while (mm) { mlist[mc++] = bb::ctz(mm); mm &= mm - 1; }
+                    const int pick = mlist[nxt() % static_cast<size_t>(mc)];
+
+                    for (int mi = 0; mi < mc; ++mi) {
+                        const int sq = mlist[mi];
+                        const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+                        const uint64_t cP = b.O ^ fl;
+                        const uint64_t cO = b.P ^ fl ^ (1ULL << sq);
+                        const int cply = std::min(59, ply + 1);
+
+                        // MO delta
+                        P2C_CHECK(ev_can.eval_mo_delta_neon(d1_can, sq, fl, cply) ==
+                                  ev_ref.eval_mo_delta_neon(d1_ref, sq, fl, cply));
+                        ++checked_mo;
+
+                        // d1 child (exact & lazy)
+                        const int d1_r = ev_ref.evaluate_d1_child(d1_ref, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false).score;
+                        const int d1_c = ev_can.evaluate_d1_child(d1_can, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false).score;
+                        P2C_CHECK(d1_c == d1_r);
+                        const int d1_rl = ev_ref.evaluate_d1_child(d1_ref, sq, fl, cP, cO, cply, d1_r - 1600, d1_r - 1599, 0, true).score;
+                        const int d1_cl = ev_can.evaluate_d1_child(d1_can, sq, fl, cP, cO, cply, d1_r - 1600, d1_r - 1599, 0, true).score;
+                        P2C_CHECK(d1_cl == d1_rl);
+                        ++checked_d1;
+
+                        // d2 -> d1 on selected move
+                        if (sq == pick) {
+                            P2CoreV3Eval::PreInvertedState c_d1_ref{};
+                            P2CoreV3CanonEval::PreInvertedState c_d1_can{};
+                            ev_ref.compute_d2_to_d1_state(d2_ref, sq, fl, c_d1_ref);
+                            ev_can.compute_d2_to_d1_state(d2_can, sq, fl, c_d1_can);
+                            const uint64_t cmv = bb::get_moves(cP, cO);
+                            if (cmv) {
+                                const int sq2 = bb::ctz(cmv);
+                                const uint64_t fl2 = bb::calc_flip(cP, cO, sq2);
+                                const uint64_t gP = cO ^ fl2;
+                                const uint64_t gO = cP ^ fl2 ^ (1ULL << sq2);
+                                const int gply = std::min(59, cply + 1);
+                                const int d2_r = ev_ref.evaluate_d1_child(c_d1_ref, sq2, fl2, gP, gO, gply, -SCORE_MAX, SCORE_MAX, 0, false).score;
+                                const int d2_c = ev_can.evaluate_d1_child(c_d1_can, sq2, fl2, gP, gO, gply, -SCORE_MAX, SCORE_MAX, 0, false).score;
+                                P2C_CHECK(d2_c == d2_r);
+                                ++checked_d2;
+                            }
+                        }
+                    }
+
+                    const uint64_t fl = bb::calc_flip(b.P, b.O, pick);
+                    ev_ref.make_move(b.P, b.O, pick, fl);
+                    ev_can.make_move(b.P, b.O, pick, fl);
+                    ev_ref_lin.make_move(b.P, b.O, pick, fl);
+                    ev_can_lin.make_move(b.P, b.O, pick, fl);
+                    b = apply_move(b, pick, fl);
+                    ++ply;
+                }
+            }
+            P2C_CHECK(checked_pos >= 300 && checked_d1 >= 1000 && checked_d2 >= 200 && checked_mo >= 1000);
+        };
+
+        verify_canon_suite(w_ds_ld);
+        verify_canon_suite(w_fm_ld);
+        std::remove(p_ds.c_str());
+        std::remove(p_fm.c_str());
+        std::printf("[PASS] Phase E37-B P2CoreV3CanonEval (Zero-LUT D4 canon, 483968 B/stage, shared Weights, DualScrelu & FoldedFm16 bit-exact, inc/d1/d2/mo/lazy, asymmetry reject)\n");
+    }
+
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;
 }
