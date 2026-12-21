@@ -3316,6 +3316,30 @@ inline int cmd_train_p2core(const ArgParser& ap) {
         std::fprintf(stderr, "Error: --folded-fm and --dual-screlu are mutually exclusive\n");
         return 1;
     }
+    {
+        const std::string dt_raw = ap.get_str("--distill-teachers", "");
+        if (!dt_raw.empty()) {
+            size_t pos = 0;
+            while (pos <= dt_raw.size() && cfg.distill_teachers.size() < 8u) {
+                const size_t comma = dt_raw.find(',', pos);
+                const size_t end = (comma == std::string::npos) ? dt_raw.size() : comma;
+                size_t b = pos;
+                while (b < end && (dt_raw[b] == ' ' || dt_raw[b] == '\t' || dt_raw[b] == '\r' || dt_raw[b] == '\n')) ++b;
+                size_t e = end;
+                while (e > b && (dt_raw[e - 1] == ' ' || dt_raw[e - 1] == '\t' || dt_raw[e - 1] == '\r' || dt_raw[e - 1] == '\n')) --e;
+                if (e > b) cfg.distill_teachers.emplace_back(dt_raw.substr(b, e - b));
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+        }
+    }
+    cfg.distill_alpha        = static_cast<float>(std::clamp(ap.get_double("--distill-alpha", 0.50), 0.0, 0.95));
+    cfg.distill_tau_u        = static_cast<float>(std::clamp(ap.get_double("--distill-tau-u", 3.50), 0.0, 20.0));
+    cfg.distill_max_ply      = std::clamp(ap.get_int("--distill-max-ply", 42), 0, 60);
+    cfg.distill_hl_alpha     = static_cast<float>(std::clamp(ap.get_double("--distill-hl-alpha", 0.50), 0.0, 1.0));
+    cfg.adamw_close_weight   = ap.has_flag("--adamw-close-weight");
+    cfg.qat_dampen           = static_cast<float>(std::clamp(ap.get_double("--qat-dampen", 0.0), 0.0, 0.5));
+    cfg.qat_ema_decay        = static_cast<float>(std::clamp(ap.get_double("--qat-ema-decay", 0.0), 0.0, 0.9999));
     cfg.seed                 = ap.get_u64("--seed", 0xC0DE6401ULL);
 
     p2c::train::P2CorePipelineReport rep{};

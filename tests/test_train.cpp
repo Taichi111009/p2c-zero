@@ -6736,6 +6736,204 @@ static void test_eofm_shard_compress_and_p2core_qat_clamp() {
 
 } // namespace
 
+
+static void test_phase_e38_gls_distill_and_qat_ema() {
+    using namespace p2c;
+    using namespace p2c::train;
+    using namespace p2c::eval;
+
+    // 1. Mixture HL-Gauss unit test: mix_alpha==0 bit-exact vs baseline; mix_alpha==0.5 smooth finite grads
+    {
+        constexpr int kHDim = 32;
+        float h[kHDim]{}, hl_w[33][kHDim]{}, hl_b[33]{};
+        uint64_t r = 0xE380112233445566ULL;
+        auto nf = [&]() -> float {
+            r ^= r << 13; r ^= r >> 7; r ^= r << 17;
+            return (static_cast<float>(r & 0xFFFFu) / 32768.0f - 1.0f) * 0.4f;
+        };
+        for (int k = 0; k < kHDim; ++k) h[k] = nf();
+        for (int b = 0; b < 33; ++b) {
+            hl_b[b] = nf();
+            for (int k = 0; k < kHDim; ++k) hl_w[b][k] = nf();
+        }
+        float dl0[33]{}, dh0[kHDim]{}, dl_z[33]{}, dh_z[kHDim]{};
+        const double l0 = detail::eval_hl_gauss_33_loss_grad<kHDim>(h, 6.0f, 1.25f, hl_w, hl_b, dl0, dh0);
+        const double lz = detail::eval_hl_gauss_33_mix_loss_grad<kHDim>(
+            h, 6.0f, 1.25f, hl_w, hl_b, dl_z, dh_z, -4.0f, 4.0f, 0.0f);
+        P2C_CHECK(l0 == lz);
+        for (int b = 0; b < 33; ++b) P2C_CHECK(dl0[b] == dl_z[b]);
+        for (int k = 0; k < kHDim; ++k) P2C_CHECK(dh0[k] == dh_z[k]);
+
+        float dl_m[33]{}, dh_m[kHDim]{};
+        const double lm = detail::eval_hl_gauss_33_mix_loss_grad<kHDim>(
+            h, 6.0f, 1.25f, hl_w, hl_b, dl_m, dh_m, -4.0f, 4.0f, 0.5f);
+        P2C_CHECK(std::isfinite(lm) && lm > 0.0);
+        double dl_sum = 0.0, dh_norm = 0.0, diff_sum = 0.0;
+        for (int b = 0; b < 33; ++b) {
+            P2C_CHECK(std::isfinite(dl_m[b]));
+            dl_sum += static_cast<double>(dl_m[b]);
+            diff_sum += std::abs(static_cast<double>(dl_m[b] - dl0[b]));
+        }
+        for (int k = 0; k < kHDim; ++k) {
+            P2C_CHECK(std::isfinite(dh_m[k]));
+            dh_norm += std::abs(static_cast<double>(dh_m[k]));
+        }
+        // Softmax CE gradient sums to ~0 across bins, and mixture target differs strictly from hard target
+        P2C_CHECK(std::abs(dl_sum) < 1e-4);
+        P2C_CHECK(dh_norm > 1e-4 && diff_sum > 1e-3);
+    }
+
+    // 2. E2E 2-teacher GLS Self-Distillation + Close-Weight + QAT Nagel Dampening + QAT FP32 EMA
+    const std::string rp      = "/tmp/p2c_test_e38_ring.ring";
+    const std::string t1_p    = "/tmp/p2c_test_e38_t1_fm.p2z";
+    const std::string t2_p    = "/tmp/p2c_test_e38_t2_ds.p2z";
+    const std::string stu_fm  = "/tmp/p2c_test_e38_stu_fm.p2z";
+    const std::string stu_ds  = "/tmp/p2c_test_e38_stu_ds.p2z";
+    const std::string base_fm = "/tmp/p2c_test_e38_base_fm.p2z";
+    std::remove(rp.c_str()); std::remove(t1_p.c_str()); std::remove(t2_p.c_str());
+    std::remove(stu_fm.c_str()); std::remove(stu_ds.c_str()); std::remove(base_fm.c_str());
+
+    MmapRingBufferV2 ring;
+    P2C_CHECK(ring.open(rp, 8192, true, false));
+    uint64_t rng = 0xE380CAFEBABE1234ULL;
+    auto nxt = [&]() -> uint64_t {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        return rng;
+    };
+    constexpr uint64_t kCorners = 0x8100000000000081ULL;
+    auto rand_board = [&](int target_moves) -> Board {
+        Board b = Board::initial();
+        for (int m = 0; m < target_moves; ++m) {
+            uint64_t mv = bb::get_moves(b.P, b.O);
+            if (!mv) {
+                if (!bb::get_moves(b.O, b.P)) break;
+                b = apply_pass(b);
+                continue;
+            }
+            const int cnt = bb::popcount(mv);
+            int pick = static_cast<int>(nxt() % static_cast<uint64_t>(cnt));
+            int sq = 0;
+            while (mv) {
+                const int s = bb::ctz(mv);
+                mv &= (mv - 1ULL);
+                if (pick-- == 0) { sq = s; break; }
+            }
+            b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+        }
+        return b;
+    };
+
+    std::vector<Sample32> singles;
+    singles.reserve(960);
+    for (int i = 0; i < 960; ++i) {
+        // Mix midgame (ply 16..38) and exact endgame (ply 44..54)
+        const int target_m = (i % 4 == 0) ? (44 + (i % 11)) : (16 + (i % 23));
+        const Board b = rand_board(target_m);
+        const int ply = std::clamp(bb::popcount(b.P | b.O) - 4, 0, 59);
+        const int dc = bb::popcount(b.P & kCorners) - bb::popcount(b.O & kCorners);
+        const int dd = bb::popcount(b.P) - bb::popcount(b.O);
+        const double val = std::clamp(4.0 * dc + 0.35 * dd, -32.0, 32.0);
+        Sample32 s{};
+        s.P            = b.P;
+        s.O            = b.O;
+        s.ply          = static_cast<uint8_t>(ply);
+        s.depth_eff    = (ply >= 42) ? 64u : 10u;
+        s.weight_q8    = 255u;
+        s.lambda_q8    = 192u;
+        s.leaf_val_q8  = discs_to_q8(val);
+        s.td_anchor_q8 = discs_to_q8(val);
+        s.root_q_q8    = s.leaf_val_q8;
+        s.flags        = (ply >= 42) ? S32_ENDGAME_EXACT : S32_NONE;
+        singles.push_back(s);
+    }
+    ring.append_samples(singles, {});
+    ring.sync();
+
+    // Pretrain 2 heterogeneous P2CoreV3 teachers (FM16 & Dual-SCReLU) with distinct seeds
+    P2CoreTrainConfig tc1{};
+    tc1.num_threads     = 2;
+    tc1.batch_size      = 128;
+    tc1.num_stages      = 22;
+    tc1.use_pcg         = false;
+    tc1.phase1_epochs   = 2;
+    tc1.enable_qat      = true;
+    tc1.qat_epochs      = 1;
+    tc1.train_folded_fm = true;
+    tc1.fm_rank         = 16;
+    tc1.fm_epochs       = 1;
+    tc1.train_sigma     = false;
+    tc1.seed            = 0xE380A001ULL;
+    const auto rt1 = P2CoreV3Trainer(tc1.seed).train_from_ring_v2(ring, t1_p, tc1);
+    P2C_CHECK(rt1.saved);
+
+    P2CoreTrainConfig tc2 = tc1;
+    tc2.train_folded_fm   = false;
+    tc2.train_dual_screlu = true;
+    tc2.ds_exact_mob      = true;
+    tc2.seed              = 0xE380B002ULL;
+    const auto rt2 = P2CoreV3Trainer(tc2.seed).train_from_ring_v2(ring, t2_p, tc2);
+    P2C_CHECK(rt2.saved);
+
+    // Baseline student (distill_teachers empty, all E38 flags OFF)
+    P2CoreTrainConfig c_base = tc1;
+    c_base.seed = 0xE380C003ULL;
+    const auto rep_base = P2CoreV3Trainer(c_base.seed).train_from_ring_v2(ring, base_fm, c_base);
+    P2C_CHECK(rep_base.saved && std::isfinite(rep_base.quant_rms_discs) && rep_base.quant_rms_discs < 0.28);
+
+    // E38 student (FM16): 2-teacher GLS + Close-Weight + QAT Nagel Dampening + QAT FP32 EMA
+    P2CoreTrainConfig c_s_fm = c_base;
+    c_s_fm.distill_teachers   = {t1_p, t2_p};
+    c_s_fm.distill_alpha      = 0.50f;
+    c_s_fm.distill_tau_u      = 3.50f;
+    c_s_fm.distill_max_ply    = 42;
+    c_s_fm.distill_hl_alpha   = 0.50f;
+    c_s_fm.adamw_close_weight = true;
+    c_s_fm.qat_dampen         = 0.02f;
+    c_s_fm.qat_ema_decay      = 0.995f;
+    const auto rep_sfm = P2CoreV3Trainer(c_s_fm.seed).train_from_ring_v2(ring, stu_fm, c_s_fm);
+    P2C_CHECK(rep_sfm.saved);
+    P2C_CHECK(std::isfinite(rep_sfm.quant_rms_discs) && rep_sfm.quant_rms_discs < 0.28);
+    P2C_CHECK(std::isfinite(rep_sfm.quant_val.overall_mae_discs) && rep_sfm.quant_val.overall_mae_discs > 0.0);
+    {
+        auto w = std::make_shared<P2CoreV3Eval::Weights>();
+        P2C_CHECK(w->load(stu_fm));
+        P2C_CHECK(w->has_folded_fm16());
+        P2CoreV3Eval ev(w, true, false);
+        const Board tb = rand_board(24);
+        const int tply = std::clamp(bb::popcount(tb.P | tb.O) - 4, 0, 59);
+        const int16_t sc = ev.evaluate_stateless(tb.P, tb.O, tply).score;
+        P2C_CHECK(std::abs(sc) <= SCORE_MAX);
+    }
+
+    // E38 student (Dual-SCReLU): 2-teacher GLS + Close-Weight + QAT Nagel Dampening + QAT FP32 EMA
+    P2CoreTrainConfig c_s_ds = c_s_fm;
+    c_s_ds.train_folded_fm   = false;
+    c_s_ds.train_dual_screlu = true;
+    c_s_ds.ds_exact_mob      = true;
+    c_s_ds.seed              = 0xE380D004ULL;
+    const auto rep_sds = P2CoreV3Trainer(c_s_ds.seed).train_from_ring_v2(ring, stu_ds, c_s_ds);
+    P2C_CHECK(rep_sds.saved);
+    P2C_CHECK(std::isfinite(rep_sds.quant_rms_discs) && rep_sds.quant_rms_discs < 0.28);
+    P2C_CHECK(std::isfinite(rep_sds.quant_val.overall_mae_discs) && rep_sds.quant_val.overall_mae_discs > 0.0);
+    {
+        auto w = std::make_shared<P2CoreV3Eval::Weights>();
+        P2C_CHECK(w->load(stu_ds));
+        P2C_CHECK(w->has_dual_screlu());
+        P2CoreV3Eval ev(w, true, false);
+        const Board tb = rand_board(26);
+        const int tply = std::clamp(bb::popcount(tb.P | tb.O) - 4, 0, 59);
+        const int16_t sc = ev.evaluate_stateless(tb.P, tb.O, tply).score;
+        P2C_CHECK(std::abs(sc) <= SCORE_MAX);
+    }
+
+    ring.close();
+    std::remove(rp.c_str()); std::remove(t1_p.c_str()); std::remove(t2_p.c_str());
+    std::remove(stu_fm.c_str()); std::remove(stu_ds.c_str()); std::remove(base_fm.c_str());
+    std::printf("[PASS] Phase E38 GLS 2-teacher distill + MixHL + CloseW + QAT EMA/Dampen (FM QuantRMS=%.4f ValMAE=%.3f, DS QuantRMS=%.4f ValMAE=%.3f)\n",
+                rep_sfm.quant_rms_discs, rep_sfm.quant_val.overall_mae_discs,
+                rep_sds.quant_rms_discs, rep_sds.quant_val.overall_mae_discs);
+}
+
 int main() {
     test_ring_buffer();
     test_numerical_gradients();
@@ -8407,6 +8605,8 @@ int main() {
         std::printf("[PASS] Phase E35-B P2CoreV4Trainer smoke (Hier-PCG + Folded-FM16 22st QuantRMS=%.4f, Dual-SCReLU 60st QuantRMS=%.4f)\n",
                     rep_fm.quant_rms_discs, rep_ds.quant_rms_discs);
     }
+
+    test_phase_e38_gls_distill_and_qat_ema();
 
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
