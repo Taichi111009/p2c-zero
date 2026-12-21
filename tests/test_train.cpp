@@ -8279,6 +8279,135 @@ int main() {
             }
         }
     }
+    // Phase E35-B: P2CoreV4Trainer smoke (Hier-IRLS-PCG + Folded-FM16 22-stage & Dual-SCReLU 60-stage)
+    {
+        const std::string rp4     = "/tmp/p2c_test_e35b_v4.ring";
+        const std::string op4     = rp4 + ".own";
+        const std::string out_fm4 = "/tmp/p2c_test_e35b_v4_fm22.p2z";
+        const std::string out_ds4 = "/tmp/p2c_test_e35b_v4_ds60.p2z";
+        std::remove(rp4.c_str()); std::remove(op4.c_str());
+        std::remove(out_fm4.c_str()); std::remove(out_ds4.c_str());
+
+        MmapRingBufferV2 ring4;
+        P2C_CHECK(ring4.open(rp4, 1024ULL, true, false, true));
+        uint64_t rng4 = 0xE35B74A1ULL;
+        auto nxt4 = [&]() -> uint64_t {
+            uint64_t z = (rng4 += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        auto rand_board4 = [&](int moves) -> Board {
+            Board b = Board::initial();
+            for (int m = 0; m < moves; ++m) {
+                uint64_t mv = bb::get_moves(b.P, b.O);
+                if (!mv) {
+                    if (!bb::get_moves(b.O, b.P)) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                const int cnt = bb::popcount(mv);
+                int pick = static_cast<int>(nxt4() % static_cast<uint64_t>(cnt));
+                int sq = 0;
+                while (mv) {
+                    const int s = bb::ctz(mv);
+                    mv &= (mv - 1ULL);
+                    if (pick-- == 0) { sq = s; break; }
+                }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+            return b;
+        };
+        std::vector<Sample32> singles4;
+        std::vector<Ownership16> owns4;
+        singles4.reserve(240);
+        owns4.reserve(240);
+        for (int i = 0; i < 240; ++i) {
+            const int target_m = 4 + (i % 48);
+            const Board b = rand_board4(target_m);
+            const int ply = std::clamp(bb::popcount(b.P | b.O) - 4, 0, 59);
+            const int diff = bb::popcount(b.P) - bb::popcount(b.O);
+            Sample32 s{};
+            s.P            = b.P;
+            s.O            = b.O;
+            s.ply          = static_cast<uint8_t>(ply);
+            s.depth_eff    = 8u;
+            s.weight_q8    = 255u;
+            s.lambda_q8    = 192u;
+            s.leaf_val_q8  = discs_to_q8(static_cast<double>(diff) * 0.5);
+            s.td_anchor_q8 = discs_to_q8(static_cast<double>(diff) * 0.6);
+            s.root_q_q8    = s.leaf_val_q8;
+            s.flags        = S32_NONE;
+            singles4.push_back(s);
+            const uint64_t tP = b.P | (nxt4() & ~(b.P | b.O));
+            owns4.push_back(Ownership16{tP, ~tP});
+        }
+        ring4.append_samples(singles4, {}, &owns4);
+        ring4.sync();
+
+        P2CoreTrainConfig c_fm{};
+        c_fm.num_threads     = 2;
+        c_fm.batch_size      = 64;
+        c_fm.num_stages      = 22;
+        c_fm.use_pcg         = true;
+        c_fm.pcg_hier        = true;
+        c_fm.pcg_multiscale  = false;
+        c_fm.pcg_outer       = 2;
+        c_fm.pcg_inner       = 4;
+        c_fm.enable_qat      = true;
+        c_fm.qat_epochs      = 1;
+        c_fm.train_folded_fm = true;
+        c_fm.fm_rank         = 16;
+        c_fm.fm_epochs       = 1;
+        c_fm.train_sigma     = false;
+        c_fm.seed            = 0xE35BF422ULL;
+        const auto rep_fm = P2CoreV4Trainer(c_fm.seed).train_from_ring_v2(ring4, out_fm4, c_fm);
+        P2C_CHECK(rep_fm.saved && std::isfinite(rep_fm.quant_rms_discs));
+        {
+            auto w_fm = std::make_shared<p2c::eval::P2CoreV4Eval::Weights>();
+            P2C_CHECK(w_fm->load(out_fm4));
+            P2C_CHECK(w_fm->num_stages() == 22 && w_fm->has_folded_fm16());
+            p2c::eval::P2CoreV4Eval ev(w_fm, true, false);
+            const Board tb = rand_board4(22);
+            const int tply = std::clamp(bb::popcount(tb.P | tb.O) - 4, 0, 59);
+            const int16_t sc = ev.evaluate_stateless(tb.P, tb.O, tply).score;
+            P2C_CHECK(std::abs(sc) <= SCORE_MAX);
+            for (int sym = 0; sym < 8; ++sym) {
+                P2C_CHECK(ev.evaluate_stateless(p2c::eval::transform_bb(tb.P, sym),
+                                                p2c::eval::transform_bb(tb.O, sym), tply).score == sc);
+            }
+        }
+
+        P2CoreTrainConfig c_ds = c_fm;
+        c_ds.num_stages        = 60;
+        c_ds.train_folded_fm   = false;
+        c_ds.train_dual_screlu = true;
+        c_ds.ds_exact_mob      = true;
+        c_ds.seed              = 0xE35BD560ULL;
+        const auto rep_ds = P2CoreV4Trainer(c_ds.seed).train_from_ring_v2(ring4, out_ds4, c_ds);
+        P2C_CHECK(rep_ds.saved && std::isfinite(rep_ds.quant_rms_discs));
+        {
+            auto w_ds = std::make_shared<p2c::eval::P2CoreV4Eval::Weights>();
+            P2C_CHECK(w_ds->load(out_ds4));
+            P2C_CHECK(w_ds->num_stages() == 60 && w_ds->has_dual_screlu());
+            p2c::eval::P2CoreV4Eval ev(w_ds, true, false);
+            const Board tb = rand_board4(24);
+            const int tply = std::clamp(bb::popcount(tb.P | tb.O) - 4, 0, 59);
+            const int16_t sc = ev.evaluate_stateless(tb.P, tb.O, tply).score;
+            P2C_CHECK(std::abs(sc) <= SCORE_MAX);
+            for (int sym = 0; sym < 8; ++sym) {
+                P2C_CHECK(ev.evaluate_stateless(p2c::eval::transform_bb(tb.P, sym),
+                                                p2c::eval::transform_bb(tb.O, sym), tply).score == sc);
+            }
+        }
+
+        ring4.close();
+        std::remove(rp4.c_str()); std::remove(op4.c_str());
+        std::remove(out_fm4.c_str()); std::remove(out_ds4.c_str());
+        std::printf("[PASS] Phase E35-B P2CoreV4Trainer smoke (Hier-PCG + Folded-FM16 22st QuantRMS=%.4f, Dual-SCReLU 60st QuantRMS=%.4f)\n",
+                    rep_fm.quant_rms_discs, rep_ds.quant_rms_discs);
+    }
+
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }

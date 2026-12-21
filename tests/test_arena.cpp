@@ -4589,6 +4589,100 @@ static void test_phase_e35a_midgame_fastpaths(const std::vector<XotOpening>& ope
     run_suite(w_fm, "P2CoreV3-FoldedFM16");
 }
 
+static void test_phase_e35b_p2core_v4_and_selfplay_fg_mult(const std::vector<XotOpening>& openings) {
+    using p2c::eval::P2CoreV4Eval;
+    auto w4 = std::make_shared<P2CoreV4Eval::Weights>(P2CoreV4Eval::kMaxStages);
+    uint64_t rng = 0xE35B4AE1ULL;
+    auto nxt = [&]() -> uint64_t {
+        uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+    for (int st = 0; st < P2CoreV4Eval::kMaxStages; ++st) {
+        auto& tab = w4->stages[static_cast<size_t>(st)];
+        tab.linear_bias = static_cast<int32_t>((st - 30) * 6);
+        for (int dp = 0; dp < P2CoreV4Eval::kSurplusStates; ++dp) tab.surplus[dp] = static_cast<int16_t>((dp - 32) * 14);
+        for (int pm = 0; pm < P2CoreV4Eval::kParityStates; ++pm) tab.parity_lut[pm] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 121ULL) - 60);
+        for (int m = 0; m < P2CoreV4Eval::kPotMobStates; ++m) tab.potmob_diff[m] = static_cast<int16_t>((m - 32) * 12);
+        for (int e = 0; e < P2CoreV4Eval::kEdgeStabStates; ++e) tab.edge_stab_diff[e] = static_cast<int16_t>((e - 16) * 18);
+        for (int k = 0; k < 512; ++k) tab.w_i8[nxt() % P2CoreV4Eval::kV3NumI8States] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 101ULL) - 50);
+        for (int k = 0; k < 256; ++k) tab.w_i16[nxt() % P2CoreV4Eval::kV3NumI16States] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 301ULL) - 150);
+    }
+    w4->ds_table.resize(1);
+    w4->ds_table[0].enabled = 1u;
+    w4->ds_table[0].use_exact_mob = 1u;
+    for (int ft = 0; ft < P2CoreV4Eval::kFmNumTypes; ++ft)
+        for (int s = 0; s < P2CoreV4Eval::kFmStatesPerType; ++s)
+            for (int f = 0; f < 16; ++f)
+                w4->ds_table[0].v_pat[ft][s][f] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+    for (int st = 0; st < P2CoreV4Eval::kMaxStages; ++st) {
+        w4->ds_table[0].stage_enabled[st] = 1u;
+        for (int f = 0; f < 16; ++f) {
+            w4->ds_table[0].stages[st].w_pos[f] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 201ULL) - 100);
+            w4->ds_table[0].stages[st].w_neg[f] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 201ULL) - 100);
+        }
+    }
+    w4->symmetrize();
+
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+    int p38 = 0;
+    const Board b38 = find_rollout_board(openings, 4, 38, p38);
+    const uint64_t mv38 = bb::get_moves(b38.P, b38.O);
+
+    SearchConfig sc{};
+    sc.max_depth             = 6;
+    sc.endgame_exact_empties = 12;
+    sc.mpc_enabled           = true;
+    sc.static_mpc            = true;
+    sc.fast_gate             = true;
+    sc.fast_gate_mult        = 0.65f;
+    sc.num_threads           = 1;
+
+    TranspositionTable tt1a(8), tt1b(8), tt4(8);
+    SearchEngine<P2CoreV4Eval> eng1a(tt1a, &mpc, P2CoreV4Eval(w4, true, false));
+    SearchEngine<P2CoreV4Eval> eng1b(tt1b, &mpc, P2CoreV4Eval(w4, true, false));
+    const SearchResult r1a = eng1a.search(b38.P, b38.O, p38, sc);
+    const SearchResult r1b = eng1b.search(b38.P, b38.O, p38, sc);
+    CHECK(r1a.completed_depth == 6 && r1a.score == r1b.score && r1a.best_move == r1b.best_move && r1a.nodes == r1b.nodes);
+    CHECK(r1a.best_move >= 0 && r1a.best_move < 64 && (((mv38 >> r1a.best_move) & 1ULL) != 0ULL));
+
+    sc.num_threads = 4;
+    SearchEngine<P2CoreV4Eval> eng4(tt4, &mpc, P2CoreV4Eval(w4, true, false));
+    const SearchResult r4 = eng4.search(b38.P, b38.O, p38, sc);
+    CHECK(r4.completed_depth == 6 && std::abs(r4.score) < SCORE_ABORT);
+    CHECK(r4.best_move >= 0 && r4.best_move < 64 && (((mv38 >> r4.best_move) & 1ULL) != 0ULL));
+
+    // selfplay-dcr 2-game smoke with fast_gate=true & fast_gate_mult=0.65f
+    const std::string sp_ring = "/tmp/p2c_test_e35b_dcr.ring";
+    std::remove(sp_ring.c_str());
+    p2c::train::MmapRingBufferV2 ring;
+    CHECK(ring.open(sp_ring, 4096ULL, true, false, false));
+    p2c::train::DcrSelfPlayConfig dcfg{};
+    dcfg.num_threads       = 2;
+    dcfg.num_games         = 2;
+    dcfg.tt_mb_per_thread  = 4;
+    dcfg.d_fast            = 2;
+    dcfg.d_deep            = 2;
+    dcfg.p_deep            = 0.25f;
+    dcfg.eg_anchor_empties = 8;
+    dcfg.fast_gate         = true;
+    dcfg.fast_gate_mult    = 0.65f;
+    dcfg.seed              = 0xE35B5E1FULL;
+    p2c::train::ForkQueue fq;
+    std::vector<P2CoreV4Eval> empty_pool;
+    const P2CoreV4Eval sp_ev(w4, true, false);
+    const auto sp_rep = p2c::train::run_selfplay_dcr(sp_ev, empty_pool, &mpc, ring, &fq, dcfg);
+    CHECK(sp_rep.games_completed == 2u && sp_rep.samples_written > 0u);
+    ring.close();
+    std::remove(sp_ring.c_str());
+    std::printf("[PASS] Phase E35-B P2CoreV4Eval search (d=6 1T=%llu / 4T=%llu, fg_mult=0.65) + selfplay-dcr 2-game smoke (samples=%llu)\n",
+                static_cast<unsigned long long>(r1a.nodes),
+                static_cast<unsigned long long>(r4.nodes),
+                static_cast<unsigned long long>(sp_rep.samples_written));
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -4637,6 +4731,7 @@ int main() {
     test_phase_e34a_lazy_nl_and_28e_ladder(openings);
     test_phase_e34b_clock_30e_and_arena_overrides(openings);
     test_phase_e35a_midgame_fastpaths(openings);
+    test_phase_e35b_p2core_v4_and_selfplay_fg_mult(openings);
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;
 }

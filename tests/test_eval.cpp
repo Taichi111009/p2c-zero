@@ -3707,6 +3707,271 @@ int main() {
         std::printf("[PASS] Phase E34-A/E35-A P2CoreV3 Two-Stage Lazy-NL FastGate & d2_state_lazy (Dual-SCReLU + Folded-FM16, Stage-0 pat_sc / Stage-1 lin_sc / NL bit-exact)\n");
     }
 
+    // Phase E35-B: P2CoreV4Eval (40 patterns, 5 NEON regs, 387,520 B/stage)
+    {
+        static_assert(sizeof(P2CoreV4Eval::StageTable) == 387520u, "StageTableV4 must be 387,520 B");
+        static_assert(P2CoreV4Eval::kNumPatterns == 40, "P2CoreV4Eval must have 40 patterns");
+        static_assert(P2CoreV4Eval::kNumNeonRegs == 5, "P2CoreV4Eval must use 5 NEON regs");
+        static_assert(P2CoreV4Eval::kNumTypes == 10, "P2CoreV4Eval must have 10 types");
+        static_assert(P2CoreV4Eval::kTotalStates == 341172, "P2CoreV4Eval kTotalStates == 341,172");
+        static_assert(P2CoreV4Eval::kVarStates == 98415, "P2CoreV4Eval kVarStates == 98,415");
+        static_assert(P2CoreV4Eval::kHasFastGate && !P2CoreV4Eval::kHasQuadBilinear, "P2CoreV4Eval traits");
+
+        uint64_t rng = 0xE35B0004ULL;
+        auto nxt = [&]() -> uint64_t {
+            uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        auto make_v4_weights = [&](int n_stages, bool use_ds) {
+            auto w = std::make_shared<P2CoreV4Eval::Weights>(n_stages);
+            for (int st = 0; st < n_stages; ++st) {
+                auto& tab = w->stages[static_cast<size_t>(st)];
+                tab.linear_bias = static_cast<int32_t>((st % 11 - 5) * 48);
+                tab.stage_shift_a = static_cast<uint8_t>(4u + (st % 4));
+                tab.stage_shift_b = static_cast<uint8_t>(4u + ((st + 1) % 4));
+                tab.stage_shift_c = static_cast<uint8_t>(4u + ((st + 2) % 4));
+                for (int dp = 0; dp < P2CoreV4Eval::kSurplusStates; ++dp)
+                    tab.surplus[dp] = static_cast<int16_t>((dp - 32) * 14);
+                for (int pm = 0; pm < P2CoreV4Eval::kParityStates; ++pm)
+                    tab.parity_lut[pm] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 401ULL) - 200);
+                for (int m = 0; m < P2CoreV4Eval::kPotMobStates; ++m)
+                    tab.potmob_diff[m] = static_cast<int16_t>((m - 32) * 18);
+                for (int e = 0; e < P2CoreV4Eval::kEdgeStabStates; ++e)
+                    tab.edge_stab_diff[e] = static_cast<int16_t>((e - 16) * 24);
+                for (int k = 0; k < 2048; ++k)
+                    tab.w_i8[nxt() % P2CoreV4Eval::kV3NumI8States] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 121ULL) - 60);
+                for (int k = 0; k < 1024; ++k)
+                    tab.w_i16[nxt() % P2CoreV4Eval::kV3NumI16States] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 601ULL) - 300);
+                uint8_t* vp = w->var_ptr(st);
+                for (int k = 0; k < 1024; ++k)
+                    vp[nxt() % P2CoreV4Eval::kVarStates] = static_cast<uint8_t>(1u + (nxt() % 200ULL));
+            }
+            if (use_ds) {
+                w->ds_table.resize(1);
+                auto& ds = w->ds_table[0];
+                ds.enabled = 1u;
+                ds.use_exact_mob = 1u;
+                for (int ft = 0; ft < P2CoreV4Eval::kFmNumTypes; ++ft)
+                    for (int s = 0; s < P2CoreV4Eval::kFmStatesPerType; ++s)
+                        for (int f = 0; f < 16; ++f)
+                            ds.v_pat[ft][s][f] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 81ULL) - 40);
+                for (int i = 0; i < P2CoreV4Eval::kSurplusStates; ++i)
+                    for (int f = 0; f < 16; ++f) ds.v_surplus[i][f] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+                for (int i = 0; i < P2CoreV4Eval::kParityStates; ++i)
+                    for (int f = 0; f < 16; ++f) ds.v_parity[i][f] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+                for (int i = 0; i < P2CoreV4Eval::kPotMobStates; ++i)
+                    for (int f = 0; f < 16; ++f) ds.v_potmob[i][f] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+                for (int i = 0; i < P2CoreV4Eval::kEdgeStabStates; ++i)
+                    for (int f = 0; f < 16; ++f) ds.v_estab[i][f] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+                for (int i = 0; i < 32; ++i)
+                    for (int f = 0; f < 16; ++f) {
+                        ds.v_mymob[i][f]  = static_cast<int8_t>(static_cast<int64_t>(nxt() % 31ULL) - 15);
+                        ds.v_oppmob[i][f] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 31ULL) - 15);
+                    }
+                for (int st = 0; st < n_stages; ++st) {
+                    ds.stage_enabled[st] = 1u;
+                    for (int f = 0; f < 16; ++f) {
+                        ds.stages[st].bias[f]  = static_cast<int16_t>(static_cast<int64_t>(nxt() % 121ULL) - 60);
+                        ds.stages[st].w_pos[f] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 601ULL) - 300);
+                        ds.stages[st].w_neg[f] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 601ULL) - 300);
+                    }
+                    for (int m = 0; m < 32; ++m) {
+                        ds.stages[st].lin_mymob[m]  = static_cast<int16_t>((m - 10) * 12);
+                        ds.stages[st].lin_oppmob[m] = static_cast<int16_t>((10 - m) * 12);
+                    }
+                    for (int d = 0; d < 65; ++d)
+                        ds.stages[st].lin_mob_diff[d] = static_cast<int16_t>((d - 32) * 10);
+                }
+            } else {
+                w->fm_table.resize(1);
+                auto& fm = w->fm_table[0];
+                fm.enabled = 1u;
+                for (int ft = 0; ft < P2CoreV4Eval::kFmNumTypes; ++ft)
+                    for (int s = 0; s < P2CoreV4Eval::kFmStatesPerType; ++s)
+                        for (int f = 0; f < 16; ++f)
+                            fm.v_pat[ft][s][f] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 81ULL) - 40);
+                for (int i = 0; i < P2CoreV4Eval::kSurplusStates; ++i)
+                    for (int f = 0; f < 16; ++f) fm.v_surplus[i][f] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+                for (int i = 0; i < P2CoreV4Eval::kParityStates; ++i)
+                    for (int f = 0; f < 16; ++f) fm.v_parity[i][f] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+                for (int i = 0; i < P2CoreV4Eval::kPotMobStates; ++i)
+                    for (int f = 0; f < 16; ++f) fm.v_potmob[i][f] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+                for (int i = 0; i < P2CoreV4Eval::kEdgeStabStates; ++i)
+                    for (int f = 0; f < 16; ++f) fm.v_estab[i][f] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 41ULL) - 20);
+                for (int st = 0; st < n_stages; ++st) {
+                    fm.stage_enabled[st] = 1u;
+                    for (int f = 0; f < 16; ++f) {
+                        fm.alpha[st][f]   = static_cast<int16_t>(static_cast<int64_t>(nxt() % 601ULL) - 300);
+                        fm.fm_bias[st][f] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 121ULL) - 60);
+                    }
+                }
+            }
+            w->symmetrize();
+            return w;
+        };
+
+        auto w4_ds = make_v4_weights(60, true);
+        auto w4_fm = make_v4_weights(22, false);
+
+        // Save / Load roundtrip + cross-version reject (v3 <-> v4)
+        const std::string p_v4_ds = "/tmp/p2c_test_e35b_v4_ds.p2z";
+        const std::string p_v4_fm = "/tmp/p2c_test_e35b_v4_fm.p2z";
+        const std::string p_v3_rj = "/tmp/p2c_test_e35b_v3_rj.p2z";
+        P2C_CHECK(w4_ds->save(p_v4_ds));
+        P2C_CHECK(w4_fm->save(p_v4_fm));
+        auto w4_ds_ld = std::make_shared<P2CoreV4Eval::Weights>();
+        auto w4_fm_ld = std::make_shared<P2CoreV4Eval::Weights>();
+        P2C_CHECK(w4_ds_ld->load(p_v4_ds) && w4_ds_ld->num_stages() == 60 && w4_ds_ld->has_dual_screlu());
+        P2C_CHECK(w4_fm_ld->load(p_v4_fm) && w4_fm_ld->num_stages() == 22 && w4_fm_ld->has_folded_fm16());
+        {
+            auto w3_dummy = std::make_shared<P2CoreV3Eval::Weights>(22);
+            P2C_CHECK(w3_dummy->save(p_v3_rj));
+            P2CoreV4Eval::Weights w4_bad;
+            P2CoreV3Eval::Weights w3_bad;
+            P2C_CHECK(!w4_bad.load(p_v3_rj));
+            P2C_CHECK(!w3_bad.load(p_v4_ds));
+        }
+
+        auto verify_v4_suite = [&](const std::shared_ptr<P2CoreV4Eval::Weights>& w) {
+            auto w_pat = std::make_shared<P2CoreV4Eval::Weights>(*w);
+            for (auto& tab : w_pat->stages) {
+                std::memset(tab.parity_lut, 0, sizeof(tab.parity_lut));
+                std::memset(tab.potmob_diff, 0, sizeof(tab.potmob_diff));
+                std::memset(tab.edge_stab_diff, 0, sizeof(tab.edge_stab_diff));
+            }
+            P2CoreV4Eval ev_full(w, true, true);
+            P2CoreV4Eval ev_lin(w, false, false);
+            P2CoreV4Eval ev_pat(w_pat, false, false);
+
+            int d4_checked = 0, inc_checked = 0, s1_hits = 0, d2_s1_hits = 0;
+            for (int g = 0; g < 16; ++g) {
+                Board b = Board::initial();
+                int ply = 0;
+                ev_full.reset(b.P, b.O);
+                ev_lin.reset(b.P, b.O);
+                for (int step = 0; step < 36; ++step) {
+                    const uint64_t mv = bb::get_moves(b.P, b.O);
+                    if (!mv) {
+                        if (!bb::get_moves(b.O, b.P)) break;
+                        b = apply_pass(b);
+                        ev_full.make_pass();
+                        ev_lin.make_pass();
+                        continue;
+                    }
+                    const EvalOutput ref_f = ev_full.evaluate_scalar_ref(b.P, b.O, ply);
+                    const EvalOutput inc_f = ev_full.evaluate(b.P, b.O, ply);
+                    const EvalOutput st_f  = ev_full.evaluate_stateless(b.P, b.O, ply);
+                    const EvalOutput ref_l = ev_lin.evaluate_scalar_ref(b.P, b.O, ply);
+                    const EvalOutput ref_p = ev_pat.evaluate_scalar_ref(b.P, b.O, ply);
+                    P2C_CHECK(inc_f.score == ref_f.score && inc_f.sigma == ref_f.sigma);
+                    P2C_CHECK(st_f.score == ref_f.score && st_f.sigma == ref_f.sigma);
+                    P2C_CHECK(ev_full.evaluate_score_only(ply) == ref_f.score);
+                    P2C_CHECK(ev_full.evaluate_sigma_only(ply) == ref_f.sigma);
+                    ++inc_checked;
+
+                    // D4 8-way symmetry on subset
+                    if (step % 5 == 0) {
+                        for (int sym = 0; sym < 8; ++sym) {
+                            const EvalOutput ds = ev_full.evaluate_stateless(transform_bb(b.P, sym), transform_bb(b.O, sym), ply);
+                            P2C_CHECK(ds.score == ref_f.score && ds.sigma == ref_f.sigma);
+                        }
+                        ++d4_checked;
+                    }
+
+                    // d1_child + d2_state + d2->d1 + 2-stage Lazy-NL
+                    P2CoreV4Eval::PreInvertedState d1_st{}, d2_st{};
+                    ev_full.prepare_d1_state(d1_st);
+                    ev_full.prepare_d2_state(d2_st);
+                    P2C_CHECK(ev_full.eval_score_from_d2_state(ply, d2_st) == ref_f.score);
+
+                    const int32_t gpad = ev_full.stage_max_glob_units(ply);
+                    bool lh = false;
+                    const auto r_s0 = ev_full.evaluate_lazy(b.P, b.O, ply, std::max<int>(ref_l.score, ref_p.score) + 2000 + gpad,
+                                                            std::max<int>(ref_l.score, ref_p.score) + 2001 + gpad, 448, lh);
+                    P2C_CHECK(lh && r_s0.score == ref_p.score);
+                    const auto r_ms = ev_full.evaluate_lazy(b.P, b.O, ply, ref_l.score - 1, ref_l.score + 1, 20000, lh);
+                    P2C_CHECK(!lh && r_ms.score == ref_f.score && r_ms.sigma == ref_f.sigma);
+                    {
+                        const int fg_m = 100;
+                        int s1_a, s1_b;
+                        if (ref_l.score >= ref_p.score) { s1_b = static_cast<int>(ref_l.score) - fg_m; s1_a = s1_b - 1; }
+                        else { s1_a = static_cast<int>(ref_l.score) + fg_m; s1_b = s1_a + 1; }
+                        if (ref_p.score < s1_b + fg_m + gpad && ref_p.score > s1_a - fg_m - gpad) {
+                            bool hs1 = false;
+                            const auto rs1 = ev_full.evaluate_lazy_with_moves(b.P, b.O, ply, mv, s1_a, s1_b, fg_m, hs1);
+                            P2C_CHECK(hs1 && rs1.score == ref_l.score);
+                            ++s1_hits;
+                        }
+                    }
+                    P2C_CHECK(ev_full.eval_score_from_d2_state_lazy(ply, d2_st, ref_p.score - 4000 - gpad, ref_p.score - 2000 - gpad, 448) == ref_p.score);
+                    P2C_CHECK(ev_full.eval_score_from_d2_state_lazy(ply, d2_st, ref_f.score - 1, ref_f.score + 1, 20000) == ref_f.score);
+                    {
+                        const int fg_m = 100, m0 = fg_m + gpad;
+                        int clo, chi;
+                        if (ref_l.score >= ref_p.score) { chi = static_cast<int>(ref_l.score) - fg_m; clo = chi - 4000; }
+                        else { clo = static_cast<int>(ref_l.score) + fg_m; chi = clo + 4000; }
+                        if (!(ref_p.score <= clo - m0 || ref_p.score >= chi + m0 || (ref_p.score >= clo + m0 && ref_p.score <= chi - m0))) {
+                            P2C_CHECK(ev_full.eval_score_from_d2_state_lazy(ply, d2_st, clo, chi, fg_m) == ref_l.score);
+                            ++d2_s1_hits;
+                        }
+                    }
+
+                    // Pick deterministic move and check d1_child & d2->d1 & unmake_move
+                    const int n_mv = bb::popcount(mv);
+                    int pick = static_cast<int>(nxt() % static_cast<uint64_t>(n_mv));
+                    int sq = 0;
+                    uint64_t tm = mv;
+                    while (tm) {
+                        const int s = bb::ctz(tm);
+                        tm &= (tm - 1ULL);
+                        if (pick-- == 0) { sq = s; break; }
+                    }
+                    const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+                    const uint64_t cP = b.O ^ fl;
+                    const uint64_t cO = b.P ^ fl ^ (1ULL << sq);
+                    const int cply = std::min(59, ply + 1);
+                    const EvalOutput c_ref = ev_full.evaluate_scalar_ref(cP, cO, cply);
+                    const EvalOutput d1_ev = ev_full.evaluate_d1_child(d1_st, sq, fl, cP, cO, cply, -SCORE_MAX, SCORE_MAX, 0, false);
+                    P2C_CHECK(d1_ev.score == c_ref.score);
+
+                    const uint64_t cmv = bb::get_moves(cP, cO);
+                    if (cmv) {
+                        P2CoreV4Eval::PreInvertedState d2_child{};
+                        ev_full.compute_d2_to_d1_state(d2_st, sq, fl, d2_child);
+                        const int sq2 = bb::ctz(cmv);
+                        const uint64_t fl2 = bb::calc_flip(cP, cO, sq2);
+                        const uint64_t gP = cO ^ fl2;
+                        const uint64_t gO = cP ^ fl2 ^ (1ULL << sq2);
+                        const int gply = std::min(59, cply + 1);
+                        const EvalOutput g_ref = ev_full.evaluate_scalar_ref(gP, gO, gply);
+                        const EvalOutput d2_d1 = ev_full.evaluate_d1_child(d2_child, sq2, fl2, gP, gO, gply, -SCORE_MAX, SCORE_MAX, 0, false);
+                        P2C_CHECK(d2_d1.score == g_ref.score);
+                    }
+
+                    ev_full.make_move(b.P, b.O, sq, fl);
+                    P2C_CHECK(ev_full.evaluate(cP, cO, cply).score == c_ref.score);
+                    ev_full.unmake_move(b.P, b.O, sq, fl);
+                    P2C_CHECK(ev_full.evaluate(b.P, b.O, ply).score == ref_f.score);
+
+                    ev_full.make_move(b.P, b.O, sq, fl);
+                    ev_lin.make_move(b.P, b.O, sq, fl);
+                    b = apply_move(b, sq, fl);
+                    ++ply;
+                }
+            }
+            P2C_CHECK(d4_checked >= 50 && inc_checked >= 300 && s1_hits >= 5 && d2_s1_hits >= 5);
+        };
+
+        verify_v4_suite(w4_ds_ld);
+        verify_v4_suite(w4_fm_ld);
+        std::remove(p_v4_ds.c_str());
+        std::remove(p_v4_fm.c_str());
+        std::remove(p_v3_rj.c_str());
+        std::printf("[PASS] Phase E35-B P2CoreV4Eval (40 pats, 5 NEON regs, 387520 B/stage, D4, inc/d1/d2->d1 bit-exact, 2-stage Lazy-NL, .p2z v4 roundtrip & v3 reject)\n");
+    }
+
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;
 }

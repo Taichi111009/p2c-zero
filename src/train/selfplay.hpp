@@ -848,6 +848,7 @@ struct DcrSelfPlayConfig {
     float    pool_prob         = 0.20f;
     bool     leaf_research     = true;
     bool     fast_gate         = false;
+    float       fast_gate_mult      = 2.5f;
     bool     disable_lmr       = true;
     int      ood_leaves_per_game = 0;
     int      fast_tie_margin   = 19;   // ~0.15 disc tie-break on d_fast moves
@@ -1250,6 +1251,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     fast_cfg.mpc_t_base            = cfg.mpc_t_base;
     fast_cfg.mpc_level             = (mpc != nullptr) ? 1u : 0u;
     fast_cfg.fast_gate             = cfg.fast_gate;
+    fast_cfg.fast_gate_mult        = cfg.fast_gate_mult;
     fast_cfg.disable_lmr           = cfg.disable_lmr;
     fast_cfg.mid_mpc_d3            = cfg.mid_mpc_d3;
     fast_cfg.mo_1ply_top_k         = cfg.mo_1ply_top_k;
@@ -1265,6 +1267,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     mid_cfg.mpc_t_base            = cfg.d_mid_mpc_t;
     mid_cfg.mpc_level             = mid_cfg.mpc_enabled ? 1u : 0u;
     mid_cfg.fast_gate             = cfg.fast_gate;
+    mid_cfg.fast_gate_mult        = cfg.fast_gate_mult;
     mid_cfg.disable_lmr           = cfg.disable_lmr;
     mid_cfg.mid_mpc_d3            = cfg.mid_mpc_d3;
     mid_cfg.mo_1ply_top_k         = cfg.mo_1ply_top_k;
@@ -1280,6 +1283,7 @@ inline void play_dcr_game(search::SearchEngine<Eval>& champ_engine,
     deep_cfg.mpc_t_base            = cfg.d_deep_mpc_t;
     deep_cfg.mpc_level             = deep_cfg.mpc_enabled ? 1u : 0u;
     deep_cfg.fast_gate             = cfg.fast_gate;
+    deep_cfg.fast_gate_mult        = cfg.fast_gate_mult;
     deep_cfg.disable_lmr           = cfg.disable_lmr;
     deep_cfg.mid_mpc_d3            = cfg.mid_mpc_d3;
     deep_cfg.mo_1ply_top_k         = cfg.mo_1ply_top_k;

@@ -827,16 +827,22 @@ public:
 
     // D4-symmetric 8-cell parent projection indices for every num_cells >= 9 pattern type
     static inline std::array<int, 8> parent_keep_pos(int tid) noexcept {
-        if (tid == 4 || (EvalT::kPatternVer >= 2 && tid == 15)) {
-            return {0, 1, 2, 3, 5, 6, 7, 8}; // Corner2x4 & MidBlock2x4
+        if constexpr (EvalT::kPatternVer == 4) {
+            if (tid == 2) return {0, 1, 2, 3, 5, 6, 7, 8};          // Corner2x5 -> Corner2x4
+            if (tid == 3 || tid == 9) return {0, 1, 2, 4, 5, 6, 7, 8}; // Corner10_tri / Diag7+2Cnr
+            return {0, 1, 2, 3, 4, 5, 6, 7};                        // Edge+2X, Corner3x3+Diag, Line2+2C
+        } else {
+            if (tid == 4 || (EvalT::kPatternVer >= 2 && tid == 15)) {
+                return {0, 1, 2, 3, 5, 6, 7, 8}; // Corner2x4 & MidBlock2x4
+            }
+            if (tid == 5 || (EvalT::kPatternVer >= 3 && tid == 12)) {
+                return {0, 1, 2, 4, 5, 6, 7, 8}; // Corner8_no22 / Diag7_8
+            }
+            if (EvalT::kPatternVer >= 3 && tid == 6) {
+                return {1, 2, 3, 4, 5, 6, 7, 8}; // Inner8_no33 from Inner3x3+Corner
+            }
+            return {0, 1, 2, 3, 4, 5, 6, 7}; // Edge8, CornerCross8/Corner8_no22, Line2/3/4, Diag8
         }
-        if (tid == 5 || (EvalT::kPatternVer >= 3 && tid == 12)) {
-            return {0, 1, 2, 4, 5, 6, 7, 8}; // Corner8_no22 / Diag7_8
-        }
-        if (EvalT::kPatternVer >= 3 && tid == 6) {
-            return {1, 2, 3, 4, 5, 6, 7, 8}; // Inner8_no33 from Inner3x3+Corner
-        }
-        return {0, 1, 2, 3, 4, 5, 6, 7}; // Edge8, CornerCross8/Corner8_no22, Line2/3/4, Diag8
     }
 
     static inline uint8_t d4_sq_local(uint8_t sq, int sym) noexcept {
@@ -2142,7 +2148,7 @@ public:
                                       (s.depth_eff >= 10u || (s.flags & S32_ENDGAME_EXACT) != 0u) &&
                                       ((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
                 vc.is_close = is_close ? 1u : 0u;
-                if constexpr (EvalT::kPatternVer == 3) {
+                if constexpr (EvalT::kPatternVer >= 3) {
                     if (cfg.train_dual_screlu && cfg.ds_exact_mob) {
                         vc.my_mob  = EvalT::mob_idx(bb::get_moves(s.P, s.O));
                         vc.opp_mob = EvalT::mob_idx(bb::get_moves(s.O, s.P));
@@ -2203,10 +2209,12 @@ public:
                     const int st_id = static_cast<int>(vc.stage);
                     float g[kNumGroups];
                     float pred = forward_hpf_linear(st_id, vc.eff, g, vc.dp, vc.pmask, vc.pot_i, vc.stab_i);
-                    if constexpr (kHasQuadBilinear) {
-                        if (use_nl && stages[static_cast<size_t>(st_id)].qb_enabled) {
-                            pred += forward_qb_fp32(stages[static_cast<size_t>(st_id)], vc.eff,
-                                                    vc.pmask, vc.dp, vc.do_c);
+                    if constexpr (EvalT::kPatternVer >= 3) {
+                        if constexpr (kHasQuadBilinear) {
+                            if (use_nl && stages[static_cast<size_t>(st_id)].qb_enabled) {
+                                pred += forward_qb_fp32(stages[static_cast<size_t>(st_id)], vc.eff,
+                                                        vc.pmask, vc.dp, vc.do_c);
+                            }
                         }
                     } else if (use_nl && stages[static_cast<size_t>(st_id)].nl_enabled) {
                         float a[kNlHidden], sv[kNlHidden];
@@ -2227,10 +2235,12 @@ public:
                     float g1[kNumGroups], g2[kNumGroups];
                     float p1v = forward_hpf_linear(st_id, vp.e1, g1, vp.dp1, vp.pm1, vp.po1, vp.es1);
                     float p2v = forward_hpf_linear(st_id, vp.e2, g2, vp.dp2, vp.pm2, vp.po2, vp.es2);
-                    if constexpr (kHasQuadBilinear) {
-                        if (use_nl && stages[static_cast<size_t>(st_id)].qb_enabled) {
-                            p1v += forward_qb_fp32(stages[static_cast<size_t>(st_id)], vp.e1, vp.pm1, vp.dp1, vp.do1);
-                            p2v += forward_qb_fp32(stages[static_cast<size_t>(st_id)], vp.e2, vp.pm2, vp.dp2, vp.do2);
+                    if constexpr (EvalT::kPatternVer >= 3) {
+                        if constexpr (kHasQuadBilinear) {
+                            if (use_nl && stages[static_cast<size_t>(st_id)].qb_enabled) {
+                                p1v += forward_qb_fp32(stages[static_cast<size_t>(st_id)], vp.e1, vp.pm1, vp.dp1, vp.do1);
+                                p2v += forward_qb_fp32(stages[static_cast<size_t>(st_id)], vp.e2, vp.pm2, vp.dp2, vp.do2);
+                            }
                         }
                     } else if (use_nl && stages[static_cast<size_t>(st_id)].nl_enabled) {
                         float a[kNlHidden], sv[kNlHidden];
@@ -5489,7 +5499,7 @@ public:
         auto eval_built_fm_q3 = [&](int st_id, const uint16_t eff[kNumPatterns],
                                     uint8_t dp, uint8_t par_i, uint8_t pot_i, uint8_t est_i,
                                     uint8_t my_mob = 0u, uint8_t opp_mob = 0u) noexcept -> int32_t {
-            if constexpr (EvalT::kPatternVer == 3) {
+            if constexpr (EvalT::kPatternVer >= 3) {
                 if (built_ds)   return EvalT::eval_dual_screlu_q3_from_eff(*built_ds, st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
                 if (built_fm8)  return EvalT::eval_folded_fm_q3_from_eff(*built_fm8,  st_id, eff, dp, par_i, pot_i, est_i, built_fm_v2_8.get());
                 if (built_fm16) return EvalT::eval_folded_fm_q3_from_eff(*built_fm16, st_id, eff, dp, par_i, pot_i, est_i, built_fm_v2_16.get());
@@ -5498,7 +5508,7 @@ public:
             }
             return 0;
         };
-        if constexpr (EvalT::kPatternVer == 3) {
+        if constexpr (EvalT::kPatternVer >= 3) {
             if (cfg.train_folded_fm && cfg.fm_epochs > 0 && !train_idx.empty()) {
                 auto run_phase2_fm = [&](auto rank_tag) {
                 constexpr int kRank    = decltype(rank_tag)::value;
@@ -5628,12 +5638,13 @@ public:
                 auto extract_fm_rows = [&](int st_id, const uint16_t eff[kNumPatterns],
                                            uint8_t dp, uint8_t par_i, uint8_t pot_i, uint8_t est_i,
                                            uint32_t out_rows[20]) noexcept {
+                    constexpr auto kP = EvalT::kFmPatIdx;
                     int k = 0;
-                    for (int p = 0;  p < 4;  ++p) out_rows[k++] = c8_off[0] + canon8_compact[0][EvalT::fast_mod_6561(eff[p])];
-                    for (int p = 12; p < 16; ++p) out_rows[k++] = c8_off[1] + canon8_compact[1][EvalT::fast_mod_6561(eff[p])];
-                    for (int p = 32; p < 36; ++p) out_rows[k++] = c8_off[2] + canon8_compact[2][EvalT::fast_mod_6561(eff[p])];
-                    for (int p = 44; p < 46; ++p) out_rows[k++] = c8_off[3] + canon8_compact[3][EvalT::fast_mod_6561(eff[p])];
-                    for (int p = 46; p < 48; ++p) out_rows[k++] = c8_off[4] + canon8_compact[4][eff[p]];
+                    for (int i = 0;  i < 4;  ++i) out_rows[k++] = c8_off[0] + canon8_compact[0][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
+                    for (int i = 4;  i < 8;  ++i) out_rows[k++] = c8_off[1] + canon8_compact[1][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
+                    for (int i = 8;  i < 12; ++i) out_rows[k++] = c8_off[2] + canon8_compact[2][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
+                    for (int i = 12; i < 14; ++i) out_rows[k++] = c8_off[3] + canon8_compact[3][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
+                    for (int i = 14; i < 16; ++i) out_rows[k++] = c8_off[4] + canon8_compact[4][eff[kP[static_cast<size_t>(i)]]];
                     out_rows[16] = row_surplus + static_cast<uint32_t>(dp);
                     out_rows[17] = row_parity  + static_cast<uint32_t>(par_i);
                     out_rows[18] = row_potmob  + static_cast<uint32_t>(pot_i);
@@ -6938,12 +6949,13 @@ public:
                                            uint8_t dp, uint8_t par_i, uint8_t pot_i, uint8_t est_i,
                                            uint8_t my_mob, uint8_t opp_mob,
                                            uint32_t out_rows[22]) noexcept {
+                    constexpr auto kP = EvalT::kFmPatIdx;
                     int k = 0;
-                    for (int p = 0;  p < 4;  ++p) out_rows[k++] = c8_off[0] + canon8_compact[0][EvalT::fast_mod_6561(eff[p])];
-                    for (int p = 12; p < 16; ++p) out_rows[k++] = c8_off[1] + canon8_compact[1][EvalT::fast_mod_6561(eff[p])];
-                    for (int p = 32; p < 36; ++p) out_rows[k++] = c8_off[2] + canon8_compact[2][EvalT::fast_mod_6561(eff[p])];
-                    for (int p = 44; p < 46; ++p) out_rows[k++] = c8_off[3] + canon8_compact[3][EvalT::fast_mod_6561(eff[p])];
-                    for (int p = 46; p < 48; ++p) out_rows[k++] = c8_off[4] + canon8_compact[4][eff[p]];
+                    for (int i = 0;  i < 4;  ++i) out_rows[k++] = c8_off[0] + canon8_compact[0][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
+                    for (int i = 4;  i < 8;  ++i) out_rows[k++] = c8_off[1] + canon8_compact[1][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
+                    for (int i = 8;  i < 12; ++i) out_rows[k++] = c8_off[2] + canon8_compact[2][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
+                    for (int i = 12; i < 14; ++i) out_rows[k++] = c8_off[3] + canon8_compact[3][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
+                    for (int i = 14; i < 16; ++i) out_rows[k++] = c8_off[4] + canon8_compact[4][eff[kP[static_cast<size_t>(i)]]];
                     out_rows[16] = row_surplus + static_cast<uint32_t>(dp);
                     out_rows[17] = row_parity  + static_cast<uint32_t>(par_i);
                     out_rows[18] = row_potmob  + static_cast<uint32_t>(pot_i);
@@ -8118,7 +8130,7 @@ public:
         //           (one-way leaky Clipped-STE + soft range penalty + FP32 anchor + Fake-Quant PairRank)
         // ---------------------------------------------------------------------
         std::vector<std::array<uint8_t, 3>> stage_shifts(static_cast<size_t>(n_stages), {7u, 6u, 6u});
-        if constexpr (EvalT::kPatternVer == 3) {
+        if constexpr (EvalT::kPatternVer >= 3) {
             if (cfg.qat_stage_shifts || (cfg.enable_qat && cfg.qat_epochs > 0)) {
                 if (!lifted_hmap) {
                     lifted_hmap = std::make_unique<HierParentMap>(build_hier_parent_map());
@@ -8306,7 +8318,7 @@ public:
                             const uint32_t cid = hmap.raw_to_canon[tbl.w_off[static_cast<size_t>(p)] + eff[p]];
                             sum += wfq[cid];
                         }
-                        if constexpr (EvalT::kPatternVer == 3) {
+                        if constexpr (EvalT::kPatternVer >= 3) {
                             if (has_built_nl) {
                                 sum += static_cast<float>(eval_built_fm_q3(
                                     st_id, eff, static_cast<uint8_t>(dp), par_i, pot_i, est_i, my_mob, opp_mob)) * (1.0f / 1024.0f);
@@ -8357,17 +8369,14 @@ public:
                         for (int p = 0; p < kNumPatterns; ++p) {
                             sum += wfq[qat_pat_canon_off[static_cast<size_t>(p)] + local_canon[p]];
                         }
-                        if constexpr (EvalT::kPatternVer == 3) {
+                        if constexpr (EvalT::kPatternVer >= 3) {
                             if (has_built_fm) {
                                 uint16_t fm_eff[kNumPatterns]{};
                                 auto set_eff = [&](int p) noexcept {
                                     fm_eff[p] = static_cast<uint16_t>(
                                         canon_rep[qat_pat_canon_off[static_cast<size_t>(p)] + local_canon[p]] - tbl.w_off[static_cast<size_t>(p)]);
                                 };
-                                for (int p = 0;  p < 4;  ++p) set_eff(p);
-                                for (int p = 12; p < 16; ++p) set_eff(p);
-                                for (int p = 32; p < 36; ++p) set_eff(p);
-                                for (int p = 44; p < 48; ++p) set_eff(p);
+                                for (int p : EvalT::kFmPatIdx) set_eff(p);
                                 sum += static_cast<float>(eval_built_fm_q3(
                                     st_id, fm_eff, static_cast<uint8_t>(dp), par_i, pot_i, est_i)) * (1.0f / 1024.0f);
                             }
@@ -8492,7 +8501,7 @@ public:
                                         const uint8_t est_i = EvalT::edge_stab_diff_idx(s.P, s.O);
                                         EvalT::extract_indices(s.P, s.O, eff);
                                         uint8_t qmm = 0u, qom = 0u;
-                                        if constexpr (EvalT::kPatternVer == 3) {
+                                        if constexpr (EvalT::kPatternVer >= 3) {
                                             if (built_ds && built_ds->use_exact_mob != 0u) {
                                                 qmm = EvalT::mob_idx(bb::get_moves(s.P, s.O));
                                                 qom = EvalT::mob_idx(bb::get_moves(s.O, s.P));
@@ -8607,7 +8616,7 @@ public:
                                             EvalT::extract_indices(s1.P, s1.O, e1);
                                             EvalT::extract_indices(s2.P, s2.O, e2);
                                             uint8_t mm1 = 0u, om1 = 0u, mm2 = 0u, om2 = 0u;
-                                            if constexpr (EvalT::kPatternVer == 3) {
+                                            if constexpr (EvalT::kPatternVer >= 3) {
                                                 if (built_ds && built_ds->use_exact_mob != 0u) {
                                                     mm1 = EvalT::mob_idx(bb::get_moves(s1.P, s1.O));
                                                     om1 = EvalT::mob_idx(bb::get_moves(s1.O, s1.P));
@@ -8955,7 +8964,7 @@ public:
             return vr;
         };
 
-        if constexpr (EvalT::kPatternVer == 3) {
+        if constexpr (EvalT::kPatternVer >= 3) {
             for (int st_id = 0; st_id < n_stages; ++st_id) {
                 const auto& src = stages[static_cast<size_t>(st_id)];
                 auto& dst       = qw->stages[static_cast<size_t>(st_id)];
@@ -9069,12 +9078,11 @@ public:
         // Phase 2a: L1 Spatial-Group Nonlinear Head (8 -> 4 SCReLU -> 1)
         //           Zero-initialized W2 residual; AdamW; enabled per-stage only if Val MAE improves
         // ---------------------------------------------------------------------
-        if constexpr (kHasQuadBilinear) {
-            if (cfg.train_nl_head && !has_built_nl && cfg.phase2_epochs > 0) {
+        if constexpr (EvalT::kPatternVer >= 3) {
+            if constexpr (kHasQuadBilinear) {
+                if (cfg.train_nl_head && !has_built_nl && cfg.phase2_epochs > 0) {
                 std::vector<double> q_p1_st_mae(static_cast<size_t>(n_stages), 0.0);
-                if constexpr (EvalT::kPatternVer == 3) {
-                    (void)evaluate_quant_val_v3(false, &q_p1_st_mae);
-                }
+                (void)evaluate_quant_val_v3(false, &q_p1_st_mae);
                 const bool use_compact_qb = cfg.use_pcg && !lifted_samples.empty() && lifted_hmap != nullptr;
                 std::vector<std::vector<uint64_t>> tr_by_stage;
                 std::array<uint32_t, kNumPatterns> qb_pat_canon_off{};
@@ -9358,6 +9366,9 @@ public:
                 }
                 rep.nl_stages_enabled = enabled_cnt;
                 rep.phase2_val = evaluate_quant_val_v3(true);
+                } else if (!has_built_nl) {
+                    rep.phase2_val = rep.phase1_val;
+                }
             } else if (!has_built_nl) {
                 rep.phase2_val = rep.phase1_val;
             }
@@ -9535,7 +9546,7 @@ public:
             std::vector<uint64_t> stage_ev_n(static_cast<size_t>(n_stages), 0u);
             trainer_pool->run([&](int tid) {
                 std::unique_ptr<EvalT> qeval_sig;
-                if constexpr (EvalT::kPatternVer == 3) {
+                if constexpr (EvalT::kPatternVer >= 3) {
                     qeval_sig = std::make_unique<EvalT>(qw, cfg.train_nl_head || has_built_nl, false);
                 }
                 for (int st_id = tid; st_id < n_stages; st_id += n_threads) {
@@ -9546,7 +9557,7 @@ public:
                     for (size_t j = 0; j < st_samples.size(); ++j) {
                         const uint32_t vk = st_samples[j];
                         const auto& vc = val_cache[vk];
-                        if constexpr (EvalT::kPatternVer == 3) {
+                        if constexpr (EvalT::kPatternVer >= 3) {
                             const Sample32& s = at_merged(val_idx[vk]);
                             const double pred = static_cast<double>(qeval_sig->evaluate_stateless(s.P, s.O, static_cast<int>(vc.ply)).score)
                                               / static_cast<double>(SCORE_UNIT);
@@ -9635,7 +9646,7 @@ public:
         for (int st_id = 0; st_id < n_stages; ++st_id) {
             const auto& src = stages[static_cast<size_t>(st_id)];
             auto& dst       = qw->stages[static_cast<size_t>(st_id)];
-            if constexpr (EvalT::kPatternVer != 3) {
+            if constexpr (EvalT::kPatternVer < 3) {
                 dst.linear_bias = static_cast<int32_t>(std::llround(static_cast<double>(src.bias) * EvalT::kWeightScaleQ3));
                 for (int i = 0; i < kTotalStates; ++i) {
                     const long v = std::lround(static_cast<double>(src.w[static_cast<size_t>(i)]) * EvalT::kWeightScaleQ3);
@@ -9693,7 +9704,7 @@ public:
                 var_zero_cnt   += static_cast<uint64_t>(kVarStates);
             }
         }
-        if constexpr (EvalT::kPatternVer != 3) {
+        if constexpr (EvalT::kPatternVer < 3) {
             qw->symmetrize();
         }
         std::printf("P2CoreExport: var_unseen(n==0)=%llu / %llu (%.2f%%), var==0=%llu\n",
@@ -9712,15 +9723,13 @@ public:
             const int st_id = static_cast<int>(vc.stage);
             float g[kNumGroups];
             float fp = forward_hpf_linear(st_id, vc.eff, g, vc.dp, vc.pmask, vc.pot_i, vc.stab_i);
-            if constexpr (kHasQuadBilinear) {
-                if constexpr (EvalT::kPatternVer == 3) {
-                    if (has_built_nl) {
-                        fp += static_cast<float>(eval_built_fm_q3(st_id, vc.eff, vc.dp, vc.pmask, vc.pot_i, vc.stab_i, vc.my_mob, vc.opp_mob)) / 1024.0f;
-                    } else if (stages[static_cast<size_t>(st_id)].qb_enabled) {
+            if constexpr (EvalT::kPatternVer >= 3) {
+                if (has_built_nl) {
+                    fp += static_cast<float>(eval_built_fm_q3(st_id, vc.eff, vc.dp, vc.pmask, vc.pot_i, vc.stab_i, vc.my_mob, vc.opp_mob)) / 1024.0f;
+                } else if constexpr (kHasQuadBilinear) {
+                    if (stages[static_cast<size_t>(st_id)].qb_enabled) {
                         fp += forward_qb_fp32(stages[static_cast<size_t>(st_id)], vc.eff, vc.pmask, vc.dp, vc.do_c);
                     }
-                } else if (stages[static_cast<size_t>(st_id)].qb_enabled) {
-                    fp += forward_qb_fp32(stages[static_cast<size_t>(st_id)], vc.eff, vc.pmask, vc.dp, vc.do_c);
                 }
             } else if (stages[static_cast<size_t>(st_id)].nl_enabled) {
                 float a[kNlHidden], sv[kNlHidden];
@@ -9735,7 +9744,7 @@ public:
         rep.quant_rms_discs = std::sqrt(q_sq / static_cast<double>(std::max<size_t>(1, q_n)));
         rep.quant_passed    = (rep.quant_rms_discs < (EvalT::kPatternVer >= 3 ? 0.28 : 0.25));
 
-        if constexpr (EvalT::kPatternVer == 3) {
+        if constexpr (EvalT::kPatternVer >= 3) {
             double sa = 0.0, sb = 0.0, sc = 0.0;
             for (int st_id = 0; st_id < n_stages; ++st_id) {
                 sa += static_cast<double>(qw->stages[static_cast<size_t>(st_id)].stage_shift_a);
@@ -9858,5 +9867,6 @@ private:
 using P2CoreTrainer   = P2CoreTrainerT<p2c::eval::P2CoreEval>;
 using P2CoreV2Trainer = P2CoreTrainerT<p2c::eval::P2CoreV2Eval>;
 using P2CoreV3Trainer = P2CoreTrainerT<p2c::eval::P2CoreV3Eval>;
+using P2CoreV4Trainer = P2CoreTrainerT<p2c::eval::P2CoreV4Eval>;
 
 } // namespace p2c::train

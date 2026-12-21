@@ -73,12 +73,12 @@ inline uint64_t p2core_fnv1a64_update(uint64_t h, const void* data, size_t len) 
 template <int PatternVer = 1>
 class P2CoreEvalBase {
 public:
-    static_assert(PatternVer == 1 || PatternVer == 2 || PatternVer == 3,
-                  "P2CoreEvalBase supports PatternVer 1, 2, or 3");
+    static_assert(PatternVer >= 1 && PatternVer <= 4,
+                  "P2CoreEvalBase supports PatternVer 1, 2, 3, or 4");
     static constexpr int  kPatternVer         = PatternVer;
     static constexpr bool kHasSurplus         = (PatternVer >= 2);
     static constexpr bool kHasGlobalFeats     = (PatternVer >= 3);
-    static constexpr bool kHasQuadBilinear    = (PatternVer >= 3);
+    static constexpr bool kHasQuadBilinear    = (PatternVer == 3);
     static constexpr int  kSurplusStates      = 65;
     static constexpr int  kParityStates       = 16;
     static constexpr int  kPotMobStates       = 65;
@@ -87,7 +87,7 @@ public:
 
     static constexpr bool kIncremental        = true;
     static constexpr bool kHasSigma           = true;
-    static constexpr bool kHasFastGate        = (PatternVer == 3);
+    static constexpr bool kHasFastGate        = (PatternVer >= 3);
     static constexpr bool kHasRegDiff         = true;
     static constexpr bool kHasCascadeFastGate = false;
     static constexpr bool kHasMoDelta         = true;
@@ -101,47 +101,65 @@ public:
     static constexpr int kDefaultStages  = 22;
     static constexpr int kMaxStages      = 60;
     static constexpr int kNumStages      = kDefaultStages;
-    static constexpr int kNumTypes       = 16;
-    static constexpr int kNumGroups      = 8;
+    static constexpr int kNumTypes       = (PatternVer == 4) ? 10 : 16;
+    static constexpr int kNumGroups      = (PatternVer == 4) ? 5 : 8;
     static constexpr int kGroupSize      = 8;
-    static constexpr int kNumPatterns    = kNumGroups * kGroupSize; // 64
-    static constexpr int kNumNeonRegs    = 8;                       // 64 / 8 = 8 Q-regs
-    static constexpr int kMaxSqPats      = (PatternVer == 1) ? 24 : 32;
+    static constexpr int kNumPatterns    = kNumGroups * kGroupSize; // v1..v3: 64, v4: 40
+    static constexpr int kNumNeonRegs    = (PatternVer == 4) ? 5 : 8; // 40/8=5 or 64/8=8 Q-regs
+    static constexpr int kMaxSqPats      = (PatternVer == 4) ? 16 : ((PatternVer == 1) ? 24 : 32);
 
-    // 16 pattern types total state counts:
-    //   Group 0 (Edge):        Edge+2X(59049) + Edge+2C(59049)                     = 118,098
-    //   Group 1 (CornerCore):  Corner3x3(19683) + Corner3x3+Diag(59049)            =  78,732
-    //   Group 2 (CornerWing):  Corner2x5(59049)                                    =  59,049
-    //   Group 3 (CornerInner): Corner10_tri(59049) + Inner3x3(19683)               =  78,732
-    //   Group 4 (OuterLines):  Line2(6561) + Line3(6561)                           =  13,122
-    //   Group 5 (CenterMain):  Line4(6561) + Diag8(6561) + Center2x4(6561)         =  19,683
-    //   Group 6 (LongDiags):   Diag7(2187) + Diag6(729)                            =   2,916
-    //   Group 7 (ShortDiags):  Diag5(243) + Diag4(81)                              =     324
+    // Total state counts:
+    //   v1: 370,656 | v2: 468,990 | v3: 800,442 | v4: 341,172 (5x59049 + 4x6561 + 19683)
     static constexpr int kTotalStates    = (PatternVer == 1) ? 370656
-                                         : ((PatternVer == 2) ? 468990 : 800442);
-    static constexpr std::array<uint32_t, kNumTypes> kTypeOff = (PatternVer == 1)
-        ? std::array<uint32_t, kNumTypes>{
-              0u, 59049u, 118098u, 137781u, 196830u, 255879u, 314928u, 334611u,
-              341172u, 347733u, 354294u, 360855u, 367416u, 369603u, 370332u, 370575u}
-        : ((PatternVer == 2)
-            ? std::array<uint32_t, kNumTypes>{
-                  0u, 59049u, 118098u, 177147u, 236196u, 295245u, 354294u, 373977u,
-                  380538u, 387099u, 393660u, 400221u, 406782u, 408969u, 409698u, 409941u}
-            : std::array<uint32_t, kNumTypes>{
-                  0u, 59049u, 118098u, 177147u, 236196u, 295245u, 354294u, 413343u,
-                  472392u, 531441u, 590490u, 649539u, 656100u, 675783u, 682344u, 741393u});
+                                         : ((PatternVer == 2) ? 468990
+                                         : ((PatternVer == 3) ? 800442 : 341172));
+    static constexpr auto make_type_off() noexcept {
+        if constexpr (PatternVer == 1) {
+            return std::array<uint32_t, kNumTypes>{
+                0u, 59049u, 118098u, 137781u, 196830u, 255879u, 314928u, 334611u,
+                341172u, 347733u, 354294u, 360855u, 367416u, 369603u, 370332u, 370575u};
+        } else if constexpr (PatternVer == 2) {
+            return std::array<uint32_t, kNumTypes>{
+                0u, 59049u, 118098u, 177147u, 236196u, 295245u, 354294u, 373977u,
+                380538u, 387099u, 393660u, 400221u, 406782u, 408969u, 409698u, 409941u};
+        } else if constexpr (PatternVer == 3) {
+            return std::array<uint32_t, kNumTypes>{
+                0u, 59049u, 118098u, 177147u, 236196u, 295245u, 354294u, 413343u,
+                472392u, 531441u, 590490u, 649539u, 656100u, 675783u, 682344u, 741393u};
+        } else {
+            return std::array<uint32_t, kNumTypes>{
+                0u, 59049u, 118098u, 177147u, 236196u, 295245u, 301806u, 308367u, 314928u, 321489u};
+        }
+    }
+    static constexpr std::array<uint32_t, kNumTypes> kTypeOff = make_type_off();
 
-    // v3 mixed int8 / int16 table layout (13 x 10-cell int8 = 767,637 B; 3 x int16 = 32,805 entries)
-    static constexpr int kV3NumI8States  = 13 * 59049; // 767,637
-    static constexpr int kV3NumI16States = 6561 + 19683 + 6561; // 32,805
-    static constexpr std::array<uint32_t, kNumTypes> kV3I8Off = {
-        0u, 59049u, 118098u, 177147u, 236196u, 295245u, 354294u, 413343u,
-        472392u, 531441u, 590490u, 0u, 0u, 0u, 649539u, 708588u
-    };
-    static constexpr std::array<uint32_t, kNumTypes> kV3I16Off = {
-        0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
-        0u, 0u, 0u, 0u, 6561u, 26244u, 0u, 0u
-    };
+    // v3/v4 mixed int8 / int16 table layout:
+    //   v3: 13 x 10-cell int8 = 767,637 B; 3 x int16 = 32,805 entries
+    //   v4:  5 x 10-cell int8 = 295,245 B; 5 x int16 = 45,927 entries
+    static constexpr int kV3NumI8States  = (PatternVer == 4) ? (5 * 59049) : (13 * 59049);
+    static constexpr int kV3NumI16States = (PatternVer == 4) ? (4 * 6561 + 19683) : (6561 + 19683 + 6561);
+    static constexpr auto make_v3_i8_off() noexcept {
+        if constexpr (PatternVer == 4) {
+            return std::array<uint32_t, kNumTypes>{
+                0u, 59049u, 118098u, 177147u, 236196u, 0u, 0u, 0u, 0u, 0u};
+        } else {
+            return std::array<uint32_t, kNumTypes>{
+                0u, 59049u, 118098u, 177147u, 236196u, 295245u, 354294u, 413343u,
+                472392u, 531441u, 590490u, 0u, 0u, 0u, 649539u, 708588u};
+        }
+    }
+    static constexpr auto make_v3_i16_off() noexcept {
+        if constexpr (PatternVer == 4) {
+            return std::array<uint32_t, kNumTypes>{
+                0u, 0u, 0u, 0u, 0u, 0u, 6561u, 13122u, 19683u, 26244u};
+        } else {
+            return std::array<uint32_t, kNumTypes>{
+                0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+                0u, 0u, 0u, 0u, 6561u, 26244u, 0u, 0u};
+        }
+    }
+    static constexpr std::array<uint32_t, kNumTypes> kV3I8Off  = make_v3_i8_off();
+    static constexpr std::array<uint32_t, kNumTypes> kV3I16Off = make_v3_i16_off();
     static constexpr uint8_t kV3FlagStageShifts = 1u; // P2CoreHeader::reserved[0] bit 0
     static constexpr uint8_t kV3FlagFoldedFm    = 2u; // P2CoreHeader::reserved[0] bit 1 (k=16)
     static constexpr uint8_t kV3FlagFoldedFm8   = 4u; // P2CoreHeader::reserved[0] bit 2 (k=8)
@@ -150,7 +168,7 @@ public:
     static constexpr int     kMobStates         = 32;      // Exact legal move count clamped to [0..31]
     static constexpr int     kMobDiffStates     = 65;      // 32 + my_mob - opp_mob in [1..63] subset of [0..64]
     static constexpr int     kFmRank            = 16; // k = 16 (2 NEON int16x8_t regs)
-    static constexpr int     kFmNumTypes        = 5;  // T0(Edge8), T3(Corner8), T7(Line2), T10(Diag8), T11(Center2x4)
+    static constexpr int     kFmNumTypes        = 5;  // v3: T0,T3,T7,T10,T11 | v4: T0,T1,T4,T7,T8
     static constexpr int     kFmStatesPerType   = 6561; // 3^8
     static constexpr int     kFmTotalPatStates  = kFmNumTypes * kFmStatesPerType; // 32,805
     static constexpr int     kFmNumPatInsts     = 16;   // 4 + 4 + 4 + 2 + 2
@@ -158,7 +176,12 @@ public:
     static constexpr float   kFmScaleAlpha      = 1024.0f; // int16_t [-4096, 4096] -> [-4.0, +4.0]
     static constexpr float   kFmScaleGamma      = 2048.0f; // int16_t [-4096, 4096] -> [-2.0, +2.0] (no 0.5 factor)
     static constexpr float   kFmScaleBeta       = 1024.0f; // int16_t [-4096, 4096] -> [-4.0, +4.0]
-    static constexpr std::array<int, kFmNumTypes> kFmSrcType = {0, 3, 7, 10, 11};
+    static constexpr std::array<int, kFmNumTypes> kFmSrcType = (PatternVer == 4)
+        ? std::array<int, kFmNumTypes>{0, 1, 4, 7, 8}
+        : std::array<int, kFmNumTypes>{0, 3, 7, 10, 11};
+    static constexpr std::array<int, kFmNumPatInsts> kFmPatIdx = (PatternVer == 4)
+        ? std::array<int, kFmNumPatInsts>{0, 1, 2, 3, 4, 5, 6, 7, 20, 21, 22, 23, 32, 33, 34, 35}
+        : std::array<int, kFmNumPatInsts>{0, 1, 2, 3, 12, 13, 14, 15, 32, 33, 34, 35, 44, 45, 46, 47};
 
     __attribute__((always_inline)) static inline uint32_t fast_mod_6561(uint16_t x) noexcept {
         // Exact for all x in [0, 59048]: floor(x / 6561) == (x * 20457) >> 27
@@ -171,30 +194,50 @@ public:
         return static_cast<uint8_t>(c < kMobStates ? c : (kMobStates - 1));
     }
     static constexpr bool v3_is_i16_type(int tid) noexcept {
-        return tid == 11 || tid == 12 || tid == 13;
+        if constexpr (PatternVer == 4) {
+            return tid >= 5;
+        } else {
+            return tid == 11 || tid == 12 || tid == 13;
+        }
     }
     static constexpr int v3_group_of_type(int tid) noexcept {
-        if (tid == 0 || tid == 1 || tid == 3 || tid == 4 || tid == 14) return 0; // Group A: 5 types, 24 inst
-        if (tid == 2 || tid == 5) return 1;                                      // Group B: 2 types, 8 inst
-        if (tid == 6 || tid == 7 || tid == 8 || tid == 9 || tid == 10 || tid == 15) return 2; // Group C: 6 types, 22 inst
-        return -1; // int16: types 11, 12, 13 (3 types, 10 inst)
+        if constexpr (PatternVer == 4) {
+            if (tid == 0 || tid == 1 || tid == 2) return 0; // Group A: Edge+2X, Corner3x3+Diag, Corner2x5
+            if (tid == 3) return 1;                         // Group B: Corner10_tri
+            if (tid == 4) return 2;                         // Group C: Line2+2C
+            return -1;                                      // int16: types 5..9
+        } else {
+            if (tid == 0 || tid == 1 || tid == 3 || tid == 4 || tid == 14) return 0; // Group A: 5 types, 24 inst
+            if (tid == 2 || tid == 5) return 1;                                      // Group B: 2 types, 8 inst
+            if (tid == 6 || tid == 7 || tid == 8 || tid == 9 || tid == 10 || tid == 15) return 2; // Group C: 6 types, 22 inst
+            return -1; // int16: types 11, 12, 13 (3 types, 10 inst)
+        }
     }
     static constexpr int v3_scale_from_shift(uint8_t shift) noexcept {
         return 1024 >> shift; // shift in {4,5,6,7} -> {64,32,16,8}/disc
     }
     static constexpr int v3_scale_per_disc(int tid) noexcept {
-        if (tid == 11 || tid == 12 || tid == 13) return 1024;
-        if (tid == 0 || tid == 1 || tid == 3 || tid == 4 || tid == 14) return 8;
-        return 16;
+        if constexpr (PatternVer == 4) {
+            if (tid >= 5) return 1024;
+            if (tid <= 2) return 8;
+            return 16;
+        } else {
+            if (tid == 11 || tid == 12 || tid == 13) return 1024;
+            if (tid == 0 || tid == 1 || tid == 3 || tid == 4 || tid == 14) return 8;
+            return 16;
+        }
     }
 
     // Split uint8_t var states:
     //   v1: 8 S1 types, 30 instances = 183,708
     //   v2: 7 S1 types, 26 instances = 164,025 (CornerCross10 has_var=0)
     //   v3: 5 S1 types, 18 instances = 150,903 (Edge+2X/2C, Center2x4, Diag7+2Corner, Diag6+2C)
+    //   v4: 5 S1 types, 18 instances =  98,415 (Edge+2X, Line3, Line4, Center2x4, Diag7+2Cnr)
     static constexpr int kVarTypes       = (PatternVer == 1) ? 8 : ((PatternVer == 2) ? 7 : 5);
     static constexpr int kVarInsts       = (PatternVer == 1) ? 30 : ((PatternVer == 2) ? 26 : 18);
-    static constexpr int kVarStates      = (PatternVer == 1) ? 183708 : ((PatternVer == 2) ? 164025 : 150903);
+    static constexpr int kVarStates      = (PatternVer == 1) ? 183708
+                                         : ((PatternVer == 2) ? 164025
+                                         : ((PatternVer == 3) ? 150903 : 98415));
 
     static constexpr int kNlHidden       = 4;
     static constexpr int kWeightScaleQ3  = 1024; // 1 disc = 1024 (8 * SCORE_UNIT)
@@ -246,9 +289,9 @@ public:
     //     + surplus[65] + 3 global LUTs + 8-param D4-equivariant 4-quadrant bilinear head
     //     Total: exact 833,664 B (814.125 KiB < 1 MiB L2).
     struct alignas(64) StageTableV3 {
-        int8_t   w_i8[kV3NumI8States]{};               // 767,637 B
+        int8_t   w_i8[13 * 59049]{};                   // 767,637 B
         uint8_t  pad_i8[3]{};                          //       3 B -> 767,640
-        int16_t  w_i16[kV3NumI16States]{};             //  65,610 B -> 833,250
+        int16_t  w_i16[6561 + 19683 + 6561]{};         //  65,610 B -> 833,250
         int16_t  surplus[kSurplusStates]{};            //     130 B -> 833,380
         int16_t  parity_lut[kParityStates]{};          //      32 B -> 833,412
         int16_t  potmob_diff[kPotMobStates]{};         //     130 B -> 833,542
@@ -262,7 +305,27 @@ public:
         uint8_t  tail_pad[16]{};                       //      16 B -> 833,664 (814.125 KiB)
     };
     static_assert(sizeof(StageTableV3) == 833664, "StageTableV3 must be exactly 833,664 bytes (814.125 KiB)");
-    static constexpr uint8_t v3_stage_shift_for_type(const StageTableV3& tab, int tid) noexcept {
+    // v4: Lightweight L2/L3-resident 40-pattern model (5 x 10-cell int8 = 295,245 B; 5 x int16 = 91,854 B)
+    //     Total: exact 387,520 B (378.44 KiB; 60 stages = 22.17 MiB).
+    struct alignas(64) StageTableV4 {
+        int8_t   w_i8[5 * 59049]{};                    // 295,245 B
+        uint8_t  pad_i8[3]{};                          //       3 B -> 295,248
+        int16_t  w_i16[4 * 6561 + 19683]{};            //  91,854 B -> 387,102
+        int16_t  surplus[kSurplusStates]{};            //     130 B -> 387,232
+        int16_t  parity_lut[kParityStates]{};          //      32 B -> 387,264
+        int16_t  potmob_diff[kPotMobStates]{};         //     130 B -> 387,394
+        int16_t  edge_stab_diff[kEdgeStabStates]{};    //      66 B -> 387,460
+        int32_t  linear_bias = 0;                      //       4 B -> 387,464
+        float    qb_w[kQuadBilinearDim]{};             //      32 B -> 387,496
+        uint8_t  qb_enabled = 0;                       //       1 B -> 387,497
+        uint8_t  stage_shift_a = 7u;                   //       1 B -> 387,498 (Group A: types 0,1,2)
+        uint8_t  stage_shift_b = 6u;                   //       1 B -> 387,499 (Group B: type 3)
+        uint8_t  stage_shift_c = 6u;                   //       1 B -> 387,500 (Group C: type 4)
+        uint8_t  tail_pad[20]{};                       //      20 B -> 387,520 (378.4375 KiB)
+    };
+    static_assert(sizeof(StageTableV4) == 387520, "StageTableV4 must be exactly 387,520 bytes (378.4375 KiB)");
+    template <typename TabT>
+    static constexpr uint8_t v3_stage_shift_for_type(const TabT& tab, int tid) noexcept {
         const int g = v3_group_of_type(tid);
         if (g == 0) return tab.stage_shift_a;
         if (g == 1) return tab.stage_shift_b;
@@ -270,7 +333,8 @@ public:
         return 0u;
     }
     using StageTable = std::conditional_t<PatternVer == 1, StageTableV1,
-                       std::conditional_t<PatternVer == 2, StageTableV2, StageTableV3>>;
+                       std::conditional_t<PatternVer == 2, StageTableV2,
+                       std::conditional_t<PatternVer == 3, StageTableV3, StageTableV4>>>;
     static_assert(sizeof(StageTable) % 64 == 0, "P2CoreEvalBase::StageTable must be 64-byte aligned");
     static_assert(sizeof(StageTable) < 960 * 1024, "P2CoreEvalBase::StageTable must fit in 960 KiB (< 1 MiB L2)");
 
@@ -550,15 +614,15 @@ public:
         }
 
         bool has_folded_fm16() const noexcept {
-            return PatternVer == 3 && !fm_table.empty() && fm_table[0].enabled != 0u;
+            return PatternVer >= 3 && !fm_table.empty() && fm_table[0].enabled != 0u;
         }
 
         bool has_dual_screlu() const noexcept {
-            return PatternVer == 3 && !ds_table.empty() && ds_table[0].enabled != 0u;
+            return PatternVer >= 3 && !ds_table.empty() && ds_table[0].enabled != 0u;
         }
 
         bool has_folded_fm8() const noexcept {
-            return PatternVer == 3 && !fm_table8.empty() && fm_table8[0].enabled != 0u;
+            return PatternVer >= 3 && !fm_table8.empty() && fm_table8[0].enabled != 0u;
         }
 
         bool has_folded_fm() const noexcept {
@@ -669,7 +733,7 @@ public:
                     auto& tab = stages[static_cast<size_t>(st)];
                     std::vector<int64_t> w_sum(sc, 0);
                     std::vector<uint32_t> w_cnt(sc, 0);
-                    if constexpr (PatternVer == 3) {
+                    if constexpr (PatternVer >= 3) {
                         if (v3_is_i16_type(tid)) {
                             int16_t* wp = tab.w_i16 + kV3I16Off[static_cast<size_t>(tid)];
                             for (uint32_t s = 0; s < sc; ++s) {
@@ -726,7 +790,7 @@ public:
                     }
                 }
             }
-            if constexpr (PatternVer == 3) {
+            if constexpr (PatternVer >= 3) {
                 static constexpr uint8_t kParityCanon[kParityStates] = {
                     0, 1, 1, 3, 1, 5, 3, 7, 1, 3, 5, 7, 3, 7, 7, 15
                 };
@@ -776,7 +840,7 @@ public:
             const bool save_fm8     = !save_ds && !save_fm16 && has_folded_fm8();
             const bool save_fm16_v2 = save_fm16 && has_folded_fm16_v2();
             const bool save_fm8_v2  = save_fm8 && has_folded_fm8_v2();
-            if constexpr (PatternVer == 3) {
+            if constexpr (PatternVer >= 3) {
                 if (save_ds) {
                     payload += sizeof(DualScreluTable);
                     csum = p2core_fnv1a64_update(csum, ds_table.data(), sizeof(DualScreluTable));
@@ -805,7 +869,7 @@ public:
             hdr.var_states       = static_cast<uint32_t>(kVarStates);
             hdr.payload_bytes    = payload;
             hdr.checksum_fnv1a64 = csum;
-            if constexpr (PatternVer == 3) {
+            if constexpr (PatternVer >= 3) {
                 hdr.reserved[0] |= kV3FlagStageShifts;
                 if (save_ds)        hdr.reserved[0] |= kV3FlagDualScrelu;
                 else if (save_fm16) hdr.reserved[0] |= kV3FlagFoldedFm;
@@ -825,7 +889,7 @@ public:
             if constexpr (PatternVer >= 2) {
                 ok = ok && (std::fwrite(var_stages.data(), sizeof(VarStageTable), static_cast<size_t>(n_stages), fp.get()) == static_cast<size_t>(n_stages));
             }
-            if constexpr (PatternVer == 3) {
+            if constexpr (PatternVer >= 3) {
                 if (save_ds) {
                     ok = ok && (std::fwrite(ds_table.data(), sizeof(DualScreluTable), 1, fp.get()) == 1);
                 } else if (save_fm16) {
@@ -863,10 +927,10 @@ public:
                 hdr.var_states != static_cast<uint32_t>(kVarStates)) {
                 return false;
             }
-            const bool has_fm16  = (PatternVer == 3) && ((hdr.reserved[0] & kV3FlagFoldedFm) != 0u);
-            const bool has_fm8   = (PatternVer == 3) && ((hdr.reserved[0] & kV3FlagFoldedFm8) != 0u);
-            const bool has_fm_v2 = (PatternVer == 3) && ((hdr.reserved[0] & kV3FlagFoldedFmV2) != 0u);
-            const bool has_ds    = (PatternVer == 3) && ((hdr.reserved[0] & kV3FlagDualScrelu) != 0u);
+            const bool has_fm16  = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagFoldedFm) != 0u);
+            const bool has_fm8   = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagFoldedFm8) != 0u);
+            const bool has_fm_v2 = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagFoldedFmV2) != 0u);
+            const bool has_ds    = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScrelu) != 0u);
             if (has_fm16 && has_fm8) return false;
             if (has_fm_v2 && !has_fm16 && !has_fm8) return false;
             if (has_ds && (has_fm16 || has_fm8 || has_fm_v2)) return false;
@@ -875,7 +939,7 @@ public:
             if constexpr (PatternVer >= 2) {
                 expected_payload += static_cast<uint64_t>(hdr.num_stages) * sizeof(VarStageTable);
             }
-            if constexpr (PatternVer == 3) {
+            if constexpr (PatternVer >= 3) {
                 if (has_ds) {
                     expected_payload += sizeof(DualScreluTable);
                 } else if (has_fm16) {
@@ -908,7 +972,7 @@ public:
                 HugePageBuffer<FoldedFmV2Head> tmp_v2_16;
                 HugePageBuffer<FoldedFmV2Head8> tmp_v2_8;
                 HugePageBuffer<DualScreluTable> tmp_ds;
-                if constexpr (PatternVer == 3) {
+                if constexpr (PatternVer >= 3) {
                     if (has_ds) {
                         tmp_ds.resize(1);
                         if (std::fread(tmp_ds.data(), sizeof(DualScreluTable), 1, fp.get()) != 1) {
@@ -945,7 +1009,7 @@ public:
                 }
                 fp.reset();
                 if (csum != hdr.checksum_fnv1a64) return false;
-                if constexpr (PatternVer == 3) {
+                if constexpr (PatternVer >= 3) {
                     if ((hdr.reserved[0] & kV3FlagStageShifts) == 0u) {
                         for (size_t st = 0; st < static_cast<size_t>(hdr.num_stages); ++st) {
                             tmp[st].stage_shift_a = 7u;
@@ -1138,7 +1202,7 @@ public:
           num_stages_(static_cast<int>(weights_->stages.size())),
           use_nl_head_(use_nl_head),
           use_sigma_(use_sigma) {
-        if constexpr (PatternVer == 3) {
+        if constexpr (PatternVer >= 3) {
             const int ns = std::min(num_stages_, kMaxStages);
             for (int st = 0; st < ns; ++st) {
                 const auto& tab = weights_->stages[static_cast<size_t>(st)];
@@ -1483,11 +1547,19 @@ public:
         auto add_vec = [&](const int8_t* ptr) noexcept {
             for (int f = 0; f < Rank; ++f) S[f] = static_cast<int16_t>(S[f] + ptr[f]);
         };
-        for (int p = 0;  p < 4;  ++p) add_vec(fm.v_pat[0][fast_mod_6561(eff[p])]);
-        for (int p = 12; p < 16; ++p) add_vec(fm.v_pat[1][fast_mod_6561(eff[p])]);
-        for (int p = 32; p < 36; ++p) add_vec(fm.v_pat[2][fast_mod_6561(eff[p])]);
-        for (int p = 44; p < 46; ++p) add_vec(fm.v_pat[3][fast_mod_6561(eff[p])]);
-        for (int p = 46; p < 48; ++p) add_vec(fm.v_pat[4][eff[p]]);
+        if constexpr (PatternVer == 4) {
+            for (int p = 0;  p < 4;  ++p) add_vec(fm.v_pat[0][fast_mod_6561(eff[p])]);
+            for (int p = 4;  p < 8;  ++p) add_vec(fm.v_pat[1][fast_mod_6561(eff[p])]);
+            for (int p = 20; p < 24; ++p) add_vec(fm.v_pat[2][fast_mod_6561(eff[p])]);
+            for (int p = 32; p < 34; ++p) add_vec(fm.v_pat[3][eff[p]]);
+            for (int p = 34; p < 36; ++p) add_vec(fm.v_pat[4][eff[p]]);
+        } else {
+            for (int p = 0;  p < 4;  ++p) add_vec(fm.v_pat[0][fast_mod_6561(eff[p])]);
+            for (int p = 12; p < 16; ++p) add_vec(fm.v_pat[1][fast_mod_6561(eff[p])]);
+            for (int p = 32; p < 36; ++p) add_vec(fm.v_pat[2][fast_mod_6561(eff[p])]);
+            for (int p = 44; p < 46; ++p) add_vec(fm.v_pat[3][fast_mod_6561(eff[p])]);
+            for (int p = 46; p < 48; ++p) add_vec(fm.v_pat[4][eff[p]]);
+        }
         add_vec(fm.v_surplus[disc_p]);
         add_vec(fm.v_parity[pmask]);
         add_vec(fm.v_potmob[pot_idx]);
@@ -1537,11 +1609,19 @@ public:
         auto add_vec = [&](const int8_t* ptr) noexcept {
             for (int f = 0; f < 16; ++f) S[f] = static_cast<int16_t>(S[f] + ptr[f]);
         };
-        for (int p = 0;  p < 4;  ++p) add_vec(ds.v_pat[0][fast_mod_6561(eff[p])]);
-        for (int p = 12; p < 16; ++p) add_vec(ds.v_pat[1][fast_mod_6561(eff[p])]);
-        for (int p = 32; p < 36; ++p) add_vec(ds.v_pat[2][fast_mod_6561(eff[p])]);
-        for (int p = 44; p < 46; ++p) add_vec(ds.v_pat[3][fast_mod_6561(eff[p])]);
-        for (int p = 46; p < 48; ++p) add_vec(ds.v_pat[4][eff[p]]);
+        if constexpr (PatternVer == 4) {
+            for (int p = 0;  p < 4;  ++p) add_vec(ds.v_pat[0][fast_mod_6561(eff[p])]);
+            for (int p = 4;  p < 8;  ++p) add_vec(ds.v_pat[1][fast_mod_6561(eff[p])]);
+            for (int p = 20; p < 24; ++p) add_vec(ds.v_pat[2][fast_mod_6561(eff[p])]);
+            for (int p = 32; p < 34; ++p) add_vec(ds.v_pat[3][eff[p]]);
+            for (int p = 34; p < 36; ++p) add_vec(ds.v_pat[4][eff[p]]);
+        } else {
+            for (int p = 0;  p < 4;  ++p) add_vec(ds.v_pat[0][fast_mod_6561(eff[p])]);
+            for (int p = 12; p < 16; ++p) add_vec(ds.v_pat[1][fast_mod_6561(eff[p])]);
+            for (int p = 32; p < 36; ++p) add_vec(ds.v_pat[2][fast_mod_6561(eff[p])]);
+            for (int p = 44; p < 46; ++p) add_vec(ds.v_pat[3][fast_mod_6561(eff[p])]);
+            for (int p = 46; p < 48; ++p) add_vec(ds.v_pat[4][eff[p]]);
+        }
         add_vec(ds.v_surplus[disc_p]);
         add_vec(ds.v_parity[pmask]);
         add_vec(ds.v_potmob[pot_idx]);
@@ -1792,7 +1872,7 @@ public:
             ? static_cast<uint8_t>(st.parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)])
             : 0u;
         int16_t sc;
-        if constexpr (PatternVer == 3) {
+        if constexpr (PatternVer >= 3) {
             if (use_fg) {
                 bool lazy_hit = false;
                 sc = eval_score_from_regs_lazy(child_ply, v, child_disc_p, child_disc_o, cP, cO, child_pmask,
@@ -1818,7 +1898,7 @@ public:
             ? static_cast<uint8_t>(st.parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)])
             : 0u;
         int16_t sc;
-        if constexpr (PatternVer == 3) {
+        if constexpr (PatternVer >= 3) {
             if (use_fg) {
                 bool lazy_hit = false;
                 sc = eval_score_from_eff_lazy(child_ply, eff, child_disc_p, child_disc_o, cP, cO, child_pmask,
@@ -1929,7 +2009,7 @@ public:
     // Phase E35-A: Two-stage Lazy-NL Static-MPC evaluation from prepared d=2 state (NEON == Scalar bit-exact)
     int16_t eval_score_from_d2_state_lazy(int ply, const PreInvertedState& d2_st,
                                           int cut_lo, int cut_hi, int fg_margin) const noexcept {
-        if constexpr (PatternVer == 3) {
+        if constexpr (PatternVer >= 3) {
             const bool use_ds   = use_nl_head_ && weights_->has_dual_screlu();
             const bool use_fm8  = use_nl_head_ && !use_ds && weights_->has_folded_fm8();
             const bool use_fm16 = use_nl_head_ && !use_ds && !use_fm8 && weights_->has_folded_fm16();
@@ -2112,7 +2192,7 @@ public:
         const auto&   tab    = weights_->stages[static_cast<size_t>(stage_idx(ply))];
 
         int16_t sc = 0;
-        if constexpr (PatternVer == 3) {
+        if constexpr (PatternVer >= 3) {
             int32_t total_q3 = v3_linear_q3_from_eff(tab, eff, disc_p);
             uint8_t pot_idx = 32u, stab_idx = 16u;
             compute_pot_and_estab_idx_scalar(P, O, pot_idx, stab_idx);
@@ -2137,8 +2217,10 @@ public:
                     total_q3 += eval_folded_fm_q3_from_eff(
                         weights_->fm_table[0], stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx,
                         weights_->fm_v2_ptr16());
-                } else if (tab.qb_enabled) {
-                    total_q3 += eval_quad_bilinear_q3(tab, eff, pmask, disc_p, disc_o);
+                } else if constexpr (kHasQuadBilinear) {
+                    if (tab.qb_enabled) {
+                        total_q3 += eval_quad_bilinear_q3(tab, eff, pmask, disc_p, disc_o);
+                    }
                 }
             }
             sc = static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
@@ -2206,7 +2288,7 @@ public:
                                         uint64_t mP_known,
                                         int alpha, int beta, int margin,
                                         bool& out_lazy_hit) const noexcept {
-        if constexpr (PatternVer == 3) {
+        if constexpr (PatternVer >= 3) {
             if (use_nl_head_) {
                 const EvalFrame& cur = stack_[sp_];
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -2626,7 +2708,8 @@ private:
         return asr32<4>(nl_q3 + 8);
     }
 
-    static inline int32_t v3_linear_q3_from_regs(const StageTableV3& tab,
+    template <typename TabT>
+    static inline int32_t v3_linear_q3_from_regs(const TabT& tab,
                                                  const uint16x8_t v[kNumNeonRegs],
                                                  uint8_t disc_p) noexcept {
         const int8_t*  w8  = tab.w_i8;
@@ -2636,46 +2719,72 @@ private:
         const uint64x2_t q2 = vreinterpretq_u64_u16(v[2]);
         const uint64x2_t q3 = vreinterpretq_u64_u16(v[3]);
         const uint64x2_t q4 = vreinterpretq_u64_u16(v[4]);
-        const uint64x2_t q5 = vreinterpretq_u64_u16(v[5]);
-        const uint64x2_t q6 = vreinterpretq_u64_u16(v[6]);
-        const uint64x2_t q7 = vreinterpretq_u64_u16(v[7]);
 
-        // Group A types: 0, 1, 3, 4 (8 insts), 14 -> shift << tab.stage_shift_a to Q3
-        const int32_t s8_0  = sum4_same_type_i8(w8 + kV3I8Off[0],  vgetq_lane_u64(q0, 0))
-                            + sum4_same_type_i8(w8 + kV3I8Off[1],  vgetq_lane_u64(q0, 1));
-        const int32_t s8_1  = sum4_same_type_i8(w8 + kV3I8Off[3],  vgetq_lane_u64(q1, 1))
-                            + sum4_same_type_i8(w8 + kV3I8Off[14], vgetq_lane_u64(q7, 0));
-        const int32_t s8_2  = sum4_same_type_i8(w8 + kV3I8Off[4],  vgetq_lane_u64(q2, 0))
-                            + sum4_same_type_i8(w8 + kV3I8Off[4],  vgetq_lane_u64(q2, 1));
-        const int32_t sum_i8_a = s8_0 + s8_1 + s8_2;
+        if constexpr (PatternVer == 4) {
+            // Group A: T0 (4), T1 (4), T2 (8) -> 16 insts
+            const int32_t sum_i8_a =
+                  sum4_same_type_i8(w8 + kV3I8Off[0], vgetq_lane_u64(q0, 0))
+                + sum4_same_type_i8(w8 + kV3I8Off[1], vgetq_lane_u64(q0, 1))
+                + sum4_same_type_i8(w8 + kV3I8Off[2], vgetq_lane_u64(q1, 0))
+                + sum4_same_type_i8(w8 + kV3I8Off[2], vgetq_lane_u64(q1, 1));
+            // Group B: T3 (4)
+            const int32_t sum_i8_b = sum4_same_type_i8(w8 + kV3I8Off[3], vgetq_lane_u64(q2, 0));
+            // Group C: T4 (4)
+            const int32_t sum_i8_c = sum4_same_type_i8(w8 + kV3I8Off[4], vgetq_lane_u64(q2, 1));
+            // int16: T5 (4), T6 (4), T7 (2), T8 (2), T9 (4) -> 16 insts
+            const uint64_t q4_lo = vgetq_lane_u64(q4, 0);
+            const int32_t sum_i16 =
+                  sum4_same_type(w16 + kV3I16Off[5], vgetq_lane_u64(q3, 0))
+                + sum4_same_type(w16 + kV3I16Off[6], vgetq_lane_u64(q3, 1))
+                + sum4_split22(w16 + kV3I16Off[7], w16 + kV3I16Off[8], q4_lo)
+                + sum4_same_type(w16 + kV3I16Off[9], vgetq_lane_u64(q4, 1));
+            return tab.linear_bias + sum_i16
+                 + static_cast<int32_t>(static_cast<uint32_t>(sum_i8_a) << tab.stage_shift_a)
+                 + static_cast<int32_t>(static_cast<uint32_t>(sum_i8_b) << tab.stage_shift_b)
+                 + static_cast<int32_t>(static_cast<uint32_t>(sum_i8_c) << tab.stage_shift_c)
+                 + static_cast<int32_t>(tab.surplus[disc_p]);
+        } else {
+            const uint64x2_t q5 = vreinterpretq_u64_u16(v[5]);
+            const uint64x2_t q6 = vreinterpretq_u64_u16(v[6]);
+            const uint64x2_t q7 = vreinterpretq_u64_u16(v[7]);
 
-        // Group B types: 2, 5 -> shift << tab.stage_shift_b to Q3
-        // Group C types: 6, 7, 8, 9, 10 (2 insts), 15 -> shift << tab.stage_shift_c to Q3
-        const uint64_t q5_hi = vgetq_lane_u64(q5, 1);
-        const int32_t s16_0 = sum4_same_type_i8(w8 + kV3I8Off[2],  vgetq_lane_u64(q1, 0))
-                            + sum4_same_type_i8(w8 + kV3I8Off[5],  vgetq_lane_u64(q3, 0));
-        const int32_t s16_1 = sum4_same_type_i8(w8 + kV3I8Off[6],  vgetq_lane_u64(q3, 1))
-                            + sum4_same_type_i8(w8 + kV3I8Off[7],  vgetq_lane_u64(q4, 0));
-        const int32_t s16_2 = sum4_same_type_i8(w8 + kV3I8Off[8],  vgetq_lane_u64(q4, 1))
-                            + sum4_same_type_i8(w8 + kV3I8Off[9],  vgetq_lane_u64(q5, 0));
-        const int32_t s16_3 = sum4_same_type_i8(w8 + kV3I8Off[15], vgetq_lane_u64(q7, 1))
-                            + static_cast<int32_t>(w8[kV3I8Off[10] + static_cast<uint16_t>(q5_hi)])
-                            + static_cast<int32_t>(w8[kV3I8Off[10] + static_cast<uint16_t>(q5_hi >> 16)]);
-        const int32_t sum_i8_b = s16_0;
-        const int32_t sum_i8_c = s16_1 + s16_2 + s16_3;
+            // Group A types: 0, 1, 3, 4 (8 insts), 14 -> shift << tab.stage_shift_a to Q3
+            const int32_t s8_0  = sum4_same_type_i8(w8 + kV3I8Off[0],  vgetq_lane_u64(q0, 0))
+                                + sum4_same_type_i8(w8 + kV3I8Off[1],  vgetq_lane_u64(q0, 1));
+            const int32_t s8_1  = sum4_same_type_i8(w8 + kV3I8Off[3],  vgetq_lane_u64(q1, 1))
+                                + sum4_same_type_i8(w8 + kV3I8Off[14], vgetq_lane_u64(q7, 0));
+            const int32_t s8_2  = sum4_same_type_i8(w8 + kV3I8Off[4],  vgetq_lane_u64(q2, 0))
+                                + sum4_same_type_i8(w8 + kV3I8Off[4],  vgetq_lane_u64(q2, 1));
+            const int32_t sum_i8_a = s8_0 + s8_1 + s8_2;
 
-        // Scale 1024/disc (int16) types: 11 (2 insts), 12 (4 insts), 13 (4 insts)
-        const int32_t sum_i16 =
-              static_cast<int32_t>(w16[kV3I16Off[11] + static_cast<uint16_t>(q5_hi >> 32)])
-            + static_cast<int32_t>(w16[kV3I16Off[11] + static_cast<uint16_t>(q5_hi >> 48)])
-            + sum4_same_type(w16 + kV3I16Off[12], vgetq_lane_u64(q6, 0))
-            + sum4_same_type(w16 + kV3I16Off[13], vgetq_lane_u64(q6, 1));
+            // Group B types: 2, 5 -> shift << tab.stage_shift_b to Q3
+            // Group C types: 6, 7, 8, 9, 10 (2 insts), 15 -> shift << tab.stage_shift_c to Q3
+            const uint64_t q5_hi = vgetq_lane_u64(q5, 1);
+            const int32_t s16_0 = sum4_same_type_i8(w8 + kV3I8Off[2],  vgetq_lane_u64(q1, 0))
+                                + sum4_same_type_i8(w8 + kV3I8Off[5],  vgetq_lane_u64(q3, 0));
+            const int32_t s16_1 = sum4_same_type_i8(w8 + kV3I8Off[6],  vgetq_lane_u64(q3, 1))
+                                + sum4_same_type_i8(w8 + kV3I8Off[7],  vgetq_lane_u64(q4, 0));
+            const int32_t s16_2 = sum4_same_type_i8(w8 + kV3I8Off[8],  vgetq_lane_u64(q4, 1))
+                                + sum4_same_type_i8(w8 + kV3I8Off[9],  vgetq_lane_u64(q5, 0));
+            const int32_t s16_3 = sum4_same_type_i8(w8 + kV3I8Off[15], vgetq_lane_u64(q7, 1))
+                                + static_cast<int32_t>(w8[kV3I8Off[10] + static_cast<uint16_t>(q5_hi)])
+                                + static_cast<int32_t>(w8[kV3I8Off[10] + static_cast<uint16_t>(q5_hi >> 16)]);
+            const int32_t sum_i8_b = s16_0;
+            const int32_t sum_i8_c = s16_1 + s16_2 + s16_3;
 
-        return tab.linear_bias + sum_i16
-             + static_cast<int32_t>(static_cast<uint32_t>(sum_i8_a) << tab.stage_shift_a)
-             + static_cast<int32_t>(static_cast<uint32_t>(sum_i8_b) << tab.stage_shift_b)
-             + static_cast<int32_t>(static_cast<uint32_t>(sum_i8_c) << tab.stage_shift_c)
-             + static_cast<int32_t>(tab.surplus[disc_p]);
+            // Scale 1024/disc (int16) types: 11 (2 insts), 12 (4 insts), 13 (4 insts)
+            const int32_t sum_i16 =
+                  static_cast<int32_t>(w16[kV3I16Off[11] + static_cast<uint16_t>(q5_hi >> 32)])
+                + static_cast<int32_t>(w16[kV3I16Off[11] + static_cast<uint16_t>(q5_hi >> 48)])
+                + sum4_same_type(w16 + kV3I16Off[12], vgetq_lane_u64(q6, 0))
+                + sum4_same_type(w16 + kV3I16Off[13], vgetq_lane_u64(q6, 1));
+
+            return tab.linear_bias + sum_i16
+                 + static_cast<int32_t>(static_cast<uint32_t>(sum_i8_a) << tab.stage_shift_a)
+                 + static_cast<int32_t>(static_cast<uint32_t>(sum_i8_b) << tab.stage_shift_b)
+                 + static_cast<int32_t>(static_cast<uint32_t>(sum_i8_c) << tab.stage_shift_c)
+                 + static_cast<int32_t>(tab.surplus[disc_p]);
+        }
     }
 
     static inline int32_t v3_linear_and_qb_q3_from_regs(const StageTableV3& tab,
@@ -2841,27 +2950,51 @@ private:
                                                        uint8_t stab_idx,
                                                        const FoldedFmV2Head* v2 = nullptr) noexcept {
         if (fm.stage_enabled[st] == 0u) return 0;
-        const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
-        const uint64_t q1_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[1]), 1);
-        const uint64_t q4_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 0);
-        const uint64_t q5_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[5]), 1);
-
-        const int8_t* p0  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))];
-        const int8_t* p1  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))];
-        const int8_t* p2  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))];
-        const int8_t* p3  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))];
-        const int8_t* p4  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi))];
-        const int8_t* p5  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 16))];
-        const int8_t* p6  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 32))];
-        const int8_t* p7  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 48))];
-        const int8_t* p8  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo))];
-        const int8_t* p9  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 16))];
-        const int8_t* p10 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 32))];
-        const int8_t* p11 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 48))];
-        const int8_t* p12 = fm.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi))];
-        const int8_t* p13 = fm.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi >> 16))];
-        const int8_t* p14 = fm.v_pat[4][static_cast<uint16_t>(q5_hi >> 32)];
-        const int8_t* p15 = fm.v_pat[4][static_cast<uint16_t>(q5_hi >> 48)];
+        const int8_t *p0, *p1, *p2, *p3, *p4, *p5, *p6, *p7;
+        const int8_t *p8, *p9, *p10, *p11, *p12, *p13, *p14, *p15;
+        if constexpr (PatternVer == 4) {
+            const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
+            const uint64_t q0_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 1);
+            const uint64_t q2_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[2]), 1);
+            const uint64_t q4_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 0);
+            p0  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))];
+            p1  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))];
+            p2  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))];
+            p3  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))];
+            p4  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q0_hi))];
+            p5  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q0_hi >> 16))];
+            p6  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q0_hi >> 32))];
+            p7  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q0_hi >> 48))];
+            p8  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q2_hi))];
+            p9  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q2_hi >> 16))];
+            p10 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q2_hi >> 32))];
+            p11 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q2_hi >> 48))];
+            p12 = fm.v_pat[3][static_cast<uint16_t>(q4_lo)];
+            p13 = fm.v_pat[3][static_cast<uint16_t>(q4_lo >> 16)];
+            p14 = fm.v_pat[4][static_cast<uint16_t>(q4_lo >> 32)];
+            p15 = fm.v_pat[4][static_cast<uint16_t>(q4_lo >> 48)];
+        } else {
+            const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
+            const uint64_t q1_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[1]), 1);
+            const uint64_t q4_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 0);
+            const uint64_t q5_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[5]), 1);
+            p0  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))];
+            p1  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))];
+            p2  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))];
+            p3  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))];
+            p4  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi))];
+            p5  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 16))];
+            p6  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 32))];
+            p7  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 48))];
+            p8  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo))];
+            p9  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 16))];
+            p10 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 32))];
+            p11 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 48))];
+            p12 = fm.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi))];
+            p13 = fm.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi >> 16))];
+            p14 = fm.v_pat[4][static_cast<uint16_t>(q5_hi >> 32)];
+            p15 = fm.v_pat[4][static_cast<uint16_t>(q5_hi >> 48)];
+        }
 
         __builtin_prefetch(p8,  0, 1);
         __builtin_prefetch(p9,  0, 1);
@@ -2944,27 +3077,51 @@ private:
                                                        uint8_t stab_idx,
                                                        const FoldedFmV2Head8* v2 = nullptr) noexcept {
         if (fm.stage_enabled[st] == 0u) return 0;
-        const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
-        const uint64_t q1_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[1]), 1);
-        const uint64_t q4_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 0);
-        const uint64_t q5_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[5]), 1);
-
-        const int8_t* p0  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))];
-        const int8_t* p1  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))];
-        const int8_t* p2  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))];
-        const int8_t* p3  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))];
-        const int8_t* p4  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi))];
-        const int8_t* p5  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 16))];
-        const int8_t* p6  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 32))];
-        const int8_t* p7  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 48))];
-        const int8_t* p8  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo))];
-        const int8_t* p9  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 16))];
-        const int8_t* p10 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 32))];
-        const int8_t* p11 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 48))];
-        const int8_t* p12 = fm.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi))];
-        const int8_t* p13 = fm.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi >> 16))];
-        const int8_t* p14 = fm.v_pat[4][static_cast<uint16_t>(q5_hi >> 32)];
-        const int8_t* p15 = fm.v_pat[4][static_cast<uint16_t>(q5_hi >> 48)];
+        const int8_t *p0, *p1, *p2, *p3, *p4, *p5, *p6, *p7;
+        const int8_t *p8, *p9, *p10, *p11, *p12, *p13, *p14, *p15;
+        if constexpr (PatternVer == 4) {
+            const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
+            const uint64_t q0_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 1);
+            const uint64_t q2_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[2]), 1);
+            const uint64_t q4_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 0);
+            p0  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))];
+            p1  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))];
+            p2  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))];
+            p3  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))];
+            p4  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q0_hi))];
+            p5  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q0_hi >> 16))];
+            p6  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q0_hi >> 32))];
+            p7  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q0_hi >> 48))];
+            p8  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q2_hi))];
+            p9  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q2_hi >> 16))];
+            p10 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q2_hi >> 32))];
+            p11 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q2_hi >> 48))];
+            p12 = fm.v_pat[3][static_cast<uint16_t>(q4_lo)];
+            p13 = fm.v_pat[3][static_cast<uint16_t>(q4_lo >> 16)];
+            p14 = fm.v_pat[4][static_cast<uint16_t>(q4_lo >> 32)];
+            p15 = fm.v_pat[4][static_cast<uint16_t>(q4_lo >> 48)];
+        } else {
+            const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
+            const uint64_t q1_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[1]), 1);
+            const uint64_t q4_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 0);
+            const uint64_t q5_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[5]), 1);
+            p0  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))];
+            p1  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))];
+            p2  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))];
+            p3  = fm.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))];
+            p4  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi))];
+            p5  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 16))];
+            p6  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 32))];
+            p7  = fm.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 48))];
+            p8  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo))];
+            p9  = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 16))];
+            p10 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 32))];
+            p11 = fm.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 48))];
+            p12 = fm.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi))];
+            p13 = fm.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi >> 16))];
+            p14 = fm.v_pat[4][static_cast<uint16_t>(q5_hi >> 32)];
+            p15 = fm.v_pat[4][static_cast<uint16_t>(q5_hi >> 48)];
+        }
 
         __builtin_prefetch(p8,  0, 1);
         __builtin_prefetch(p9,  0, 1);
@@ -3024,27 +3181,51 @@ private:
                                                         uint8_t opp_mob = 0u) noexcept {
         if (ds.stage_enabled[st] == 0u) return 0;
         const auto& sd = ds.stages[st];
-        const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
-        const uint64_t q1_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[1]), 1);
-        const uint64_t q4_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 0);
-        const uint64_t q5_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[5]), 1);
-
-        const int8_t* p0  = ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))];
-        const int8_t* p1  = ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))];
-        const int8_t* p2  = ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))];
-        const int8_t* p3  = ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))];
-        const int8_t* p4  = ds.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi))];
-        const int8_t* p5  = ds.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 16))];
-        const int8_t* p6  = ds.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 32))];
-        const int8_t* p7  = ds.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 48))];
-        const int8_t* p8  = ds.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo))];
-        const int8_t* p9  = ds.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 16))];
-        const int8_t* p10 = ds.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 32))];
-        const int8_t* p11 = ds.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 48))];
-        const int8_t* p12 = ds.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi))];
-        const int8_t* p13 = ds.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi >> 16))];
-        const int8_t* p14 = ds.v_pat[4][static_cast<uint16_t>(q5_hi >> 32)];
-        const int8_t* p15 = ds.v_pat[4][static_cast<uint16_t>(q5_hi >> 48)];
+        const int8_t *p0, *p1, *p2, *p3, *p4, *p5, *p6, *p7;
+        const int8_t *p8, *p9, *p10, *p11, *p12, *p13, *p14, *p15;
+        if constexpr (PatternVer == 4) {
+            const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
+            const uint64_t q0_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 1);
+            const uint64_t q2_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[2]), 1);
+            const uint64_t q4_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 0);
+            p0  = ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))];
+            p1  = ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))];
+            p2  = ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))];
+            p3  = ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))];
+            p4  = ds.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q0_hi))];
+            p5  = ds.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q0_hi >> 16))];
+            p6  = ds.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q0_hi >> 32))];
+            p7  = ds.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q0_hi >> 48))];
+            p8  = ds.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q2_hi))];
+            p9  = ds.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q2_hi >> 16))];
+            p10 = ds.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q2_hi >> 32))];
+            p11 = ds.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q2_hi >> 48))];
+            p12 = ds.v_pat[3][static_cast<uint16_t>(q4_lo)];
+            p13 = ds.v_pat[3][static_cast<uint16_t>(q4_lo >> 16)];
+            p14 = ds.v_pat[4][static_cast<uint16_t>(q4_lo >> 32)];
+            p15 = ds.v_pat[4][static_cast<uint16_t>(q4_lo >> 48)];
+        } else {
+            const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
+            const uint64_t q1_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[1]), 1);
+            const uint64_t q4_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 0);
+            const uint64_t q5_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[5]), 1);
+            p0  = ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo))];
+            p1  = ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 16))];
+            p2  = ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 32))];
+            p3  = ds.v_pat[0][fast_mod_6561(static_cast<uint16_t>(q0_lo >> 48))];
+            p4  = ds.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi))];
+            p5  = ds.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 16))];
+            p6  = ds.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 32))];
+            p7  = ds.v_pat[1][fast_mod_6561(static_cast<uint16_t>(q1_hi >> 48))];
+            p8  = ds.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo))];
+            p9  = ds.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 16))];
+            p10 = ds.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 32))];
+            p11 = ds.v_pat[2][fast_mod_6561(static_cast<uint16_t>(q4_lo >> 48))];
+            p12 = ds.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi))];
+            p13 = ds.v_pat[3][fast_mod_6561(static_cast<uint16_t>(q5_hi >> 16))];
+            p14 = ds.v_pat[4][static_cast<uint16_t>(q5_hi >> 32)];
+            p15 = ds.v_pat[4][static_cast<uint16_t>(q5_hi >> 48)];
+        }
 
         __builtin_prefetch(p8,  0, 1);
         __builtin_prefetch(p9,  0, 1);
@@ -3111,7 +3292,7 @@ private:
 
     inline int16_t eval_linear_from_regs(int ply, const uint16x8_t v[kNumNeonRegs], uint8_t disc_p) const noexcept {
         const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
-        if constexpr (PatternVer == 3) {
+        if constexpr (PatternVer >= 3) {
             const int32_t total_q3 = v3_linear_q3_from_regs(tab, v, disc_p);
             return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
         } else {
@@ -3153,14 +3334,20 @@ private:
                                         uint64_t pre_my_moves = ~0ULL) const noexcept {
         const int st_id = stage_idx(ply);
         const auto& tab = weights_->stages[static_cast<size_t>(st_id)];
-        if constexpr (PatternVer == 3) {
+        if constexpr (PatternVer >= 3) {
             const bool use_ds   = use_nl_head_ && weights_->has_dual_screlu();
             const bool use_fm8  = use_nl_head_ && !use_ds && weights_->has_folded_fm8();
             const bool use_fm16 = use_nl_head_ && !use_ds && !use_fm8 && weights_->has_folded_fm16();
             const bool use_fm   = use_ds || use_fm8 || use_fm16;
-            int32_t total_q3 = (use_nl_head_ && !use_fm && tab.qb_enabled)
-                ? v3_linear_and_qb_q3_from_regs(tab, v, pmask, disc_p, disc_o)
-                : v3_linear_q3_from_regs(tab, v, disc_p);
+            int32_t total_q3 = 0;
+            if constexpr (kHasQuadBilinear) {
+                total_q3 = (use_nl_head_ && !use_fm && tab.qb_enabled)
+                    ? v3_linear_and_qb_q3_from_regs(tab, v, pmask, disc_p, disc_o)
+                    : v3_linear_q3_from_regs(tab, v, disc_p);
+            } else {
+                (void)disc_o;
+                total_q3 = v3_linear_q3_from_regs(tab, v, disc_p);
+            }
             if (use_fm) {
                 const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
                 if (use_ds) {
@@ -3254,7 +3441,7 @@ private:
                                              int alpha, int beta, int fg_margin,
                                              bool& out_lazy_hit,
                                              uint64_t pre_my_moves = ~0ULL) const noexcept {
-        if constexpr (PatternVer == 3) {
+        if constexpr (PatternVer >= 3) {
             const bool use_ds   = use_nl_head_ && weights_->has_dual_screlu();
             const bool use_fm8  = use_nl_head_ && !use_ds && weights_->has_folded_fm8();
             const bool use_fm16 = use_nl_head_ && !use_ds && !use_fm8 && weights_->has_folded_fm16();
@@ -3388,7 +3575,8 @@ private:
 #endif
     }
 
-    static inline int32_t v3_linear_q3_from_eff(const StageTableV3& tab,
+    template <typename TabT>
+    static inline int32_t v3_linear_q3_from_eff(const TabT& tab,
                                                 const uint16_t eff[kNumPatterns],
                                                 uint8_t disc_p) noexcept {
         const int8_t*  w8  = tab.w_i8;
@@ -3397,21 +3585,34 @@ private:
         int32_t sum_i8_b = 0;
         int32_t sum_i8_c = 0;
         int32_t sum_i16  = 0;
-        for (int p = 0;  p < 8;  ++p) sum_i8_a += w8[kV3I8Off[p < 4 ? 0 : 1] + eff[p]];
-        for (int p = 8;  p < 12; ++p) sum_i8_b += w8[kV3I8Off[2]  + eff[p]];
-        for (int p = 12; p < 16; ++p) sum_i8_a += w8[kV3I8Off[3]  + eff[p]];
-        for (int p = 16; p < 24; ++p) sum_i8_a += w8[kV3I8Off[4]  + eff[p]];
-        for (int p = 24; p < 28; ++p) sum_i8_b += w8[kV3I8Off[5]  + eff[p]];
-        for (int p = 28; p < 32; ++p) sum_i8_c += w8[kV3I8Off[6]  + eff[p]];
-        for (int p = 32; p < 36; ++p) sum_i8_c += w8[kV3I8Off[7]  + eff[p]];
-        for (int p = 36; p < 40; ++p) sum_i8_c += w8[kV3I8Off[8]  + eff[p]];
-        for (int p = 40; p < 44; ++p) sum_i8_c += w8[kV3I8Off[9]  + eff[p]];
-        for (int p = 44; p < 46; ++p) sum_i8_c += w8[kV3I8Off[10] + eff[p]];
-        for (int p = 46; p < 48; ++p) sum_i16  += w16[kV3I16Off[11] + eff[p]];
-        for (int p = 48; p < 52; ++p) sum_i16  += w16[kV3I16Off[12] + eff[p]];
-        for (int p = 52; p < 56; ++p) sum_i16  += w16[kV3I16Off[13] + eff[p]];
-        for (int p = 56; p < 60; ++p) sum_i8_a += w8[kV3I8Off[14] + eff[p]];
-        for (int p = 60; p < 64; ++p) sum_i8_c += w8[kV3I8Off[15] + eff[p]];
+        if constexpr (PatternVer == 4) {
+            for (int p = 0;  p < 4;  ++p) sum_i8_a += w8[kV3I8Off[0]  + eff[p]];
+            for (int p = 4;  p < 8;  ++p) sum_i8_a += w8[kV3I8Off[1]  + eff[p]];
+            for (int p = 8;  p < 16; ++p) sum_i8_a += w8[kV3I8Off[2]  + eff[p]];
+            for (int p = 16; p < 20; ++p) sum_i8_b += w8[kV3I8Off[3]  + eff[p]];
+            for (int p = 20; p < 24; ++p) sum_i8_c += w8[kV3I8Off[4]  + eff[p]];
+            for (int p = 24; p < 28; ++p) sum_i16  += w16[kV3I16Off[5] + eff[p]];
+            for (int p = 28; p < 32; ++p) sum_i16  += w16[kV3I16Off[6] + eff[p]];
+            for (int p = 32; p < 34; ++p) sum_i16  += w16[kV3I16Off[7] + eff[p]];
+            for (int p = 34; p < 36; ++p) sum_i16  += w16[kV3I16Off[8] + eff[p]];
+            for (int p = 36; p < 40; ++p) sum_i16  += w16[kV3I16Off[9] + eff[p]];
+        } else {
+            for (int p = 0;  p < 8;  ++p) sum_i8_a += w8[kV3I8Off[p < 4 ? 0 : 1] + eff[p]];
+            for (int p = 8;  p < 12; ++p) sum_i8_b += w8[kV3I8Off[2]  + eff[p]];
+            for (int p = 12; p < 16; ++p) sum_i8_a += w8[kV3I8Off[3]  + eff[p]];
+            for (int p = 16; p < 24; ++p) sum_i8_a += w8[kV3I8Off[4]  + eff[p]];
+            for (int p = 24; p < 28; ++p) sum_i8_b += w8[kV3I8Off[5]  + eff[p]];
+            for (int p = 28; p < 32; ++p) sum_i8_c += w8[kV3I8Off[6]  + eff[p]];
+            for (int p = 32; p < 36; ++p) sum_i8_c += w8[kV3I8Off[7]  + eff[p]];
+            for (int p = 36; p < 40; ++p) sum_i8_c += w8[kV3I8Off[8]  + eff[p]];
+            for (int p = 40; p < 44; ++p) sum_i8_c += w8[kV3I8Off[9]  + eff[p]];
+            for (int p = 44; p < 46; ++p) sum_i8_c += w8[kV3I8Off[10] + eff[p]];
+            for (int p = 46; p < 48; ++p) sum_i16  += w16[kV3I16Off[11] + eff[p]];
+            for (int p = 48; p < 52; ++p) sum_i16  += w16[kV3I16Off[12] + eff[p]];
+            for (int p = 52; p < 56; ++p) sum_i16  += w16[kV3I16Off[13] + eff[p]];
+            for (int p = 56; p < 60; ++p) sum_i8_a += w8[kV3I8Off[14] + eff[p]];
+            for (int p = 60; p < 64; ++p) sum_i8_c += w8[kV3I8Off[15] + eff[p]];
+        }
         return tab.linear_bias + sum_i16
              + static_cast<int32_t>(static_cast<uint32_t>(sum_i8_a) << tab.stage_shift_a)
              + static_cast<int32_t>(static_cast<uint32_t>(sum_i8_b) << tab.stage_shift_b)
@@ -3421,7 +3622,7 @@ private:
 
     inline int16_t eval_linear_from_eff(int ply, const uint16_t eff[kNumPatterns], uint8_t disc_p) const noexcept {
         const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
-        if constexpr (PatternVer == 3) {
+        if constexpr (PatternVer >= 3) {
             const int32_t total_q3 = v3_linear_q3_from_eff(tab, eff, disc_p);
             return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
         } else {
@@ -3450,7 +3651,7 @@ private:
                                        uint8_t pmask,
                                        uint64_t pre_my_moves = ~0ULL) const noexcept {
         const auto& tab = weights_->stages[static_cast<size_t>(stage_idx(ply))];
-        if constexpr (PatternVer == 3) {
+        if constexpr (PatternVer >= 3) {
             int32_t total_q3 = v3_linear_q3_from_eff(tab, eff, disc_p);
             uint8_t pot_idx = 32u, stab_idx = 16u;
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -3480,8 +3681,10 @@ private:
                     total_q3 += eval_folded_fm_q3_from_eff(
                         weights_->fm_table[0], stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx,
                         weights_->fm_v2_ptr16());
-                } else if (tab.qb_enabled) {
-                    total_q3 += eval_quad_bilinear_q3(tab, eff, pmask, disc_p, disc_o);
+                } else if constexpr (kHasQuadBilinear) {
+                    if (tab.qb_enabled) {
+                        total_q3 += eval_quad_bilinear_q3(tab, eff, pmask, disc_p, disc_o);
+                    }
                 }
             }
             return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
@@ -3574,7 +3777,7 @@ private:
                                             int alpha, int beta, int fg_margin,
                                             bool& out_lazy_hit,
                                             uint64_t pre_my_moves = ~0ULL) const noexcept {
-        if constexpr (PatternVer == 3) {
+        if constexpr (PatternVer >= 3) {
             const bool use_ds   = use_nl_head_ && weights_->has_dual_screlu();
             const bool use_fm8  = use_nl_head_ && !use_ds && weights_->has_folded_fm8();
             const bool use_fm16 = use_nl_head_ && !use_ds && !use_fm8 && weights_->has_folded_fm16();
@@ -3657,44 +3860,58 @@ private:
 #if defined(__ARM_NEON) || defined(__aarch64__)
     inline uint16_t compute_sigma_from_regs(int ply, const uint16x8_t v[kNumNeonRegs]) const noexcept {
         const uint8_t* vp = weights_->var_ptr(stage_idx(ply));
-        const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
-        const uint64_t q0_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 1);
-        const uint64_t q3_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[3]), 1);
-        const uint64_t q4_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 0);
-        const uint64_t q4_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 1);
-        const uint64_t q5_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[5]), 0);
-        const uint64_t q5_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[5]), 1);
         uint32_t var_sum = 0u;
-        if constexpr (PatternVer == 3) {
-            (void)q3_hi; (void)q4_lo; (void)q4_hi; (void)q5_lo;
-            const uint64_t q6_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[6]), 0);
-            const uint64_t q6_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[6]), 1);
-            var_sum = sum4_same_type_u8(vp + 0u,      q0_lo)
-                    + sum4_same_type_u8(vp + 59049u,  q0_hi)
-                    + static_cast<uint32_t>(vp[118098u + static_cast<uint16_t>(q5_hi >> 32)])
-                    + static_cast<uint32_t>(vp[118098u + static_cast<uint16_t>(q5_hi >> 48)])
-                    + sum4_same_type_u8(vp + 124659u, q6_lo)
-                    + sum4_same_type_u8(vp + 144342u, q6_hi);
-        } else if constexpr (PatternVer == 2) {
-            var_sum = sum4_same_type_u8(vp + 0u,      q0_lo)
-                    + sum4_same_type_u8(vp + 59049u,  q0_hi)
-                    + sum4_same_type_u8(vp + 118098u, q3_hi)
-                    + sum4_same_type_u8(vp + 137781u, q4_lo)
-                    + sum4_same_type_u8(vp + 144342u, q4_hi)
-                    + sum4_same_type_u8(vp + 150903u, q5_lo)
-                    + static_cast<uint32_t>(vp[157464u + static_cast<uint16_t>(q5_hi)])
-                    + static_cast<uint32_t>(vp[157464u + static_cast<uint16_t>(q5_hi >> 16)]);
+        if constexpr (PatternVer == 4) {
+            const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
+            const uint64_t q3_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[3]), 0);
+            const uint64_t q3_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[3]), 1);
+            const uint64_t q4_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 0);
+            const uint64_t q4_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 1);
+            var_sum = sum4_same_type_u8(vp + 0u,     q0_lo)
+                    + sum4_same_type_u8(vp + 59049u, q3_lo)
+                    + sum4_same_type_u8(vp + 65610u, q3_hi)
+                    + static_cast<uint32_t>(vp[72171u + static_cast<uint16_t>(q4_lo >> 32)])
+                    + static_cast<uint32_t>(vp[72171u + static_cast<uint16_t>(q4_lo >> 48)])
+                    + sum4_same_type_u8(vp + 78732u, q4_hi);
         } else {
-            const uint64_t q1_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[1]), 0);
-            var_sum = sum4_same_type_u8(vp + 0u,      q0_lo)
-                    + sum4_same_type_u8(vp + 59049u,  q0_hi)
-                    + sum4_same_type_u8(vp + 118098u, q1_lo)
-                    + sum4_same_type_u8(vp + 137781u, q3_hi)
-                    + sum4_same_type_u8(vp + 157464u, q4_lo)
-                    + sum4_same_type_u8(vp + 164025u, q4_hi)
-                    + sum4_same_type_u8(vp + 170586u, q5_lo)
-                    + static_cast<uint32_t>(vp[177147u + static_cast<uint16_t>(q5_hi)])
-                    + static_cast<uint32_t>(vp[177147u + static_cast<uint16_t>(q5_hi >> 16)]);
+            const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
+            const uint64_t q0_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 1);
+            const uint64_t q3_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[3]), 1);
+            const uint64_t q4_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 0);
+            const uint64_t q4_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 1);
+            const uint64_t q5_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[5]), 0);
+            const uint64_t q5_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[5]), 1);
+            if constexpr (PatternVer == 3) {
+                (void)q3_hi; (void)q4_lo; (void)q4_hi; (void)q5_lo;
+                const uint64_t q6_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[6]), 0);
+                const uint64_t q6_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[6]), 1);
+                var_sum = sum4_same_type_u8(vp + 0u,      q0_lo)
+                        + sum4_same_type_u8(vp + 59049u,  q0_hi)
+                        + static_cast<uint32_t>(vp[118098u + static_cast<uint16_t>(q5_hi >> 32)])
+                        + static_cast<uint32_t>(vp[118098u + static_cast<uint16_t>(q5_hi >> 48)])
+                        + sum4_same_type_u8(vp + 124659u, q6_lo)
+                        + sum4_same_type_u8(vp + 144342u, q6_hi);
+            } else if constexpr (PatternVer == 2) {
+                var_sum = sum4_same_type_u8(vp + 0u,      q0_lo)
+                        + sum4_same_type_u8(vp + 59049u,  q0_hi)
+                        + sum4_same_type_u8(vp + 118098u, q3_hi)
+                        + sum4_same_type_u8(vp + 137781u, q4_lo)
+                        + sum4_same_type_u8(vp + 144342u, q4_hi)
+                        + sum4_same_type_u8(vp + 150903u, q5_lo)
+                        + static_cast<uint32_t>(vp[157464u + static_cast<uint16_t>(q5_hi)])
+                        + static_cast<uint32_t>(vp[157464u + static_cast<uint16_t>(q5_hi >> 16)]);
+            } else {
+                const uint64_t q1_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[1]), 0);
+                var_sum = sum4_same_type_u8(vp + 0u,      q0_lo)
+                        + sum4_same_type_u8(vp + 59049u,  q0_hi)
+                        + sum4_same_type_u8(vp + 118098u, q1_lo)
+                        + sum4_same_type_u8(vp + 137781u, q3_hi)
+                        + sum4_same_type_u8(vp + 157464u, q4_lo)
+                        + sum4_same_type_u8(vp + 164025u, q4_hi)
+                        + sum4_same_type_u8(vp + 170586u, q5_lo)
+                        + static_cast<uint32_t>(vp[177147u + static_cast<uint16_t>(q5_hi)])
+                        + static_cast<uint32_t>(vp[177147u + static_cast<uint16_t>(q5_hi >> 16)]);
+            }
         }
         if (var_sum == 0u) return 0u;
         const uint32_t lut_i = std::clamp<uint32_t>((var_sum + 4u) >> 3, 1u, 255u);
@@ -3723,9 +3940,28 @@ private:
             return static_cast<uint8_t>(r * 8 + col);
         };
 
-        // 16 pattern types ordered strictly by spatial group (8 groups x 8 instances = 64):
-        const std::array<BaseDef, kNumTypes> bases = (PatternVer == 3)
-            ? std::array<BaseDef, kNumTypes>{{
+        // Pattern types ordered strictly by spatial group (v1..v3: 8x8=64, v4: 5x8=40):
+        const std::array<BaseDef, kNumTypes> bases = [&]() constexpr -> std::array<BaseDef, kNumTypes> {
+            if constexpr (PatternVer == 4) {
+                return std::array<BaseDef, kNumTypes>{{
+                    // G0 (8): Edge+2X (4, var) + Corner3x3+Diag (4)
+                    {10, 0, 1, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(0,5),c(0,6),c(0,7),c(1,1),c(1,6)}},
+                    {10, 0, 0, {c(0,0),c(0,1),c(0,2),c(1,0),c(1,1),c(1,2),c(2,0),c(2,1),c(2,2),c(3,3)}},
+                    // G1 (8): Corner2x5 (8)
+                    {10, 1, 0, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(1,0),c(1,1),c(1,2),c(1,3),c(1,4)}},
+                    // G2 (8): Corner10_tri (4) + Line2+2C (4)
+                    {10, 2, 0, {c(0,0),c(0,1),c(0,2),c(0,3),c(1,0),c(1,1),c(1,2),c(2,0),c(2,1),c(3,0)}},
+                    {10, 2, 0, {c(1,0),c(1,1),c(1,2),c(1,3),c(1,4),c(1,5),c(1,6),c(1,7),c(0,1),c(0,6)}},
+                    // G3 (8): Line3 (4, var, i16) + Line4 (4, var, i16)
+                    { 8, 3, 1, {c(2,0),c(2,1),c(2,2),c(2,3),c(2,4),c(2,5),c(2,6),c(2,7),0,0}},
+                    { 8, 3, 1, {c(3,0),c(3,1),c(3,2),c(3,3),c(3,4),c(3,5),c(3,6),c(3,7),0,0}},
+                    // G4 (8): Diag8 (2, i16) + Center2x4 (2, var, i16) + Diag7+2Cnr (4, var, i16)
+                    { 8, 4, 0, {c(0,0),c(1,1),c(2,2),c(3,3),c(4,4),c(5,5),c(6,6),c(7,7),0,0}},
+                    { 8, 4, 1, {c(2,3),c(2,4),c(3,3),c(3,4),c(4,3),c(4,4),c(5,3),c(5,4),0,0}},
+                    { 9, 4, 1, {c(0,1),c(1,2),c(2,3),c(3,4),c(4,5),c(5,6),c(6,7),c(0,0),c(7,7),0}}
+                }};
+            } else if constexpr (PatternVer == 3) {
+                return std::array<BaseDef, kNumTypes>{{
                 // G0 (8): Edge+2X (4, var) + Edge+2C (4, var)
                 {10, 0, 1, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(0,5),c(0,6),c(0,7),c(1,1),c(1,6)}},
                 {10, 0, 1, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(0,5),c(0,6),c(0,7),c(1,2),c(1,5)}},
@@ -3750,8 +3986,9 @@ private:
                 // G7 (8): Edge+2M (4) + MidWedge10 (4)
                 {10, 7, 0, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(0,5),c(0,6),c(0,7),c(1,3),c(1,4)}},
                 {10, 7, 0, {c(1,2),c(1,3),c(1,4),c(1,5),c(2,1),c(2,2),c(2,3),c(2,4),c(2,5),c(2,6)}}
-            }}
-            : std::array<BaseDef, kNumTypes>{{
+                }};
+            } else {
+                return std::array<BaseDef, kNumTypes>{{
                 // Group 0 (8 inst): Edge+2X (4) + Edge+2C (4)
                 {10, 0, 1, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(0,5),c(0,6),c(0,7),c(1,1),c(1,6)}},
                 {10, 0, 1, {c(0,0),c(0,1),c(0,2),c(0,3),c(0,4),c(0,5),c(0,6),c(0,7),c(1,2),c(1,5)}},
@@ -3780,7 +4017,9 @@ private:
                 (PatternVer == 1
                     ? BaseDef{ 4, 7, 0, {c(0,4),c(1,5),c(2,6),c(3,7),0,0,0,0,0,0}}
                     : BaseDef{10, 7, 0, {c(1,2),c(1,3),c(1,4),c(1,5),c(2,1),c(2,2),c(2,3),c(2,4),c(2,5),c(2,6)}})
-            }};
+                }};
+            }
+        }();
 
         uint32_t pow3_arr[11];
         pow3_arr[0] = 1;
@@ -3891,7 +4130,8 @@ private:
         uint64_t cur_P  = 0ULL;
         uint64_t cur_O  = 0ULL;
     };
-    static_assert(sizeof(EvalFrame) == 192, "EvalFrame must remain 192 bytes");
+    static_assert(sizeof(EvalFrame) == ((PatternVer == 4) ? 128 : 192),
+                  "EvalFrame must be 128 bytes (v4) or 192 bytes (v1..v3)");
 
     std::shared_ptr<const Weights> weights_;
     int  num_stages_  = kDefaultStages;
@@ -3906,5 +4146,6 @@ private:
 using P2CoreEval   = P2CoreEvalBase<1>;
 using P2CoreV2Eval = P2CoreEvalBase<2>;
 using P2CoreV3Eval = P2CoreEvalBase<3>;
+using P2CoreV4Eval = P2CoreEvalBase<4>;
 
 } // namespace p2c::eval
