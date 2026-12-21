@@ -3500,6 +3500,7 @@ struct CommonSearchCliOpts {
     bool  fast_move_order        = false;
     bool  midgame_lmr_v2         = false;
     bool  endgame_ladder         = false;
+    bool  eg_wld_first           = false;
     bool  raw_enable_lmr         = false;
     bool  raw_no_lmr             = false;
     bool  disable_lmr            = true;
@@ -3536,6 +3537,7 @@ static CommonSearchCliOpts parse_common_search_cli(const ArgParser& ap,
     o.fast_move_order        = ap.has_flag("--fast-mo");
     o.midgame_lmr_v2         = ap.has_flag("--mid-lmr");
     o.endgame_ladder         = spsa_defaults ? !ap.has_flag("--no-eg-ladder") : ap.has_flag("--eg-ladder");
+    o.eg_wld_first           = ap.has_flag("--eg-wld-first");
     o.raw_enable_lmr         = o.midgame_lmr_v2 || ap.has_flag("--enable-lmr");
     o.raw_no_lmr             = ap.has_flag("--no-lmr");
     o.disable_lmr            = o.raw_no_lmr ? true : !o.raw_enable_lmr;
@@ -3650,6 +3652,8 @@ inline int cmd_arena(const ArgParser& ap) {
     cfg.base_midgame_lmr_v2      = scli.midgame_lmr_v2 || ap.has_flag("--base-mid-lmr");
     cfg.cand_endgame_ladder      = scli.endgame_ladder || ap.has_flag("--cand-eg-ladder");
     cfg.base_endgame_ladder      = scli.endgame_ladder || ap.has_flag("--base-eg-ladder");
+    cfg.cand_eg_wld_first        = scli.eg_wld_first || ap.has_flag("--cand-eg-wld-first");
+    cfg.base_eg_wld_first        = scli.eg_wld_first || ap.has_flag("--base-eg-wld-first");
     cfg.cand_disable_lmr         = (scli.raw_no_lmr || ap.has_flag("--cand-no-lmr")) ? true : !cand_en_lmr;
     cfg.base_disable_lmr         = (scli.raw_no_lmr || ap.has_flag("--base-no-lmr")) ? true : !base_en_lmr;
     cfg.cand_mpc_no_recursive    = scli.mpc_no_recursive || ap.has_flag("--cand-mpc-no-rec");
@@ -3804,6 +3808,7 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.fast_move_order     = scli.fast_move_order;
     cfg.midgame_lmr_v2      = scli.midgame_lmr_v2;
     cfg.endgame_ladder      = scli.endgame_ladder;
+    cfg.eg_wld_first        = scli.eg_wld_first;
     cfg.disable_lmr         = scli.disable_lmr;
     cfg.mpc_no_recursive       = scli.mpc_no_recursive;
     cfg.mid_mpc_recursive      = scli.mid_mpc_recursive;
@@ -4026,6 +4031,7 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
             sc.fast_move_order        = scli.fast_move_order;
             sc.midgame_lmr_v2         = scli.midgame_lmr_v2;
             sc.endgame_ladder         = scli.endgame_ladder;
+            sc.eg_wld_first           = scli.eg_wld_first;
             sc.disable_lmr            = scli.disable_lmr;
             sc.mpc_no_recursive       = scli.mpc_no_recursive;
             sc.mid_mpc_recursive      = scli.mid_mpc_recursive;

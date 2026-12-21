@@ -47,6 +47,8 @@ struct ArenaConfig {
     bool       base_midgame_lmr_v2      = false;
     bool       cand_endgame_ladder      = false;
     bool       base_endgame_ladder      = false;
+    bool       cand_eg_wld_first        = false;
+    bool       base_eg_wld_first        = false;
     bool       cand_disable_lmr         = true;
     bool       base_disable_lmr         = true;
     bool       cand_mpc_no_recursive    = false;
@@ -241,6 +243,7 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
         scfg.fast_move_order       = is_cand ? cfg.cand_fast_move_order : cfg.base_fast_move_order;
         scfg.midgame_lmr_v2        = is_cand ? cfg.cand_midgame_lmr_v2 : cfg.base_midgame_lmr_v2;
         scfg.endgame_ladder        = is_cand ? cfg.cand_endgame_ladder : cfg.base_endgame_ladder;
+        scfg.eg_wld_first          = is_cand ? cfg.cand_eg_wld_first : cfg.base_eg_wld_first;
         scfg.disable_lmr           = is_cand ? cfg.cand_disable_lmr : cfg.base_disable_lmr;
         scfg.mpc_no_recursive      = is_cand ? cfg.cand_mpc_no_recursive : cfg.base_mpc_no_recursive;
         scfg.mid_mpc_recursive      = is_cand ? cfg.cand_mid_mpc_recursive : cfg.base_mid_mpc_recursive;

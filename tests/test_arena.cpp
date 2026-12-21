@@ -4683,6 +4683,224 @@ static void test_phase_e35b_p2core_v4_and_selfplay_fg_mult(const std::vector<Xot
                 static_cast<unsigned long long>(sp_rep.samples_written));
 }
 
+
+static void test_phase_e37a_sel_eg_wld_first(const std::vector<p2c::arena::XotOpening>& openings) {
+    using namespace p2c;
+    using namespace p2c::eval;
+    using namespace p2c::search;
+
+    // Build deterministic P2CoreV3Eval weights + endgame MPC table
+    auto w3 = std::make_shared<P2CoreV3Eval::Weights>(P2CoreV3Eval::kMaxStages);
+    {
+        uint64_t rng = 0xE37A123456789ABCULL;
+        auto next_u64 = [&]() -> uint64_t {
+            uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        for (int st = 0; st < 60; ++st) {
+            auto& tab = w3->stages[static_cast<size_t>(st)];
+            tab.linear_bias = static_cast<int32_t>(static_cast<int64_t>(next_u64() % 257ULL) - 128);
+            for (int i = 0; i < P2CoreV3Eval::kSurplusStates; ++i)
+                tab.surplus[i] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 65ULL) - 32);
+            for (int i = 0; i < P2CoreV3Eval::kParityStates; ++i)
+                tab.parity_lut[i] = static_cast<int16_t>(static_cast<int64_t>(next_u64() % 33ULL) - 16);
+            for (int k = 0; k < 512; ++k) {
+                const uint32_t idx = static_cast<uint32_t>(next_u64() % P2CoreV3Eval::kV3NumI8States);
+                tab.w_i8[idx] = static_cast<int8_t>(static_cast<int64_t>(next_u64() % 33ULL) - 16);
+            }
+        }
+    }
+    const P2CoreV3Eval ev(w3, false, false);
+
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+
+    auto play_to_empties = [&](size_t op_idx, int target_emp, Board& out_b, int& out_ply) -> bool {
+        Board b = openings[op_idx % openings.size()].board;
+        int ply = openings[op_idx % openings.size()].ply;
+        uint64_t r = 0xE37A0001ULL + op_idx * 1315423911ULL;
+        int consec_pass = 0;
+        while (b.empties() > target_emp && consec_pass < 2) {
+            const uint64_t mv = bb::get_moves(b.P, b.O);
+            if (mv == 0ULL) {
+                if (bb::get_moves(b.O, b.P) == 0ULL) return false;
+                b = apply_pass(b);
+                ++consec_pass;
+                continue;
+            }
+            consec_pass = 0;
+            const int cnt = bb::popcount(mv);
+            r ^= r << 13; r ^= r >> 7; r ^= r << 17;
+            const int pick = static_cast<int>(r % static_cast<uint64_t>(cnt));
+            uint64_t tmp = mv;
+            int sq = MOVE_NONE;
+            for (int k = 0; k <= pick; ++k) {
+                sq = bb::ctz(tmp);
+                tmp &= tmp - 1ULL;
+            }
+            b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            ++ply;
+        }
+        if (b.empties() != target_emp || bb::get_moves(b.P, b.O) == 0ULL) return false;
+        out_b = b;
+        out_ply = ply;
+        return true;
+    };
+
+    Board b26{}, b24{}, b20{};
+    int ply26 = 0, ply24 = 0, ply20 = 0;
+    bool ok26 = false, ok24 = false, ok20 = false;
+    for (size_t i = 0; i < openings.size() && (!ok26 || !ok24 || !ok20); ++i) {
+        if (!ok26) ok26 = play_to_empties(i, 26, b26, ply26);
+        if (!ok24) ok24 = play_to_empties(i + 5, 24, b24, ply24);
+        if (!ok20) ok20 = play_to_empties(i + 10, 20, b20, ply20);
+    }
+    CHECK(ok26 && ok24 && ok20);
+
+    // (a) Default backward compatibility: eg_wld_first == false at 26e
+    {
+        SearchConfig cfg{};
+        cfg.max_depth             = 60;
+        cfg.endgame_exact_empties = 18;
+        cfg.endgame_mpc_empties   = 28;
+        cfg.endgame_ladder        = true;
+        cfg.eg_wld_first          = false;
+        cfg.multi_stage_mpc       = true;
+        cfg.mpc_enabled           = true;
+        cfg.num_threads           = 1;
+        cfg.time_limit_ms         = 250;
+        cfg.soft_time_limit_ms    = 120;
+
+        TranspositionTable tt1(8), tt2(8);
+        SearchEngine<P2CoreV3Eval> e1(tt1, &mpc, ev), e2(tt2, &mpc, ev);
+        const auto r26_a = e1.search(b26.P, b26.O, ply26, cfg);
+        const auto r26_b = e2.search(b26.P, b26.O, ply26, cfg);
+        const uint64_t m26 = bb::get_moves(b26.P, b26.O);
+        CHECK(r26_a.best_move >= 0 && r26_a.best_move < 64 && ((m26 >> r26_a.best_move) & 1ULL));
+        CHECK(r26_b.best_move >= 0 && r26_b.best_move < 64 && ((m26 >> r26_b.best_move) & 1ULL));
+        CHECK(r26_a.nodes > 0 && r26_b.nodes > 0);
+    }
+
+    // (b) 26e & 24e WLD-first 1T + 4T Lazy SMP safety
+    {
+        SearchConfig cfg{};
+        cfg.max_depth             = 60;
+        cfg.endgame_exact_empties = 18;
+        cfg.endgame_mpc_empties   = 28;
+        cfg.endgame_ladder        = true;
+        cfg.eg_wld_first          = true;
+        cfg.multi_stage_mpc       = true;
+        cfg.mpc_enabled           = true;
+        cfg.num_threads           = 1;
+        cfg.time_limit_ms         = 250;
+        cfg.soft_time_limit_ms    = 120;
+
+        TranspositionTable tt1(8), tt2(8), tt4(8);
+        SearchEngine<P2CoreV3Eval> e1(tt1, &mpc, ev), e2(tt2, &mpc, ev), e4(tt4, &mpc, ev);
+        const auto r26_1a = e1.search(b26.P, b26.O, ply26, cfg);
+        const auto r26_1b = e2.search(b26.P, b26.O, ply26, cfg);
+        const uint64_t m26 = bb::get_moves(b26.P, b26.O);
+        CHECK(r26_1a.best_move >= 0 && r26_1a.best_move < 64 && ((m26 >> r26_1a.best_move) & 1ULL));
+        CHECK(r26_1b.best_move >= 0 && r26_1b.best_move < 64 && ((m26 >> r26_1b.best_move) & 1ULL));
+        CHECK(r26_1a.score >= -SCORE_MAX && r26_1a.score <= SCORE_MAX);
+        CHECK(r26_1a.nodes > 0 && r26_1b.nodes > 0);
+
+        SearchConfig cfg4 = cfg;
+        cfg4.num_threads = 4;
+        const auto r26_4 = e4.search(b26.P, b26.O, ply26, cfg4);
+        CHECK(r26_4.best_move >= 0 && r26_4.best_move < 64 && ((m26 >> r26_4.best_move) & 1ULL));
+        CHECK(r26_4.score >= -SCORE_MAX && r26_4.score <= SCORE_MAX);
+        CHECK(r26_4.nodes > 0);
+
+        // 24e (includes kLadderStageWld tier) 1T + 4T
+        TranspositionTable tt24_1(8), tt24_4(8);
+        SearchEngine<P2CoreV3Eval> e24_1(tt24_1, &mpc, ev), e24_4(tt24_4, &mpc, ev);
+        const auto r24_1 = e24_1.search(b24.P, b24.O, ply24, cfg);
+        const auto r24_4 = e24_4.search(b24.P, b24.O, ply24, cfg4);
+        const uint64_t m24 = bb::get_moves(b24.P, b24.O);
+        CHECK(r24_1.best_move >= 0 && r24_1.best_move < 64 && ((m24 >> r24_1.best_move) & 1ULL));
+        CHECK(r24_4.best_move >= 0 && r24_4.best_move < 64 && ((m24 >> r24_4.best_move) & 1ULL));
+        CHECK(r24_1.score >= -SCORE_MAX && r24_1.score <= SCORE_MAX);
+        CHECK(r24_4.score >= -SCORE_MAX && r24_4.score <= SCORE_MAX);
+        CHECK(r24_1.nodes > 0 && r24_4.nodes > 0);
+    }
+
+    // (c) 24e winning/losing margin sign consistency + 20e exact_endgame unaffected
+    {
+        SearchConfig cfg{};
+        cfg.max_depth             = 60;
+        cfg.endgame_exact_empties = 18;
+        cfg.endgame_mpc_empties   = 28;
+        cfg.endgame_ladder        = true;
+        cfg.eg_wld_first          = true;
+        cfg.multi_stage_mpc       = true;
+        cfg.mpc_enabled           = true;
+        cfg.num_threads           = 1;
+        cfg.time_limit_ms         = 1200;
+        cfg.soft_time_limit_ms    = 600;
+        cfg.remaining_game_ms     = 3000;
+
+        TranspositionTable tt20(8);
+        SearchEngine<P2CoreV3Eval> e20(tt20, &mpc, ev);
+        const auto r20 = e20.search(b20.P, b20.O, ply20, cfg);
+        const uint64_t m20 = bb::get_moves(b20.P, b20.O);
+        CHECK(r20.best_move >= 0 && r20.best_move < 64 && ((m20 >> r20.best_move) & 1ULL));
+        CHECK(r20.exact_endgame);
+
+        SearchConfig cfg24 = cfg;
+        cfg24.time_limit_ms      = 250;
+        cfg24.soft_time_limit_ms = 120;
+        TranspositionTable tt_w(8);
+        SearchEngine<P2CoreV3Eval> ew(tt_w, &mpc, ev);
+        const auto r24_w = ew.search(b24.P, b24.O, ply24, cfg24);
+        CHECK(r24_w.score >= -SCORE_MAX && r24_w.score <= SCORE_MAX);
+        if (r24_w.score > 0) CHECK(r24_w.score >= 2 * SCORE_UNIT || r24_w.completed_depth < 24);
+        if (r24_w.score < 0) CHECK(r24_w.score <= -2 * SCORE_UNIT || r24_w.completed_depth < 24);
+    }
+
+    // (d) KV roundtrip for "eg_wld_first"
+    {
+        SearchConfig kv_cfg{};
+        CHECK(!kv_cfg.eg_wld_first);
+        double v = -1.0;
+        CHECK(get_search_param_kv(kv_cfg, "eg_wld_first", v) && v == 0.0);
+        CHECK(apply_search_param_kv(kv_cfg, "eg_wld_first", 1.0));
+        CHECK(kv_cfg.eg_wld_first);
+        CHECK(get_search_param_kv(kv_cfg, "eg_wld_first", v) && v == 1.0);
+        CHECK(apply_search_param_kv(kv_cfg, "eg_wld_first", 0.0));
+        CHECK(!kv_cfg.eg_wld_first);
+        CHECK(get_search_param_kv(kv_cfg, "eg_wld_first", v) && v == 0.0);
+    }
+
+    // (e) Arena 2+2 game smoke: cand_eg_wld_first=true vs base_eg_wld_first=false
+    {
+        p2c::arena::ArenaConfig acfg{};
+        acfg.depth                  = 60;
+        acfg.game_time_ms           = 500;
+        acfg.endgame_empties        = 18;
+        acfg.endgame_mpc_empties    = 28;
+        acfg.mpc_enabled            = true;
+        acfg.cand_multi_stage_mpc   = true;
+        acfg.base_multi_stage_mpc   = true;
+        acfg.cand_endgame_ladder    = true;
+        acfg.base_endgame_ladder    = true;
+        acfg.cand_eg_wld_first      = true;
+        acfg.base_eg_wld_first      = false;
+        acfg.num_threads            = 2;
+        acfg.tt_mb                  = 4;
+        acfg.sprt.max_games         = 4;
+
+        const auto ares = p2c::arena::run_xot_arena(ev, &mpc, ev, &mpc, openings, acfg);
+        CHECK(ares.sprt.total_games() == 4);
+        CHECK(ares.total_nodes > 0);
+        std::printf("[PASS] Phase E37-A WLD-first 23..28e scheduler + KV roundtrip + 4-game Arena smoke (games=%d, nodes=%llu)\n",
+                    ares.sprt.total_games(),
+                    static_cast<unsigned long long>(ares.total_nodes));
+    }
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -4732,6 +4950,7 @@ int main() {
     test_phase_e34b_clock_30e_and_arena_overrides(openings);
     test_phase_e35a_midgame_fastpaths(openings);
     test_phase_e35b_p2core_v4_and_selfplay_fg_mult(openings);
+    test_phase_e37a_sel_eg_wld_first(openings);
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;
 }

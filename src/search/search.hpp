@@ -86,6 +86,7 @@ struct SearchConfig {
     bool    mpc_tt_store           = false; // Store MPC cutoff bounds into TT with mpc_lvl tag
     bool    use_ua_mpc             = false; // E26: Uncertainty-Aware dynamic MPC scaling
     float   ua_mpc_strength        = 1.00f; // E26: UA-MPC log-variance strength [0.0, 2.0]
+    bool    eg_wld_first           = false; // E37-A: WLD-first progressive selectivity + bounded margin decider for 23..28e
 };
 
 struct SearchResult {
@@ -311,6 +312,7 @@ inline bool apply_search_param_kv(SearchConfig& cfg, const std::string& key, dou
     if (key == "corr_hist_scale")        { cfg.corr_hist_scale        = static_cast<float>(std::clamp(val, 0.00, 2.00)); return true; }
     if (key == "ua_mpc_strength")        { cfg.ua_mpc_strength        = static_cast<float>(std::clamp(val, 0.00, 2.00)); return true; }
     if (key == "fast_gate_mult")         { cfg.fast_gate_mult         = static_cast<float>(std::clamp(val, 0.25, 3.50)); return true; }
+    if (key == "eg_wld_first")           { cfg.eg_wld_first           = (val >= 0.5); return true; }
     return false;
 }
 
@@ -341,6 +343,7 @@ inline bool get_search_param_kv(const SearchConfig& cfg, const std::string& key,
     if (key == "corr_hist_scale")        { out_val = static_cast<double>(cfg.corr_hist_scale); return true; }
     if (key == "ua_mpc_strength")        { out_val = static_cast<double>(cfg.ua_mpc_strength); return true; }
     if (key == "fast_gate_mult")         { out_val = static_cast<double>(cfg.fast_gate_mult); return true; }
+    if (key == "eg_wld_first")           { out_val = cfg.eg_wld_first ? 1.0 : 0.0; return true; }
     return false;
 }
 
@@ -1702,6 +1705,126 @@ public:
         if (ladder_stages && !best_res.exact_endgame && !stop_flag_.load(std::memory_order_relaxed)) {
             const bool has_eg_mpc = (cfg.mpc_enabled && mpc_ != nullptr &&
                                      mpc_->has_eg_entries() && empties <= MpcTable::kEgMpcMaxEmpties);
+            if (cfg.eg_wld_first && has_eg_mpc && empties >= 23 && empties <= 28) {
+                // E37-A: WLD-first progressive selectivity + bounded margin decider for 23..28e
+                std::vector<uint8_t> wld_tiers;
+                if (empties >= 27) {
+                    wld_tiers = {5, 4, 3, 2};
+                } else if (empties >= 25) {
+                    wld_tiers = {5, 4, 3, 2, 1};
+                } else {
+                    wld_tiers = {5, 3, 2, 1, kLadderStageWld};
+                }
+                auto wld_kappa = [](uint8_t cur_lvl, uint8_t nxt_lvl) constexpr noexcept -> double {
+                    if (cur_lvl == 5 && nxt_lvl == 4) return 1.65;
+                    if (cur_lvl == 4 && nxt_lvl == 3) return 1.95;
+                    if (cur_lvl == 5 && nxt_lvl == 3) return 2.60;
+                    if (cur_lvl == 3 && nxt_lvl == 2) return 2.40;
+                    if (cur_lvl == 2 && nxt_lvl == 1) return 2.30;
+                    if (cur_lvl == 1 && nxt_lvl == kLadderStageWld) return 2.20;
+                    return 2.20;
+                };
+                const double kappa_scale = (cfg.eg_ladder_kappa_scale != 1.0f)
+                    ? static_cast<double>(cfg.eg_ladder_kappa_scale) : 1.0;
+
+                SearchConfig ladder_cfg = cfg;
+                ladder_cfg.endgame_mpc_empties    = std::max(cfg.endgame_mpc_empties, empties);
+                ladder_cfg.multi_stage_mpc        = true;
+                ladder_cfg.endgame_exact_empties  = std::min(cfg.endgame_exact_empties, cfg.endgame_mpc_leaf_exact);
+
+                bool have_wld = false;
+                int cur_wld = 0;
+                int prev_wld = 0;
+                int wld_stable = 0;
+                uint8_t best_proven_lvl = 5;
+
+                shared_in_ladder_.store(true, std::memory_order_relaxed);
+                for (size_t si = 0; si < wld_tiers.size(); ++si) {
+                    if (stop_flag_.load(std::memory_order_relaxed) ||
+                        (has_deadline && std::chrono::steady_clock::now() >= deadline)) {
+                        stop_flag_.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    shared_ladder_stage_.store(static_cast<int>(si), std::memory_order_relaxed);
+                    const uint8_t st_lvl = wld_tiers[si];
+                    const auto st_t0 = std::chrono::steady_clock::now();
+                    int wld_c = 0;
+                    int wld_mv = best_res.best_move;
+                    int wld_sc = best_res.score;
+                    const int guess_disc = have_wld ? (cur_wld * 2) : floor_div128(best_res.score);
+                    const bool ok = probe_sel_eg_wld(
+                        P, O, empties, ply, st_lvl, guess_disc, ladder_cfg,
+                        main_eval, main_ts, wld_c, wld_mv, wld_sc, true
+                    );
+                    if (!ok || stop_flag_.load(std::memory_order_relaxed)) {
+                        // Preserve partial draw-or-better proof if probe 1 succeeded before probe 2 aborted
+                        if (wld_mv >= 0 && wld_mv < 64 && ((root_moves >> wld_mv) & 1ULL) &&
+                            wld_mv != best_res.best_move) {
+                            best_res.best_move = wld_mv;
+                            best_res.score = std::clamp(wld_sc, -SCORE_MAX, SCORE_MAX);
+                        }
+                        break;
+                    }
+                    best_proven_lvl = st_lvl;
+                    if (have_wld && wld_c == prev_wld) {
+                        ++wld_stable;
+                    } else {
+                        wld_stable = 0;
+                    }
+                    prev_wld = wld_c;
+                    cur_wld = wld_c;
+                    have_wld = true;
+                    if (wld_c >= 0 && wld_mv >= 0 && wld_mv < 64 && ((root_moves >> wld_mv) & 1ULL)) {
+                        best_res.best_move = wld_mv;
+                    }
+                    best_res.score = std::clamp(wld_sc, -SCORE_MAX, SCORE_MAX);
+                    best_res.completed_depth = empties;
+                    best_res.exact_endgame = false;
+
+                    if (si + 1 < wld_tiers.size()) {
+                        const auto st_t1 = std::chrono::steady_clock::now();
+                        const double dt_s = std::chrono::duration<double, std::milli>(st_t1 - st_t0).count();
+                        const double elapsed_ms = std::chrono::duration<double, std::milli>(st_t1 - start_tp).count();
+                        double t_soft_wld = cur_soft_ms;
+                        if (cur_wld == -1 && (empties >= 27 ? (st_lvl <= 4) : (st_lvl <= 3))) {
+                            t_soft_wld *= 0.55;
+                        } else if (cur_wld >= 0 && st_lvl <= 2 && wld_stable >= 2) {
+                            t_soft_wld *= 0.80;
+                        }
+                        const double kappa = wld_kappa(st_lvl, wld_tiers[si + 1]) * kappa_scale;
+                        if (has_soft && elapsed_ms + kappa * dt_s > t_soft_wld) {
+                            break;
+                        }
+                    }
+                }
+                // Phase C: bounded margin decider (skip draw to bank clock for 22->20e)
+                if (have_wld && !stop_flag_.load(std::memory_order_relaxed)) {
+                    const uint8_t ref_lvl = (best_proven_lvl == kLadderStageWld)
+                        ? static_cast<uint8_t>(2) : best_proven_lvl;
+                    const auto phc_now = std::chrono::steady_clock::now();
+                    const double elapsed_ms = std::chrono::duration<double, std::milli>(phc_now - start_tp).count();
+                    const auto soft_tp = start_tp + std::chrono::milliseconds(
+                        std::max(1, static_cast<int>(std::lround(cur_soft_ms)))
+                    );
+                    if (cur_wld == +1) {
+                        if (!has_soft || elapsed_ms < cur_soft_ms * 0.85) {
+                            (void)run_sel_eg_nws_bounded(
+                                P, O, empties, ply, ref_lvl, ladder_cfg, main_eval, main_ts,
+                                best_res.best_move, best_res.score, best_res.completed_depth,
+                                true, 2, 64, true, false, 3, has_soft, soft_tp
+                            );
+                        }
+                    } else if (cur_wld == -1) {
+                        if (!has_soft || elapsed_ms < cur_soft_ms * 0.92) {
+                            (void)run_sel_eg_nws_bounded(
+                                P, O, empties, ply, ref_lvl, ladder_cfg, main_eval, main_ts,
+                                best_res.best_move, best_res.score, best_res.completed_depth,
+                                true, -64, -2, false, true, 4, has_soft, soft_tp
+                            );
+                        }
+                    }
+                }
+            } else {
             std::vector<uint8_t> stages = build_eg_ladder_stages(empties, has_eg_mpc, rem_for_sd);
 
             auto next_kappa = [](uint8_t cur_lvl, uint8_t nxt_lvl) constexpr noexcept -> double {
@@ -1912,6 +2035,7 @@ public:
                         }
                     }
                 }
+            }
             }
         }
 
@@ -2449,6 +2573,247 @@ private:
         return true;
     }
 
+    bool run_sel_eg_nws_bounded(uint64_t P, uint64_t O, int empties, int ply, uint8_t use_lvl,
+                                const SearchConfig& cfg, Eval& eval, detail::ThreadState& ts,
+                                int& best_move_val, int& score_val, int& completed_depth_val,
+                                bool is_main,
+                                int lo_init, int hi_init,
+                                bool init_have_lo, bool init_have_hi,
+                                int max_probes,
+                                bool use_soft_limit,
+                                std::chrono::steady_clock::time_point soft_tp) noexcept {
+        const uint64_t root_moves = bb::get_moves(P, O);
+        int lo = lo_init;
+        int hi = hi_init;
+        bool have_lo = init_have_lo;
+        bool have_hi = init_have_hi;
+        int step = 2;
+        const int guess_disc = std::clamp(floor_div128(score_val), -62, 62);
+        const int tid_off = is_main ? 0 : ((ts.tid & 1) ? 2 : -2);
+        int test = 0;
+        if (init_have_lo && !init_have_hi) {
+            const int raw = (guess_disc >= 4) ? ((guess_disc + 1) & ~1) : 4;
+            test = std::clamp(raw + tid_off, std::min(hi, lo + 2), hi);
+        } else if (!init_have_lo && init_have_hi) {
+            const int raw = (guess_disc <= -2) ? ((guess_disc + 1) & ~1) : -2;
+            test = std::clamp(raw + tid_off, std::min(hi, lo + 2), hi);
+        } else {
+            test = std::clamp(((guess_disc + tid_off) + 1) & ~1, std::min(hi, lo + 2), hi);
+        }
+        int proven_move = best_move_val;
+        int probes_done = 0;
+        bool stopped_cleanly = false;
+
+        while (lo < hi && !stop_flag_.load(std::memory_order_relaxed)) {
+            if (probes_done > 0) {
+                if ((max_probes > 0 && probes_done >= max_probes) ||
+                    (use_soft_limit && std::chrono::steady_clock::now() >= soft_tp)) {
+                    stopped_cleanly = true;
+                    break;
+                }
+            }
+            const int test_u = test * SCORE_UNIT;
+            int step_move = proven_move;
+            const int sc = search_root_window(P, O, empties, test_u - 1, test_u, ply, use_lvl,
+                                              cfg, eval, ts, step_move);
+            ++probes_done;
+            if (std::abs(sc) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
+                if (is_main) {
+                    if (have_lo && proven_move >= 0 && proven_move < 64 &&
+                        ((root_moves >> proven_move) & 1ULL) &&
+                        lo >= std::min(0, guess_disc)) {
+                        best_move_val = proven_move;
+                        score_val = std::clamp(lo * SCORE_UNIT, -SCORE_MAX, SCORE_MAX);
+                    }
+                    stop_flag_.store(true, std::memory_order_relaxed);
+                }
+                return false;
+            }
+            if (sc >= test_u) {
+                const int new_lo = std::clamp((floor_div128(sc) + 1) & ~1, test, hi);
+                lo = std::max(lo, new_lo);
+                have_lo = true;
+                if (step_move >= 0 && step_move < 64 && ((root_moves >> step_move) & 1ULL)) {
+                    proven_move = step_move;
+                }
+            } else {
+                const int sc_even = floor_div128(sc) & ~1;
+                const int new_hi = std::clamp(std::min(test - 2, sc_even), lo, test - 2);
+                hi = std::min(hi, new_hi);
+                have_hi = true;
+            }
+            if (lo >= hi) break;
+            if (have_lo && have_hi) {
+                test = lo + (((hi - lo) / 2 + 1) & ~1);
+                test = std::clamp(test, lo + 2, hi);
+            } else if (have_lo) {
+                test = std::min(hi, lo + step);
+                step = std::min(step * 2, 16);
+            } else {
+                test = std::max(lo + 2, hi - step + 2);
+                step = std::min(step * 2, 16);
+            }
+        }
+        if (stopped_cleanly) {
+            if (is_main && have_lo && proven_move >= 0 && proven_move < 64 &&
+                ((root_moves >> proven_move) & 1ULL)) {
+                best_move_val = proven_move;
+                score_val = std::clamp(lo * SCORE_UNIT, -SCORE_MAX, SCORE_MAX);
+                completed_depth_val = empties;
+            }
+            return true;
+        }
+        if (lo < hi) return false;
+        if (is_main) {
+            if (proven_move >= 0 && proven_move < 64 && ((root_moves >> proven_move) & 1ULL)) {
+                best_move_val = proven_move;
+            }
+            completed_depth_val = empties;
+        }
+        score_val = std::clamp(lo * SCORE_UNIT, -SCORE_MAX, SCORE_MAX);
+        return true;
+    }
+
+    bool probe_sel_eg_wld(uint64_t P, uint64_t O, int empties, int ply, uint8_t use_lvl,
+                          int guess_disc, const SearchConfig& cfg, Eval& eval, detail::ThreadState& ts,
+                          int& out_wld_class, int& out_best_move, int& out_score_u,
+                          bool is_main) noexcept {
+        const uint64_t root_moves = bb::get_moves(P, O);
+        if (use_lvl == kLadderStageWld) {
+            const uint8_t parity = compute_parity(P, O);
+            const bool st_solve = is_main && (cfg.num_threads <= 1);
+            auto run_wld_win = [&](int a_w, int b_w, int& out_mv) noexcept -> int {
+                return st_solve
+                    ? detail::solve_endgame_root_window_abort<true>(
+                          P, O, a_w, b_w, parity, empties, tt_, gen_, out_mv,
+                          ts.nodes, ts.abort, ts.tid, ts.local_tt, mo_eval_.get())
+                    : detail::solve_endgame_root_window_abort<false>(
+                          P, O, a_w, b_w, parity, empties, tt_, gen_, out_mv,
+                          ts.nodes, ts.abort, ts.tid, ts.local_tt, mo_eval_.get());
+            };
+            if (guess_disc >= 0) {
+                int mv1 = out_best_move;
+                const int sc1 = run_wld_win(0, 1, mv1);
+                if (std::abs(sc1) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
+                    if (is_main) stop_flag_.store(true, std::memory_order_relaxed);
+                    return false;
+                }
+                if (sc1 >= 1) {
+                    out_wld_class = +1;
+                    if (mv1 >= 0 && mv1 < 64 && ((root_moves >> mv1) & 1ULL)) out_best_move = mv1;
+                    out_score_u = std::clamp(std::max(2 * SCORE_UNIT, sc1 * SCORE_UNIT), 2 * SCORE_UNIT, SCORE_MAX);
+                    return true;
+                }
+                int mv2 = out_best_move;
+                const int sc2 = run_wld_win(-1, 0, mv2);
+                if (std::abs(sc2) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
+                    if (is_main) stop_flag_.store(true, std::memory_order_relaxed);
+                    return false;
+                }
+                if (sc2 >= 0) {
+                    out_wld_class = 0;
+                    if (mv2 >= 0 && mv2 < 64 && ((root_moves >> mv2) & 1ULL)) out_best_move = mv2;
+                    out_score_u = 0;
+                } else {
+                    out_wld_class = -1;
+                    out_score_u = std::clamp(std::min(-2 * SCORE_UNIT, sc2 * SCORE_UNIT), -SCORE_MAX, -2 * SCORE_UNIT);
+                }
+                return true;
+            } else {
+                int mv1 = out_best_move;
+                const int sc1 = run_wld_win(-1, 0, mv1);
+                if (std::abs(sc1) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
+                    if (is_main) stop_flag_.store(true, std::memory_order_relaxed);
+                    return false;
+                }
+                if (sc1 <= -1) {
+                    out_wld_class = -1;
+                    out_score_u = std::clamp(std::min(-2 * SCORE_UNIT, sc1 * SCORE_UNIT), -SCORE_MAX, -2 * SCORE_UNIT);
+                    return true;
+                }
+                if (mv1 >= 0 && mv1 < 64 && ((root_moves >> mv1) & 1ULL)) out_best_move = mv1;
+                int mv2 = out_best_move;
+                const int sc2 = run_wld_win(0, 1, mv2);
+                if (std::abs(sc2) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
+                    out_wld_class = 0;
+                    out_score_u = 0;
+                    if (is_main) stop_flag_.store(true, std::memory_order_relaxed);
+                    return false;
+                }
+                if (sc2 >= 1) {
+                    out_wld_class = +1;
+                    if (mv2 >= 0 && mv2 < 64 && ((root_moves >> mv2) & 1ULL)) out_best_move = mv2;
+                    out_score_u = std::clamp(std::max(2 * SCORE_UNIT, sc2 * SCORE_UNIT), 2 * SCORE_UNIT, SCORE_MAX);
+                } else {
+                    out_wld_class = 0;
+                    out_score_u = 0;
+                }
+                return true;
+            }
+        }
+
+        // MPC level (5, 4, 3, 2, 1): at most 2 root zero-window probes [0, 1] / [-1, 0]
+        if (guess_disc >= 0) {
+            int mv1 = out_best_move;
+            const int sc1 = search_root_window(P, O, empties, 0, 1, ply, use_lvl, cfg, eval, ts, mv1);
+            if (std::abs(sc1) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
+                if (is_main) stop_flag_.store(true, std::memory_order_relaxed);
+                return false;
+            }
+            if (sc1 >= 1) {
+                out_wld_class = +1;
+                if (mv1 >= 0 && mv1 < 64 && ((root_moves >> mv1) & 1ULL)) out_best_move = mv1;
+                out_score_u = std::clamp(std::max(2 * SCORE_UNIT, sc1), 2 * SCORE_UNIT, SCORE_MAX);
+                return true;
+            }
+            int mv2 = out_best_move;
+            const int sc2 = search_root_window(P, O, empties, -1, 0, ply, use_lvl, cfg, eval, ts, mv2);
+            if (std::abs(sc2) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
+                if (is_main) stop_flag_.store(true, std::memory_order_relaxed);
+                return false;
+            }
+            if (sc2 >= 0) {
+                out_wld_class = 0;
+                if (mv2 >= 0 && mv2 < 64 && ((root_moves >> mv2) & 1ULL)) out_best_move = mv2;
+                out_score_u = 0;
+            } else {
+                out_wld_class = -1;
+                out_score_u = std::clamp(std::min(-2 * SCORE_UNIT, sc2), -SCORE_MAX, -2 * SCORE_UNIT);
+            }
+            return true;
+        } else {
+            int mv1 = out_best_move;
+            const int sc1 = search_root_window(P, O, empties, -1, 0, ply, use_lvl, cfg, eval, ts, mv1);
+            if (std::abs(sc1) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
+                if (is_main) stop_flag_.store(true, std::memory_order_relaxed);
+                return false;
+            }
+            if (sc1 <= -1) {
+                out_wld_class = -1;
+                out_score_u = std::clamp(std::min(-2 * SCORE_UNIT, sc1), -SCORE_MAX, -2 * SCORE_UNIT);
+                return true;
+            }
+            if (mv1 >= 0 && mv1 < 64 && ((root_moves >> mv1) & 1ULL)) out_best_move = mv1;
+            int mv2 = out_best_move;
+            const int sc2 = search_root_window(P, O, empties, 0, 1, ply, use_lvl, cfg, eval, ts, mv2);
+            if (std::abs(sc2) >= SCORE_ABORT || stop_flag_.load(std::memory_order_relaxed)) {
+                out_wld_class = 0;
+                out_score_u = 0;
+                if (is_main) stop_flag_.store(true, std::memory_order_relaxed);
+                return false;
+            }
+            if (sc2 >= 1) {
+                out_wld_class = +1;
+                if (mv2 >= 0 && mv2 < 64 && ((root_moves >> mv2) & 1ULL)) out_best_move = mv2;
+                out_score_u = std::clamp(std::max(2 * SCORE_UNIT, sc2), 2 * SCORE_UNIT, SCORE_MAX);
+            } else {
+                out_wld_class = 0;
+                out_score_u = 0;
+            }
+            return true;
+        }
+    }
+
     void worker_loop(int tid) {
         uint64_t seen_epoch = 0;
         uint64_t seen_eval_epoch = 0;
@@ -2574,6 +2939,65 @@ private:
             if (ladder_stages && !stop_flag_.load(std::memory_order_relaxed)) {
                 const bool has_eg_mpc = (cfg.mpc_enabled && mpc_ != nullptr &&
                                          mpc_->has_eg_entries() && empties <= MpcTable::kEgMpcMaxEmpties);
+                if (cfg.eg_wld_first && has_eg_mpc && empties >= 23 && empties <= 28) {
+                    std::vector<uint8_t> wld_tiers;
+                    if (empties >= 27) {
+                        wld_tiers = {5, 4, 3, 2};
+                    } else if (empties >= 25) {
+                        wld_tiers = {5, 4, 3, 2, 1};
+                    } else {
+                        wld_tiers = {5, 3, 2, 1, kLadderStageWld};
+                    }
+                    SearchConfig ladder_cfg = cfg;
+                    ladder_cfg.endgame_mpc_empties    = std::max(cfg.endgame_mpc_empties, empties);
+                    ladder_cfg.multi_stage_mpc        = true;
+                    ladder_cfg.endgame_exact_empties  = std::min(cfg.endgame_exact_empties, cfg.endgame_mpc_leaf_exact);
+
+                    bool have_wld = false;
+                    int cur_wld = 0;
+                    uint8_t best_proven_lvl = 5;
+                    for (size_t si = 0; si < wld_tiers.size(); ++si) {
+                        if (stop_flag_.load(std::memory_order_relaxed)) break;
+                        const int sh_si = shared_ladder_stage_.load(std::memory_order_relaxed);
+                        if (sh_si > static_cast<int>(si)) {
+                            si = static_cast<size_t>(sh_si);
+                            if (si >= wld_tiers.size()) break;
+                        }
+                        const uint8_t st_lvl = wld_tiers[si];
+                        int wld_c = 0;
+                        int dummy_move = MOVE_NONE;
+                        int wld_sc = warmup_score;
+                        const int guess_disc = (tid & 1) ? -2 : 0;
+                        if (!probe_sel_eg_wld(P, O, empties, ply, st_lvl, guess_disc, ladder_cfg,
+                                              local_eval, ts, wld_c, dummy_move, wld_sc, false)) {
+                            break;
+                        }
+                        have_wld = true;
+                        cur_wld = wld_c;
+                        best_proven_lvl = st_lvl;
+                        warmup_score = wld_sc;
+                    }
+                    if (have_wld && cur_wld != 0 && !stop_flag_.load(std::memory_order_relaxed)) {
+                        const uint8_t ref_lvl = (best_proven_lvl == kLadderStageWld)
+                            ? static_cast<uint8_t>(2) : best_proven_lvl;
+                        int dummy_move = MOVE_NONE;
+                        int dummy_cd = 0;
+                        const auto dummy_tp = std::chrono::steady_clock::time_point{};
+                        if (cur_wld == +1) {
+                            (void)run_sel_eg_nws_bounded(
+                                P, O, empties, ply, ref_lvl, ladder_cfg, local_eval, ts,
+                                dummy_move, warmup_score, dummy_cd, false,
+                                2, 64, true, false, 3, false, dummy_tp
+                            );
+                        } else {
+                            (void)run_sel_eg_nws_bounded(
+                                P, O, empties, ply, ref_lvl, ladder_cfg, local_eval, ts,
+                                dummy_move, warmup_score, dummy_cd, false,
+                                -64, -2, false, true, 3, false, dummy_tp
+                            );
+                        }
+                    }
+                } else {
                 std::vector<uint8_t> stages = build_eg_ladder_stages(empties, has_eg_mpc, rem_for_sd);
                 SearchConfig ladder_cfg = cfg;
                 ladder_cfg.endgame_mpc_empties    = std::max(cfg.endgame_mpc_empties, empties);
@@ -2637,6 +3061,7 @@ private:
                             }
                         }
                     }
+                }
                 }
             }
             const bool do_eg_safety = !ladder_stages && (has_deadline || has_soft) && (exact_eg || wld_eg) &&
