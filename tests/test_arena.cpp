@@ -4749,15 +4749,20 @@ static void test_phase_e37a_sel_eg_wld_first(const std::vector<p2c::arena::XotOp
         return true;
     };
 
-    Board b26{}, b24{}, b20{};
-    int ply26 = 0, ply24 = 0, ply20 = 0;
-    bool ok26 = false, ok24 = false, ok20 = false;
-    for (size_t i = 0; i < openings.size() && (!ok26 || !ok24 || !ok20); ++i) {
+    // E37-A2: Continuous +/-1.0 disc zero-window <-> exact handoff window invariance
+    CHECK(floor_div128(SCORE_UNIT - 1) == 0 && ceil_div128(SCORE_UNIT) == 1);
+    CHECK(floor_div128(-SCORE_UNIT) == -1 && ceil_div128(-SCORE_UNIT + 1) == 0);
+
+    Board b28{}, b26{}, b24{}, b20{};
+    int ply28 = 0, ply26 = 0, ply24 = 0, ply20 = 0;
+    bool ok28 = false, ok26 = false, ok24 = false, ok20 = false;
+    for (size_t i = 0; i < openings.size() && (!ok28 || !ok26 || !ok24 || !ok20); ++i) {
+        if (!ok28) ok28 = play_to_empties(i + 2, 28, b28, ply28);
         if (!ok26) ok26 = play_to_empties(i, 26, b26, ply26);
         if (!ok24) ok24 = play_to_empties(i + 5, 24, b24, ply24);
         if (!ok20) ok20 = play_to_empties(i + 10, 20, b20, ply20);
     }
-    CHECK(ok26 && ok24 && ok20);
+    CHECK(ok28 && ok26 && ok24 && ok20);
 
     // (a) Default backward compatibility: eg_wld_first == false at 26e
     {
@@ -4813,6 +4818,15 @@ static void test_phase_e37a_sel_eg_wld_first(const std::vector<p2c::arena::XotOp
         CHECK(r26_4.best_move >= 0 && r26_4.best_move < 64 && ((m26 >> r26_4.best_move) & 1ULL));
         CHECK(r26_4.score >= -SCORE_MAX && r26_4.score <= SCORE_MAX);
         CHECK(r26_4.nodes > 0);
+
+        // 28e (E37-A2 capped tiers {5,4,3} + 0.60 soft budget) 1T smoke
+        TranspositionTable tt28(8);
+        SearchEngine<P2CoreV3Eval> e28(tt28, &mpc, ev);
+        const auto r28 = e28.search(b28.P, b28.O, ply28, cfg);
+        const uint64_t m28 = bb::get_moves(b28.P, b28.O);
+        CHECK(r28.best_move >= 0 && r28.best_move < 64 && ((m28 >> r28.best_move) & 1ULL));
+        CHECK(r28.score >= -SCORE_MAX && r28.score <= SCORE_MAX);
+        CHECK(r28.nodes > 0);
 
         // 24e (includes kLadderStageWld tier) 1T + 4T
         TranspositionTable tt24_1(8), tt24_4(8);
@@ -4895,7 +4909,7 @@ static void test_phase_e37a_sel_eg_wld_first(const std::vector<p2c::arena::XotOp
         const auto ares = p2c::arena::run_xot_arena(ev, &mpc, ev, &mpc, openings, acfg);
         CHECK(ares.sprt.total_games() == 4);
         CHECK(ares.total_nodes > 0);
-        std::printf("[PASS] Phase E37-A WLD-first 23..28e scheduler + KV roundtrip + 4-game Arena smoke (games=%d, nodes=%llu)\n",
+        std::printf("[PASS] Phase E37-A2 WLD-first +/-1.0-disc MPC windows + 23..28e capped scheduler + KV + 4-game Arena smoke (games=%d, nodes=%llu)\n",
                     ares.sprt.total_games(),
                     static_cast<unsigned long long>(ares.total_nodes));
     }
