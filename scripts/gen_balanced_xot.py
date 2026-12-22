@@ -342,13 +342,13 @@ def discover_edax_eval(edax_bin: str, explicit_eval: str) -> Optional[str]:
     return None
 
 
-# Matches Edax `-solve` output lines such as:
-#   "   1|  +02     12345  0.001  c4 c3 ..."
-#   "   2|   00      9876  0.001  e3 ..."
-#   "   3|  -01 (00) 8123  0.001  f4 ..."
-#   "   4| >+04     10234  0.002  d3 ..."
+# Matches real Edax 4.x `-solve` output lines such as:
+#   "  1|   10   +00        0:00.008        119032   14879000 d3 C5 ..."
+#   "  2| 10@73% +02        0:00.012        180000   15000000 c4 c3 ..."
+#   "  3|   10  <-02        0:00.010        150000   15000000 f4 e3 ..."
+# Column 1: problem #, Column 2: depth (e.g. "10" or "10@73%"), Column 3: score (e.g. "+00", "-02", "+01")
 _EDAX_SOLVE_LINE_RE = re.compile(
-    r"^\s*(\d+)\s*\|\s*[<>]?\s*([+-]?\d+)(?:\s|$|[.(%])"
+    r"^\s*(\d+)\s*\|\s*\d+(?:@\d+%)?\s+[<>]?\s*([+-]?\d+)(?:\s|$|[.(%])"
 )
 
 
@@ -409,6 +409,7 @@ def evaluate_batch_edax(
             cmd.extend(["-eval-file", edax_eval])
         proc = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -579,15 +580,15 @@ def run_self_test(exclude_paths: Sequence[str]) -> int:
 
     # 2. Verify Edax -solve parser on realistic mock output
     mock_stdout = (
-        "Edax version 4.7\n"
-        "  num|score    nodes      time       nps  pv\n"
-        "-----+--------------------------------------\n"
-        "    1|  +02     12345     0.001  12345000  c4 c3\n"
-        "    2|   00      9876     0.001   9876000  e3 d3\n"
-        "    3|  -02     15432     0.001  15432000  f4 e3\n"
-        "    4|  +01 (00) 8123     0.001   8123000  d3 c3\n"
-        "    5| >-01     11000     0.001  11000000  c5 d6\n"
-        "Total|          56776     0.005  11355200\n"
+        "Edax version 4.7 Dec  7 2026 11:37:19 for Linux\n"
+        " # | depth|score|       time   |  nodes (N)  |   N/s    | principal variation\n"
+        "---+------+-----+--------------+-------------+----------+---------------------\n"
+        "  1|   10   +02        0:00.008        119032   14879000 d3 C5 e6\n"
+        "  2| 10@73% +00        0:00.007        102345   14620714 e3 d3 c4\n"
+        "  3|   10   -02        0:00.009        134567   14951888 f4 e3 d2\n"
+        "  4|   10   +01        0:00.008        110000   13750000 d3 c3 b4\n"
+        "  5|   10  >-01        0:00.008        115000   14375000 c5 d6 e7\n"
+        "---+------+-----+--------------+-------------+----------+---------------------\n"
     )
     parsed = parse_edax_solve_output(mock_stdout, 5)
     assert parsed == [2, 0, -2, 1, -1], f"Unexpected parse: {parsed}"
