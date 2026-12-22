@@ -454,6 +454,11 @@ struct EdaxBenchConfig {
     bool        eg_wld_first        = false;
     bool        cut_asym_mpc        = false;
     float       cut_mpc_t_delta     = 0.12f;
+    bool        mid_iir             = false;
+    int         iir_min_depth       = 6;
+    bool        mid_multicut        = false;
+    int         multicut_m          = 6;
+    int         multicut_c          = 3;
     bool        disable_lmr           = true;
     bool        mpc_no_recursive      = false;
     bool        mid_mpc_recursive      = false;
@@ -860,6 +865,11 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
             scfg.eg_wld_first          = cfg.eg_wld_first;
             scfg.cut_asym_mpc          = cfg.cut_asym_mpc;
             scfg.cut_mpc_t_delta       = cfg.cut_mpc_t_delta;
+            scfg.mid_iir               = cfg.mid_iir;
+            scfg.iir_min_depth         = cfg.iir_min_depth;
+            scfg.mid_multicut          = cfg.mid_multicut;
+            scfg.multicut_m            = cfg.multicut_m;
+            scfg.multicut_c            = cfg.multicut_c;
             scfg.disable_lmr           = cfg.disable_lmr;
             scfg.mpc_no_recursive      = cfg.mpc_no_recursive;
             scfg.mid_mpc_recursive      = cfg.mid_mpc_recursive;

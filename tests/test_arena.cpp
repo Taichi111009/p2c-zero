@@ -5096,6 +5096,229 @@ static void test_phase_e37b_stack_canon_and_cut_asym(const std::vector<p2c::aren
     std::printf("[PASS] Phase E37-B PlyScratch stack arena, P2CoreV3CanonEval bit-exact search, & cut-node asymmetric MPC\n");
 }
 
+
+static void test_phase_e37c_d3nws_iir_and_multicut(const std::vector<p2c::arena::XotOpening>& openings) {
+    using namespace p2c;
+    using namespace p2c::eval;
+    using namespace p2c::search;
+
+    // 1. KV round-trip & clamping
+    {
+        SearchConfig cfg{};
+        CHECK(!cfg.mid_iir);
+        CHECK(cfg.iir_min_depth == 6);
+        CHECK(!cfg.mid_multicut);
+        CHECK(cfg.multicut_m == 6);
+        CHECK(cfg.multicut_c == 3);
+
+        CHECK(apply_search_param_kv(cfg, "mid_iir", 1.0));
+        CHECK(apply_search_param_kv(cfg, "iir_min_depth", 2.0));
+        CHECK(cfg.iir_min_depth == 4);
+        CHECK(apply_search_param_kv(cfg, "iir_min_depth", 20.0));
+        CHECK(cfg.iir_min_depth == 12);
+        CHECK(apply_search_param_kv(cfg, "iir_min_depth", 7.0));
+
+        CHECK(apply_search_param_kv(cfg, "mid_multicut", 1.0));
+        CHECK(apply_search_param_kv(cfg, "multicut_m", 1.0));
+        CHECK(cfg.multicut_m == 2);
+        CHECK(apply_search_param_kv(cfg, "multicut_m", 25.0));
+        CHECK(cfg.multicut_m == 12);
+        CHECK(apply_search_param_kv(cfg, "multicut_m", 8.0));
+
+        CHECK(apply_search_param_kv(cfg, "multicut_c", 1.0));
+        CHECK(cfg.multicut_c == 2);
+        CHECK(apply_search_param_kv(cfg, "multicut_c", 10.0));
+        CHECK(cfg.multicut_c == 6);
+        CHECK(apply_search_param_kv(cfg, "multicut_c", 4.0));
+
+        double v = -1.0;
+        CHECK(get_search_param_kv(cfg, "mid_iir", v) && v == 1.0);
+        CHECK(get_search_param_kv(cfg, "iir_min_depth", v) && v == 7.0);
+        CHECK(get_search_param_kv(cfg, "mid_multicut", v) && v == 1.0);
+        CHECK(get_search_param_kv(cfg, "multicut_m", v) && v == 8.0);
+        CHECK(get_search_param_kv(cfg, "multicut_c", v) && v == 4.0);
+    }
+
+    auto make_v3_w = [](uint64_t seed) {
+        uint64_t st_rng = seed;
+        auto nxt = [&]() -> uint64_t {
+            uint64_t z = (st_rng += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        auto w = std::make_shared<P2CoreV3Eval::Weights>(P2CoreV3Eval::kMaxStages);
+        for (int st = 0; st < P2CoreV3Eval::kMaxStages; ++st) {
+            auto& tab = w->stages[static_cast<size_t>(st)];
+            tab.linear_bias = static_cast<int32_t>(static_cast<int64_t>(nxt() % 257ULL) - 128);
+            for (int k = 0; k < 512; ++k) {
+                const uint32_t id = static_cast<uint32_t>(nxt() % P2CoreV3Eval::kV3NumI8States);
+                tab.w_i8[id] = static_cast<int8_t>(static_cast<int64_t>(nxt() % 33ULL) - 16);
+            }
+            for (int k = 0; k < 256; ++k) {
+                const uint32_t id = static_cast<uint32_t>(nxt() % P2CoreV3Eval::kV3NumI16States);
+                tab.w_i16[id] = static_cast<int16_t>(static_cast<int64_t>(nxt() % 65ULL) - 32);
+            }
+        }
+        w->symmetrize();
+        return w;
+    };
+
+    auto w = make_v3_w(0xE37C0001ULL);
+    MpcTable mpc{};
+    for (int d = 2; d <= 16; ++d) {
+        const int ds = (d <= 4) ? 1 : ((d <= 8) ? 2 : 4);
+        for (int b = 0; b < 6; ++b) {
+            MpcEntry e{};
+            e.a = 1.0f; e.inv_a = 1.0f; e.b = 0.0f;
+            e.sigma = 220.0f + 15.0f * static_cast<float>(d - ds);
+            e.valid = true;
+            mpc.set_entry(b, d, e);
+        }
+    }
+
+    auto play_to_empties = [](Board b, int target_empties) {
+        while (64 - bb::popcount(b.P | b.O) > target_empties) {
+            uint64_t mv = bb::get_moves(b.P, b.O);
+            if (!mv) {
+                if (!bb::get_moves(b.O, b.P)) break;
+                b = Board{b.O, b.P};
+                continue;
+            }
+            int sq = bb::ctz(mv);
+            b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+        }
+        return b;
+    };
+
+    Board b_mid = play_to_empties(openings[0].board, 36);
+    const int ply_mid = bb::popcount(b_mid.P | b_mid.O) - 4;
+    Board b_eg = play_to_empties(openings[1 % openings.size()].board, 20);
+    const int ply_eg = bb::popcount(b_eg.P | b_eg.O) - 4;
+
+    // 2. pvs_depth3_nws 0-bit identity check (d=3 empty TT: etc_min_depth=6 vs etc_min_depth=3,
+    //    and d=6 1T determinism with cut_asym_mpc=false and true)
+    {
+        TranspositionTable tt_a(8), tt_b(8);
+        SearchEngine<P2CoreV3Eval> eng_a(tt_a, &mpc, P2CoreV3Eval(w, true, false));
+        SearchEngine<P2CoreV3Eval> eng_b(tt_b, &mpc, P2CoreV3Eval(w, true, false));
+
+        for (bool asym : {false, true}) {
+            SearchConfig sc_fast{};
+            sc_fast.max_depth = 3;
+            sc_fast.num_threads = 1;
+            sc_fast.mpc_enabled = true;
+            sc_fast.mid_mpc_d3 = true;
+            sc_fast.etc_min_depth = 6;
+            sc_fast.cut_asym_mpc = asym;
+            sc_fast.cut_mpc_t_delta = 0.20f;
+
+            SearchConfig sc_ref = sc_fast;
+            sc_ref.etc_min_depth = 3; // bypasses pvs_depth3_nws; empty TT at d=3 has 0 ETC hits
+
+            tt_a.clear(); eng_a.clear_aux_tt();
+            tt_b.clear(); eng_b.clear_aux_tt();
+            const SearchResult ra3 = eng_a.search(b_mid.P, b_mid.O, ply_mid, sc_fast);
+            const SearchResult rb3 = eng_b.search(b_mid.P, b_mid.O, ply_mid, sc_ref);
+            CHECK(ra3.best_move == rb3.best_move);
+            CHECK(ra3.score == rb3.score);
+            CHECK(ra3.nodes == rb3.nodes);
+
+            // d=6 1T determinism through pvs_depth3_nws
+            sc_fast.max_depth = 6;
+            tt_a.clear(); eng_a.clear_aux_tt();
+            tt_b.clear(); eng_b.clear_aux_tt();
+            const SearchResult ra6 = eng_a.search(b_mid.P, b_mid.O, ply_mid, sc_fast);
+            const SearchResult rb6 = eng_b.search(b_mid.P, b_mid.O, ply_mid, sc_fast);
+            CHECK(ra6.best_move == rb6.best_move);
+            CHECK(ra6.score == rb6.score);
+            CHECK(ra6.nodes == rb6.nodes);
+            CHECK(ra6.best_move >= 0 && ra6.best_move < 64 && ((bb::get_moves(b_mid.P, b_mid.O) >> ra6.best_move) & 1ULL));
+            CHECK(std::abs(ra6.score) <= SCORE_MAX);
+        }
+    }
+
+    // 3 & 4. --mid-iir and --mid-multicut: d=8 1T determinism, 4T Lazy SMP safety, empties==20 exact invariance
+    {
+        TranspositionTable tt(8);
+        SearchEngine<P2CoreV3Eval> eng(tt, &mpc, P2CoreV3Eval(w, true, false));
+
+        SearchConfig sc_eg_base{};
+        sc_eg_base.max_depth = 20;
+        sc_eg_base.num_threads = 1;
+        sc_eg_base.mpc_enabled = false;
+        sc_eg_base.endgame_exact_empties = 20;
+        tt.clear(); eng.clear_aux_tt();
+        const SearchResult eg_ref = eng.search(b_eg.P, b_eg.O, ply_eg, sc_eg_base);
+        CHECK(eg_ref.exact_endgame);
+
+        for (int mode = 0; mode < 2; ++mode) {
+            const bool use_iir = (mode == 0);
+            const bool use_mc  = (mode == 1);
+
+            SearchConfig sc_mid{};
+            sc_mid.max_depth = 8;
+            sc_mid.num_threads = 1;
+            sc_mid.mpc_enabled = true;
+            sc_mid.mid_iir = use_iir;
+            sc_mid.iir_min_depth = 6;
+            sc_mid.mid_multicut = use_mc;
+            sc_mid.multicut_m = 6;
+            sc_mid.multicut_c = 3;
+
+            tt.clear(); eng.clear_aux_tt();
+            const SearchResult r1 = eng.search(b_mid.P, b_mid.O, ply_mid, sc_mid);
+            tt.clear(); eng.clear_aux_tt();
+            const SearchResult r2 = eng.search(b_mid.P, b_mid.O, ply_mid, sc_mid);
+            CHECK(r1.best_move == r2.best_move);
+            CHECK(r1.score == r2.score);
+            CHECK(r1.nodes == r2.nodes);
+            CHECK(r1.best_move >= 0 && r1.best_move < 64 && ((bb::get_moves(b_mid.P, b_mid.O) >> r1.best_move) & 1ULL));
+            CHECK(std::abs(r1.score) <= SCORE_MAX);
+
+            // 4T Lazy SMP safety
+            sc_mid.num_threads = 4;
+            tt.clear(); eng.clear_aux_tt();
+            const SearchResult r4 = eng.search(b_mid.P, b_mid.O, ply_mid, sc_mid);
+            CHECK(r4.best_move >= 0 && r4.best_move < 64 && ((bb::get_moves(b_mid.P, b_mid.O) >> r4.best_move) & 1ULL));
+            CHECK(std::abs(r4.score) <= SCORE_MAX);
+
+            // empties == 20 exact endgame invariance
+            SearchConfig sc_eg = sc_eg_base;
+            sc_eg.mid_iir = use_iir;
+            sc_eg.mid_multicut = use_mc;
+            tt.clear(); eng.clear_aux_tt();
+            const SearchResult eg_r = eng.search(b_eg.P, b_eg.O, ply_eg, sc_eg);
+            CHECK(eg_r.exact_endgame);
+            CHECK(eg_r.score == eg_ref.score);
+        }
+    }
+
+    // 5. 4-game Arena smoke: cand(mid_iir + mid_multicut) vs base(both OFF)
+    {
+        p2c::arena::ArenaConfig acfg{};
+        acfg.depth = 60;
+        acfg.game_time_ms = 500;
+        acfg.endgame_empties = 18;
+        acfg.mpc_enabled = true;
+        acfg.cand_mid_iir = true;
+        acfg.cand_mid_multicut = true;
+        acfg.base_mid_iir = false;
+        acfg.base_mid_multicut = false;
+        acfg.num_threads = 2;
+        acfg.tt_mb = 4;
+        acfg.sprt.max_games = 4;
+
+        P2CoreV3Eval ev(w, true, false);
+        const auto ares = p2c::arena::run_xot_arena(ev, &mpc, ev, &mpc, openings, acfg);
+        CHECK(ares.sprt.total_games() == 4);
+        CHECK(ares.total_nodes > 0);
+        std::printf("[PASS] Phase E37-C flat pvs_depth3_nws, mid-IIR, & Cut-node Multi-Cut (KV, 0-bit d3, 1T/4T, 20e exact, 4-game Arena: games=%d, nodes=%llu)\n",
+                    ares.sprt.total_games(),
+                    static_cast<unsigned long long>(ares.total_nodes));
+    }
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -5147,6 +5370,7 @@ int main() {
     test_phase_e35b_p2core_v4_and_selfplay_fg_mult(openings);
     test_phase_e37a_sel_eg_wld_first(openings);
     test_phase_e37b_stack_canon_and_cut_asym(openings);
+    test_phase_e37c_d3nws_iir_and_multicut(openings);
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;
 }

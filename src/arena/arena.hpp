@@ -52,6 +52,13 @@ struct ArenaConfig {
     bool       cand_cut_asym_mpc        = false;
     bool       base_cut_asym_mpc        = false;
     float      cut_mpc_t_delta          = 0.12f;
+    bool       cand_mid_iir             = false;
+    bool       base_mid_iir             = false;
+    int        iir_min_depth            = 6;
+    bool       cand_mid_multicut        = false;
+    bool       base_mid_multicut        = false;
+    int        multicut_m               = 6;
+    int        multicut_c               = 3;
     bool       cand_disable_lmr         = true;
     bool       base_disable_lmr         = true;
     bool       cand_mpc_no_recursive    = false;
@@ -249,6 +256,11 @@ inline ArenaResult run_xot_arena(const CandEval& cand_eval,
         scfg.eg_wld_first          = is_cand ? cfg.cand_eg_wld_first : cfg.base_eg_wld_first;
         scfg.cut_asym_mpc          = is_cand ? cfg.cand_cut_asym_mpc : cfg.base_cut_asym_mpc;
         scfg.cut_mpc_t_delta       = cfg.cut_mpc_t_delta;
+        scfg.mid_iir               = is_cand ? cfg.cand_mid_iir : cfg.base_mid_iir;
+        scfg.iir_min_depth         = cfg.iir_min_depth;
+        scfg.mid_multicut          = is_cand ? cfg.cand_mid_multicut : cfg.base_mid_multicut;
+        scfg.multicut_m            = cfg.multicut_m;
+        scfg.multicut_c            = cfg.multicut_c;
         scfg.disable_lmr           = is_cand ? cfg.cand_disable_lmr : cfg.base_disable_lmr;
         scfg.mpc_no_recursive      = is_cand ? cfg.cand_mpc_no_recursive : cfg.base_mpc_no_recursive;
         scfg.mid_mpc_recursive      = is_cand ? cfg.cand_mid_mpc_recursive : cfg.base_mid_mpc_recursive;
