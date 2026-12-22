@@ -5319,6 +5319,61 @@ static void test_phase_e37c_d3nws_iir_and_multicut(const std::vector<p2c::arena:
     }
 }
 
+
+static void test_xot_holdout_300_integrity() {
+    using namespace p2c;
+    using namespace p2c::arena;
+    const std::string holdout_path = "data/xot_holdout_300.txt";
+    std::ifstream probe(holdout_path);
+    if (!probe.good()) {
+        std::printf("[SKIP] data/xot_holdout_300.txt not present\n");
+        return;
+    }
+    probe.close();
+
+    const auto holdout = load_xot_openings(holdout_path);
+    CHECK(holdout.size() == 300u);
+
+    auto canon_pair = [](uint64_t P, uint64_t O) -> std::pair<uint64_t, uint64_t> {
+        std::pair<uint64_t, uint64_t> best{P, O};
+        for (int sym = 1; sym < 8; ++sym) {
+            const std::pair<uint64_t, uint64_t> cand{
+                eval::transform_bb(P, sym),
+                eval::transform_bb(O, sym)
+            };
+            if (cand < best) best = cand;
+        }
+        return best;
+    };
+
+    const auto base_openings = load_xot_openings("data/xot_openings.txt");
+    CHECK(base_openings.size() == 300u);
+    std::set<std::pair<uint64_t, uint64_t>> base_canon;
+    for (const auto& op : base_openings) {
+        base_canon.insert(canon_pair(op.board.P, op.board.O));
+    }
+
+    constexpr uint64_t kCornerMask = 0x8100000000000081ULL;
+    std::set<std::pair<uint64_t, uint64_t>> holdout_canon;
+    size_t d4_overlap = 0u;
+    for (const auto& op : holdout) {
+        CHECK(op.ply == 8);
+        CHECK(op.line.size() == 16u);
+        CHECK(((op.board.P | op.board.O) & kCornerMask) == 0ULL);
+        const uint64_t mp = bb::get_moves(op.board.P, op.board.O);
+        const uint64_t mo = bb::get_moves(op.board.O, op.board.P);
+        CHECK(mp != 0ULL && mo != 0ULL);
+        const int mob_diff = bb::popcount(mp) - bb::popcount(mo);
+        CHECK(mob_diff >= -4 && mob_diff <= 4);
+        const auto key = canon_pair(op.board.P, op.board.O);
+        CHECK(holdout_canon.insert(key).second);
+        if (base_canon.count(key) != 0u) ++d4_overlap;
+    }
+    CHECK(holdout_canon.size() == 300u);
+    CHECK(d4_overlap == 0u);
+    std::printf("[PASS] data/xot_holdout_300.txt integrity (300/300 unique D4, 0 overlap with xot_openings.txt)\n");
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -5371,6 +5426,7 @@ int main() {
     test_phase_e37a_sel_eg_wld_first(openings);
     test_phase_e37b_stack_canon_and_cut_asym(openings);
     test_phase_e37c_d3nws_iir_and_multicut(openings);
+    test_xot_holdout_300_integrity();
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;
 }
