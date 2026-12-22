@@ -161,6 +161,12 @@ struct P2CoreTrainConfig {
     bool     adamw_close_weight   = false;          // Apply close-game weight u(y)=max(0.20, 1/(1+(y/15)^2)) to AdamW/FM/DS/QAT
     float    qat_dampen           = 0.0f;           // Nagel ICML 2022 bin-center oscillation dampening lambda (0 = off, rec 0.02)
     float    qat_ema_decay        = 0.0f;           // FP32 EMA decay during QAT (0 = off, rec 0.995)
+    // Phase E38-B: Endgame-safe close-weight, QAT 1-ply Bellman Jitter regularization, Power-2.5 WDL
+    int      close_weight_max_ply = 60;             // Apply adamw_close_weight only for ply < max_ply (rec: 40)
+    float    close_weight_floor   = 0.20f;          // Minimum weight floor for adamw_close_weight (rec: 0.35)
+    float    qat_jitter_weight    = 0.0f;           // QAT 1-ply Bellman path-consistency Huber weight (0 = off, rec: 0.30)
+    int      qat_jitter_stride    = 8;              // Deterministic gidx % stride == 0 sampling for QAT jitter [1, 64]
+    float    wdl_power_alpha      = 0.0f;           // Optional Power-2.5 WDL blend when !use_wdl_loss (0 = off, rec: 0.25)
     uint64_t seed                 = 0xC0DE6401ULL;
 };
 
@@ -1826,8 +1832,20 @@ public:
         auto loss_grad_scalar = [&](int st_id, float pred, float target) noexcept -> float {
             if (!cfg.use_wdl_loss) {
                 const float diff = pred - target;
-                return (std::abs(diff) <= cfg.huber_delta)
+                const float d_hub = (std::abs(diff) <= cfg.huber_delta)
                     ? diff : (diff > 0.0f ? cfg.huber_delta : -cfg.huber_delta);
+                if (cfg.wdl_power_alpha <= 0.0f) return d_hub;
+                const int ply_est = (n_stages == EvalT::kMaxStages) ? st_id : ((st_id * 60) / std::max(1, n_stages));
+                const float tau = (ply_est >= 40) ? 3.5f : 5.0f;
+                const float a_p = std::clamp((ply_est >= 40) ? (0.40f * cfg.wdl_power_alpha) : cfg.wdl_power_alpha, 0.0f, 0.85f);
+                const float av  = std::clamp(pred / tau, -16.0f, 16.0f);
+                const float bv  = std::clamp(target / tau, -16.0f, 16.0f);
+                const float pv  = 1.0f / (1.0f + std::exp(-av));
+                const float py  = 1.0f / (1.0f + std::exp(-bv));
+                const float e   = pv - py;
+                const float d_p25 = 10.0f * tau * ((e >= 0.0f) ? 1.0f : -1.0f)
+                                  * std::pow(std::abs(e), 1.5f) * pv * (1.0f - pv);
+                return (1.0f - a_p) * d_hub + a_p * d_p25;
             }
             const auto bs = EoFmTrainer::band_schedule(mid22_of(st_id) >> 1);
             const float diff = pred - target;
@@ -2632,9 +2650,11 @@ public:
             wt = compute_p2core_sample_weight_and_target(s, target_d, cfg.continuous_w_fin);
             const double hard_target = target_d;
             if (out_hard_target != nullptr) *out_hard_target = hard_target;
-            if (cfg.adamw_close_weight && !cfg.use_pcg) {
+            if (cfg.adamw_close_weight && !cfg.use_pcg &&
+                static_cast<int>(s.ply) < cfg.close_weight_max_ply) {
                 const double ys = hard_target / 15.0;
-                wt *= std::max(0.20, 1.0 / (1.0 + ys * ys));
+                const double fl = std::clamp(static_cast<double>(cfg.close_weight_floor), 0.05, 1.0);
+                wt *= std::max(fl, 1.0 / (1.0 + ys * ys));
             }
             if (!ens_cache.empty() && cfg.distill_alpha > 0.0f &&
                 static_cast<int>(s.ply) < cfg.distill_max_ply) {
@@ -8707,6 +8727,26 @@ public:
                             touched.reserve(16384u);
                         }
                     };
+                    const bool use_qat_jitter = (cfg.qat_jitter_weight > 0.0f);
+                    const uint64_t jit_stride = static_cast<uint64_t>(std::clamp(cfg.qat_jitter_stride, 1, 64));
+                    auto eval_board_qat = [&](uint64_t bP, uint64_t bO, int bply) noexcept -> float {
+                        const int cp = std::clamp(bply, 0, EvalT::kNumPlies - 1);
+                        const int cst = stage_of(cp);
+                        const int cdp = std::clamp(bb::popcount(bP), 0, kSurplusStates - 1);
+                        const uint8_t cpar = kParityCanon[EvalT::quad_parity_mask(bP, bO)];
+                        const uint8_t cpot = EvalT::potmob_diff_idx(bP, bO);
+                        const uint8_t cest = EvalT::edge_stab_diff_idx(bP, bO);
+                        uint16_t ceff[kNumPatterns];
+                        EvalT::extract_indices(bP, bO, ceff);
+                        uint8_t cmm = 0u, com = 0u;
+                        if constexpr (EvalT::kPatternVer >= 3) {
+                            if (built_ds && built_ds->use_exact_mob != 0u) {
+                                cmm = EvalT::mob_idx(bb::get_moves(bP, bO));
+                                com = EvalT::mob_idx(bb::get_moves(bO, bP));
+                            }
+                        }
+                        return forward_qat(cst, ceff, cdp, cpar, cpot, cest, cmm, com);
+                    };
                     std::vector<QatThreadScratch> t_scratch;
                     t_scratch.reserve(static_cast<size_t>(n_threads));
                     for (int t = 0; t < n_threads; ++t) t_scratch.emplace_back(C_c);
@@ -8738,7 +8778,7 @@ public:
                         return sum;
                     };
 
-                    const bool use_compact_qat = cfg.use_pcg && !lifted_samples.empty() && !built_ds;
+                    const bool use_compact_qat = cfg.use_pcg && !lifted_samples.empty() && !built_ds && !use_qat_jitter;
                     const bool use_compact_qpair = cfg.use_pcg && !cfg.use_rcr_pair && !lifted_pairs.empty() && (cfg.pcg_pair_weight > 0.0f) && !built_ds;
                     std::vector<uint32_t> q_sorder, q_srec, q_sold;
                     if (use_compact_qat) {
@@ -8869,7 +8909,38 @@ public:
                                         const float target_f = static_cast<float>(target_d);
                                         const int bk = sample_ts_bound_kind(s);
                                         if ((bk == 1 && pred >= target_f) || (bk == -1 && pred <= target_f)) continue;
-                                        const float g_val = wt * loss_grad_scalar(st_id, pred, target_f);
+                                        float g_val = wt * loss_grad_scalar(st_id, pred, target_f);
+                                        if (use_qat_jitter && bk == 0 && ply >= 12 && ply <= 41 &&
+                                            (gidx % jit_stride) == 0ULL) {
+                                            uint64_t mv = bb::get_moves(s.P, s.O);
+                                            if (mv != 0ULL) {
+                                                const int cply = std::min(ply + 1, EvalT::kNumPlies - 1);
+                                                float v_1ply = -1e9f;
+                                                while (mv) {
+                                                    const int sq = bb::ctz(mv);
+                                                    mv &= (mv - 1ULL);
+                                                    const uint64_t fl = bb::calc_flip_unchecked(s.P, s.O, sq);
+                                                    const uint64_t cP = s.O ^ fl;
+                                                    const uint64_t cO = s.P ^ fl ^ (1ULL << sq);
+                                                    float child_v = 0.0f;
+                                                    if (cP == 0ULL) {
+                                                        child_v = -64.0f;
+                                                    } else if (bb::get_moves(cP, cO) == 0ULL) {
+                                                        if (bb::get_moves(cO, cP) == 0ULL) {
+                                                            child_v = static_cast<float>(final_disc_diff(cP, cO));
+                                                        } else {
+                                                            child_v = -eval_board_qat(cO, cP, cply);
+                                                        }
+                                                    } else {
+                                                        child_v = eval_board_qat(cP, cO, cply);
+                                                    }
+                                                    const float sc = -child_v;
+                                                    if (sc > v_1ply) v_1ply = sc;
+                                                }
+                                                const float jdiff = pred - std::clamp(v_1ply, -64.0f, 64.0f);
+                                                g_val += wt * cfg.qat_jitter_weight * std::clamp(jdiff, -2.0f, 2.0f);
+                                            }
+                                        }
                                         auto& out = by_st[static_cast<size_t>(st_id)];
                                         const uint8_t st8 = static_cast<uint8_t>(st_id);
                                         out.push_back(QatGradRec{st8, 5u, 0u, g_val});

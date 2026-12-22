@@ -3368,6 +3368,11 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.adamw_close_weight   = ap.has_flag("--adamw-close-weight");
     cfg.qat_dampen           = static_cast<float>(std::clamp(ap.get_double("--qat-dampen", 0.0), 0.0, 0.5));
     cfg.qat_ema_decay        = static_cast<float>(std::clamp(ap.get_double("--qat-ema-decay", 0.0), 0.0, 0.9999));
+    cfg.close_weight_max_ply = std::clamp(ap.get_int("--close-weight-max-ply", 60), 0, 60);
+    cfg.close_weight_floor   = static_cast<float>(std::clamp(ap.get_double("--close-weight-floor", 0.20), 0.05, 1.0));
+    cfg.qat_jitter_weight    = static_cast<float>(std::clamp(ap.get_double("--qat-jitter-weight", 0.0), 0.0, 2.0));
+    cfg.qat_jitter_stride    = std::clamp(ap.get_int("--qat-jitter-stride", 8), 1, 64);
+    cfg.wdl_power_alpha      = static_cast<float>(std::clamp(ap.get_double("--wdl-power-alpha", 0.0), 0.0, 0.85));
     cfg.seed                 = ap.get_u64("--seed", 0xC0DE6401ULL);
 
     p2c::train::P2CorePipelineReport rep{};

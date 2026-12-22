@@ -164,6 +164,26 @@ inline double compute_eg_sigma_target_discs(std::vector<double>& errs_discs) noe
     return std::max(0.25, sig_q);
 }
 
+// Phase E38-B: Outlier-resistant FastGateSigma estimator (units, clamped to [0.5d, 5.0d])
+inline float compute_robust_fast_gate_sigma_units(std::vector<double>& errs_units) noexcept {
+    if (errs_units.empty()) return 64.0f;
+    std::sort(errs_units.begin(), errs_units.end());
+    const double q875_pos = quantile_sorted(errs_units, 0.875);
+    const double q875_neg = -quantile_sorted(errs_units, 0.125);
+    const double sig_q = 0.5 * (q875_pos + q875_neg) / 1.15035;
+    const double clip_u = 12.0 * static_cast<double>(SCORE_UNIT);
+    double wss = 0.0;
+    for (double e : errs_units) {
+        const double ec = std::clamp(e, -clip_u, clip_u);
+        wss += ec * ec;
+    }
+    const double sig_wrms = std::sqrt(wss / static_cast<double>(errs_units.size()));
+    const double est = (sig_q > 0.0)
+        ? std::min(sig_wrms, std::max(sig_q * 1.25, 64.0))
+        : sig_wrms;
+    return static_cast<float>(std::clamp(est, 64.0, 640.0));
+}
+
 // Solve 3x3 symmetric positive-semidefinite linear system A * x = b with tiny ridge
 inline bool solve_3x3(double A[3][3], double b[3], double x[3]) noexcept {
     for (int i = 0; i < 3; ++i) A[i][i] += 1.0e-6;
@@ -610,8 +630,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
         std::vector<UaRawObs> eg_ua_obs;
         std::array<double, kBuckets> sig_sum{};
         std::array<int, kBuckets> sig_cnt{};
-        std::array<double, kBuckets> fg_sse{};
-        std::array<int, kBuckets> fg_cnt{};
+        std::array<std::vector<double>, kBuckets> fg_errs;
         uint64_t nodes = 0;
     };
 
@@ -655,8 +674,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                     if constexpr (Eval::kHasFastGate) {
                         const auto fo = leaf_ev.evaluate_stateless_fast(it.P, it.O, it.ply);
                         const double diff = static_cast<double>(eo.score) - static_cast<double>(fo.score);
-                        acc.fg_sse[it.bucket] += diff * diff;
-                        ++acc.fg_cnt[it.bucket];
+                        acc.fg_errs[it.bucket].push_back(diff);
                     }
 
                     for (int d = 1; d <= low_max_d; ++d) {
@@ -750,8 +768,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
     // Merge thread accumulators
     std::array<double, kBuckets> sig_sum{};
     std::array<int, kBuckets> sig_cnt{};
-    std::array<double, kBuckets> fg_sse{};
-    std::array<int, kBuckets> fg_cnt{};
+    std::array<std::vector<double>, kBuckets> fg_errs;
     std::array<std::array<std::array<std::vector<double>, 2>, kDepthDim>, kBuckets> mid_errs;
     std::array<std::vector<double>, kEgMaxAll + 1> eg_errs;
     std::vector<UaRawObs> mid_ua_obs;
@@ -762,8 +779,7 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
         for (int pb = 0; pb < kBuckets; ++pb) {
             sig_sum[pb] += ta.sig_sum[pb];
             sig_cnt[pb] += ta.sig_cnt[pb];
-            fg_sse[pb]  += ta.fg_sse[pb];
-            fg_cnt[pb]  += ta.fg_cnt[pb];
+            fg_errs[pb].insert(fg_errs[pb].end(), ta.fg_errs[pb].begin(), ta.fg_errs[pb].end());
             for (int d = 2; d <= low_max_d; ++d) {
                 for (int k = 0; k < 2; ++k) {
                     const auto& v = ta.mid_errs[pb][d][k];
@@ -790,10 +806,8 @@ inline MpcCalibResult calibrate_mpc(const Eval& base_eval,
                 64.0f, static_cast<float>(sig_sum[pb] / static_cast<double>(sig_cnt[pb]))
             );
         }
-        if (fg_cnt[pb] > 0) {
-            res.fast_gate_sigma[pb] = std::max(
-                64.0f, static_cast<float>(std::sqrt(fg_sse[pb] / static_cast<double>(fg_cnt[pb])))
-            );
+        if (!fg_errs[pb].empty()) {
+            res.fast_gate_sigma[pb] = detail::compute_robust_fast_gate_sigma_units(fg_errs[pb]);
         }
     }
 

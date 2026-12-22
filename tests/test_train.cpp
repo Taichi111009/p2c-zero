@@ -6934,6 +6934,160 @@ static void test_phase_e38_gls_distill_and_qat_ema() {
                 rep_sds.quant_rms_discs, rep_sds.quant_val.overall_mae_discs);
 }
 
+
+static void test_phase_e38b_jitter_reg_and_robust_fg() {
+    using namespace p2c;
+    using namespace p2c::train;
+    using namespace p2c::eval;
+
+    // 1. Outlier-resistant FastGateSigma unit test (normal ~1.5d + extreme 25d outliers)
+    {
+        std::vector<double> errs;
+        errs.reserve(200);
+        uint64_t r = 0xE38BF001ULL;
+        auto nxt_u = [&]() -> double {
+            double sum = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                r ^= r << 13; r ^= r >> 7; r ^= r << 17;
+                sum += (static_cast<double>(r & 0xFFFFu) / 65536.0) - 0.5;
+            }
+            return sum * 2.5 * static_cast<double>(SCORE_UNIT);
+        };
+        for (int i = 0; i < 196; ++i) errs.push_back(nxt_u());
+        errs.push_back( 25.0 * static_cast<double>(SCORE_UNIT));
+        errs.push_back(-25.0 * static_cast<double>(SCORE_UNIT));
+        errs.push_back( 30.0 * static_cast<double>(SCORE_UNIT));
+        errs.push_back(-30.0 * static_cast<double>(SCORE_UNIT));
+
+        const float sig_rob = detail::compute_robust_fast_gate_sigma_units(errs);
+        P2C_CHECK(sig_rob >= 64.0f && sig_rob <= 640.0f);
+        P2C_CHECK(sig_rob < 350.0f);
+
+        std::vector<double> all_out(32, 25.0 * static_cast<double>(SCORE_UNIT));
+        for (size_t i = 0; i < all_out.size(); i += 2) all_out[i] = -all_out[i];
+        P2C_CHECK(detail::compute_robust_fast_gate_sigma_units(all_out) == 640.0f);
+
+        std::vector<double> tiny(32, 1.0);
+        P2C_CHECK(detail::compute_robust_fast_gate_sigma_units(tiny) == 64.0f);
+    }
+
+    // 2. QAT 1-ply Bellman Jitter + Endgame-safe close-weight + Power-2.5 WDL E2E & 1T==4T byte-exact determinism
+    {
+        const std::string rp = "/tmp/p2c_test_e38b_ring.bin";
+        const std::string out_1t = "/tmp/p2c_test_e38b_1t.p2z";
+        const std::string out_4t = "/tmp/p2c_test_e38b_4t.p2z";
+        std::remove(rp.c_str());
+        std::remove(out_1t.c_str());
+        std::remove(out_4t.c_str());
+
+        MmapRingBufferV2 ring;
+        P2C_CHECK(ring.open(rp, 2048));
+        uint64_t rng = 0xE38B123456789ULL;
+        auto nxt = [&]() -> uint64_t {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            return rng;
+        };
+        constexpr uint64_t kCorners = (1ULL << 0) | (1ULL << 7) | (1ULL << 56) | (1ULL << 63);
+        auto rand_board = [&](int target_ply) -> Board {
+            Board b = Board::initial();
+            int p = 0;
+            while (p < target_ply) {
+                uint64_t mv = bb::get_moves(b.P, b.O);
+                if (!mv) {
+                    if (!bb::get_moves(b.O, b.P)) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                const int cnt = bb::popcount(mv);
+                int pick = static_cast<int>(nxt() % static_cast<uint64_t>(cnt));
+                int sq = 0;
+                while (mv) {
+                    const int s = bb::ctz(mv);
+                    mv &= (mv - 1ULL);
+                    if (pick-- == 0) { sq = s; break; }
+                }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+                ++p;
+            }
+            return b;
+        };
+
+        std::vector<Sample32> singles;
+        singles.reserve(640);
+        for (int i = 0; i < 640; ++i) {
+            const int target_ply = (i % 4 == 0) ? (44 + (i % 11)) : (14 + (i % 25));
+            const Board b = rand_board(target_ply);
+            const int ply = std::clamp(bb::popcount(b.P | b.O) - 4, 0, 59);
+            const int dc = bb::popcount(b.P & kCorners) - bb::popcount(b.O & kCorners);
+            const int dd = bb::popcount(b.P) - bb::popcount(b.O);
+            const double val = std::clamp(4.0 * dc + 0.35 * dd, -32.0, 32.0);
+            Sample32 s{};
+            s.P            = b.P;
+            s.O            = b.O;
+            s.ply          = static_cast<uint8_t>(ply);
+            s.depth_eff    = (ply >= 42) ? 64u : 10u;
+            s.weight_q8    = 255u;
+            s.lambda_q8    = 192u;
+            s.leaf_val_q8  = discs_to_q8(val);
+            s.td_anchor_q8 = discs_to_q8(val);
+            s.root_q_q8    = s.leaf_val_q8;
+            s.flags        = (ply >= 42) ? S32_ENDGAME_EXACT : S32_NONE;
+            singles.push_back(s);
+        }
+        ring.append_samples(singles, {});
+        ring.sync();
+
+        P2CoreTrainConfig cfg{};
+        cfg.num_stages           = 22;
+        cfg.use_pcg              = false;
+        cfg.phase1_epochs        = 2;
+        cfg.batch_size           = 128;
+        cfg.train_dual_screlu    = true;
+        cfg.ds_exact_mob         = true;
+        cfg.fm_epochs            = 2;
+        cfg.fm_joint_epochs      = 1;
+        cfg.enable_qat           = true;
+        cfg.qat_epochs           = 2;
+        cfg.train_sigma          = false;
+        cfg.adamw_close_weight   = true;
+        cfg.close_weight_max_ply = 40;
+        cfg.close_weight_floor   = 0.35f;
+        cfg.qat_jitter_weight    = 0.30f;
+        cfg.qat_jitter_stride    = 4;
+        cfg.wdl_power_alpha      = 0.25f;
+        cfg.qat_dampen           = 0.02f;
+        cfg.qat_ema_decay        = 0.995f;
+        cfg.seed                 = 0xE38B7777ULL;
+
+        cfg.num_threads = 1;
+        const auto rep1 = P2CoreV3Trainer(cfg.seed).train_from_ring_v2(ring, out_1t, cfg);
+        P2C_CHECK(rep1.saved);
+        P2C_CHECK(std::isfinite(rep1.eval_jitter_discs));
+        P2C_CHECK(std::isfinite(rep1.quant_rms_discs) && rep1.quant_rms_discs < 0.28);
+
+        cfg.num_threads = 4;
+        const auto rep4 = P2CoreV3Trainer(cfg.seed).train_from_ring_v2(ring, out_4t, cfg);
+        P2C_CHECK(rep4.saved);
+        P2C_CHECK(std::isfinite(rep4.eval_jitter_discs));
+        P2C_CHECK(std::isfinite(rep4.quant_rms_discs) && rep4.quant_rms_discs < 0.28);
+
+        std::ifstream f1(out_1t, std::ios::binary);
+        std::ifstream f4(out_4t, std::ios::binary);
+        P2C_CHECK(static_cast<bool>(f1) && static_cast<bool>(f4));
+        const std::vector<char> b1((std::istreambuf_iterator<char>(f1)), std::istreambuf_iterator<char>());
+        const std::vector<char> b4((std::istreambuf_iterator<char>(f4)), std::istreambuf_iterator<char>());
+        P2C_CHECK(!b1.empty() && b1 == b4);
+
+        ring.close();
+        std::remove(rp.c_str());
+        std::remove(out_1t.c_str());
+        std::remove(out_4t.c_str());
+
+        std::printf("[PASS] Phase E38-B endgame-safe close-weight + Power-2.5 WDL + QAT 1-ply Jitter reg (1T==4T byte-exact %zu B, QuantRMS=%.4f, Jitter=%.4f) & robust FastGateSigma\n",
+                    b1.size(), rep1.quant_rms_discs, rep1.eval_jitter_discs);
+    }
+}
+
 int main() {
     test_ring_buffer();
     test_numerical_gradients();
@@ -8607,6 +8761,7 @@ int main() {
     }
 
     test_phase_e38_gls_distill_and_qat_ema();
+    test_phase_e38b_jitter_reg_and_robust_fg();
 
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
