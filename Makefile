@@ -68,6 +68,7 @@ TRAIN_HDRS := \
 	src/train/trainer_eofm.hpp \
 	src/train/mlp_complete.hpp \
 	src/train/trainer_p2core.hpp \
+             src/train/reanalyze.hpp \
 	src/train/quantize.hpp \
 	src/train/mpc_calibrator.hpp \
 	src/train/fastgate_calibrator.hpp

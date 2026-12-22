@@ -25,6 +25,7 @@
 #include "train/trainer.hpp"
 #include "train/trainer_eofm.hpp"
 #include "train/trainer_p2core.hpp"
+#include "train/reanalyze.hpp"
 
 using namespace p2c;
 using namespace p2c::train;
@@ -7088,6 +7089,226 @@ static void test_phase_e38b_jitter_reg_and_robust_fg() {
     }
 }
 
+
+static void test_phase_e39_reanalyze_and_extra4() {
+    using namespace p2c;
+    using namespace p2c::train;
+    using namespace p2c::eval;
+
+    const std::string rp_src   = "/tmp/p2c_test_e39_src.ring";
+    const std::string rp_src_o = rp_src + ".own";
+    const std::string rp_out1  = "/tmp/p2c_test_e39_out1.ring";
+    const std::string rp_out1o = rp_out1 + ".own";
+    const std::string rp_out4  = "/tmp/p2c_test_e39_out4.ring";
+    const std::string rp_out4o = rp_out4 + ".own";
+    const std::string w1_p     = "/tmp/p2c_test_e39_w1.p2z";
+    const std::string w2_p     = "/tmp/p2c_test_e39_w2.p2z";
+    const std::string stu1_p   = "/tmp/p2c_test_e39_stu1.p2z";
+    const std::string stu4_p   = "/tmp/p2c_test_e39_stu4.p2z";
+
+    auto cleanup = [&]() {
+        for (const auto& f : {rp_src, rp_src_o, rp_out1, rp_out1o, rp_out4, rp_out4o,
+                              w1_p, w2_p, stu1_p, stu4_p}) {
+            std::remove(f.c_str());
+        }
+    };
+    cleanup();
+
+    // 1. Build synthetic source ring with ownership sidecar
+    MmapRingBufferV2 src_ring;
+    P2C_CHECK(src_ring.open(rp_src, 4096, true, false, true));
+    uint64_t rng = 0xE390CAFEBABE5678ULL;
+    auto nxt = [&]() -> uint64_t {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        return rng;
+    };
+    constexpr uint64_t kCorners = 0x8100000000000081ULL;
+    auto rand_board = [&](int target_moves) -> Board {
+        Board b = Board::initial();
+        for (int m = 0; m < target_moves; ++m) {
+            uint64_t mv = bb::get_moves(b.P, b.O);
+            if (!mv) {
+                if (!bb::get_moves(b.O, b.P)) break;
+                b = apply_pass(b);
+                continue;
+            }
+            const int cnt = bb::popcount(mv);
+            int pick = static_cast<int>(nxt() % static_cast<uint64_t>(cnt));
+            int sq = 0;
+            while (mv) {
+                const int sqi = bb::ctz(mv);
+                mv &= (mv - 1ULL);
+                if (pick-- == 0) { sq = sqi; break; }
+            }
+            b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+        }
+        return b;
+    };
+
+    std::vector<Sample32> singles;
+    std::vector<Ownership16> owns;
+    singles.reserve(600);
+    owns.reserve(600);
+    for (int i = 0; i < 600; ++i) {
+        const int target_ply = 12 + (i % 30); // ply 12..41
+        Board b = rand_board(target_ply);
+        if (bb::get_moves(b.P, b.O) == 0ULL) continue;
+        const int ply = std::clamp(bb::popcount(b.P | b.O) - 4, 0, 59);
+        const double disc_diff = static_cast<double>(bb::popcount(b.P) - bb::popcount(b.O));
+        const double corner_diff = static_cast<double>(bb::popcount(b.P & kCorners) - bb::popcount(b.O & kCorners));
+        const double val = std::clamp(disc_diff * 0.5 + corner_diff * 3.5, -48.0, 48.0);
+        const int16_t vq8 = static_cast<int16_t>(std::llround(val * 256.0));
+        Sample32 s{};
+        s.P            = b.P;
+        s.O            = b.O;
+        s.leaf_val_q8  = vq8;
+        s.td_anchor_q8 = vq8;
+        s.root_q_q8    = 0;
+        s.weight_q8    = 256u;
+        s.ply          = static_cast<uint8_t>(ply);
+        s.flags        = 0u;
+        s.depth_eff    = 4u;
+        s.lambda_q8    = 255u;
+        s.gen_id       = 1u;
+        s.pair_salt    = 0u;
+        singles.push_back(s);
+
+        Ownership16 ow{};
+        ow.final_P = b.P;
+        ow.final_O = b.O;
+        owns.push_back(ow);
+    }
+    P2C_CHECK(singles.size() >= 300u);
+    src_ring.append_samples(singles, {}, &owns);
+    src_ring.sync();
+
+    // 2. Train two distinct P2CoreV3 models (different targets/configs so committee disagrees)
+    {
+        P2CoreTrainConfig c1{};
+        c1.num_stages     = 22;
+        c1.use_pcg        = true;
+        c1.pcg_hier       = true;
+        c1.pcg_multiscale = false;
+        c1.pcg_outer      = 1;
+        c1.pcg_inner      = 3;
+        c1.enable_qat     = false;
+        c1.train_sigma    = false;
+        c1.seed           = 0xE3901111ULL;
+        const auto r1 = P2CoreV3Trainer(c1.seed).train_from_ring_v2(src_ring, w1_p, c1);
+        P2C_CHECK(r1.saved);
+
+        P2CoreTrainConfig c2 = c1;
+        c2.use_pcg        = false;
+        c2.phase1_epochs  = 2;
+        c2.phase2_epochs  = 1;
+        c2.seed           = 0xE3902222ULL;
+        const auto r2 = P2CoreV3Trainer(c2.seed).train_from_ring_v2(src_ring, w2_p, c2);
+        P2C_CHECK(r2.saved);
+    }
+    src_ring.close();
+
+    // 3. Run run_reanalyze_ring in 1T and 4T and verify byte-exact .ring and .own
+    ReanalyzeConfig rc1{};
+    rc1.src_rings         = {rp_src};
+    rc1.out_ring          = rp_out1;
+    rc1.ref_weights       = w1_p;
+    rc1.committee_weights = {w1_p, w2_p};
+    rc1.ply_min           = 12;
+    rc1.ply_max           = 41;
+    rc1.scan_stride       = 1;
+    rc1.max_positions     = 32ULL;
+    rc1.search_depth      = 2;
+    rc1.num_threads       = 1;
+    rc1.tt_mb_per_thread  = 4;
+    rc1.drift_weight      = 0.50f;
+    rc1.close_floor       = 0.25f;
+    rc1.gen_id            = 999u;
+    rc1.weight_q8         = 256u;
+    rc1.exclude_val_mod20 = true;
+    rc1.truncate_out      = true;
+
+    const auto rep1 = run_reanalyze_ring(rc1);
+    P2C_CHECK(rep1.ok);
+    P2C_CHECK(rep1.scanned >= 300ULL);
+    P2C_CHECK(rep1.selected == 32ULL && rep1.relabeled == 32ULL);
+    P2C_CHECK(rep1.mean_comm_std > 0.0);
+    P2C_CHECK(std::isfinite(rep1.mean_abs_shift));
+
+    ReanalyzeConfig rc4 = rc1;
+    rc4.out_ring    = rp_out4;
+    rc4.num_threads = 4;
+    const auto rep4 = run_reanalyze_ring(rc4);
+    P2C_CHECK(rep4.ok);
+    P2C_CHECK(rep4.selected == rep1.selected && rep4.relabeled == rep1.relabeled);
+    P2C_CHECK(rep4.total_nodes == rep1.total_nodes);
+    P2C_CHECK(std::abs(rep4.mean_comm_std - rep1.mean_comm_std) < 1e-12);
+    P2C_CHECK(std::abs(rep4.mean_abs_shift - rep1.mean_abs_shift) < 1e-12);
+
+    auto read_file_bytes = [](const std::string& path) -> std::vector<uint8_t> {
+        std::ifstream ifs(path, std::ios::binary);
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(ifs)),
+                                    std::istreambuf_iterator<char>());
+    };
+    const auto b_ring1 = read_file_bytes(rp_out1);
+    const auto b_ring4 = read_file_bytes(rp_out4);
+    P2C_CHECK(!b_ring1.empty() && b_ring1 == b_ring4);
+    const auto b_own1 = read_file_bytes(rp_out1o);
+    const auto b_own4 = read_file_bytes(rp_out4o);
+    P2C_CHECK(!b_own1.empty() && b_own1 == b_own4);
+
+    // 4. Verify every relabeled sample satisfies val exclusion, flags==0, pair_salt==0, ownership preserved
+    MmapRingBufferV2 re_ring;
+    P2C_CHECK(re_ring.open(rp_out1, 0ULL, false, true));
+    P2C_CHECK(re_ring.size() == 32ULL);
+    P2C_CHECK(re_ring.has_ownership());
+    for (uint64_t i = 0; i < re_ring.size(); ++i) {
+        const Sample32& s = re_ring.at_logical(i);
+        P2C_CHECK((hash_board_d4_canonical(s.P, s.O) % 20ULL) != 0ULL);
+        P2C_CHECK(s.flags == 0u);
+        P2C_CHECK(s.pair_salt == 0u);
+        P2C_CHECK(s.gen_id == 999u);
+        P2C_CHECK(s.leaf_val_q8 == s.td_anchor_q8);
+        P2C_CHECK(re_ring.ownership_at_logical(i).valid());
+    }
+
+    // 5. Verify train_from_ring_v2(..., extra4_ptr) with extra4_skip_distill=true & extra4_weight=2.0f in 1T & 4T
+    MmapRingBufferV2 src_ro;
+    P2C_CHECK(src_ro.open(rp_src, 0ULL, false, true));
+    P2CoreTrainConfig tc{};
+    tc.num_stages          = 22;
+    tc.use_pcg             = false;
+    tc.phase1_epochs       = 2;
+    tc.phase2_epochs       = 1;
+    tc.enable_qat          = false;
+    tc.train_sigma         = false;
+    tc.distill_teachers    = {w1_p, w2_p};
+    tc.distill_alpha       = 0.50f;
+    tc.distill_tau_u       = 3.50f;
+    tc.distill_max_ply     = 42;
+    tc.extra4_weight       = 2.0f;
+    tc.extra4_skip_distill = true;
+    tc.num_threads         = 1;
+    tc.seed                = 0xE3905555ULL;
+
+    const auto trep1 = P2CoreV3Trainer(tc.seed).train_from_ring_v2(
+        src_ro, stu1_p, tc, nullptr, nullptr, nullptr, nullptr, &re_ring);
+    P2C_CHECK(trep1.saved && std::isfinite(trep1.quant_rms_discs));
+    P2C_CHECK(trep1.train_count > 32ULL);
+
+    tc.num_threads = 4;
+    const auto trep4 = P2CoreV3Trainer(tc.seed).train_from_ring_v2(
+        src_ro, stu4_p, tc, nullptr, nullptr, nullptr, nullptr, &re_ring);
+    P2C_CHECK(trep4.saved && std::isfinite(trep4.quant_rms_discs));
+    P2C_CHECK(trep4.train_count == trep1.train_count);
+    P2C_CHECK(trep4.val_count == trep1.val_count);
+
+    src_ro.close();
+    re_ring.close();
+    cleanup();
+    std::printf("[PASS] Phase E39 reanalyze-ring (1T==4T byte-exact .ring/.own, comm_std=%.3f, shift=%.3f) + extra4/no-distill\n",
+                rep1.mean_comm_std, rep1.mean_abs_shift);
+}
+
 int main() {
     test_ring_buffer();
     test_numerical_gradients();
@@ -8762,6 +8983,7 @@ int main() {
 
     test_phase_e38_gls_distill_and_qat_ema();
     test_phase_e38b_jitter_reg_and_robust_fg();
+    test_phase_e39_reanalyze_and_extra4();
 
     std::printf("All test_train CI checks PASSED!\n");
     return 0;

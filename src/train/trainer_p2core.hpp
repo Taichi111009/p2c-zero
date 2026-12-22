@@ -105,6 +105,11 @@ struct P2CoreTrainConfig {
     uint64_t extra3_tail_window   = 0ULL;
     float    extra3_weight        = 1.0f;
     bool     extra3_skip_d4_leaves = false;
+    // Phase E39: 4th extra ring (6-ring integration, e.g. reanalyze ring)
+    uint64_t extra4_tail_window    = 0ULL;
+    float    extra4_weight         = 1.0f;
+    bool     extra4_skip_d4_leaves = false;
+    bool     extra4_skip_distill   = false;
     bool     no_d4_leaf_boost     = false;
     // Phase E17: opening DAG ring integration
     float    dag_weight           = 1.0f;
@@ -1689,7 +1694,8 @@ public:
                                             const MmapRingBufferV2* extra_ring = nullptr,
                                             const MmapRingBufferV2* dag_ring = nullptr,
                                             const MmapRingBufferV2* extra_ring2 = nullptr,
-                                            const MmapRingBufferV2* extra_ring3 = nullptr) {
+                                            const MmapRingBufferV2* extra_ring3 = nullptr,
+                                            const MmapRingBufferV2* extra_ring4 = nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
         P2CorePipelineReport rep{};
 
@@ -1712,23 +1718,31 @@ public:
         const uint64_t N2c_eff = (N2c > start2c) ? (N2c - start2c) : 0ULL;
         const uint64_t N1234 = N123 + N2c_eff;
 
+        const uint64_t N2d = (extra_ring4 != nullptr) ? extra_ring4->size() : 0ULL;
+        const uint64_t start2d = (N2d > 0ULL && cfg.extra4_tail_window > 0ULL && N2d > cfg.extra4_tail_window)
+            ? (N2d - cfg.extra4_tail_window) : 0ULL;
+        const uint64_t N2d_eff = (N2d > start2d) ? (N2d - start2d) : 0ULL;
+        const uint64_t N12345 = N1234 + N2d_eff;
+
         const uint64_t N3 = (dag_ring != nullptr) ? dag_ring->size() : 0ULL;
-        const uint64_t total_n = N1234 + N3;
+        const uint64_t total_n = N12345 + N3;
         if (total_n < 16ULL) return rep;
 
         auto at_merged = [&](uint64_t gidx) -> const Sample32& {
-            if (gidx < N1)    return ring.at_logical(gidx);
-            if (gidx < N12)   return extra_ring->at_logical(start2 + (gidx - N1));
-            if (gidx < N123)  return extra_ring2->at_logical(start2b + (gidx - N12));
-            if (gidx < N1234) return extra_ring3->at_logical(start2c + (gidx - N123));
-            return dag_ring->at_logical(gidx - N1234);
+            if (gidx < N1)     return ring.at_logical(gidx);
+            if (gidx < N12)    return extra_ring->at_logical(start2 + (gidx - N1));
+            if (gidx < N123)   return extra_ring2->at_logical(start2b + (gidx - N12));
+            if (gidx < N1234)  return extra_ring3->at_logical(start2c + (gidx - N123));
+            if (gidx < N12345) return extra_ring4->at_logical(start2d + (gidx - N1234));
+            return dag_ring->at_logical(gidx - N12345);
         };
         auto ownership_at_merged = [&](uint64_t gidx) noexcept -> Ownership16 {
-            if (gidx < N1)    return ring.ownership_at_logical(gidx);
-            if (gidx < N12)   return extra_ring->ownership_at_logical(start2 + (gidx - N1));
-            if (gidx < N123)  return extra_ring2->ownership_at_logical(start2b + (gidx - N12));
-            if (gidx < N1234) return extra_ring3->ownership_at_logical(start2c + (gidx - N123));
-            return dag_ring->ownership_at_logical(gidx - N1234);
+            if (gidx < N1)     return ring.ownership_at_logical(gidx);
+            if (gidx < N12)    return extra_ring->ownership_at_logical(start2 + (gidx - N1));
+            if (gidx < N123)   return extra_ring2->ownership_at_logical(start2b + (gidx - N12));
+            if (gidx < N1234)  return extra_ring3->ownership_at_logical(start2c + (gidx - N123));
+            if (gidx < N12345) return extra_ring4->ownership_at_logical(start2d + (gidx - N1234));
+            return dag_ring->ownership_at_logical(gidx - N12345);
         };
         auto is_extra_idx = [&](uint64_t gidx) noexcept -> bool {
             return gidx >= N1 && gidx < N12;
@@ -1739,8 +1753,11 @@ public:
         auto is_extra3_idx = [&](uint64_t gidx) noexcept -> bool {
             return gidx >= N123 && gidx < N1234;
         };
+        auto is_extra4_idx = [&](uint64_t gidx) noexcept -> bool {
+            return gidx >= N1234 && gidx < N12345;
+        };
         auto is_dag_idx = [&](uint64_t gidx) noexcept -> bool {
-            return gidx >= N1234;
+            return gidx >= N12345;
         };
 
         // Build P2-HPF parent projection tables for all 9/10-cell pattern types (types 0..6):
@@ -1860,8 +1877,8 @@ public:
             return static_cast<float>(bs.hub_ratio) * d_hub + static_cast<float>(bs.wdl_ratio) * d_wdl;
         };
 
-        const uint64_t recent_start = (cfg.recent_window > 0 && N1234 > cfg.recent_window)
-            ? (N1234 - cfg.recent_window) : 0ULL;
+        const uint64_t recent_start = (cfg.recent_window > 0 && N12345 > cfg.recent_window)
+            ? (N12345 - cfg.recent_window) : 0ULL;
 
         for (uint64_t i = 0; i < total_n; ++i) {
             const Sample32& s = at_merged(i);
@@ -1869,18 +1886,21 @@ public:
             const bool from_extra  = is_extra_idx(i);
             const bool from_extra2 = is_extra2_idx(i);
             const bool from_extra3 = is_extra3_idx(i);
+            const bool from_extra4 = is_extra4_idx(i);
             const bool from_dag    = is_dag_idx(i);
             const uint64_t phys = from_dag
-                ? dag_ring->logical_to_physical(i - N1234)
-                : (from_extra3
-                    ? extra_ring3->logical_to_physical(start2c + (i - N123))
-                    : (from_extra2
-                        ? extra_ring2->logical_to_physical(start2b + (i - N12))
-                        : (from_extra
-                            ? extra_ring->logical_to_physical(start2 + (i - N1))
-                            : ring.logical_to_physical(i))));
-            const uint64_t ring_base = from_dag ? N1234 : (from_extra3 ? N123 : (from_extra2 ? N12 : (from_extra ? N1 : 0ULL)));
-            const uint64_t ring_end  = from_dag ? total_n : (from_extra3 ? N1234 : (from_extra2 ? N123 : (from_extra ? N12 : N1)));
+                ? dag_ring->logical_to_physical(i - N12345)
+                : (from_extra4
+                    ? extra_ring4->logical_to_physical(start2d + (i - N1234))
+                    : (from_extra3
+                        ? extra_ring3->logical_to_physical(start2c + (i - N123))
+                        : (from_extra2
+                            ? extra_ring2->logical_to_physical(start2b + (i - N12))
+                            : (from_extra
+                                ? extra_ring->logical_to_physical(start2 + (i - N1))
+                                : ring.logical_to_physical(i)))));
+            const uint64_t ring_base = from_dag ? N12345 : (from_extra4 ? N1234 : (from_extra3 ? N123 : (from_extra2 ? N12 : (from_extra ? N1 : 0ULL))));
+            const uint64_t ring_end  = from_dag ? total_n : (from_extra4 ? N12345 : (from_extra3 ? N1234 : (from_extra2 ? N123 : (from_extra ? N12 : N1))));
             const bool has_prev_in_ring = (i > ring_base);
             const bool has_next_in_ring = (i + 1ULL < ring_end);
 
@@ -1905,6 +1925,7 @@ public:
             const bool skip_single = (from_extra && cfg.extra_skip_d4_leaves && ((s.flags & S32_IS_LEAF_RESEARCH) != 0u)) ||
                                      (from_extra2 && cfg.extra2_skip_d4_leaves && ((s.flags & S32_IS_LEAF_RESEARCH) != 0u)) ||
                                      (from_extra3 && cfg.extra3_skip_d4_leaves && ((s.flags & S32_IS_LEAF_RESEARCH) != 0u)) ||
+                                     (from_extra4 && cfg.extra4_skip_d4_leaves && ((s.flags & S32_IS_LEAF_RESEARCH) != 0u)) ||
                                      (!is_val && replace_by_dag);
             if (!skip_single) {
                 if (ownership_at_merged(i).valid()) ++rep.own_sample_count;
@@ -1929,7 +1950,7 @@ public:
                 }
             }
         }
-        std::printf("TrainP2CoreData: primary=%llu extra=%llu (skip_d4=%d extra_w=%.2f) extra2=%llu (skip_d4=%d extra2_w=%.2f) extra3=%llu (skip_d4=%d extra3_w=%.2f) dag=%llu (dag_w=%.2f replace_ply=%d) train=%llu val=%llu pairs=%llu own=%llu\n",
+        std::printf("TrainP2CoreData: primary=%llu extra=%llu (skip_d4=%d extra_w=%.2f) extra2=%llu (skip_d4=%d extra2_w=%.2f) extra3=%llu (skip_d4=%d extra3_w=%.2f) extra4=%llu (skip_d4=%d extra4_w=%.2f no_kd=%d) dag=%llu (dag_w=%.2f replace_ply=%d) train=%llu val=%llu pairs=%llu own=%llu\n",
                     static_cast<unsigned long long>(N1),
                     static_cast<unsigned long long>(N2_eff),
                     cfg.extra_skip_d4_leaves ? 1 : 0,
@@ -1940,6 +1961,10 @@ public:
                     static_cast<unsigned long long>(N2c_eff),
                     cfg.extra3_skip_d4_leaves ? 1 : 0,
                     static_cast<double>(cfg.extra3_weight),
+                    static_cast<unsigned long long>(N2d_eff),
+                    cfg.extra4_skip_d4_leaves ? 1 : 0,
+                    static_cast<double>(cfg.extra4_weight),
+                    cfg.extra4_skip_distill ? 1 : 0,
                     static_cast<unsigned long long>(N3),
                     static_cast<double>(cfg.dag_weight),
                     cfg.dag_replace_ply,
@@ -2657,7 +2682,8 @@ public:
                 wt *= std::max(fl, 1.0 / (1.0 + ys * ys));
             }
             if (!ens_cache.empty() && cfg.distill_alpha > 0.0f &&
-                static_cast<int>(s.ply) < cfg.distill_max_ply) {
+                static_cast<int>(s.ply) < cfg.distill_max_ply &&
+                !(cfg.extra4_skip_distill && is_extra4_idx(idx))) {
                 const auto et = ens_cache[static_cast<size_t>(idx)];
                 if (et.std_q8 != 0xFFFFu) {
                     const double ens_mu = static_cast<double>(et.mean_q8) / 256.0;
@@ -2680,6 +2706,8 @@ public:
                 wt *= static_cast<double>(cfg.extra2_weight);
             } else if (is_extra3_idx(idx)) {
                 wt *= static_cast<double>(cfg.extra3_weight);
+            } else if (is_extra4_idx(idx)) {
+                wt *= static_cast<double>(cfg.extra4_weight);
             } else if (is_dag_idx(idx)) {
                 wt *= static_cast<double>(cfg.dag_weight);
             }
@@ -2874,6 +2902,7 @@ public:
                         if (is_extra_idx(idx))       pw *= cfg.extra_weight;
                         else if (is_extra2_idx(idx)) pw *= cfg.extra2_weight;
                         else if (is_extra3_idx(idx)) pw *= cfg.extra3_weight;
+                        else if (is_extra4_idx(idx)) pw *= cfg.extra4_weight;
                         else if (is_dag_idx(idx))    pw *= cfg.dag_weight;
                         if (is_old)                  pw *= cfg.old_weight;
                         if (pw <= 0.0f) continue;
@@ -5297,6 +5326,7 @@ public:
                             if (is_extra_idx(idx))       pw *= cfg.extra_weight;
                             else if (is_extra2_idx(idx)) pw *= cfg.extra2_weight;
                             else if (is_extra3_idx(idx)) pw *= cfg.extra3_weight;
+                            else if (is_extra4_idx(idx)) pw *= cfg.extra4_weight;
                             else if (is_dag_idx(idx))    pw *= cfg.dag_weight;
                             if (is_old)                  pw *= cfg.old_weight;
                             if (pw <= 0.0f) continue;
@@ -6670,6 +6700,7 @@ public:
                                         if (is_extra_idx(idx))       pw *= cfg.extra_weight;
                                         else if (is_extra2_idx(idx)) pw *= cfg.extra2_weight;
                                         else if (is_extra3_idx(idx)) pw *= cfg.extra3_weight;
+                                        else if (is_extra4_idx(idx)) pw *= cfg.extra4_weight;
                                         else if (is_dag_idx(idx))    pw *= cfg.dag_weight;
                                         if (is_old)                  pw *= cfg.old_weight;
                                         if (pw <= 0.0f) continue;
@@ -8037,6 +8068,7 @@ public:
                                         if (is_extra_idx(idx))       pw *= cfg.extra_weight;
                                         else if (is_extra2_idx(idx)) pw *= cfg.extra2_weight;
                                         else if (is_extra3_idx(idx)) pw *= cfg.extra3_weight;
+                                        else if (is_extra4_idx(idx)) pw *= cfg.extra4_weight;
                                         else if (is_dag_idx(idx))    pw *= cfg.dag_weight;
                                         if (is_old)                  pw *= cfg.old_weight;
                                         if (pw <= 0.0f) continue;
@@ -9062,6 +9094,7 @@ public:
                                             if (is_extra_idx(idx))       pw *= cfg.extra_weight;
                                             else if (is_extra2_idx(idx)) pw *= cfg.extra2_weight;
                                             else if (is_extra3_idx(idx)) pw *= cfg.extra3_weight;
+                                            else if (is_extra4_idx(idx)) pw *= cfg.extra4_weight;
                                             else if (is_dag_idx(idx))    pw *= cfg.dag_weight;
                                             if (is_old)                  pw *= cfg.old_weight;
                                             if (pw <= 0.0f) continue;
