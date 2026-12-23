@@ -157,6 +157,7 @@ struct P2CoreTrainConfig {
     // Phase E32-A: H=16 Dual-SCReLU Zero-L2 NNUE residual head + toggleable Exact Mobility
     bool     train_dual_screlu     = false;   // Mutually exclusive with train_folded_fm
     bool     ds_exact_mob          = true;    // false (--no-exact-mob): pure Dual-SCReLU (+0.7 ns, 0 get_moves)
+    int      ds_rank               = 16;      // Phase E41: Dual-SCReLU hidden rank (16 or 32; default 16 = 0-bit compat)
     // Phase E38: Pure Tabula-Rasa Multi-Teacher GLS Self-Distillation + Close-Weight + QAT EMA/Dampening
     std::vector<std::string> distill_teachers;      // Comma-separated same-arch .p2z paths (empty = disabled, max 8)
     float    distill_alpha        = 0.50f;          // Max soft teacher blend weight for ply < distill_max_ply
@@ -5840,15 +5841,21 @@ public:
         std::unique_ptr<typename EvalT::FoldedFmTable8>   built_fm8;
         std::unique_ptr<typename EvalT::FoldedFmV2Head>   built_fm_v2_16;
         std::unique_ptr<typename EvalT::FoldedFmV2Head8>  built_fm_v2_8;
-        std::unique_ptr<typename EvalT::DualScreluTable>  built_ds;
+        std::unique_ptr<typename EvalT::DualScreluTable>   built_ds;
+        std::unique_ptr<typename EvalT::DualScreluTable32> built_ds32;
         bool has_built_fm = false;
         bool has_built_ds = false;
         bool has_built_nl = false;
+        auto ds_uses_exact_mob = [&]() noexcept -> bool {
+            return (built_ds && built_ds->use_exact_mob != 0u) ||
+                   (built_ds32 && built_ds32->use_exact_mob != 0u);
+        };
         auto eval_built_fm_q3 = [&](int st_id, const uint16_t eff[kNumPatterns],
                                     uint8_t dp, uint8_t par_i, uint8_t pot_i, uint8_t est_i,
                                     uint8_t my_mob = 0u, uint8_t opp_mob = 0u) noexcept -> int32_t {
             if constexpr (EvalT::kPatternVer >= 3) {
-                if (built_ds)   return EvalT::eval_dual_screlu_q3_from_eff(*built_ds, st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
+                if (built_ds32) return EvalT::eval_dual_screlu_q3_from_eff(*built_ds32, st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
+                if (built_ds)   return EvalT::eval_dual_screlu_q3_from_eff(*built_ds,   st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
                 if (built_fm8)  return EvalT::eval_folded_fm_q3_from_eff(*built_fm8,  st_id, eff, dp, par_i, pot_i, est_i, built_fm_v2_8.get());
                 if (built_fm16) return EvalT::eval_folded_fm_q3_from_eff(*built_fm16, st_id, eff, dp, par_i, pot_i, est_i, built_fm_v2_16.get());
             } else {
@@ -7179,9 +7186,10 @@ public:
                 if (cfg.fm_rank == 8) run_phase2_fm(std::integral_constant<int, 8>{});
                 else                  run_phase2_fm(std::integral_constant<int, 16>{});
             } else if (cfg.train_dual_screlu && cfg.fm_epochs > 0 && !train_idx.empty()) {
-                // Phase E32-A: H=16 Dual-SCReLU Zero-L2 NNUE residual head + toggleable Exact Mobility
-                constexpr int kRank    = 16;
-                constexpr int kHDim    = 32;
+                // Phase E32-A / E41: H=16 or H=32 Dual-SCReLU Zero-L2 NNUE residual head + toggleable Exact Mobility
+                auto run_phase2_ds = [&](auto rank_tag) {
+                constexpr int kRank    = decltype(rank_tag)::value;
+                constexpr int kHDim    = 2 * kRank;
                 constexpr int kFmTypes = EvalT::kFmNumTypes;
                 const bool use_mob     = cfg.ds_exact_mob;
                 const int  n_frows     = use_mob ? 22 : 20;
@@ -7230,10 +7238,11 @@ public:
                         z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
                         return z ^ (z >> 31);
                     };
+                    const double init_std = (kRank == 32) ? (0.05 / std::sqrt(2.0)) : 0.05;
                     auto rand_n05 = [&]() noexcept -> float {
                         const double u1 = std::max(1e-12, (static_cast<double>(next_u64() >> 11) + 0.5) * (1.0 / 9007199254740992.0));
                         const double u2 = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
-                        return static_cast<float>(0.05 * std::sqrt(-2.0 * std::log(u1)) * std::cos(6.2831853071795864769 * u2));
+                        return static_cast<float>(init_std * std::sqrt(-2.0 * std::log(u1)) * std::cos(6.2831853071795864769 * u2));
                     };
                     for (uint32_t r = 0u; r < row_wpos; ++r) {
                         for (int f = 0; f < kRank; ++f) ds_rows[r].w[f] = rand_n05();
@@ -8444,7 +8453,10 @@ public:
                 j_lin.shrink_to_fit();
 
                 if (en_cnt > 0) {
-                    auto ds_ptr = std::make_unique<typename EvalT::DualScreluTable>();
+                    using DsTableT = std::conditional_t<kRank == 32,
+                                                        typename EvalT::DualScreluTable32,
+                                                        typename EvalT::DualScreluTable>;
+                    auto ds_ptr = std::make_unique<DsTableT>();
                     auto& ds = *ds_ptr;
                     ds.enabled       = 1u;
                     ds.use_exact_mob = use_mob ? 1u : 0u;
@@ -8510,9 +8522,13 @@ public:
                         }
                     }
                     EvalT::symmetrize_dual_screlu(ds);
-                    built_ds = std::move(ds_ptr);
+                    if constexpr (kRank == 32) built_ds32 = std::move(ds_ptr);
+                    else                       built_ds   = std::move(ds_ptr);
                     has_built_ds = true;
                 }
+                };
+                if (cfg.ds_rank == 32) run_phase2_ds(std::integral_constant<int, 32>{});
+                else                   run_phase2_ds(std::integral_constant<int, 16>{});
             }
         }
         has_built_nl = has_built_fm || has_built_ds;
@@ -8772,7 +8788,7 @@ public:
                         EvalT::extract_indices(bP, bO, ceff);
                         uint8_t cmm = 0u, com = 0u;
                         if constexpr (EvalT::kPatternVer >= 3) {
-                            if (built_ds && built_ds->use_exact_mob != 0u) {
+                            if (ds_uses_exact_mob()) {
                                 cmm = EvalT::mob_idx(bb::get_moves(bP, bO));
                                 com = EvalT::mob_idx(bb::get_moves(bO, bP));
                             }
@@ -8810,8 +8826,8 @@ public:
                         return sum;
                     };
 
-                    const bool use_compact_qat = cfg.use_pcg && !lifted_samples.empty() && !built_ds && !use_qat_jitter;
-                    const bool use_compact_qpair = cfg.use_pcg && !cfg.use_rcr_pair && !lifted_pairs.empty() && (cfg.pcg_pair_weight > 0.0f) && !built_ds;
+                    const bool use_compact_qat = cfg.use_pcg && !lifted_samples.empty() && !has_built_ds && !use_qat_jitter;
+                    const bool use_compact_qpair = cfg.use_pcg && !cfg.use_rcr_pair && !lifted_pairs.empty() && (cfg.pcg_pair_weight > 0.0f) && !has_built_ds;
                     std::vector<uint32_t> q_sorder, q_srec, q_sold;
                     if (use_compact_qat) {
                         q_sorder.resize(lifted_samples.size());
@@ -8932,7 +8948,7 @@ public:
                                         EvalT::extract_indices(s.P, s.O, eff);
                                         uint8_t qmm = 0u, qom = 0u;
                                         if constexpr (EvalT::kPatternVer >= 3) {
-                                            if (built_ds && built_ds->use_exact_mob != 0u) {
+                                            if (ds_uses_exact_mob()) {
                                                 qmm = EvalT::mob_idx(bb::get_moves(s.P, s.O));
                                                 qom = EvalT::mob_idx(bb::get_moves(s.O, s.P));
                                             }
@@ -9078,7 +9094,7 @@ public:
                                             EvalT::extract_indices(s2.P, s2.O, e2);
                                             uint8_t mm1 = 0u, om1 = 0u, mm2 = 0u, om2 = 0u;
                                             if constexpr (EvalT::kPatternVer >= 3) {
-                                                if (built_ds && built_ds->use_exact_mob != 0u) {
+                                                if (ds_uses_exact_mob()) {
                                                     mm1 = EvalT::mob_idx(bb::get_moves(s1.P, s1.O));
                                                     om1 = EvalT::mob_idx(bb::get_moves(s1.O, s1.P));
                                                     mm2 = EvalT::mob_idx(bb::get_moves(s2.P, s2.O));
@@ -9489,7 +9505,9 @@ public:
                 dst.qb_enabled = 0u;
                 for (int j = 0; j < kQuadBilinearDim; ++j) dst.qb_w[j] = 0.0f;
             }
-            if (built_ds) {
+            if (built_ds32) {
+                qw->ds_table32.assign(1u, *built_ds32);
+            } else if (built_ds) {
                 qw->ds_table.assign(1u, *built_ds);
             } else if (built_fm8) {
                 qw->fm_table8.assign(1u, *built_fm8);
@@ -9530,7 +9548,7 @@ public:
                         double fp_raw = static_cast<double>(forward_hpf_linear(st_id, eff, g, dp, pm, po, es));
                         if (has_built_nl) {
                             uint8_t mm = 0u, om = 0u;
-                            if (built_ds && built_ds->use_exact_mob != 0u) {
+                            if (ds_uses_exact_mob()) {
                                 mm = EvalT::mob_idx(bb::get_moves(s.P, s.O));
                                 om = EvalT::mob_idx(bb::get_moves(s.O, s.P));
                             }

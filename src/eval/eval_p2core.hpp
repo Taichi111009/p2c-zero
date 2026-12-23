@@ -167,7 +167,8 @@ public:
     static constexpr uint8_t kV3FlagFoldedFm    = 2u; // P2CoreHeader::reserved[0] bit 1 (k=16)
     static constexpr uint8_t kV3FlagFoldedFm8   = 4u; // P2CoreHeader::reserved[0] bit 2 (k=8)
     static constexpr uint8_t kV3FlagFoldedFmV2  = 8u; // P2CoreHeader::reserved[0] bit 3 (Stage-modulated Pairwise+Linear head)
-    static constexpr uint8_t kV3FlagDualScrelu  = 16u;     // P2CoreHeader::reserved[0] bit 4 (H=16 Dual-SCReLU + optional Exact Mobility)
+    static constexpr uint8_t kV3FlagDualScrelu   = 16u;     // P2CoreHeader::reserved[0] bit 4 (H=16 Dual-SCReLU + optional Exact Mobility)
+    static constexpr uint8_t kV3FlagDualScrelu32 = 32u;     // P2CoreHeader::reserved[0] bit 5 (H=32 Dual-SCReLU)
     static constexpr int     kMobStates         = 32;      // Exact legal move count clamped to [0..31]
     static constexpr int     kMobDiffStates     = 65;      // 32 + my_mob - opp_mob in [1..63] subset of [0..64]
     static constexpr int     kFmRank            = 16; // k = 16 (2 NEON int16x8_t regs)
@@ -506,34 +507,42 @@ public:
     static_assert(sizeof(FoldedFmV2Head8) == 3904 && sizeof(FoldedFmV2Head8) % 64 == 0,
                   "FoldedFmV2Head8(k=8) must be 3,904 bytes");
 
-    struct alignas(64) DualScreluTable {
-        static constexpr int kRank = 16;
+    template <int Rank>
+    struct alignas(64) DualScreluTableT {
+        static constexpr int kRank = Rank;
         struct alignas(64) StageDs {
-            int16_t bias[kRank]{};                 //  32 B (Q6 scale kFmScaleV=64, [-1024, 1024])
-            int16_t w_pos[kRank]{};                //  32 B (scale kFmScaleAlpha=1024, [-4096, 4096])
-            int16_t w_neg[kRank]{};                //  32 B (scale kFmScaleAlpha=1024, [-4096, 4096])
+            int16_t bias[kRank]{};                 // Q6 scale kFmScaleV=64, [-1024, 1024]
+            int16_t w_pos[kRank]{};                // scale kFmScaleAlpha=1024, [-4096, 4096]
+            int16_t w_neg[kRank]{};                // scale kFmScaleAlpha=1024, [-4096, 4096]
             int16_t lin_mymob[kMobStates]{};       //  64 B (Q3 scale 1024, [-32767, 32767])
             int16_t lin_oppmob[kMobStates]{};      //  64 B (Q3 scale 1024, [-32767, 32767])
             int16_t lin_mob_diff[kMobDiffStates]{};// 130 B (Q3 scale 1024, [-32767, 32767])
-            uint8_t pad[30]{};                     //  30 B -> 384 B (exact 6 L1D cache lines)
+            static constexpr size_t kRawBytes =
+                6u * static_cast<size_t>(kRank) + 2u * static_cast<size_t>(kMobStates + kMobStates + kMobDiffStates);
+            uint8_t pad[(64u - (kRawBytes % 64u)) % 64u]{};
         };
-        static_assert(sizeof(StageDs) == 384, "StageDs must be exactly 384 bytes");
 
-        int8_t  v_pat[kFmNumTypes][kFmStatesPerType][kRank]{}; // 524,880 B
-        int8_t  v_surplus[kSurplusStates][kRank]{};            //   1,040 B
-        int8_t  v_parity[kParityStates][kRank]{};              //     256 B
-        int8_t  v_potmob[kPotMobStates][kRank]{};              //   1,040 B
-        int8_t  v_estab[kEdgeStabStates][kRank]{};             //     528 B
-        int8_t  v_mymob[kMobStates][kRank]{};                  //     512 B
-        int8_t  v_oppmob[kMobStates][kRank]{};                 //     512 B
-        StageDs stages[kMaxStages]{};                          //  23,040 B
-        uint8_t stage_enabled[kMaxStages]{};                   //      60 B
-        uint8_t enabled       = 0u;                            //       1 B
-        uint8_t use_exact_mob = 1u;                            //       1 B (0 = Dual-SCReLU only, skip bb::get_moves!)
-        uint8_t pad[2]{};                                      //       2 B
+        int8_t  v_pat[kFmNumTypes][kFmStatesPerType][kRank]{};
+        int8_t  v_surplus[kSurplusStates][kRank]{};
+        int8_t  v_parity[kParityStates][kRank]{};
+        int8_t  v_potmob[kPotMobStates][kRank]{};
+        int8_t  v_estab[kEdgeStabStates][kRank]{};
+        int8_t  v_mymob[kMobStates][kRank]{};
+        int8_t  v_oppmob[kMobStates][kRank]{};
+        StageDs stages[kMaxStages]{};
+        uint8_t stage_enabled[kMaxStages]{};
+        uint8_t enabled       = 0u;
+        uint8_t use_exact_mob = 1u;                            // 0 = Dual-SCReLU only, skip bb::get_moves!
+        uint8_t pad[2]{};
     };
+    using DualScreluTable   = DualScreluTableT<16>;
+    using DualScreluTable32 = DualScreluTableT<32>;
+    static_assert(sizeof(typename DualScreluTable::StageDs) == 384, "StageDs(H=16) must be 384 bytes");
+    static_assert(sizeof(typename DualScreluTable32::StageDs) == 512, "StageDs(H=32) must be 512 bytes");
     static_assert(sizeof(DualScreluTable) == 551872 && sizeof(DualScreluTable) % 64 == 0,
-                  "DualScreluTable must be exactly 551,872 bytes (64-byte aligned)");
+                  "DualScreluTable(H=16) must be 551,872 bytes");
+    static_assert(sizeof(DualScreluTable32) == 1088320 && sizeof(DualScreluTable32) % 64 == 0,
+                  "DualScreluTable32(H=32) must be 1,088,320 bytes");
 
     struct alignas(8) P2CoreHeader {
         char     magic[8];        // "P2CORE64"
@@ -669,8 +678,9 @@ public:
         }
     }
 
-    static inline void symmetrize_dual_screlu(DualScreluTable& ds) noexcept {
-        static constexpr int kRank = DualScreluTable::kRank;
+    template <typename DsTable>
+    static inline void symmetrize_dual_screlu(DsTable& ds) noexcept {
+        static constexpr int kRank = DsTable::kRank;
         static constexpr uint8_t kParityCanon[kParityStates] = {
             0, 1, 1, 3, 1, 5, 3, 7, 1, 3, 5, 7, 3, 7, 7, 15
         };
@@ -720,6 +730,7 @@ public:
         HugePageBuffer<FoldedFmV2Head> fm_v2_head;
         HugePageBuffer<FoldedFmV2Head8> fm_v2_head8;
         HugePageBuffer<DualScreluTable> ds_table;
+        HugePageBuffer<DualScreluTable32> ds_table32;
         HugePageBuffer<CanonStageTableV3> canon_stages;
 
         explicit WeightsDef(int n_stages = kDefaultStages) {
@@ -738,8 +749,16 @@ public:
             return PatternVer >= 3 && !fm_table.empty() && fm_table[0].enabled != 0u;
         }
 
-        bool has_dual_screlu() const noexcept {
+        bool has_dual_screlu16() const noexcept {
             return PatternVer >= 3 && !ds_table.empty() && ds_table[0].enabled != 0u;
+        }
+
+        bool has_dual_screlu32() const noexcept {
+            return PatternVer >= 3 && !ds_table32.empty() && ds_table32[0].enabled != 0u;
+        }
+
+        bool has_dual_screlu() const noexcept {
+            return has_dual_screlu16() || has_dual_screlu32();
         }
 
         bool has_canon_v3() const noexcept {
@@ -958,7 +977,8 @@ public:
                      + fm_table8.size() * sizeof(FoldedFmTable8)
                      + fm_v2_head.size() * sizeof(FoldedFmV2Head)
                      + fm_v2_head8.size() * sizeof(FoldedFmV2Head8)
-                     + ds_table.size() * sizeof(DualScreluTable);
+                     + ds_table.size() * sizeof(DualScreluTable)
+                     + ds_table32.size() * sizeof(DualScreluTable32);
             } else {
                 return stages.size() * sizeof(StageTable);
             }
@@ -1116,6 +1136,9 @@ public:
                 if (!ds_table.empty()) {
                     symmetrize_dual_screlu(ds_table[0]);
                 }
+                if (!ds_table32.empty()) {
+                    symmetrize_dual_screlu(ds_table32[0]);
+                }
                 if constexpr (PatternVer == 3) {
                     (void)build_canon_v3();
                 }
@@ -1135,13 +1158,18 @@ public:
                 payload += var_bytes;
                 csum = p2core_fnv1a64_update(csum, var_stages.data(), static_cast<size_t>(var_bytes));
             }
-            const bool save_ds      = has_dual_screlu();
+            const bool save_ds32    = has_dual_screlu32();
+            const bool save_ds16    = !save_ds32 && has_dual_screlu16();
+            const bool save_ds      = save_ds32 || save_ds16;
             const bool save_fm16    = !save_ds && has_folded_fm16();
             const bool save_fm8     = !save_ds && !save_fm16 && has_folded_fm8();
             const bool save_fm16_v2 = save_fm16 && has_folded_fm16_v2();
             const bool save_fm8_v2  = save_fm8 && has_folded_fm8_v2();
             if constexpr (PatternVer >= 3) {
-                if (save_ds) {
+                if (save_ds32) {
+                    payload += sizeof(DualScreluTable32);
+                    csum = p2core_fnv1a64_update(csum, ds_table32.data(), sizeof(DualScreluTable32));
+                } else if (save_ds16) {
                     payload += sizeof(DualScreluTable);
                     csum = p2core_fnv1a64_update(csum, ds_table.data(), sizeof(DualScreluTable));
                 } else if (save_fm16) {
@@ -1171,7 +1199,8 @@ public:
             hdr.checksum_fnv1a64 = csum;
             if constexpr (PatternVer >= 3) {
                 hdr.reserved[0] |= kV3FlagStageShifts;
-                if (save_ds)        hdr.reserved[0] |= kV3FlagDualScrelu;
+                if (save_ds32)      hdr.reserved[0] |= kV3FlagDualScrelu32;
+                else if (save_ds16) hdr.reserved[0] |= kV3FlagDualScrelu;
                 else if (save_fm16) hdr.reserved[0] |= kV3FlagFoldedFm;
                 else if (save_fm8)  hdr.reserved[0] |= kV3FlagFoldedFm8;
                 if (save_fm16_v2 || save_fm8_v2) hdr.reserved[0] |= kV3FlagFoldedFmV2;
@@ -1190,7 +1219,9 @@ public:
                 ok = ok && (std::fwrite(var_stages.data(), sizeof(VarStageTable), static_cast<size_t>(n_stages), fp.get()) == static_cast<size_t>(n_stages));
             }
             if constexpr (PatternVer >= 3) {
-                if (save_ds) {
+                if (save_ds32) {
+                    ok = ok && (std::fwrite(ds_table32.data(), sizeof(DualScreluTable32), 1, fp.get()) == 1);
+                } else if (save_ds16) {
                     ok = ok && (std::fwrite(ds_table.data(), sizeof(DualScreluTable), 1, fp.get()) == 1);
                 } else if (save_fm16) {
                     ok = ok && (std::fwrite(fm_table.data(), sizeof(FoldedFmTable), 1, fp.get()) == 1);
@@ -1231,16 +1262,19 @@ public:
             const bool has_fm8   = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagFoldedFm8) != 0u);
             const bool has_fm_v2 = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagFoldedFmV2) != 0u);
             const bool has_ds    = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScrelu) != 0u);
+            const bool has_ds32  = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScrelu32) != 0u);
             if (has_fm16 && has_fm8) return false;
             if (has_fm_v2 && !has_fm16 && !has_fm8) return false;
-            if (has_ds && (has_fm16 || has_fm8 || has_fm_v2)) return false;
+            if ((has_ds && has_ds32) || ((has_ds || has_ds32) && (has_fm16 || has_fm8 || has_fm_v2))) return false;
             const uint64_t stages_bytes = static_cast<uint64_t>(hdr.num_stages) * sizeof(StageTable);
             uint64_t expected_payload = stages_bytes;
             if constexpr (PatternVer >= 2) {
                 expected_payload += static_cast<uint64_t>(hdr.num_stages) * sizeof(VarStageTable);
             }
             if constexpr (PatternVer >= 3) {
-                if (has_ds) {
+                if (has_ds32) {
+                    expected_payload += sizeof(DualScreluTable32);
+                } else if (has_ds) {
                     expected_payload += sizeof(DualScreluTable);
                 } else if (has_fm16) {
                     expected_payload += sizeof(FoldedFmTable);
@@ -1272,8 +1306,15 @@ public:
                 HugePageBuffer<FoldedFmV2Head> tmp_v2_16;
                 HugePageBuffer<FoldedFmV2Head8> tmp_v2_8;
                 HugePageBuffer<DualScreluTable> tmp_ds;
+                HugePageBuffer<DualScreluTable32> tmp_ds32;
                 if constexpr (PatternVer >= 3) {
-                    if (has_ds) {
+                    if (has_ds32) {
+                        tmp_ds32.resize(1);
+                        if (std::fread(tmp_ds32.data(), sizeof(DualScreluTable32), 1, fp.get()) != 1) {
+                            return false;
+                        }
+                        csum = p2core_fnv1a64_update(csum, tmp_ds32.data(), sizeof(DualScreluTable32));
+                    } else if (has_ds) {
                         tmp_ds.resize(1);
                         if (std::fread(tmp_ds.data(), sizeof(DualScreluTable), 1, fp.get()) != 1) {
                             return false;
@@ -1351,11 +1392,12 @@ public:
                         }
                         return true;
                     };
-                    auto validate_ds = [](const DualScreluTable& ds) noexcept -> bool {
+                    auto validate_ds = [](const auto& ds) noexcept -> bool {
+                        using DsT = std::decay_t<decltype(ds)>;
                         if (ds.use_exact_mob > 1u) return false;
                         for (int st = 0; st < kMaxStages; ++st) {
                             const auto& sd = ds.stages[st];
-                            for (int f = 0; f < DualScreluTable::kRank; ++f) {
+                            for (int f = 0; f < DsT::kRank; ++f) {
                                 if (sd.w_pos[f] < -4096 || sd.w_pos[f] > 4096) return false;
                                 if (sd.w_neg[f] < -4096 || sd.w_neg[f] > 4096) return false;
                                 if (sd.bias[f]  < -1024 || sd.bias[f]  > 1024) return false;
@@ -1370,7 +1412,8 @@ public:
                         }
                         return true;
                     };
-                    if (has_ds   && !validate_ds(tmp_ds[0])) return false;
+                    if (has_ds32 && !validate_ds(tmp_ds32[0])) return false;
+                    if (has_ds   && !validate_ds(tmp_ds[0]))   return false;
                     if (has_fm16 && !validate_fm(tmp_fm16[0])) return false;
                     if (has_fm8  && !validate_fm(tmp_fm8[0]))  return false;
                     if (has_fm_v2 && has_fm16 && !validate_fm_v2(tmp_v2_16[0])) return false;
@@ -1378,14 +1421,23 @@ public:
                 }
                 stages     = std::move(tmp);
                 var_stages = std::move(tmp_v);
-                if (has_ds) {
+                if (has_ds32) {
+                    ds_table32 = std::move(tmp_ds32);
+                    ds_table.clear();
+                    fm_table.clear();
+                    fm_table8.clear();
+                    fm_v2_head.clear();
+                    fm_v2_head8.clear();
+                } else if (has_ds) {
                     ds_table = std::move(tmp_ds);
+                    ds_table32.clear();
                     fm_table.clear();
                     fm_table8.clear();
                     fm_v2_head.clear();
                     fm_v2_head8.clear();
                 } else if (has_fm16) {
                     ds_table.clear();
+                    ds_table32.clear();
                     fm_table = std::move(tmp_fm16);
                     fm_table8.clear();
                     if (has_fm_v2) {
@@ -1397,6 +1449,7 @@ public:
                     }
                 } else if (has_fm8) {
                     ds_table.clear();
+                    ds_table32.clear();
                     fm_table8 = std::move(tmp_fm8);
                     fm_table.clear();
                     if (has_fm_v2) {
@@ -1408,6 +1461,7 @@ public:
                     }
                 } else {
                     ds_table.clear();
+                    ds_table32.clear();
                     fm_table.clear();
                     fm_table8.clear();
                     fm_v2_head.clear();
@@ -1418,6 +1472,7 @@ public:
                 if (csum != hdr.checksum_fnv1a64) return false;
                 stages = std::move(tmp);
                 ds_table.clear();
+                ds_table32.clear();
                 fm_table.clear();
                 fm_table8.clear();
                 fm_v2_head.clear();
@@ -1906,6 +1961,13 @@ public:
         return q3;
     }
 
+    static inline int32_t asr64_8(int64_t x) noexcept {
+        if (x >= 0) return static_cast<int32_t>(static_cast<uint64_t>(x) >> 8);
+        const uint64_t neg = 0ULL - static_cast<uint64_t>(x);
+        const uint64_t q   = (neg + 255ULL) >> 8;
+        return -static_cast<int32_t>(q);
+    }
+
     template <typename DsTable>
     static inline int32_t eval_dual_screlu_q3_from_eff(const DsTable& ds,
                                                        int st,
@@ -1917,12 +1979,13 @@ public:
                                                        uint8_t my_mob = 0u,
                                                        uint8_t opp_mob = 0u) noexcept {
         if (ds.stage_enabled[st] == 0u) return 0;
+        static constexpr int kRank = DsTable::kRank;
         const auto& sd = ds.stages[st];
-        int16_t S[16];
-        for (int f = 0; f < 16; ++f) S[f] = sd.bias[f];
+        int16_t S[kRank];
+        for (int f = 0; f < kRank; ++f) S[f] = sd.bias[f];
 
         auto add_vec = [&](const int8_t* ptr) noexcept {
-            for (int f = 0; f < 16; ++f) S[f] = static_cast<int16_t>(S[f] + ptr[f]);
+            for (int f = 0; f < kRank; ++f) S[f] = static_cast<int16_t>(S[f] + ptr[f]);
         };
         if constexpr (PatternVer == 4) {
             for (int p = 0;  p < 4;  ++p) add_vec(ds.v_pat[0][fast_mod_6561(eff[p])]);
@@ -1946,14 +2009,14 @@ public:
             add_vec(ds.v_oppmob[opp_mob]);
         }
 
-        int32_t dot = 0;
-        for (int f = 0; f < 16; ++f) {
+        int64_t dot = 0;
+        for (int f = 0; f < kRank; ++f) {
             const int32_t sc   = std::clamp<int32_t>(S[f], -1024, 1024);
             const int16_t sq_q = static_cast<int16_t>(std::min<int32_t>((sc * sc + 16) >> 5, 32767));
             const int32_t w_ef = (sc >= 0) ? static_cast<int32_t>(sd.w_pos[f]) : static_cast<int32_t>(sd.w_neg[f]);
-            dot += w_ef * static_cast<int32_t>(sq_q);
+            dot += static_cast<int64_t>(w_ef) * static_cast<int64_t>(sq_q);
         }
-        int32_t out = asr32<8>(dot + 128);
+        int32_t out = asr64_8(dot + 128);
         if (ds.use_exact_mob != 0u) {
             const int mdiff = 32 + static_cast<int>(my_mob) - static_cast<int>(opp_mob);
             out += static_cast<int32_t>(sd.lin_mymob[my_mob])
@@ -2366,14 +2429,18 @@ public:
                 }
 #if defined(__ARM_NEON) || defined(__aarch64__)
                 if (use_ds) {
-                    const auto& ds = weights_->ds_table[0];
-                    uint8_t my_mob = 0u, opp_mob = 0u;
-                    if (ds.use_exact_mob != 0u) {
-                        my_mob  = mob_idx(bb::get_moves(d2_st.P, d2_st.O));
-                        opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
-                    }
-                    total_q3 += eval_dual_screlu_q3_from_regs(
-                        ds, st_id, v, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob);
+                    auto run_ds = [&](const auto& ds) noexcept -> int32_t {
+                        uint8_t my_mob = 0u, opp_mob = 0u;
+                        if (ds.use_exact_mob != 0u) {
+                            my_mob  = mob_idx(bb::get_moves(d2_st.P, d2_st.O));
+                            opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
+                        }
+                        return eval_dual_screlu_q3_from_regs(
+                            ds, st_id, v, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob);
+                    };
+                    total_q3 += weights_->has_dual_screlu32()
+                        ? run_ds(weights_->ds_table32[0])
+                        : run_ds(weights_->ds_table[0]);
                 } else if (use_fm8) {
                     total_q3 += eval_folded_fm_q3_from_regs(
                         weights_->fm_table8[0], st_id, v, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx,
@@ -2385,14 +2452,18 @@ public:
                 }
 #else
                 if (use_ds) {
-                    const auto& ds = weights_->ds_table[0];
-                    uint8_t my_mob = 0u, opp_mob = 0u;
-                    if (ds.use_exact_mob != 0u) {
-                        my_mob  = mob_idx(bb::get_moves(d2_st.P, d2_st.O));
-                        opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
-                    }
-                    total_q3 += eval_dual_screlu_q3_from_eff(
-                        ds, st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob);
+                    auto run_ds = [&](const auto& ds) noexcept -> int32_t {
+                        uint8_t my_mob = 0u, opp_mob = 0u;
+                        if (ds.use_exact_mob != 0u) {
+                            my_mob  = mob_idx(bb::get_moves(d2_st.P, d2_st.O));
+                            opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
+                        }
+                        return eval_dual_screlu_q3_from_eff(
+                            ds, st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob);
+                    };
+                    total_q3 += weights_->has_dual_screlu32()
+                        ? run_ds(weights_->ds_table32[0])
+                        : run_ds(weights_->ds_table[0]);
                 } else if (use_fm8) {
                     total_q3 += eval_folded_fm_q3_from_eff(
                         weights_->fm_table8[0], st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx,
@@ -2534,14 +2605,18 @@ public:
                       + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
             if (use_nl_head_) {
                 if (weights_->has_dual_screlu()) {
-                    const auto& ds = weights_->ds_table[0];
-                    uint8_t my_mob = 0u, opp_mob = 0u;
-                    if (ds.use_exact_mob != 0u) {
-                        my_mob  = mob_idx(bb::get_moves(P, O));
-                        opp_mob = mob_idx(bb::get_moves(O, P));
-                    }
-                    total_q3 += eval_dual_screlu_q3_from_eff(
-                        ds, stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                    auto run_ds = [&](const auto& ds) noexcept -> int32_t {
+                        uint8_t my_mob = 0u, opp_mob = 0u;
+                        if (ds.use_exact_mob != 0u) {
+                            my_mob  = mob_idx(bb::get_moves(P, O));
+                            opp_mob = mob_idx(bb::get_moves(O, P));
+                        }
+                        return eval_dual_screlu_q3_from_eff(
+                            ds, stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                    };
+                    total_q3 += weights_->has_dual_screlu32()
+                        ? run_ds(weights_->ds_table32[0])
+                        : run_ds(weights_->ds_table[0]);
                 } else if (weights_->has_folded_fm8()) {
                     total_q3 += eval_folded_fm_q3_from_eff(
                         weights_->fm_table8[0], stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx,
@@ -3612,51 +3687,116 @@ private:
         __builtin_prefetch(p14, 0, 1);
         __builtin_prefetch(p15, 0, 1);
 
-        int16x8_t a_lo = vdupq_n_s16(0), a_hi = vdupq_n_s16(0);
-        int16x8_t b_lo = vdupq_n_s16(0), b_hi = vdupq_n_s16(0);
-        auto add_pair = [&](const int8_t* px, const int8_t* py, int16x8_t& lo, int16x8_t& hi) noexcept {
-            const int8x16_t vx = vld1q_s8(px);
-            const int8x16_t vy = vld1q_s8(py);
-            lo = vaddq_s16(lo, vaddl_s8(vget_low_s8(vx), vget_low_s8(vy)));
-            hi = vaddq_s16(hi, vaddl_high_s8(vx, vy));
-        };
-        add_pair(p0,  p1,  a_lo, a_hi);
-        add_pair(p2,  p3,  b_lo, b_hi);
-        add_pair(p4,  p5,  a_lo, a_hi);
-        add_pair(p6,  p7,  b_lo, b_hi);
-        add_pair(p8,  p9,  a_lo, a_hi);
-        add_pair(p10, p11, b_lo, b_hi);
-        add_pair(p12, p13, a_lo, a_hi);
-        add_pair(p14, p15, b_lo, b_hi);
-        add_pair(ds.v_surplus[disc_p], ds.v_parity[pmask],   a_lo, a_hi);
-        add_pair(ds.v_potmob[pot_idx], ds.v_estab[stab_idx], b_lo, b_hi);
-        if (ds.use_exact_mob != 0u) {
-            add_pair(ds.v_mymob[my_mob], ds.v_oppmob[opp_mob], a_lo, a_hi);
+        static constexpr int kRank = DsTable::kRank;
+        int32_t out = 0;
+        if constexpr (kRank == 16) {
+            int16x8_t a_lo = vdupq_n_s16(0), a_hi = vdupq_n_s16(0);
+            int16x8_t b_lo = vdupq_n_s16(0), b_hi = vdupq_n_s16(0);
+            auto add_pair = [&](const int8_t* px, const int8_t* py, int16x8_t& lo, int16x8_t& hi) noexcept {
+                const int8x16_t vx = vld1q_s8(px);
+                const int8x16_t vy = vld1q_s8(py);
+                lo = vaddq_s16(lo, vaddl_s8(vget_low_s8(vx), vget_low_s8(vy)));
+                hi = vaddq_s16(hi, vaddl_high_s8(vx, vy));
+            };
+            add_pair(p0,  p1,  a_lo, a_hi);
+            add_pair(p2,  p3,  b_lo, b_hi);
+            add_pair(p4,  p5,  a_lo, a_hi);
+            add_pair(p6,  p7,  b_lo, b_hi);
+            add_pair(p8,  p9,  a_lo, a_hi);
+            add_pair(p10, p11, b_lo, b_hi);
+            add_pair(p12, p13, a_lo, a_hi);
+            add_pair(p14, p15, b_lo, b_hi);
+            add_pair(ds.v_surplus[disc_p], ds.v_parity[pmask],   a_lo, a_hi);
+            add_pair(ds.v_potmob[pot_idx], ds.v_estab[stab_idx], b_lo, b_hi);
+            if (ds.use_exact_mob != 0u) {
+                add_pair(ds.v_mymob[my_mob], ds.v_oppmob[opp_mob], a_lo, a_hi);
+            }
+
+            int16x8_t s_lo = vaddq_s16(vaddq_s16(a_lo, b_lo), vld1q_s16(sd.bias));
+            int16x8_t s_hi = vaddq_s16(vaddq_s16(a_hi, b_hi), vld1q_s16(sd.bias + 8));
+
+            const int16x8_t vmin = vdupq_n_s16(-1024);
+            const int16x8_t vmax = vdupq_n_s16(1024);
+            s_lo = vminq_s16(vmaxq_s16(s_lo, vmin), vmax);
+            s_hi = vminq_s16(vmaxq_s16(s_hi, vmin), vmax);
+
+            const int16x8_t sq_lo = vcombine_s16(
+                vqrshrn_n_s32(vmull_s16(vget_low_s16(s_lo), vget_low_s16(s_lo)), 5),
+                vqrshrn_n_s32(vmull_high_s16(s_lo, s_lo), 5));
+            const int16x8_t sq_hi = vcombine_s16(
+                vqrshrn_n_s32(vmull_s16(vget_low_s16(s_hi), vget_low_s16(s_hi)), 5),
+                vqrshrn_n_s32(vmull_high_s16(s_hi, s_hi), 5));
+
+            const int16x8_t vzero  = vdupq_n_s16(0);
+            const int16x8_t w_lo_e = vbslq_s16(vcgeq_s16(s_lo, vzero), vld1q_s16(sd.w_pos),     vld1q_s16(sd.w_neg));
+            const int16x8_t w_hi_e = vbslq_s16(vcgeq_s16(s_hi, vzero), vld1q_s16(sd.w_pos + 8), vld1q_s16(sd.w_neg + 8));
+            int32x4_t acc = vmlal_s16(vmull_s16(vget_low_s16(w_lo_e), vget_low_s16(sq_lo)),
+                                      vget_low_s16(w_hi_e), vget_low_s16(sq_hi));
+            acc = vmlal_high_s16(acc, w_lo_e, sq_lo);
+            acc = vmlal_high_s16(acc, w_hi_e, sq_hi);
+            out = asr32<8>(vaddvq_s32(acc) + 128);
+        } else {
+            static_assert(kRank == 32, "eval_dual_screlu_q3_from_regs supports Rank 16 or 32");
+            int16x8_t a0_lo = vdupq_n_s16(0), a0_hi = vdupq_n_s16(0);
+            int16x8_t b0_lo = vdupq_n_s16(0), b0_hi = vdupq_n_s16(0);
+            int16x8_t a1_lo = vdupq_n_s16(0), a1_hi = vdupq_n_s16(0);
+            int16x8_t b1_lo = vdupq_n_s16(0), b1_hi = vdupq_n_s16(0);
+            auto add_pair32 = [&](const int8_t* px, const int8_t* py,
+                                  int16x8_t& l0, int16x8_t& h0,
+                                  int16x8_t& l1, int16x8_t& h1) noexcept {
+                const int8x16_t vx0 = vld1q_s8(px);
+                const int8x16_t vy0 = vld1q_s8(py);
+                const int8x16_t vx1 = vld1q_s8(px + 16);
+                const int8x16_t vy1 = vld1q_s8(py + 16);
+                l0 = vaddq_s16(l0, vaddl_s8(vget_low_s8(vx0), vget_low_s8(vy0)));
+                h0 = vaddq_s16(h0, vaddl_high_s8(vx0, vy0));
+                l1 = vaddq_s16(l1, vaddl_s8(vget_low_s8(vx1), vget_low_s8(vy1)));
+                h1 = vaddq_s16(h1, vaddl_high_s8(vx1, vy1));
+            };
+            add_pair32(p0,  p1,  a0_lo, a0_hi, a1_lo, a1_hi);
+            add_pair32(p2,  p3,  b0_lo, b0_hi, b1_lo, b1_hi);
+            add_pair32(p4,  p5,  a0_lo, a0_hi, a1_lo, a1_hi);
+            add_pair32(p6,  p7,  b0_lo, b0_hi, b1_lo, b1_hi);
+            add_pair32(p8,  p9,  a0_lo, a0_hi, a1_lo, a1_hi);
+            add_pair32(p10, p11, b0_lo, b0_hi, b1_lo, b1_hi);
+            add_pair32(p12, p13, a0_lo, a0_hi, a1_lo, a1_hi);
+            add_pair32(p14, p15, b0_lo, b0_hi, b1_lo, b1_hi);
+            add_pair32(ds.v_surplus[disc_p], ds.v_parity[pmask],   a0_lo, a0_hi, a1_lo, a1_hi);
+            add_pair32(ds.v_potmob[pot_idx], ds.v_estab[stab_idx], b0_lo, b0_hi, b1_lo, b1_hi);
+            if (ds.use_exact_mob != 0u) {
+                add_pair32(ds.v_mymob[my_mob], ds.v_oppmob[opp_mob], a0_lo, a0_hi, a1_lo, a1_hi);
+            }
+
+            const int16x8_t vmin  = vdupq_n_s16(-1024);
+            const int16x8_t vmax  = vdupq_n_s16(1024);
+            const int16x8_t vzero = vdupq_n_s16(0);
+
+            auto half_dot = [&](int16x8_t a_lo, int16x8_t b_lo,
+                                int16x8_t a_hi, int16x8_t b_hi, int off) noexcept -> int32_t {
+                int16x8_t s_lo = vaddq_s16(vaddq_s16(a_lo, b_lo), vld1q_s16(sd.bias + off));
+                int16x8_t s_hi = vaddq_s16(vaddq_s16(a_hi, b_hi), vld1q_s16(sd.bias + off + 8));
+                s_lo = vminq_s16(vmaxq_s16(s_lo, vmin), vmax);
+                s_hi = vminq_s16(vmaxq_s16(s_hi, vmin), vmax);
+                const int16x8_t sq_lo = vcombine_s16(
+                    vqrshrn_n_s32(vmull_s16(vget_low_s16(s_lo), vget_low_s16(s_lo)), 5),
+                    vqrshrn_n_s32(vmull_high_s16(s_lo, s_lo), 5));
+                const int16x8_t sq_hi = vcombine_s16(
+                    vqrshrn_n_s32(vmull_s16(vget_low_s16(s_hi), vget_low_s16(s_hi)), 5),
+                    vqrshrn_n_s32(vmull_high_s16(s_hi, s_hi), 5));
+                const int16x8_t w_lo_e = vbslq_s16(vcgeq_s16(s_lo, vzero),
+                                                   vld1q_s16(sd.w_pos + off), vld1q_s16(sd.w_neg + off));
+                const int16x8_t w_hi_e = vbslq_s16(vcgeq_s16(s_hi, vzero),
+                                                   vld1q_s16(sd.w_pos + off + 8), vld1q_s16(sd.w_neg + off + 8));
+                int32x4_t acc = vmlal_s16(vmull_s16(vget_low_s16(w_lo_e), vget_low_s16(sq_lo)),
+                                          vget_low_s16(w_hi_e), vget_low_s16(sq_hi));
+                acc = vmlal_high_s16(acc, w_lo_e, sq_lo);
+                acc = vmlal_high_s16(acc, w_hi_e, sq_hi);
+                return vaddvq_s32(acc);
+            };
+            const int64_t dot = static_cast<int64_t>(half_dot(a0_lo, b0_lo, a0_hi, b0_hi, 0))
+                              + static_cast<int64_t>(half_dot(a1_lo, b1_lo, a1_hi, b1_hi, 16));
+            out = asr64_8(dot + 128);
         }
-
-        int16x8_t s_lo = vaddq_s16(vaddq_s16(a_lo, b_lo), vld1q_s16(sd.bias));
-        int16x8_t s_hi = vaddq_s16(vaddq_s16(a_hi, b_hi), vld1q_s16(sd.bias + 8));
-
-        const int16x8_t vmin = vdupq_n_s16(-1024);
-        const int16x8_t vmax = vdupq_n_s16(1024);
-        s_lo = vminq_s16(vmaxq_s16(s_lo, vmin), vmax);
-        s_hi = vminq_s16(vmaxq_s16(s_hi, vmin), vmax);
-
-        const int16x8_t sq_lo = vcombine_s16(
-            vqrshrn_n_s32(vmull_s16(vget_low_s16(s_lo), vget_low_s16(s_lo)), 5),
-            vqrshrn_n_s32(vmull_high_s16(s_lo, s_lo), 5));
-        const int16x8_t sq_hi = vcombine_s16(
-            vqrshrn_n_s32(vmull_s16(vget_low_s16(s_hi), vget_low_s16(s_hi)), 5),
-            vqrshrn_n_s32(vmull_high_s16(s_hi, s_hi), 5));
-
-        const int16x8_t vzero  = vdupq_n_s16(0);
-        const int16x8_t w_lo_e = vbslq_s16(vcgeq_s16(s_lo, vzero), vld1q_s16(sd.w_pos),     vld1q_s16(sd.w_neg));
-        const int16x8_t w_hi_e = vbslq_s16(vcgeq_s16(s_hi, vzero), vld1q_s16(sd.w_pos + 8), vld1q_s16(sd.w_neg + 8));
-        int32x4_t acc = vmlal_s16(vmull_s16(vget_low_s16(w_lo_e), vget_low_s16(sq_lo)),
-                                  vget_low_s16(w_hi_e), vget_low_s16(sq_hi));
-        acc = vmlal_high_s16(acc, w_lo_e, sq_lo);
-        acc = vmlal_high_s16(acc, w_hi_e, sq_hi);
-        int32_t out = asr32<8>(vaddvq_s32(acc) + 128);
         if (ds.use_exact_mob != 0u) {
             const int mdiff = 32 + static_cast<int>(my_mob) - static_cast<int>(opp_mob);
             out += static_cast<int32_t>(sd.lin_mymob[my_mob])
@@ -3733,11 +3873,14 @@ private:
             if (use_fm) {
                 const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
                 if (use_ds) {
-                    const auto& ds = weights_->ds_table[0];
-                    __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo))], 0, 1);
-                    __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 16))], 0, 1);
-                    __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 32))], 0, 1);
-                    __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 48))], 0, 1);
+                    auto pref_ds = [&](const auto& ds) noexcept {
+                        __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo))], 0, 1);
+                        __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 16))], 0, 1);
+                        __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 32))], 0, 1);
+                        __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 48))], 0, 1);
+                    };
+                    if (weights_->has_dual_screlu32()) pref_ds(weights_->ds_table32[0]);
+                    else                               pref_ds(weights_->ds_table[0]);
                 } else if (use_fm8) {
                     const auto& fm8 = weights_->fm_table8[0];
                     __builtin_prefetch(fm8.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo))], 0, 1);
@@ -3758,15 +3901,19 @@ private:
                       + static_cast<int32_t>(tab.potmob_diff[pot_idx])
                       + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
             if (use_ds) {
-                const auto& ds = weights_->ds_table[0];
-                uint8_t my_mob = 0u, opp_mob = 0u;
-                if (ds.use_exact_mob != 0u) {
-                    const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
-                    my_mob  = mob_idx(my_mv);
-                    opp_mob = mob_idx(bb::get_moves(O, P));
-                }
-                total_q3 += eval_dual_screlu_q3_from_regs(
-                    ds, st_id, v, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                auto run_ds = [&](const auto& ds) noexcept -> int32_t {
+                    uint8_t my_mob = 0u, opp_mob = 0u;
+                    if (ds.use_exact_mob != 0u) {
+                        const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                        my_mob  = mob_idx(my_mv);
+                        opp_mob = mob_idx(bb::get_moves(O, P));
+                    }
+                    return eval_dual_screlu_q3_from_regs(
+                        ds, st_id, v, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                };
+                total_q3 += weights_->has_dual_screlu32()
+                    ? run_ds(weights_->ds_table32[0])
+                    : run_ds(weights_->ds_table[0]);
             } else if (use_fm8) {
                 total_q3 += eval_folded_fm_q3_from_regs(
                     weights_->fm_table8[0], st_id, v, disc_p, pmask, pot_idx, stab_idx,
@@ -3853,15 +4000,19 @@ private:
                 }
                 out_lazy_hit = false;
                 if (use_ds) {
-                    const auto& ds = weights_->ds_table[0];
-                    uint8_t my_mob = 0u, opp_mob = 0u;
-                    if (ds.use_exact_mob != 0u) {
-                        const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
-                        my_mob  = mob_idx(my_mv);
-                        opp_mob = mob_idx(bb::get_moves(O, P));
-                    }
-                    total_q3 += eval_dual_screlu_q3_from_regs(
-                        ds, st_id, v, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                    auto run_ds = [&](const auto& ds) noexcept -> int32_t {
+                        uint8_t my_mob = 0u, opp_mob = 0u;
+                        if (ds.use_exact_mob != 0u) {
+                            const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                            my_mob  = mob_idx(my_mv);
+                            opp_mob = mob_idx(bb::get_moves(O, P));
+                        }
+                        return eval_dual_screlu_q3_from_regs(
+                            ds, st_id, v, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                    };
+                    total_q3 += weights_->has_dual_screlu32()
+                        ? run_ds(weights_->ds_table32[0])
+                        : run_ds(weights_->ds_table[0]);
                 } else if (use_fm8) {
                     total_q3 += eval_folded_fm_q3_from_regs(
                         weights_->fm_table8[0], st_id, v, disc_p, pmask, pot_idx, stab_idx,
@@ -4074,15 +4225,19 @@ private:
                       + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
             if (use_nl_head_) {
                 if (weights_->has_dual_screlu()) {
-                    const auto& ds = weights_->ds_table[0];
-                    uint8_t my_mob = 0u, opp_mob = 0u;
-                    if (ds.use_exact_mob != 0u) {
-                        const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
-                        my_mob  = mob_idx(my_mv);
-                        opp_mob = mob_idx(bb::get_moves(O, P));
-                    }
-                    total_q3 += eval_dual_screlu_q3_from_eff(
-                        ds, stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                    auto run_ds = [&](const auto& ds) noexcept -> int32_t {
+                        uint8_t my_mob = 0u, opp_mob = 0u;
+                        if (ds.use_exact_mob != 0u) {
+                            const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                            my_mob  = mob_idx(my_mv);
+                            opp_mob = mob_idx(bb::get_moves(O, P));
+                        }
+                        return eval_dual_screlu_q3_from_eff(
+                            ds, stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                    };
+                    total_q3 += weights_->has_dual_screlu32()
+                        ? run_ds(weights_->ds_table32[0])
+                        : run_ds(weights_->ds_table[0]);
                 } else if (weights_->has_folded_fm8()) {
                     total_q3 += eval_folded_fm_q3_from_eff(
                         weights_->fm_table8[0], stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx,
@@ -4221,15 +4376,19 @@ private:
                 }
                 out_lazy_hit = false;
                 if (use_ds) {
-                    const auto& ds = weights_->ds_table[0];
-                    uint8_t my_mob = 0u, opp_mob = 0u;
-                    if (ds.use_exact_mob != 0u) {
-                        const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
-                        my_mob  = mob_idx(my_mv);
-                        opp_mob = mob_idx(bb::get_moves(O, P));
-                    }
-                    total_q3 += eval_dual_screlu_q3_from_eff(
-                        ds, st_id, eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                    auto run_ds = [&](const auto& ds) noexcept -> int32_t {
+                        uint8_t my_mob = 0u, opp_mob = 0u;
+                        if (ds.use_exact_mob != 0u) {
+                            const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                            my_mob  = mob_idx(my_mv);
+                            opp_mob = mob_idx(bb::get_moves(O, P));
+                        }
+                        return eval_dual_screlu_q3_from_eff(
+                            ds, st_id, eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                    };
+                    total_q3 += weights_->has_dual_screlu32()
+                        ? run_ds(weights_->ds_table32[0])
+                        : run_ds(weights_->ds_table[0]);
                 } else if (use_fm8) {
                     total_q3 += eval_folded_fm_q3_from_eff(
                         weights_->fm_table8[0], st_id, eff, disc_p, pmask, pot_idx, stab_idx,

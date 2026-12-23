@@ -4239,6 +4239,229 @@ int main() {
         std::printf("[PASS] Phase E37-B P2CoreV3CanonEval (Zero-LUT D4 canon, 483968 B/stage, shared Weights, DualScrelu & FoldedFm16 bit-exact, inc/d1/d2/mo/lazy, asymmetry reject)\n");
     }
 
+
+    // Phase E41: Dual-SCReLU H=32 (DualScreluTableT<32>, int64_t overflow-free, NEON==Scalar, CanonD4, Lazy-NL, .p2z)
+    {
+        using Eval3 = p2c::eval::P2CoreV3Eval;
+        using Canon3 = p2c::eval::P2CoreV3CanonEval;
+        static_assert(sizeof(Eval3::DualScreluTable32) == 1088320u,
+                      "DualScreluTable32 must be exactly 1,088,320 bytes");
+        static_assert(sizeof(Eval3::DualScreluTable32::StageDs) == 512u,
+                      "DualScreluTable32::StageDs must be exactly 512 bytes");
+
+        // 1. int64_t overflow-free saturation test: 32 * 4096 * 32767 = 4,294,836,224 > INT32_MAX
+        {
+            auto ds_ext = std::make_unique<Eval3::DualScreluTable32>();
+            ds_ext->enabled = 1u;
+            ds_ext->use_exact_mob = 0u;
+            ds_ext->stage_enabled[5] = 1u;
+            for (int f = 0; f < 32; ++f) {
+                ds_ext->stages[5].bias[f]  = 1024;
+                ds_ext->stages[5].w_pos[f] = 4096;
+                ds_ext->stages[5].w_neg[f] = -4096;
+                for (int ft = 0; ft < Eval3::kFmNumTypes; ++ft) {
+                    for (int s = 0; s < Eval3::kFmStatesPerType; ++s) {
+                        ds_ext->v_pat[ft][s][f] = 127;
+                    }
+                }
+            }
+            uint16_t eff_z[Eval3::kNumPatterns]{};
+            const int32_t q3_pos = Eval3::eval_dual_screlu_q3_from_eff(*ds_ext, 5, eff_z, 10, 0, 32, 16, 0, 0);
+            const int64_t expected_dot_pos = 32LL * 4096LL * 32767LL;
+            const int32_t expected_q3_pos  = static_cast<int32_t>((expected_dot_pos + 128LL) >> 8);
+            P2C_CHECK(q3_pos == expected_q3_pos && q3_pos > 16000000);
+
+            for (int f = 0; f < 32; ++f) {
+                ds_ext->stages[5].bias[f] = -1024;
+                for (int ft = 0; ft < Eval3::kFmNumTypes; ++ft) {
+                    for (int s = 0; s < Eval3::kFmStatesPerType; ++s) {
+                        ds_ext->v_pat[ft][s][f] = -127;
+                    }
+                }
+            }
+            const int32_t q3_neg = Eval3::eval_dual_screlu_q3_from_eff(*ds_ext, 5, eff_z, 10, 0, 32, 16, 0, 0);
+            const int64_t expected_dot_neg = -32LL * 4096LL * 32767LL;
+            const int32_t expected_q3_neg  = Eval3::asr64_8(expected_dot_neg + 128LL);
+            P2C_CHECK(q3_neg == expected_q3_neg && q3_neg < -16000000);
+        }
+
+        // 2. Random DualScreluTable32 round-trip, flag rejection, NEON==Scalar, CanonD4, D4 invariance, Lazy-NL
+        uint64_t rng = 0xE410CAFEBABE1234ULL;
+        auto nxt = [&]() -> uint64_t {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            return rng;
+        };
+        for (int mob_mode = 0; mob_mode <= 1; ++mob_mode) {
+            auto w = std::make_shared<Eval3::Weights>(22);
+            for (int st = 0; st < 22; ++st) {
+                auto& tab = w->stages[static_cast<size_t>(st)];
+                tab.linear_bias = static_cast<int32_t>(static_cast<int>(nxt() % 201u) - 100);
+                for (int i = 0; i < Eval3::kSurplusStates; ++i)
+                    tab.surplus[i] = static_cast<int16_t>(static_cast<int>(nxt() % 41u) - 20);
+                for (int k = 0; k < 2048; ++k) {
+                    const uint32_t id = static_cast<uint32_t>(nxt() % Eval3::kV3NumI8States);
+                    tab.w_i8[id] = static_cast<int8_t>(static_cast<int>(nxt() % 41u) - 20);
+                }
+                for (int k = 0; k < 1024; ++k) {
+                    const uint32_t id = static_cast<uint32_t>(nxt() % Eval3::kV3NumI16States);
+                    tab.w_i16[id] = static_cast<int16_t>(static_cast<int>(nxt() % 61u) - 30);
+                }
+                for (int i = 0; i < Eval3::kParityStates; ++i)
+                    tab.parity_lut[i] = static_cast<int16_t>(static_cast<int>(nxt() % 31u) - 15);
+                for (int i = 0; i < Eval3::kPotMobStates; ++i)
+                    tab.potmob_diff[i] = static_cast<int16_t>(static_cast<int>(nxt() % 31u) - 15);
+                for (int i = 0; i < Eval3::kEdgeStabStates; ++i)
+                    tab.edge_stab_diff[i] = static_cast<int16_t>(static_cast<int>(nxt() % 31u) - 15);
+            }
+            w->ds_table32.resize(1);
+            auto& ds = w->ds_table32[0];
+            ds.enabled = 1u;
+            ds.use_exact_mob = static_cast<uint8_t>(mob_mode);
+            for (int st = 0; st < 22; ++st) {
+                ds.stage_enabled[st] = 1u;
+                for (int f = 0; f < 32; ++f) {
+                    ds.stages[st].bias[f]  = static_cast<int16_t>(static_cast<int>(nxt() % 201u) - 100);
+                    ds.stages[st].w_pos[f] = static_cast<int16_t>(static_cast<int>(nxt() % 1601u) - 800);
+                    ds.stages[st].w_neg[f] = static_cast<int16_t>(static_cast<int>(nxt() % 1601u) - 800);
+                }
+                if (mob_mode) {
+                    for (int m = 0; m < Eval3::kMobStates; ++m) {
+                        ds.stages[st].lin_mymob[m]  = static_cast<int16_t>(static_cast<int>(nxt() % 101u) - 50);
+                        ds.stages[st].lin_oppmob[m] = static_cast<int16_t>(static_cast<int>(nxt() % 101u) - 50);
+                    }
+                    for (int d = 0; d < Eval3::kMobDiffStates; ++d) {
+                        ds.stages[st].lin_mob_diff[d] = static_cast<int16_t>(static_cast<int>(nxt() % 101u) - 50);
+                    }
+                }
+            }
+            for (int ft = 0; ft < Eval3::kFmNumTypes; ++ft) {
+                for (int s = 0; s < Eval3::kFmStatesPerType; ++s) {
+                    for (int f = 0; f < 32; ++f) {
+                        ds.v_pat[ft][s][f] = static_cast<int8_t>(static_cast<int>(nxt() % 65u) - 32);
+                    }
+                }
+            }
+            for (int i = 0; i < Eval3::kSurplusStates; ++i)
+                for (int f = 0; f < 32; ++f) ds.v_surplus[i][f] = static_cast<int8_t>(static_cast<int>(nxt() % 33u) - 16);
+            for (int i = 0; i < Eval3::kParityStates; ++i)
+                for (int f = 0; f < 32; ++f) ds.v_parity[i][f] = static_cast<int8_t>(static_cast<int>(nxt() % 33u) - 16);
+            for (int i = 0; i < Eval3::kPotMobStates; ++i)
+                for (int f = 0; f < 32; ++f) ds.v_potmob[i][f] = static_cast<int8_t>(static_cast<int>(nxt() % 33u) - 16);
+            for (int i = 0; i < Eval3::kEdgeStabStates; ++i)
+                for (int f = 0; f < 32; ++f) ds.v_estab[i][f] = static_cast<int8_t>(static_cast<int>(nxt() % 33u) - 16);
+            if (mob_mode) {
+                for (int i = 0; i < Eval3::kMobStates; ++i) {
+                    for (int f = 0; f < 32; ++f) {
+                        ds.v_mymob[i][f]  = static_cast<int8_t>(static_cast<int>(nxt() % 33u) - 16);
+                        ds.v_oppmob[i][f] = static_cast<int8_t>(static_cast<int>(nxt() % 33u) - 16);
+                    }
+                }
+            }
+            w->symmetrize();
+            P2C_CHECK(w->has_dual_screlu32() && w->has_dual_screlu() && !w->has_dual_screlu16());
+
+            const std::string p_ds32 = "/tmp/p2c_test_e41_ds32.p2z";
+            std::remove(p_ds32.c_str());
+            P2C_CHECK(w->save(p_ds32));
+
+            auto w_ld = std::make_shared<Eval3::Weights>();
+            P2C_CHECK(w_ld->load(p_ds32));
+            P2C_CHECK(w_ld->has_dual_screlu32() && w_ld->has_dual_screlu() && !w_ld->has_dual_screlu16());
+            P2C_CHECK(std::memcmp(w->ds_table32.data(), w_ld->ds_table32.data(), sizeof(Eval3::DualScreluTable32)) == 0);
+
+            // Reject invalid flag coexistence (DS16 | DS32 and DS32 | FM16)
+            if (mob_mode == 0) {
+                std::vector<uint8_t> raw;
+                {
+                    std::ifstream ifs(p_ds32, std::ios::binary);
+                    raw.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                }
+                const std::string p_bad = "/tmp/p2c_test_e41_ds32_bad.p2z";
+                for (uint8_t bad_flag : {static_cast<uint8_t>(Eval3::kV3FlagDualScrelu | Eval3::kV3FlagDualScrelu32),
+                                         static_cast<uint8_t>(Eval3::kV3FlagDualScrelu32 | Eval3::kV3FlagFoldedFm)}) {
+                    auto mutated = raw;
+                    Eval3::P2CoreHeader hdr{};
+                    std::memcpy(&hdr, mutated.data(), sizeof(hdr));
+                    hdr.reserved[0] |= bad_flag;
+                    std::memcpy(mutated.data(), &hdr, sizeof(hdr));
+                    {
+                        std::ofstream ofs(p_bad, std::ios::binary);
+                        ofs.write(reinterpret_cast<const char*>(mutated.data()), static_cast<std::streamsize>(mutated.size()));
+                    }
+                    Eval3::Weights w_bad;
+                    P2C_CHECK(!w_bad.load(p_bad));
+                }
+                std::remove(p_bad.c_str());
+            }
+
+            P2C_CHECK(w_ld->build_canon_v3());
+            Eval3  ev(w_ld, true, false);
+            Canon3 ev_can(w_ld, true, false);
+            Eval3  ev_lin(w_ld, false, false);
+
+            for (int g = 0; g < 6; ++g) {
+                Board b = Board::initial();
+                ev.reset(b.P, b.O);
+                ev_can.reset(b.P, b.O);
+                ev_lin.reset(b.P, b.O);
+                int ply = 0;
+                for (int step = 0; step < 28; ++step) {
+                    const uint64_t mv = bb::get_moves(b.P, b.O);
+                    if (!mv) {
+                        if (!bb::get_moves(b.O, b.P)) break;
+                        b = Board{b.O, b.P};
+                        ev.make_pass();
+                        ev_can.make_pass();
+                        ev_lin.make_pass();
+                        continue;
+                    }
+                    const int16_t sc_inc   = ev.evaluate(b.P, b.O, ply).score;
+                    const int16_t sc_stat  = ev.evaluate_stateless(b.P, b.O, ply).score;
+                    const int16_t sc_ref   = ev.evaluate_scalar_ref(b.P, b.O, ply).score;
+                    const int16_t sc_can   = ev_can.evaluate(b.P, b.O, ply).score;
+                    const int16_t sc_lin   = ev_lin.evaluate(b.P, b.O, ply).score;
+                    P2C_CHECK(sc_inc == sc_stat);
+                    P2C_CHECK(sc_inc == sc_ref);
+                    P2C_CHECK(sc_can == sc_stat);
+                    // D4 8-symmetry invariance
+                    if (step % 7 == 0) {
+                        for (int sym = 1; sym < 8; ++sym) {
+                            const int16_t sc_sym = ev.evaluate_stateless(
+                                p2c::eval::transform_bb(b.P, sym),
+                                p2c::eval::transform_bb(b.O, sym), ply).score;
+                            P2C_CHECK(sc_sym == sc_stat);
+                        }
+                    }
+                    // Lazy-NL FastGate: tight window triggers full eval == sc_stat; far window skips NL
+                    bool lazy_hit = false;
+                    const int16_t sc_full = ev.evaluate_lazy(b.P, b.O, ply, sc_stat - 1, sc_stat + 1, 2000, lazy_hit).score;
+                    P2C_CHECK(!lazy_hit && sc_full == sc_stat);
+                    bool far_hit = false;
+                    const int16_t sc_far = ev.evaluate_lazy(b.P, b.O, ply, sc_lin + 4000, sc_lin + 4001, 200, far_hit).score;
+                    P2C_CHECK(far_hit && std::abs(sc_far) <= SCORE_MAX);
+
+                    const int cnt = bb::popcount(mv);
+                    int pick = static_cast<int>(nxt() % static_cast<uint64_t>(cnt));
+                    uint64_t m2 = mv;
+                    int sq = 0;
+                    while (m2) {
+                        const int s = bb::ctz(m2);
+                        m2 &= (m2 - 1ULL);
+                        if (pick-- == 0) { sq = s; break; }
+                    }
+                    const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+                    ev.make_move(b.P, b.O, sq, fl);
+                    ev_can.make_move(b.P, b.O, sq, fl);
+                    ev_lin.make_move(b.P, b.O, sq, fl);
+                    b = apply_move(b, sq, fl);
+                    ++ply;
+                }
+            }
+            std::remove(p_ds32.c_str());
+        }
+        std::printf("[PASS] Phase E41 Dual-SCReLU H=32 (1,088,320 B, int64_t no-overflow, NEON==Scalar, CanonD4, D4, Lazy-NL, .p2z roundtrip & flag reject)\n");
+    }
+
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;
 }
