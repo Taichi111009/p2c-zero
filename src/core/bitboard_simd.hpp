@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <utility>
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
@@ -133,7 +134,66 @@ constexpr std::array<DirectRayMasksRev, 64> make_direct_ray_masks_rev() noexcept
 
 inline constexpr std::array<DirectRayMasksRev, 64> DIRECT_RAY_MASKS_REV = make_direct_ray_masks_rev();
 
+// Phase E44-C: 64-square specialized non-zero-direction GPR flip table (eliminates zero-ray work & NEON transfer)
+template <int Sq>
+uint64_t calc_flip_sq_impl(uint64_t P, uint64_t O) noexcept {
+    constexpr DirectRayMasks rm = DIRECT_RAY_MASKS[Sq];
+    const uint64_t notO = ~O;
+    uint64_t fl = 0ULL;
+    if constexpr (rm.hi[0] != 0ULL) {
+        const uint64_t oh  = rm.hi[0] & notO;
+        const uint64_t out = (oh & (~oh + 1ULL)) & P;
+        fl |= out ? (rm.hi[0] & (out - 1ULL)) : 0ULL;
+    }
+    if constexpr (rm.hi[1] != 0ULL) {
+        const uint64_t oh  = rm.hi[1] & notO;
+        const uint64_t out = (oh & (~oh + 1ULL)) & P;
+        fl |= out ? (rm.hi[1] & (out - 1ULL)) : 0ULL;
+    }
+    if constexpr (rm.hi[2] != 0ULL) {
+        const uint64_t oh  = rm.hi[2] & notO;
+        const uint64_t out = (oh & (~oh + 1ULL)) & P;
+        fl |= out ? (rm.hi[2] & (out - 1ULL)) : 0ULL;
+    }
+    if constexpr (rm.hi[3] != 0ULL) {
+        const uint64_t oh  = rm.hi[3] & notO;
+        const uint64_t out = (oh & (~oh + 1ULL)) & P;
+        fl |= out ? (rm.hi[3] & (out - 1ULL)) : 0ULL;
+    }
+    if constexpr (rm.lo[0] != 0ULL) {
+        const uint64_t out = (0x8000000000000000ULL >> __builtin_clzll((notO & rm.lo[0]) | 1ULL)) & (rm.lo[0] & P);
+        fl |= rm.lo[0] & (0ULL - (out << 1));
+    }
+    if constexpr (rm.lo[1] != 0ULL) {
+        const uint64_t out = (0x8000000000000000ULL >> __builtin_clzll((notO & rm.lo[1]) | 1ULL)) & (rm.lo[1] & P);
+        fl |= rm.lo[1] & (0ULL - (out << 1));
+    }
+    if constexpr (rm.lo[2] != 0ULL) {
+        const uint64_t out = (0x8000000000000000ULL >> __builtin_clzll((notO & rm.lo[2]) | 1ULL)) & (rm.lo[2] & P);
+        fl |= rm.lo[2] & (0ULL - (out << 1));
+    }
+    if constexpr (rm.lo[3] != 0ULL) {
+        const uint64_t out = (0x8000000000000000ULL >> __builtin_clzll((notO & rm.lo[3]) | 1ULL)) & (rm.lo[3] & P);
+        fl |= rm.lo[3] & (0ULL - (out << 1));
+    }
+    return fl;
+}
+
+using FlipSqFn = uint64_t (*)(uint64_t, uint64_t) noexcept;
+
+template <size_t... Is>
+constexpr std::array<FlipSqFn, 64> make_flip_sq_table(std::index_sequence<Is...>) noexcept {
+    return {{ &calc_flip_sq_impl<static_cast<int>(Is)>... }};
+}
+
+inline constexpr std::array<FlipSqFn, 64> FLIP_SQ_TABLE =
+    make_flip_sq_table(std::make_index_sequence<64>{});
+
 } // namespace detail
+
+inline uint64_t calc_flip_sq_table(uint64_t P, uint64_t O, int sq) noexcept {
+    return detail::FLIP_SQ_TABLE[static_cast<size_t>(sq)](P, O);
+}
 
 // -----------------------------------------------------------------------------
 // Portable CTZ
@@ -320,7 +380,7 @@ inline uint64_t get_moves_neon_rbit(uint64_t P, uint64_t O) noexcept {
 }
 
 #ifndef P2C_USE_NEON_RBIT_MOVES
-#define P2C_USE_NEON_RBIT_MOVES 1
+#define P2C_USE_NEON_RBIT_MOVES 0
 #endif
 inline uint64_t get_moves(uint64_t P, uint64_t O) noexcept {
 #if P2C_USE_NEON_RBIT_MOVES
@@ -764,7 +824,11 @@ inline int eval_last1_rbit_pair(uint64_t P, int pos, int score, int pass_sc, int
 }
 
 inline int count_last_flip_fast(uint64_t P, int pos) noexcept {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    return neon::count_last_flip_neon(P, pos);
+#else
     return count_last_flip_rbit_one(P, pos);
+#endif
 }
 
 // Node-hoisted flip context: precomputes P_, ~O_, vP_, vO_, one_ once per node (ARM64 NEON)
@@ -837,6 +901,7 @@ struct FlipContextHybrid {
           vO_(vdupq_n_u64(O)),
           one_(vdupq_n_u64(1ULL)) {}
 
+    __attribute__((always_inline))
     inline uint64_t calc_flip_unchecked(int sq) const noexcept {
         const detail::DirectRayMasks& rm = detail::DIRECT_RAY_MASKS[static_cast<size_t>(sq)];
         const uint64x2_t m01 = vld1q_u64(&rm.hi[0]);
@@ -866,6 +931,7 @@ struct FlipContextHybrid {
 
     FlipContextHybrid(uint64_t P, uint64_t O) noexcept : P_(P), notO_(~O) {}
 
+    __attribute__((always_inline))
     inline uint64_t calc_flip_unchecked(int sq) const noexcept {
         const detail::DirectRayMasks& rm = detail::DIRECT_RAY_MASKS[static_cast<size_t>(sq)];
         const uint64_t P    = P_;
@@ -939,11 +1005,29 @@ private:
 #endif
 };
 
+// Phase E44-C: Zero-setup GPR flip context backed by 64-square specialized FLIP_SQ_TABLE
+struct FlipContextSqTable {
+    uint64_t P_;
+    uint64_t O_;
+
+    FlipContextSqTable(uint64_t P, uint64_t O) noexcept : P_(P), O_(O) {}
+
+    __attribute__((always_inline))
+    inline uint64_t calc_flip_unchecked(int sq) const noexcept {
+        return calc_flip_sq_table(P_, O_, sq);
+    }
+};
+
+#ifndef P2C_USE_FLIP_SQ_TABLE
+#define P2C_USE_FLIP_SQ_TABLE 1
+#endif
 #ifndef P2C_USE_NEON_RBIT_FLIP
 #define P2C_USE_NEON_RBIT_FLIP 0
 #endif
 using FastFlipContext =
-#if (defined(__ARM_NEON) || defined(__aarch64__)) && P2C_USE_NEON_RBIT_FLIP
+#if P2C_USE_FLIP_SQ_TABLE
+    FlipContextSqTable;
+#elif (defined(__ARM_NEON) || defined(__aarch64__)) && P2C_USE_NEON_RBIT_FLIP
     FlipContextNeonRbit;
 #else
     FlipContextHybrid;

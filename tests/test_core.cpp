@@ -582,6 +582,7 @@ static void test_phase_e44b_neon_rbit_exact() {
         P2C_CHECK(bb::neon::get_moves_neon_rbit(P, O) == bb::neon::get_moves_okuhara(P, O));
 #endif
         const bb::FlipContextNeonRbit fctx_r(P, O);
+        const bb::FlipContextSqTable  fctx_sq(P, O);
         uint64_t emp = ~(P | O);
         while (emp) {
             const int sq = bb::ctz(emp);
@@ -589,6 +590,8 @@ static void test_phase_e44b_neon_rbit_exact() {
             const uint64_t fl_ref = bb::scalar::calc_flip(P, O, sq);
             const uint64_t fl_r   = fctx_r.calc_flip_unchecked(sq);
             P2C_CHECK(fl_r == fl_ref);
+            P2C_CHECK(bb::calc_flip_sq_table(P, O, sq) == fl_ref);
+            P2C_CHECK(fctx_sq.calc_flip_unchecked(sq) == fl_ref);
 #if defined(__ARM_NEON) || defined(__aarch64__)
             P2C_CHECK(bb::neon::calc_flip_neon_rbit(P, O, sq) == fl_ref);
 #endif
@@ -652,7 +655,7 @@ static void test_phase_e44b_neon_rbit_exact() {
             }
         }
     }
-    std::printf("[PASS] Phase E44-B NEON-Rbit exact (50,000 boards get_moves + FlipContextNeonRbit + 4,096 1-empty leaves exact/NWS)\n");
+    std::printf("[PASS] Phase E44-B/C NEON-Rbit & FLIP_SQ_TABLE exact (50,000 boards get_moves + FlipContextNeonRbit + FlipContextSqTable + 4,096 1-empty leaves exact/NWS)\n");
 }
 
 int main() {

@@ -200,5 +200,52 @@ int main() {
     });
 #endif
 
+    // Cross-platform (x86 + ARM64) FlipContextHybrid vs calc_flip_sq_table / FlipContextSqTable
+    // (all-square average + endgame corner/edge/X subset)
+    constexpr uint64_t kEndgameSqMask = 0xFF818181818181FFULL | 0x0042000000004200ULL;
+    std::vector<MoveSample> eg_samples;
+    eg_samples.reserve(kSamples);
+    for (const auto& s : samples) {
+        if ((kEndgameSqMask >> s.sq) & 1ULL) eg_samples.push_back(s);
+    }
+    if (eg_samples.empty()) eg_samples = samples;
+    const size_t n_eg = eg_samples.size();
+    const int kEgRounds = std::max(1, static_cast<int>((static_cast<uint64_t>(kRounds) * kSamples) / n_eg));
+
+    run_bench_ns("FlipContextHybrid (all-64)", kRounds, kSamples, [&](int) {
+        uint64_t acc = 0;
+        for (const auto& s : samples) {
+            bb::FlipContextHybrid fctx(s.P, s.O);
+            acc += fctx.calc_flip_unchecked(s.sq);
+        }
+        return acc;
+    });
+    run_bench_ns("calc_flip_sq_table (all-64)", kRounds, kSamples, [&](int) {
+        uint64_t acc = 0;
+        for (const auto& s : samples) acc += bb::calc_flip_sq_table(s.P, s.O, s.sq);
+        return acc;
+    });
+    run_bench_ns("FlipContextSqTable (all-64)", kRounds, kSamples, [&](int) {
+        uint64_t acc = 0;
+        for (const auto& s : samples) {
+            bb::FlipContextSqTable fctx(s.P, s.O);
+            acc += fctx.calc_flip_unchecked(s.sq);
+        }
+        return acc;
+    });
+    run_bench_ns("FlipContextHybrid (corner/edge/X)", kEgRounds, static_cast<int>(n_eg), [&](int) {
+        uint64_t acc = 0;
+        for (const auto& s : eg_samples) {
+            bb::FlipContextHybrid fctx(s.P, s.O);
+            acc += fctx.calc_flip_unchecked(s.sq);
+        }
+        return acc;
+    });
+    run_bench_ns("calc_flip_sq_table (corner/edge/X)", kEgRounds, static_cast<int>(n_eg), [&](int) {
+        uint64_t acc = 0;
+        for (const auto& s : eg_samples) acc += bb::calc_flip_sq_table(s.P, s.O, s.sq);
+        return acc;
+    });
+
     return 0;
 }

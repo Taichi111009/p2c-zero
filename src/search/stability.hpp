@@ -8,7 +8,13 @@
 namespace p2c::search {
 
 // Verified via FFO #40-47 Neoverse N1 A/B tuning
-inline constexpr bool kUseEdgeStabilityLut = false;
+#ifndef P2C_USE_EDGE_STAB_LUT
+#define P2C_USE_EDGE_STAB_LUT 0
+#endif
+#ifndef P2C_STAB_NWS_ONE_SIDED
+#define P2C_STAB_NWS_ONE_SIDED 0
+#endif
+inline constexpr bool kUseEdgeStabilityLut = (P2C_USE_EDGE_STAB_LUT != 0);
 inline constexpr bool kUseEdgeStabilityLut10Plus = false;
 
 // Minimum |alpha| / |-beta| threshold by empty count before invoking stability_cutoff.
@@ -361,13 +367,32 @@ inline bool stability_cutoff(uint64_t P, uint64_t O, int alpha, int beta,
     return false;
 }
 
-// Fast two-sided stability cutoff for Null-Window Search (beta == alpha + 1)
-// with Stage-1 zero-LUT edge-run pre-cutoff before compute_full_lines.
-inline bool stability_cutoff_nws(uint64_t P, uint64_t O, int alpha,
-                                 int empties, int& out_score) noexcept {
-    const int thr = (empties >= 0 && empties <= 64) ? STABILITY_THRESHOLD[empties] : 99;
+// Out-of-line slow path for stability_cutoff_nws (only entered when threshold & corner guards pass).
+__attribute__((noinline))
+inline bool stability_cutoff_nws_slow(uint64_t P, uint64_t O, int alpha,
+                                      int empties, int& out_score) noexcept {
+#if P2C_STAB_NWS_ONE_SIDED
+    const int cnt_O = bb::popcount(O);
+    if (64 - 2 * cnt_O > alpha) {
+        return false;
+    }
+    const uint64_t sO_edge = seed_edge_runs_zero_lut(O, 0ULL, 0ULL);
+    const int upper_edge = 64 - 2 * bb::popcount(sO_edge);
+    if (upper_edge <= alpha) {
+        out_score = upper_edge;
+        return true;
+    }
+    const bool use_elut = (kUseEdgeStabilityLut10Plus && empties >= 10);
+    const uint64_t sO = get_stable_discs_seeded(O, compute_full_lines(P | O), sO_edge, P, use_elut);
+    if (sO == sO_edge) return false;
+    const int upper = 64 - 2 * bb::popcount(sO);
+    if (upper <= alpha) {
+        out_score = upper;
+        return true;
+    }
+#else
     constexpr uint64_t kCorners = 0x8100000000000081ULL;
-    if (alpha >= thr) {
+    if (alpha >= 0) {
         if ((O & kCorners) == 0ULL) {
             return false;
         }
@@ -389,7 +414,7 @@ inline bool stability_cutoff_nws(uint64_t P, uint64_t O, int alpha,
             out_score = upper;
             return true;
         }
-    } else if (alpha < -thr) {
+    } else {
         if ((P & kCorners) == 0ULL) {
             return false;
         }
@@ -412,7 +437,24 @@ inline bool stability_cutoff_nws(uint64_t P, uint64_t O, int alpha,
             return true;
         }
     }
+#endif
     return false;
+}
+
+// Fast inline entry for Null-Window Search (beta == alpha + 1):
+// Rejects threshold-unreachable and cornerless nodes inline with zero call overhead.
+__attribute__((always_inline))
+inline bool stability_cutoff_nws(uint64_t P, uint64_t O, int alpha,
+                                 int empties, int& out_score) noexcept {
+    const int thr = (empties >= 0 && empties <= 64) ? STABILITY_THRESHOLD[empties] : 99;
+#if P2C_STAB_NWS_ONE_SIDED
+    if (__builtin_expect(alpha < thr, 1)) return false;
+    if (__builtin_expect((O & 0x8100000000000081ULL) == 0ULL, 1)) return false;
+#else
+    if (__builtin_expect(alpha < thr && alpha >= -thr, 1)) return false;
+    if (__builtin_expect(((P | O) & 0x8100000000000081ULL) == 0ULL, 1)) return false;
+#endif
+    return stability_cutoff_nws_slow(P, O, alpha, empties, out_score);
 }
 
 inline bool stability_cutoff(uint64_t P, uint64_t O, int alpha, int beta, int& out_score) noexcept {

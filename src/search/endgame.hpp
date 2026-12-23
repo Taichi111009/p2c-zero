@@ -180,19 +180,24 @@ inline constexpr int  kGlobalTTMinEmptiesST = 11;
 #define P2C_LOCAL_TT_MIN_EMPTIES 5
 #endif
 #ifndef P2C_USE_NEON_RBIT_LAST1
-#if defined(__ARM_NEON) || defined(__aarch64__)
-#define P2C_USE_NEON_RBIT_LAST1 1
-#else
 #define P2C_USE_NEON_RBIT_LAST1 0
-#endif
 #endif
 #ifndef P2C_EG_STAB4
 #define P2C_EG_STAB4 1
 #endif
+#ifndef P2C_USE_LTT5_NWS
+#define P2C_USE_LTT5_NWS 1
+#endif
+#ifndef P2C_SHALLOW_BITMASK_PARITY
+#define P2C_SHALLOW_BITMASK_PARITY 1
+#endif
+#ifndef P2C_FAST_LOCAL_MO
+#define P2C_FAST_LOCAL_MO 1
+#endif
 inline constexpr int  kLocalTTMinEmpties    = P2C_LOCAL_TT_MIN_EMPTIES;
 inline constexpr bool kUseNeonRbitLast1     = (P2C_USE_NEON_RBIT_LAST1 != 0);
 inline constexpr int  kLocalTTMaxEmpties    = 10;
-inline constexpr bool kUseLocalTT5NWS       = true;  // E33-B: restored (ARM64 5e NWS LocalTT net positive)
+inline constexpr bool kUseLocalTT5NWS       = (P2C_USE_LTT5_NWS != 0);
 inline constexpr int  kEtcMinEmpties        = 12;    // E33-B: restored (ARM64 12-13e ETC net positive)
 inline constexpr int  kMoEvalMinEmpties     = 13;   // lowered from 15 (0-ply EGMO3)
 inline constexpr int  kMo1PlyMinEmpties     = 18;   // 18..20e top-4, 21+e top-6
@@ -445,6 +450,7 @@ inline int count_last_flip_rowclz_pair(uint64_t P, const RowClzLastFlipMasks& rm
 }
 
 template <bool CheckPassCutoff>
+__attribute__((always_inline))
 inline int count_last_flip_lut_pair(uint64_t P, const LastFlipMaskNeon& m,
                                     uint8_t p_row, int h_flips2,
                                     int score, int pass_sc, int alpha) noexcept {
@@ -503,6 +509,7 @@ inline int solve_1_exact(uint64_t P, int pos, uint64_t& nodes) noexcept {
 }
 
 // Strict Null-Window (beta == alpha + 1) 1-empty evaluator with 4-stage sound fail-soft pre-cutoffs.
+__attribute__((always_inline))
 inline int solve_1_nws(uint64_t P, int alpha, int pos, uint64_t& nodes) noexcept {
     ++nodes;
     const int score = 2 * bb::popcount(P) - 62;
@@ -1966,6 +1973,8 @@ namespace detail {
 // - Zero hashing / LocalTT probe in 5e/6e (kLocalTTMinEmpties == 7).
 // - Zero stack arrays (qcnt[4] / tier_idx[3][6] replaced by 6-bit register masks via decode_qcnt_masks).
 // - Inherits 64-bit el64 & 16-bit qcnt16 from 8e -> 7e -> 6e -> 5e -> 4e (and across passes).
+inline constexpr std::array<uint64_t, 16> PARITY_QUAD_MASK = PARITY_MASK;
+
 template <bool IsNWS, int Empties>
 inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
                                     uint8_t parity,
@@ -1980,7 +1989,7 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
     [[maybe_unused]] bool use_ltt = false;
     [[maybe_unused]] uint64_t key = 0ULL;
     [[maybe_unused]] uint8_t tt_m1 = MOVE_NONE;
-    if constexpr (Empties >= kLocalTTMinEmpties) {
+    if constexpr (Empties >= kLocalTTMinEmpties && (Empties == 6 || !IsNWS || kUseLocalTT5NWS)) {
         use_ltt = (local_tt != nullptr) && !passed && (Empties == 6 || !IsNWS || allow_ltt5);
         if (use_ltt) {
             key = (pre_key != 0ULL) ? pre_key : hash_board(P, O);
@@ -2019,6 +2028,98 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
     int best = -65;
     uint8_t best_sq = MOVE_NONE;
     int legal_cnt = 0;
+    bool cutoff = false;
+
+#if P2C_SHALLOW_BITMASK_PARITY
+    (void)el64;
+    (void)qcnt16;
+    const uint64_t emp = ~(P | O);
+    auto eval_sq = [&](int sq) __attribute__((always_inline)) -> bool {
+        if (lazy && (O & FLIP_NEIGHBOR_MASK[sq]) == 0ULL) return false;
+        const uint64_t fl = fctx.calc_flip_unchecked(sq);
+        if (lazy && fl == 0ULL) return false;
+        ++legal_cnt;
+        const uint64_t cP = O ^ fl;
+        int sc;
+        if (cP == 0ULL) {
+            sc = 64;
+        } else {
+            const uint64_t cO    = P ^ fl ^ (1ULL << sq);
+            const uint8_t  c_par = static_cast<uint8_t>(parity ^ QUADRANT_BIT[sq]);
+            if constexpr (Empties == 5) {
+                uint64_t rem4 = emp ^ (1ULL << sq);
+                const int s0 = bb::ctz(rem4); rem4 &= (rem4 - 1ULL);
+                const int s1 = bb::ctz(rem4); rem4 &= (rem4 - 1ULL);
+                const int s2 = bb::ctz(rem4); rem4 &= (rem4 - 1ULL);
+                const int s3 = bb::ctz(rem4);
+                if constexpr (IsNWS) {
+                    sc = last4_nws(cP, cO, alpha, s0, s1, s2, s3, c_par, false, nodes, 0u);
+                } else {
+                    sc = last4_min(cP, cO, alpha, beta, s0, s1, s2, s3, c_par, false, nodes);
+                }
+            } else {
+                uint64_t child_key = 0ULL;
+                if constexpr (5 >= kLocalTTMinEmpties && kUseLocalTT5NWS) {
+                    if (local_tt != nullptr && (!IsNWS || allow_ltt5)) {
+                        child_key = hash_board(cP, cO);
+                        local_tt->prefetch(child_key, 5);
+                    }
+                }
+                if constexpr (IsNWS) {
+                    sc = -solve_shallow_5_6_packed<true, 5>(cP, cO, -alpha - 1, -alpha, c_par,
+                                                            0ULL, 0u, false, nodes, ~0ULL,
+                                                            local_tt, child_key);
+                } else {
+                    sc = -solve_shallow_5_6_packed<false, 5>(cP, cO, -beta, -alpha, c_par,
+                                                             0ULL, 0u, false, nodes, ~0ULL,
+                                                             local_tt, child_key);
+                }
+            }
+        }
+        if (sc > best) {
+            best = sc;
+            best_sq = static_cast<uint8_t>(sq);
+            if constexpr (IsNWS) {
+                if (best > alpha) return true;
+            } else {
+                if (best > alpha) {
+                    alpha = best;
+                    if (alpha >= beta) return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    uint8_t tt_tried_sq = MOVE_NONE;
+    if constexpr (Empties >= kLocalTTMinEmpties && (Empties == 6 || !IsNWS || kUseLocalTT5NWS)) {
+        if (tt_m1 < 64 && (((lazy ? emp : pre_moves) >> tt_m1) & 1ULL) != 0ULL) {
+            tt_tried_sq = tt_m1;
+            cutoff = eval_sq(tt_m1);
+        }
+    }
+
+    if (!cutoff) {
+        const uint64_t cand_emp = (lazy ? emp : pre_moves)
+            & ((tt_tried_sq < 64) ? ~(1ULL << tt_tried_sq) : ~0ULL);
+        const uint64_t lone_m = bb::lone_empties_gpr(emp) & cand_emp;
+        const uint64_t odd_m  = (cand_emp & PARITY_QUAD_MASK[parity & 15u]) & ~lone_m;
+        const uint64_t even_m = cand_emp & ~(lone_m | odd_m);
+
+        const uint64_t tiers[3] = {lone_m, odd_m, even_m};
+        for (int t = 0; t < 3 && !cutoff; ++t) {
+            uint64_t tm = tiers[t];
+            while (tm) {
+                const int sq = bb::ctz(tm);
+                tm &= (tm - 1ULL);
+                if (eval_sq(sq)) {
+                    cutoff = true;
+                    break;
+                }
+            }
+        }
+    }
+#else
     auto eval_idx = [&](int idx) -> bool {
         const int sq = static_cast<int>((el64 >> (idx << 3)) & 0xFFULL);
         if (!lazy && !((pre_moves >> sq) & 1ULL)) return false;
@@ -2047,7 +2148,7 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
             } else {
                 const uint32_t child_qc = qcnt16 - QUADRANT_DEC[sq];
                 uint64_t child_key = 0ULL;
-                if constexpr (5 >= kLocalTTMinEmpties) {
+                if constexpr (5 >= kLocalTTMinEmpties && kUseLocalTT5NWS) {
                     if (local_tt != nullptr && (!IsNWS || allow_ltt5)) {
                         child_key = hash_board(cP, cO);
                         local_tt->prefetch(child_key, 5);
@@ -2079,9 +2180,8 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
         return false;
     };
 
-    bool cutoff = false;
     [[maybe_unused]] int idx_tt = -1;
-    if constexpr (Empties >= kLocalTTMinEmpties) {
+    if constexpr (Empties >= kLocalTTMinEmpties && (Empties == 6 || !IsNWS || kUseLocalTT5NWS)) {
         if (tt_m1 < 64 && (((~(P | O)) >> tt_m1) & 1ULL) != 0ULL) {
             const int cand = find_empty_idx_64(el64, tt_m1);
             if (cand < Empties) {
@@ -2115,7 +2215,7 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
             while (tm) {
                 const int idx = bb::ctz(static_cast<uint64_t>(tm));
                 tm &= (tm - 1u);
-                if constexpr (Empties >= kLocalTTMinEmpties) {
+                if constexpr (Empties >= kLocalTTMinEmpties && (Empties == 6 || !IsNWS || kUseLocalTT5NWS)) {
                     if (idx == idx_tt) continue;
                 }
                 if (eval_idx(idx)) {
@@ -2125,6 +2225,7 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
             }
         }
     }
+#endif
 
     if (best > -65) {
         if constexpr (Empties >= kLocalTTMinEmpties) {
@@ -2157,7 +2258,11 @@ inline int solve_shallow_5_6(uint64_t P, uint64_t O, int alpha, int beta,
                              LocalEndgameTT* local_tt = nullptr) noexcept {
     uint64_t el64 = 0ULL;
     uint32_t qcnt16 = 0u;
+#if !P2C_SHALLOW_BITMASK_PARITY
     build_empties_64(emp_mask, el64, qcnt16);
+#else
+    (void)emp_mask;
+#endif
     if (beta == alpha + 1) {
         return (empties == 5)
             ? solve_shallow_5_6_packed<true, 5>(P, O, alpha, beta, parity,
@@ -2190,7 +2295,9 @@ inline int solve_local_endgame_7_10_impl(uint64_t P, uint64_t O, int alpha, int 
         return dispatch_last_le4(P, O, alpha, beta, parity, empties, nodes);
     }
     if (empties <= 6) {
+#if !P2C_SHALLOW_BITMASK_PARITY
         if (el64 == 0ULL) build_empties_64(~(P | O), el64, qcnt16);
+#endif
         return (empties == 5)
             ? solve_shallow_5_6_packed<IsNWS, 5>(P, O, alpha, beta, parity,
                                                  el64, qcnt16, false, nodes, pre_moves, local_tt, pre_key)
@@ -2199,9 +2306,11 @@ inline int solve_local_endgame_7_10_impl(uint64_t P, uint64_t O, int alpha, int 
     }
     if (empties >= 9 && abort.check(nodes)) return SCORE_ABORT;
 
+#if !P2C_SHALLOW_BITMASK_PARITY
     if (empties <= 8 && el64 == 0ULL) {
         build_empties_64(~(P | O), el64, qcnt16);
     }
+#endif
 
     if (pre_moves != ~0ULL && pre_moves != 0ULL && (pre_moves & (pre_moves - 1)) == 0ULL) {
         ++nodes;
@@ -2212,25 +2321,37 @@ inline int solve_local_endgame_7_10_impl(uint64_t P, uint64_t O, int alpha, int 
         const uint64_t cO = P ^ fl ^ (1ULL << sq);
         const uint8_t c_par = static_cast<uint8_t>(parity ^ QUADRANT_BIT[sq]);
         if (empties == 7) {
-            const int idx_el = find_empty_idx_64(el64, sq);
             uint64_t c_key6 = 0ULL;
-            if (local_tt != nullptr) {
-                c_key6 = hash_board(cP, cO);
-                local_tt->prefetch(c_key6, 6);
+            if constexpr (6 >= kLocalTTMinEmpties) {
+                if (local_tt != nullptr) {
+                    c_key6 = hash_board(cP, cO);
+                    local_tt->prefetch(c_key6, 6);
+                }
             }
+#if P2C_SHALLOW_BITMASK_PARITY
+            return -solve_shallow_5_6_packed<IsNWS, 6>(
+                cP, cO, -beta, -alpha, c_par,
+                0ULL, 0u,
+                false, nodes, ~0ULL, local_tt, c_key6
+            );
+#else
+            const int idx_el = find_empty_idx_64(el64, sq);
             return -solve_shallow_5_6_packed<IsNWS, 6>(
                 cP, cO, -beta, -alpha, c_par,
                 remove_empty_64(el64, idx_el), qcnt16 - QUADRANT_DEC[sq],
                 false, nodes, ~0ULL, local_tt, c_key6
             );
+#endif
         }
         uint64_t c_el = 0ULL;
         uint32_t c_qc = 0u;
+#if !P2C_SHALLOW_BITMASK_PARITY
         if (empties == 8) {
             const int idx_el = find_empty_idx_64(el64, sq);
             c_el = remove_empty_64(el64, idx_el);
             c_qc = qcnt16 - QUADRANT_DEC[sq];
         }
+#endif
         const int sc = solve_local_endgame_7_10_impl<IsNWS>(
             cP, cO, -beta, -alpha, c_par, empties - 1,
             nodes, abort, local_tt, ~0ULL, c_el, c_qc, 0ULL
@@ -2293,7 +2414,7 @@ inline int solve_local_endgame_7_10_impl(uint64_t P, uint64_t O, int alpha, int 
     uint8_t best_sq      = MOVE_NONE;
     bool aborted         = false;
 
-    auto try_child = [&](int sq, uint64_t cP, uint64_t cO, uint64_t c_moves, uint64_t c_key = 0ULL) -> bool {
+    auto try_child = [&](int sq, uint64_t cP, uint64_t cO, uint64_t c_moves, uint64_t c_key = 0ULL) __attribute__((always_inline)) -> bool {
         if (cP == 0ULL) {
             best = 64;
             best_sq = static_cast<uint8_t>(sq);
@@ -2302,20 +2423,30 @@ inline int solve_local_endgame_7_10_impl(uint64_t P, uint64_t O, int alpha, int 
         const uint8_t c_par = static_cast<uint8_t>(parity ^ QUADRANT_BIT[sq]);
         int sc;
         if (child_emp == 6) {
+#if P2C_SHALLOW_BITMASK_PARITY
+            sc = -solve_shallow_5_6_packed<IsNWS, 6>(
+                cP, cO, -beta, -alpha, c_par,
+                0ULL, 0u,
+                false, nodes, c_moves, local_tt, c_key
+            );
+#else
             const int idx_el = find_empty_idx_64(el64, sq);
             sc = -solve_shallow_5_6_packed<IsNWS, 6>(
                 cP, cO, -beta, -alpha, c_par,
                 remove_empty_64(el64, idx_el), qcnt16 - QUADRANT_DEC[sq],
                 false, nodes, c_moves, local_tt, c_key
             );
+#endif
         } else {
             uint64_t c_el = 0ULL;
             uint32_t c_qc = 0u;
+#if !P2C_SHALLOW_BITMASK_PARITY
             if (empties == 8) {
                 const int idx_el = find_empty_idx_64(el64, sq);
                 c_el = remove_empty_64(el64, idx_el);
                 c_qc = qcnt16 - QUADRANT_DEC[sq];
             }
+#endif
             sc = solve_local_endgame_7_10_impl<IsNWS>(
                 cP, cO, -beta, -alpha, c_par, child_emp,
                 nodes, abort, local_tt, c_moves, c_el, c_qc, c_key
@@ -2376,6 +2507,79 @@ inline int solve_local_endgame_7_10_impl(uint64_t P, uint64_t O, int alpha, int 
             (void)try_child(sq, O ^ fl, P ^ fl ^ (1ULL << sq), ~0ULL, 0ULL);
             if (aborted) return SCORE_ABORT;
         } else {
+#if P2C_FAST_LOCAL_MO
+            struct Entry710 {
+                uint64_t cP;
+                uint64_t cO;
+                uint64_t opp_moves;
+                int      key_score;
+                uint8_t  sq;
+            };
+            static_assert(sizeof(Entry710) == 32, "Entry710 must be 32 bytes");
+
+            const uint64_t lone_q_bb = bb::lone_empties_gpr(~(P | O));
+            Entry710 list[MAX_MOVES];
+            int n = 0;
+            const bb::FastFlipContext fctx(P, O);
+            uint64_t m = moves;
+            while (m) {
+                const int sq = bb::ctz(m);
+                m &= (m - 1);
+                const uint64_t fl = fctx.calc_flip_unchecked(sq);
+                const uint64_t cP = O ^ fl;
+                if (cP == 0ULL) {
+                    if (64 >= beta) {
+                        if (!is_forced && local_tt != nullptr) {
+                            local_tt->store(key, empties, 64, 64, static_cast<uint8_t>(sq));
+                        }
+                        return 64;
+                    }
+                    list[n++] = Entry710{0ULL, P ^ fl ^ (1ULL << sq), 0ULL, -(1 << 30), static_cast<uint8_t>(sq)};
+                    continue;
+                }
+                const uint64_t cO = P ^ fl ^ (1ULL << sq);
+                const uint64_t opp_moves = bb::get_moves(cP, cO);
+                if ((opp_moves == 0ULL) || ((opp_moves & (opp_moves - 1)) == 0ULL && (opp_moves & kCornerMask) == 0ULL)) {
+                    if (try_child(sq, cP, cO, opp_moves, 0ULL)) {
+                        if (aborted) return SCORE_ABORT;
+                        cutoff = true;
+                        break;
+                    }
+                    continue;
+                }
+                const int opp_mob   = bb::popcount(opp_moves) + bb::popcount_corners(opp_moves);
+                const int par_bonus = ((lone_q_bb >> sq) & 1ULL) ? 384 : ((parity & QUADRANT_BIT[sq]) ? 192 : 0);
+                const int key_score = opp_mob * 512 - par_bonus - EG_SQUARE_VALUE[sq] * 4;
+                list[n++] = Entry710{cP, cO, opp_moves, key_score, static_cast<uint8_t>(sq)};
+            }
+
+            if (!cutoff) {
+                uint8_t ord[MAX_MOVES];
+                for (int i = 0; i < n; ++i) ord[i] = static_cast<uint8_t>(i);
+                for (int i = 0; i < n; ++i) {
+                    int best_idx = i;
+                    int best_ks = list[ord[i]].key_score;
+                    for (int j = i + 1; j < n; ++j) {
+                        const int ks = list[ord[j]].key_score;
+                        if (ks < best_ks) {
+                            best_ks = ks;
+                            best_idx = j;
+                        }
+                    }
+                    if (best_idx != i) std::swap(ord[i], ord[best_idx]);
+                    const auto& e = list[ord[i]];
+                    uint64_t c_key = 0ULL;
+                    if (e.cP != 0ULL && child_emp >= kLocalTTMinEmpties && local_tt != nullptr && (child_emp != 5 || kUseLocalTT5NWS)) {
+                        c_key = hash_board(e.cP, e.cO);
+                        local_tt->prefetch(c_key, child_emp);
+                    }
+                    if (try_child(e.sq, e.cP, e.cO, e.opp_moves, c_key)) {
+                        if (aborted) return SCORE_ABORT;
+                        break;
+                    }
+                }
+            }
+#else
             struct Entry710 {
                 uint64_t cP;
                 uint64_t cO;
@@ -2385,13 +2589,17 @@ inline int solve_local_endgame_7_10_impl(uint64_t P, uint64_t O, int alpha, int 
                 uint8_t  sq;
             };
 
-            uint32_t odd_mask = 0u, lone_mask = 0u;
+            [[maybe_unused]] uint32_t odd_mask = 0u, lone_mask = 0u;
             uint64_t lone_q_bb = 0ULL;
+#if !P2C_SHALLOW_BITMASK_PARITY
             if (empties <= 8) {
                 decode_qcnt_masks(qcnt16, odd_mask, lone_mask);
             } else {
                 lone_q_bb = bb::lone_empties_gpr(~(P | O));
             }
+#else
+            lone_q_bb = bb::lone_empties_gpr(~(P | O));
+#endif
 
             Entry710 list[MAX_MOVES];
             int n = 0;
@@ -2425,13 +2633,19 @@ inline int solve_local_endgame_7_10_impl(uint64_t P, uint64_t O, int alpha, int 
                         continue;
                     }
                     uint64_t c_key = 0ULL;
-                    if (local_tt != nullptr) {
-                        c_key = hash_board(cP, cO);
-                        local_tt->prefetch(c_key, 6);
+                    if constexpr (6 >= kLocalTTMinEmpties) {
+                        if (local_tt != nullptr) {
+                            c_key = hash_board(cP, cO);
+                            local_tt->prefetch(c_key, 6);
+                        }
                     }
                     const int opp_mob   = bb::popcount(opp_moves) + bb::popcount_corners(opp_moves);
+#if !P2C_SHALLOW_BITMASK_PARITY
                     const uint32_t qbit = QUADRANT_BIT[sq];
                     const int par_bonus = (lone_mask & qbit) ? 384 : ((odd_mask & qbit) ? 192 : 0);
+#else
+                    const int par_bonus = ((lone_q_bb >> sq) & 1ULL) ? 384 : ((parity & QUADRANT_BIT[sq]) ? 192 : 0);
+#endif
                     const int key_score = opp_mob * 512 - par_bonus - EG_SQUARE_VALUE[sq] * 4;
                     list[n++] = Entry710{cP, cO, opp_moves, c_key, key_score, static_cast<uint8_t>(sq)};
                 } else {
@@ -2454,12 +2668,16 @@ inline int solve_local_endgame_7_10_impl(uint64_t P, uint64_t O, int alpha, int 
                     const int pot_mob = bb::popcount(pot_bb) + bb::popcount_corners(pot_bb);
                     const int c_stab  = get_corner_stability(cO);
                     int par_bonus;
+#if !P2C_SHALLOW_BITMASK_PARITY
                     if (empties == 8) {
                         const uint32_t qbit = QUADRANT_BIT[sq];
                         par_bonus = (lone_mask & qbit) ? 384 : ((odd_mask & qbit) ? 192 : 0);
                     } else {
                         par_bonus = ((lone_q_bb >> sq) & 1ULL) ? 384 : ((parity & QUADRANT_BIT[sq]) ? 192 : 0);
                     }
+#else
+                    par_bonus = ((lone_q_bb >> sq) & 1ULL) ? 384 : ((parity & QUADRANT_BIT[sq]) ? 192 : 0);
+#endif
                     const int key_score = opp_mob * 512
                                         + pot_mob * 48
                                         - c_stab * 128
@@ -2490,6 +2708,7 @@ inline int solve_local_endgame_7_10_impl(uint64_t P, uint64_t O, int alpha, int 
                     }
                 }
             }
+#endif
         }
     }
 
