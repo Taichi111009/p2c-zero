@@ -4462,6 +4462,288 @@ int main() {
         std::printf("[PASS] Phase E41 Dual-SCReLU H=32 (1,088,320 B, int64_t no-overflow, NEON==Scalar, CanonD4, D4, Lazy-NL, .p2z roundtrip & flag reject)\n");
     }
 
+
+    // Phase E42: Dual-SCReLU H=32 Extension (DualScreluL2Head + DualScreluPatExt32)
+    {
+        using Eval3 = p2c::eval::P2CoreV3Eval;
+        using Canon3 = p2c::eval::P2CoreV3CanonEval;
+        static_assert(sizeof(Eval3::DualScreluL2Head) == 65344u,
+                      "DualScreluL2Head must be exactly 65,344 bytes");
+        static_assert(sizeof(Eval3::DualScreluPatExt32) == 629888u,
+                      "DualScreluPatExt32 must be exactly 629,888 bytes");
+
+        // 1. Extreme saturation no-overflow check (w1=+/-127, b1=+/-1024, w2=+/-4096, v_pat_ext=+/-127)
+        {
+            auto ds_ext = std::make_unique<Eval3::DualScreluTable32>();
+            auto pat_ext = std::make_unique<Eval3::DualScreluPatExt32>();
+            auto l2_ext = std::make_unique<Eval3::DualScreluL2Head>();
+            ds_ext->enabled = 1u;
+            ds_ext->use_exact_mob = 0u;
+            ds_ext->stage_enabled[5] = 1u;
+            pat_ext->enabled = 1u;
+            l2_ext->enabled = 1u;
+            l2_ext->stage_enabled[5] = 1u;
+
+            for (int f = 0; f < 32; ++f) {
+                ds_ext->stages[5].bias[f]  = 1024;
+                ds_ext->stages[5].w_pos[f] = 4096;
+                ds_ext->stages[5].w_neg[f] = -4096;
+                for (int ft = 0; ft < Eval3::kFmNumTypes; ++ft) {
+                    for (int s = 0; s < Eval3::kFmStatesPerType; ++s) ds_ext->v_pat[ft][s][f] = 127;
+                }
+                for (int et = 0; et < Eval3::kDsExtNumTypes; ++et) {
+                    for (int s = 0; s < Eval3::kFmStatesPerType; ++s) pat_ext->v_pat_ext[et][s][f] = 127;
+                }
+            }
+            for (int j = 0; j < 16; ++j) {
+                for (int i = 0; i < 64; ++i) l2_ext->stages[5].w1[j][i] = 127;
+                l2_ext->stages[5].b1[j] = 1024;
+                l2_ext->stages[5].w2[j] = 4096;
+            }
+            uint16_t eff_z[Eval3::kNumPatterns]{};
+            const int32_t q3_pos = Eval3::eval_dual_screlu_q3_from_eff(
+                *ds_ext, 5, eff_z, 10, 0, 32, 16, 0, 0, pat_ext.get(), l2_ext.get());
+            const int32_t exp_skip_pos = Eval3::asr64_8(32LL * 4096LL * 32767LL + 128LL);
+            const int32_t exp_l2_pos   = Eval3::asr64_8(16LL * 4096LL * 4096LL + 128LL);
+            P2C_CHECK(q3_pos == exp_skip_pos + exp_l2_pos);
+
+            // Negative extreme: S=-1024, w1=+127 on neg half -> z2 clamped to 256, w2=-4096
+            for (int f = 0; f < 32; ++f) {
+                ds_ext->stages[5].bias[f] = -1024;
+                for (int ft = 0; ft < Eval3::kFmNumTypes; ++ft) {
+                    for (int s = 0; s < Eval3::kFmStatesPerType; ++s) ds_ext->v_pat[ft][s][f] = -127;
+                }
+                for (int et = 0; et < Eval3::kDsExtNumTypes; ++et) {
+                    for (int s = 0; s < Eval3::kFmStatesPerType; ++s) pat_ext->v_pat_ext[et][s][f] = -127;
+                }
+            }
+            for (int j = 0; j < 16; ++j) {
+                l2_ext->stages[5].w2[j] = -4096;
+            }
+            const int32_t q3_neg = Eval3::eval_dual_screlu_q3_from_eff(
+                *ds_ext, 5, eff_z, 10, 0, 32, 16, 0, 0, pat_ext.get(), l2_ext.get());
+            const int32_t exp_skip_neg = Eval3::asr64_8(-32LL * 4096LL * 32767LL + 128LL);
+            const int32_t exp_l2_neg   = Eval3::asr64_8(-16LL * 4096LL * 4096LL + 128LL);
+            P2C_CHECK(q3_neg == exp_skip_neg + exp_l2_neg);
+        }
+
+        // 2. All 3 combos (L2 only, Pat8 only, L2+Pat8) x mob_mode(0, 1)
+        uint64_t rng = 0xE420CAFEBABE5678ULL;
+        auto nxt = [&]() -> uint64_t {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            return rng;
+        };
+        for (int combo = 1; combo <= 3; ++combo) {
+            const bool want_l2   = (combo & 1) != 0;
+            const bool want_pat8 = (combo & 2) != 0;
+            for (int mob_mode = 0; mob_mode <= 1; ++mob_mode) {
+                auto w = std::make_shared<Eval3::Weights>(22);
+                for (int st = 0; st < 22; ++st) {
+                    auto& tab = w->stages[static_cast<size_t>(st)];
+                    tab.linear_bias = static_cast<int32_t>(static_cast<int>(nxt() % 201u) - 100);
+                    for (int i = 0; i < Eval3::kSurplusStates; ++i)
+                        tab.surplus[i] = static_cast<int16_t>(static_cast<int>(nxt() % 41u) - 20);
+                    for (int k = 0; k < 1024; ++k) {
+                        const uint32_t id = static_cast<uint32_t>(nxt() % Eval3::kV3NumI8States);
+                        tab.w_i8[id] = static_cast<int8_t>(static_cast<int>(nxt() % 41u) - 20);
+                    }
+                    for (int k = 0; k < 512; ++k) {
+                        const uint32_t id = static_cast<uint32_t>(nxt() % Eval3::kV3NumI16States);
+                        tab.w_i16[id] = static_cast<int16_t>(static_cast<int>(nxt() % 61u) - 30);
+                    }
+                    for (int i = 0; i < Eval3::kParityStates; ++i)
+                        tab.parity_lut[i] = static_cast<int16_t>(static_cast<int>(nxt() % 31u) - 15);
+                    for (int i = 0; i < Eval3::kPotMobStates; ++i)
+                        tab.potmob_diff[i] = static_cast<int16_t>(static_cast<int>(nxt() % 31u) - 15);
+                    for (int i = 0; i < Eval3::kEdgeStabStates; ++i)
+                        tab.edge_stab_diff[i] = static_cast<int16_t>(static_cast<int>(nxt() % 31u) - 15);
+                }
+                w->ds_table32.resize(1);
+                auto& ds = w->ds_table32[0];
+                ds.enabled = 1u;
+                ds.use_exact_mob = static_cast<uint8_t>(mob_mode);
+                for (int st = 0; st < 22; ++st) {
+                    ds.stage_enabled[st] = 1u;
+                    for (int f = 0; f < 32; ++f) {
+                        ds.stages[st].bias[f]  = static_cast<int16_t>(static_cast<int>(nxt() % 201u) - 100);
+                        ds.stages[st].w_pos[f] = static_cast<int16_t>(static_cast<int>(nxt() % 1201u) - 600);
+                        ds.stages[st].w_neg[f] = static_cast<int16_t>(static_cast<int>(nxt() % 1201u) - 600);
+                    }
+                    if (mob_mode) {
+                        for (int m = 0; m < Eval3::kMobStates; ++m) {
+                            ds.stages[st].lin_mymob[m]  = static_cast<int16_t>(static_cast<int>(nxt() % 101u) - 50);
+                            ds.stages[st].lin_oppmob[m] = static_cast<int16_t>(static_cast<int>(nxt() % 101u) - 50);
+                        }
+                        for (int d = 0; d < Eval3::kMobDiffStates; ++d) {
+                            ds.stages[st].lin_mob_diff[d] = static_cast<int16_t>(static_cast<int>(nxt() % 101u) - 50);
+                        }
+                    }
+                }
+                for (int ft = 0; ft < Eval3::kFmNumTypes; ++ft) {
+                    for (int s = 0; s < Eval3::kFmStatesPerType; ++s) {
+                        for (int f = 0; f < 32; ++f)
+                            ds.v_pat[ft][s][f] = static_cast<int8_t>(static_cast<int>(nxt() % 65u) - 32);
+                    }
+                }
+                for (int i = 0; i < Eval3::kSurplusStates; ++i)
+                    for (int f = 0; f < 32; ++f) ds.v_surplus[i][f] = static_cast<int8_t>(static_cast<int>(nxt() % 33u) - 16);
+                for (int i = 0; i < Eval3::kParityStates; ++i)
+                    for (int f = 0; f < 32; ++f) ds.v_parity[i][f] = static_cast<int8_t>(static_cast<int>(nxt() % 33u) - 16);
+                for (int i = 0; i < Eval3::kPotMobStates; ++i)
+                    for (int f = 0; f < 32; ++f) ds.v_potmob[i][f] = static_cast<int8_t>(static_cast<int>(nxt() % 33u) - 16);
+                for (int i = 0; i < Eval3::kEdgeStabStates; ++i)
+                    for (int f = 0; f < 32; ++f) ds.v_estab[i][f] = static_cast<int8_t>(static_cast<int>(nxt() % 33u) - 16);
+                if (mob_mode) {
+                    for (int i = 0; i < Eval3::kMobStates; ++i) {
+                        for (int f = 0; f < 32; ++f) {
+                            ds.v_mymob[i][f]  = static_cast<int8_t>(static_cast<int>(nxt() % 33u) - 16);
+                            ds.v_oppmob[i][f] = static_cast<int8_t>(static_cast<int>(nxt() % 33u) - 16);
+                        }
+                    }
+                }
+
+                if (want_pat8) {
+                    w->ds_pat_ext32.resize(1);
+                    auto& ext = w->ds_pat_ext32[0];
+                    ext.enabled = 1u;
+                    for (int et = 0; et < Eval3::kDsExtNumTypes; ++et) {
+                        for (int s = 0; s < Eval3::kFmStatesPerType; ++s) {
+                            for (int f = 0; f < 32; ++f)
+                                ext.v_pat_ext[et][s][f] = static_cast<int8_t>(static_cast<int>(nxt() % 65u) - 32);
+                        }
+                    }
+                }
+                if (want_l2) {
+                    w->ds_l2_head.resize(1);
+                    auto& l2 = w->ds_l2_head[0];
+                    l2.enabled = 1u;
+                    for (int st = 0; st < 22; ++st) {
+                        l2.stage_enabled[st] = 1u;
+                        for (int j = 0; j < 16; ++j) {
+                            for (int i = 0; i < 64; ++i)
+                                l2.stages[st].w1[j][i] = static_cast<int8_t>(static_cast<int>(nxt() % 129u) - 64);
+                            l2.stages[st].b1[j] = static_cast<int16_t>(static_cast<int>(nxt() % 161u) - 40);
+                            l2.stages[st].w2[j] = static_cast<int16_t>(static_cast<int>(nxt() % 1201u) - 600);
+                        }
+                    }
+                }
+                w->symmetrize();
+                P2C_CHECK(w->has_dual_screlu32());
+                P2C_CHECK(w->has_dual_screlu_l2() == want_l2);
+                P2C_CHECK(w->has_dual_screlu_pat8() == want_pat8);
+
+                const std::string p_e42 = "/tmp/p2c_test_e42_ds32.p2z";
+                std::remove(p_e42.c_str());
+                P2C_CHECK(w->save(p_e42));
+
+                auto w_ld = std::make_shared<Eval3::Weights>();
+                P2C_CHECK(w_ld->load(p_e42));
+                P2C_CHECK(w_ld->has_dual_screlu32());
+                P2C_CHECK(w_ld->has_dual_screlu_l2() == want_l2);
+                P2C_CHECK(w_ld->has_dual_screlu_pat8() == want_pat8);
+                P2C_CHECK(std::memcmp(w->ds_table32.data(), w_ld->ds_table32.data(), sizeof(Eval3::DualScreluTable32)) == 0);
+                if (want_pat8) {
+                    P2C_CHECK(std::memcmp(w->ds_pat_ext32.data(), w_ld->ds_pat_ext32.data(), sizeof(Eval3::DualScreluPatExt32)) == 0);
+                }
+                if (want_l2) {
+                    P2C_CHECK(std::memcmp(w->ds_l2_head.data(), w_ld->ds_l2_head.data(), sizeof(Eval3::DualScreluL2Head)) == 0);
+                }
+
+                // Invalid flag rejection tests (once)
+                if (combo == 3 && mob_mode == 0) {
+                    std::vector<uint8_t> raw;
+                    {
+                        std::ifstream ifs(p_e42, std::ios::binary);
+                        raw.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                    }
+                    const std::string p_bad = "/tmp/p2c_test_e42_bad.p2z";
+                    for (uint8_t bad_flags : {
+                            static_cast<uint8_t>(Eval3::kV3FlagStageShifts | Eval3::kV3FlagDualScreluL2),
+                            static_cast<uint8_t>(Eval3::kV3FlagStageShifts | Eval3::kV3FlagDualScreluPat8),
+                            static_cast<uint8_t>(Eval3::kV3FlagStageShifts | Eval3::kV3FlagDualScrelu | Eval3::kV3FlagDualScreluL2),
+                            static_cast<uint8_t>(Eval3::kV3FlagStageShifts | Eval3::kV3FlagDualScrelu | Eval3::kV3FlagDualScreluPat8)}) {
+                        auto mutated = raw;
+                        Eval3::P2CoreHeader hdr{};
+                        std::memcpy(&hdr, mutated.data(), sizeof(hdr));
+                        hdr.reserved[0] = bad_flags;
+                        std::memcpy(mutated.data(), &hdr, sizeof(hdr));
+                        {
+                            std::ofstream ofs(p_bad, std::ios::binary);
+                            ofs.write(reinterpret_cast<const char*>(mutated.data()), static_cast<std::streamsize>(mutated.size()));
+                        }
+                        Eval3::Weights w_bad;
+                        P2C_CHECK(!w_bad.load(p_bad));
+                    }
+                    std::remove(p_bad.c_str());
+                }
+
+                P2C_CHECK(w_ld->build_canon_v3());
+                Eval3  ev(w_ld, true, false);
+                Canon3 ev_can(w_ld, true, false);
+                Eval3  ev_lin(w_ld, false, false);
+
+                for (int g = 0; g < 4; ++g) {
+                    Board b = Board::initial();
+                    ev.reset(b.P, b.O);
+                    ev_can.reset(b.P, b.O);
+                    ev_lin.reset(b.P, b.O);
+                    int ply = 0;
+                    for (int step = 0; step < 26; ++step) {
+                        const uint64_t mv = bb::get_moves(b.P, b.O);
+                        if (!mv) {
+                            if (!bb::get_moves(b.O, b.P)) break;
+                            b = Board{b.O, b.P};
+                            ev.make_pass();
+                            ev_can.make_pass();
+                            ev_lin.make_pass();
+                            continue;
+                        }
+                        const int16_t sc_inc  = ev.evaluate(b.P, b.O, ply).score;
+                        const int16_t sc_stat = ev.evaluate_stateless(b.P, b.O, ply).score;
+                        const int16_t sc_ref  = ev.evaluate_scalar_ref(b.P, b.O, ply).score;
+                        const int16_t sc_can  = ev_can.evaluate(b.P, b.O, ply).score;
+                        const int16_t sc_lin  = ev_lin.evaluate(b.P, b.O, ply).score;
+                        P2C_CHECK(sc_inc == sc_stat);
+                        P2C_CHECK(sc_inc == sc_ref);
+                        P2C_CHECK(sc_can == sc_stat);
+                        if (step % 8 == 0) {
+                            for (int sym = 1; sym < 8; ++sym) {
+                                const int16_t sc_sym = ev.evaluate_stateless(
+                                    p2c::eval::transform_bb(b.P, sym),
+                                    p2c::eval::transform_bb(b.O, sym), ply).score;
+                                P2C_CHECK(sc_sym == sc_stat);
+                            }
+                        }
+                        bool lazy_hit = false;
+                        const int16_t sc_full = ev.evaluate_lazy(b.P, b.O, ply, sc_stat - 1, sc_stat + 1, 20000, lazy_hit).score;
+                        P2C_CHECK(!lazy_hit && sc_full == sc_stat);
+                        bool far_hit = false;
+                        const int16_t sc_far = ev.evaluate_lazy(b.P, b.O, ply, sc_lin + 4000, sc_lin + 4001, 200, far_hit).score;
+                        P2C_CHECK(far_hit && std::abs(sc_far) <= SCORE_MAX);
+
+                        const int cnt = bb::popcount(mv);
+                        int pick = static_cast<int>(nxt() % static_cast<uint64_t>(cnt));
+                        uint64_t m2 = mv;
+                        int sq = 0;
+                        while (m2) {
+                            const int s = bb::ctz(m2);
+                            m2 &= (m2 - 1ULL);
+                            if (pick-- == 0) { sq = s; break; }
+                        }
+                        const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+                        ev.make_move(b.P, b.O, sq, fl);
+                        ev_can.make_move(b.P, b.O, sq, fl);
+                        ev_lin.make_move(b.P, b.O, sq, fl);
+                        b = apply_move(b, sq, fl);
+                        ++ply;
+                    }
+                }
+                std::remove(p_e42.c_str());
+            }
+        }
+        std::printf("[PASS] Phase E42 Dual-SCReLU H=32 L2(65,344 B) + Pat8(629,888 B) (sat, 3 combos x mob=0/1, NEON==Scalar, CanonD4, D4, Lazy-NL, .p2z & flag reject)\n");
+    }
+
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;
 }

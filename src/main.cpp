@@ -3360,6 +3360,16 @@ inline int cmd_train_p2core(const ArgParser& ap) {
         std::fprintf(stderr, "Error: --ds-rank must be 16 or 32 (got %d)\n", cfg.ds_rank);
         return 1;
     }
+    cfg.ds_l2                 = ap.has_flag("--ds-l2");
+    cfg.ds_pat8               = ap.has_flag("--ds-pat8");
+    if ((cfg.ds_l2 || cfg.ds_pat8) && (!cfg.train_dual_screlu || cfg.ds_rank != 32)) {
+        std::fprintf(stderr, "Error: --ds-l2 and --ds-pat8 require --dual-screlu --ds-rank 32\n");
+        return 1;
+    }
+    if (cfg.ds_pat8 && arch != "v3") {
+        std::fprintf(stderr, "Error: --ds-pat8 requires --arch v3\n");
+        return 1;
+    }
     if (cfg.train_folded_fm && cfg.train_dual_screlu) {
         std::fprintf(stderr, "Error: --folded-fm and --dual-screlu are mutually exclusive\n");
         return 1;
@@ -3434,8 +3444,10 @@ inline int cmd_train_p2core(const ArgParser& ap) {
                     rep.fm_stages_enabled, report_stages, rep.fm_val_mae_discs);
     }
     if (cfg.train_dual_screlu) {
-        std::printf(" DS(H=%d mob=%d en=%d/%d valMAE=%.3f)",
+        std::printf(" DS(H=%d%s%s mob=%d en=%d/%d valMAE=%.3f)",
                     cfg.ds_rank,
+                    cfg.ds_l2 ? "+L2" : "",
+                    cfg.ds_pat8 ? "+P8" : "",
                     cfg.ds_exact_mob ? 1 : 0,
                     rep.fm_stages_enabled, report_stages, rep.fm_val_mae_discs);
     }

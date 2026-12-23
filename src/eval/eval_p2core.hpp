@@ -169,6 +169,8 @@ public:
     static constexpr uint8_t kV3FlagFoldedFmV2  = 8u; // P2CoreHeader::reserved[0] bit 3 (Stage-modulated Pairwise+Linear head)
     static constexpr uint8_t kV3FlagDualScrelu   = 16u;     // P2CoreHeader::reserved[0] bit 4 (H=16 Dual-SCReLU + optional Exact Mobility)
     static constexpr uint8_t kV3FlagDualScrelu32 = 32u;     // P2CoreHeader::reserved[0] bit 5 (H=32 Dual-SCReLU)
+    static constexpr uint8_t kV3FlagDualScreluL2   = 64u;   // P2CoreHeader::reserved[0] bit 6 (requires DS32: L1(64)->L2(16)->1 + Skip)
+    static constexpr uint8_t kV3FlagDualScreluPat8 = 128u;  // P2CoreHeader::reserved[0] bit 7 (requires DS32 & V3: +T8,T9,T13)
     static constexpr int     kMobStates         = 32;      // Exact legal move count clamped to [0..31]
     static constexpr int     kMobDiffStates     = 65;      // 32 + my_mob - opp_mob in [1..63] subset of [0..64]
     static constexpr int     kFmRank            = 16; // k = 16 (2 NEON int16x8_t regs)
@@ -544,6 +546,38 @@ public:
     static_assert(sizeof(DualScreluTable32) == 1088320 && sizeof(DualScreluTable32) % 64 == 0,
                   "DualScreluTable32(H=32) must be 1,088,320 bytes");
 
+    static constexpr int kDsExtNumTypes = 3; // V3 only: T8 (Line3+2B), T9 (Line4+2B), T13 (Diag6+2C)
+    static constexpr std::array<int, kDsExtNumTypes> kDsExtSrcType = {8, 9, 13};
+    static constexpr int kDsL2Dim = 16;
+
+    struct alignas(64) DualScreluL2Head {
+        static constexpr int kInDim  = 64; // 32 pos + 32 neg
+        static constexpr int kOutDim = 16;
+        struct alignas(64) StageL2 {
+            int8_t  w1[kOutDim][kInDim]{}; // 1,024 B (Q6 scale 64, [-127, 127])
+            int16_t b1[kOutDim]{};         //    32 B (Q6 scale 64, [-1024, 1024])
+            int16_t w2[kOutDim]{};         //    32 B (Q10 scale 1024, [-4096, 4096])
+        }; // exact 1,088 B = 17 x 64 B cache lines
+        StageL2 stages[kMaxStages]{};      // 65,280 B
+        uint8_t stage_enabled[kMaxStages]{};//    60 B
+        uint8_t enabled = 0u;              //      1 B
+        uint8_t pad[3]{};                  //      3 B
+    };
+    static_assert(sizeof(typename DualScreluL2Head::StageL2) == 1088 && sizeof(typename DualScreluL2Head::StageL2) % 64 == 0,
+                  "StageL2 must be 1,088 bytes");
+    static_assert(sizeof(DualScreluL2Head) == 65344 && sizeof(DualScreluL2Head) % 64 == 0,
+                  "DualScreluL2Head must be 65,344 bytes");
+
+    struct alignas(64) DualScreluPatExt32 {
+        static constexpr int kRank     = 32;
+        static constexpr int kNumTypes = kDsExtNumTypes; // 3 (T8, T9, T13)
+        int8_t  v_pat_ext[kNumTypes][kFmStatesPerType][kRank]{}; // 629,856 B
+        uint8_t enabled = 0u;                                    //       1 B
+        uint8_t pad[31]{};                                       //      31 B
+    };
+    static_assert(sizeof(DualScreluPatExt32) == 629888 && sizeof(DualScreluPatExt32) % 64 == 0,
+                  "DualScreluPatExt32 must be 629,888 bytes");
+
     struct alignas(8) P2CoreHeader {
         char     magic[8];        // "P2CORE64"
         uint32_t version;         // 1
@@ -722,6 +756,69 @@ public:
         }
     }
 
+    static const std::array<std::array<uint16_t, kFmStatesPerType>, kDsExtNumTypes>& ds_ext_canon8_tables() noexcept {
+        static const auto tbls = []() {
+            std::array<std::array<uint16_t, kFmStatesPerType>, kDsExtNumTypes> out{};
+            if constexpr (PatternVer == 3) {
+                const auto& tbl = tables();
+                uint32_t pow3_8[8];
+                pow3_8[0] = 1u;
+                for (int i = 1; i < 8; ++i) pow3_8[i] = pow3_8[i - 1] * 3u;
+                for (int et = 0; et < kDsExtNumTypes; ++et) {
+                    const auto& ts = tbl.types[static_cast<size_t>(kDsExtSrcType[static_cast<size_t>(et)])];
+                    uint8_t digits[8]{};
+                    for (uint32_t s = 0; s < static_cast<uint32_t>(kFmStatesPerType); ++s) {
+                        uint32_t tmp = s;
+                        for (int i = 0; i < 8; ++i) {
+                            digits[i] = static_cast<uint8_t>(tmp % 3u);
+                            tmp /= 3u;
+                        }
+                        uint32_t canon = s;
+                        for (int si = 1; si < ts.num_stab; ++si) {
+                            uint32_t ps = 0;
+                            for (int i = 0; i < 8; ++i) {
+                                ps += static_cast<uint32_t>(digits[ts.stab_perms[si][i]]) * pow3_8[i];
+                            }
+                            if (ps < canon) canon = ps;
+                        }
+                        out[static_cast<size_t>(et)][s] = static_cast<uint16_t>(canon);
+                    }
+                }
+            }
+            return out;
+        }();
+        return tbls;
+    }
+
+    static inline void symmetrize_dual_screlu_pat_ext(DualScreluPatExt32& ext) noexcept {
+        if constexpr (PatternVer == 3) {
+            static constexpr int kRank = DualScreluPatExt32::kRank;
+            const auto& canon8 = ds_ext_canon8_tables();
+            uint32_t cnt[kFmStatesPerType]{};
+            int32_t  sum[kFmStatesPerType]{};
+            for (int et = 0; et < kDsExtNumTypes; ++et) {
+                std::fill(cnt, cnt + kFmStatesPerType, 0u);
+                for (int s = 0; s < kFmStatesPerType; ++s) {
+                    ++cnt[canon8[static_cast<size_t>(et)][static_cast<size_t>(s)]];
+                }
+                for (int f = 0; f < kRank; ++f) {
+                    std::fill(sum, sum + kFmStatesPerType, 0);
+                    for (int s = 0; s < kFmStatesPerType; ++s) {
+                        const uint16_t c = canon8[static_cast<size_t>(et)][static_cast<size_t>(s)];
+                        sum[c] += ext.v_pat_ext[et][s][f];
+                    }
+                    for (int s = 0; s < kFmStatesPerType; ++s) {
+                        const uint16_t c = canon8[static_cast<size_t>(et)][static_cast<size_t>(s)];
+                        const long avg = std::lround(static_cast<double>(sum[c]) / static_cast<double>(cnt[c]));
+                        ext.v_pat_ext[et][s][f] = static_cast<int8_t>(std::clamp<long>(avg, -127L, 127L));
+                    }
+                }
+            }
+        } else {
+            (void)ext;
+        }
+    }
+
     struct WeightsDef {
         HugePageBuffer<StageTable> stages;
         HugePageBuffer<VarStageTable> var_stages;
@@ -731,6 +828,8 @@ public:
         HugePageBuffer<FoldedFmV2Head8> fm_v2_head8;
         HugePageBuffer<DualScreluTable> ds_table;
         HugePageBuffer<DualScreluTable32> ds_table32;
+        HugePageBuffer<DualScreluL2Head> ds_l2_head;
+        HugePageBuffer<DualScreluPatExt32> ds_pat_ext32;
         HugePageBuffer<CanonStageTableV3> canon_stages;
 
         explicit WeightsDef(int n_stages = kDefaultStages) {
@@ -759,6 +858,22 @@ public:
 
         bool has_dual_screlu() const noexcept {
             return has_dual_screlu16() || has_dual_screlu32();
+        }
+
+        bool has_dual_screlu_l2() const noexcept {
+            return has_dual_screlu32() && !ds_l2_head.empty() && ds_l2_head[0].enabled != 0u;
+        }
+
+        bool has_dual_screlu_pat8() const noexcept {
+            return PatternVer == 3 && has_dual_screlu32() && !ds_pat_ext32.empty() && ds_pat_ext32[0].enabled != 0u;
+        }
+
+        const DualScreluL2Head* ds_l2_ptr() const noexcept {
+            return has_dual_screlu_l2() ? ds_l2_head.data() : nullptr;
+        }
+
+        const DualScreluPatExt32* ds_pat_ext_ptr() const noexcept {
+            return has_dual_screlu_pat8() ? ds_pat_ext32.data() : nullptr;
         }
 
         bool has_canon_v3() const noexcept {
@@ -978,7 +1093,9 @@ public:
                      + fm_v2_head.size() * sizeof(FoldedFmV2Head)
                      + fm_v2_head8.size() * sizeof(FoldedFmV2Head8)
                      + ds_table.size() * sizeof(DualScreluTable)
-                     + ds_table32.size() * sizeof(DualScreluTable32);
+                     + ds_table32.size() * sizeof(DualScreluTable32)
+                     + ds_l2_head.size() * sizeof(DualScreluL2Head)
+                     + ds_pat_ext32.size() * sizeof(DualScreluPatExt32);
             } else {
                 return stages.size() * sizeof(StageTable);
             }
@@ -1139,6 +1256,9 @@ public:
                 if (!ds_table32.empty()) {
                     symmetrize_dual_screlu(ds_table32[0]);
                 }
+                if (!ds_pat_ext32.empty()) {
+                    symmetrize_dual_screlu_pat_ext(ds_pat_ext32[0]);
+                }
                 if constexpr (PatternVer == 3) {
                     (void)build_canon_v3();
                 }
@@ -1159,6 +1279,8 @@ public:
                 csum = p2core_fnv1a64_update(csum, var_stages.data(), static_cast<size_t>(var_bytes));
             }
             const bool save_ds32    = has_dual_screlu32();
+            const bool save_ds_pat8 = save_ds32 && has_dual_screlu_pat8();
+            const bool save_ds_l2   = save_ds32 && has_dual_screlu_l2();
             const bool save_ds16    = !save_ds32 && has_dual_screlu16();
             const bool save_ds      = save_ds32 || save_ds16;
             const bool save_fm16    = !save_ds && has_folded_fm16();
@@ -1169,6 +1291,14 @@ public:
                 if (save_ds32) {
                     payload += sizeof(DualScreluTable32);
                     csum = p2core_fnv1a64_update(csum, ds_table32.data(), sizeof(DualScreluTable32));
+                    if (save_ds_pat8) {
+                        payload += sizeof(DualScreluPatExt32);
+                        csum = p2core_fnv1a64_update(csum, ds_pat_ext32.data(), sizeof(DualScreluPatExt32));
+                    }
+                    if (save_ds_l2) {
+                        payload += sizeof(DualScreluL2Head);
+                        csum = p2core_fnv1a64_update(csum, ds_l2_head.data(), sizeof(DualScreluL2Head));
+                    }
                 } else if (save_ds16) {
                     payload += sizeof(DualScreluTable);
                     csum = p2core_fnv1a64_update(csum, ds_table.data(), sizeof(DualScreluTable));
@@ -1199,8 +1329,11 @@ public:
             hdr.checksum_fnv1a64 = csum;
             if constexpr (PatternVer >= 3) {
                 hdr.reserved[0] |= kV3FlagStageShifts;
-                if (save_ds32)      hdr.reserved[0] |= kV3FlagDualScrelu32;
-                else if (save_ds16) hdr.reserved[0] |= kV3FlagDualScrelu;
+                if (save_ds32) {
+                    hdr.reserved[0] |= kV3FlagDualScrelu32;
+                    if (save_ds_pat8) hdr.reserved[0] |= kV3FlagDualScreluPat8;
+                    if (save_ds_l2)   hdr.reserved[0] |= kV3FlagDualScreluL2;
+                } else if (save_ds16) hdr.reserved[0] |= kV3FlagDualScrelu;
                 else if (save_fm16) hdr.reserved[0] |= kV3FlagFoldedFm;
                 else if (save_fm8)  hdr.reserved[0] |= kV3FlagFoldedFm8;
                 if (save_fm16_v2 || save_fm8_v2) hdr.reserved[0] |= kV3FlagFoldedFmV2;
@@ -1221,6 +1354,12 @@ public:
             if constexpr (PatternVer >= 3) {
                 if (save_ds32) {
                     ok = ok && (std::fwrite(ds_table32.data(), sizeof(DualScreluTable32), 1, fp.get()) == 1);
+                    if (save_ds_pat8) {
+                        ok = ok && (std::fwrite(ds_pat_ext32.data(), sizeof(DualScreluPatExt32), 1, fp.get()) == 1);
+                    }
+                    if (save_ds_l2) {
+                        ok = ok && (std::fwrite(ds_l2_head.data(), sizeof(DualScreluL2Head), 1, fp.get()) == 1);
+                    }
                 } else if (save_ds16) {
                     ok = ok && (std::fwrite(ds_table.data(), sizeof(DualScreluTable), 1, fp.get()) == 1);
                 } else if (save_fm16) {
@@ -1261,11 +1400,15 @@ public:
             const bool has_fm16  = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagFoldedFm) != 0u);
             const bool has_fm8   = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagFoldedFm8) != 0u);
             const bool has_fm_v2 = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagFoldedFmV2) != 0u);
-            const bool has_ds    = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScrelu) != 0u);
-            const bool has_ds32  = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScrelu32) != 0u);
+            const bool has_ds      = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScrelu) != 0u);
+            const bool has_ds32    = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScrelu32) != 0u);
+            const bool has_ds_l2   = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScreluL2) != 0u);
+            const bool has_ds_pat8 = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScreluPat8) != 0u);
             if (has_fm16 && has_fm8) return false;
             if (has_fm_v2 && !has_fm16 && !has_fm8) return false;
             if ((has_ds && has_ds32) || ((has_ds || has_ds32) && (has_fm16 || has_fm8 || has_fm_v2))) return false;
+            if ((has_ds_l2 || has_ds_pat8) && !has_ds32) return false;
+            if (has_ds_pat8 && PatternVer != 3) return false;
             const uint64_t stages_bytes = static_cast<uint64_t>(hdr.num_stages) * sizeof(StageTable);
             uint64_t expected_payload = stages_bytes;
             if constexpr (PatternVer >= 2) {
@@ -1274,6 +1417,8 @@ public:
             if constexpr (PatternVer >= 3) {
                 if (has_ds32) {
                     expected_payload += sizeof(DualScreluTable32);
+                    if (has_ds_pat8) expected_payload += sizeof(DualScreluPatExt32);
+                    if (has_ds_l2)   expected_payload += sizeof(DualScreluL2Head);
                 } else if (has_ds) {
                     expected_payload += sizeof(DualScreluTable);
                 } else if (has_fm16) {
@@ -1307,6 +1452,8 @@ public:
                 HugePageBuffer<FoldedFmV2Head8> tmp_v2_8;
                 HugePageBuffer<DualScreluTable> tmp_ds;
                 HugePageBuffer<DualScreluTable32> tmp_ds32;
+                HugePageBuffer<DualScreluPatExt32> tmp_ds_pat_ext;
+                HugePageBuffer<DualScreluL2Head> tmp_ds_l2;
                 if constexpr (PatternVer >= 3) {
                     if (has_ds32) {
                         tmp_ds32.resize(1);
@@ -1314,6 +1461,20 @@ public:
                             return false;
                         }
                         csum = p2core_fnv1a64_update(csum, tmp_ds32.data(), sizeof(DualScreluTable32));
+                        if (has_ds_pat8) {
+                            tmp_ds_pat_ext.resize(1);
+                            if (std::fread(tmp_ds_pat_ext.data(), sizeof(DualScreluPatExt32), 1, fp.get()) != 1) {
+                                return false;
+                            }
+                            csum = p2core_fnv1a64_update(csum, tmp_ds_pat_ext.data(), sizeof(DualScreluPatExt32));
+                        }
+                        if (has_ds_l2) {
+                            tmp_ds_l2.resize(1);
+                            if (std::fread(tmp_ds_l2.data(), sizeof(DualScreluL2Head), 1, fp.get()) != 1) {
+                                return false;
+                            }
+                            csum = p2core_fnv1a64_update(csum, tmp_ds_l2.data(), sizeof(DualScreluL2Head));
+                        }
                     } else if (has_ds) {
                         tmp_ds.resize(1);
                         if (std::fread(tmp_ds.data(), sizeof(DualScreluTable), 1, fp.get()) != 1) {
@@ -1412,7 +1573,18 @@ public:
                         }
                         return true;
                     };
+                    auto validate_ds_l2 = [](const DualScreluL2Head& l2) noexcept -> bool {
+                        for (int st = 0; st < kMaxStages; ++st) {
+                            const auto& sd2 = l2.stages[st];
+                            for (int j = 0; j < kDsL2Dim; ++j) {
+                                if (sd2.b1[j] < -1024 || sd2.b1[j] > 1024) return false;
+                                if (sd2.w2[j] < -4096 || sd2.w2[j] > 4096) return false;
+                            }
+                        }
+                        return true;
+                    };
                     if (has_ds32 && !validate_ds(tmp_ds32[0])) return false;
+                    if (has_ds_l2 && !validate_ds_l2(tmp_ds_l2[0])) return false;
                     if (has_ds   && !validate_ds(tmp_ds[0]))   return false;
                     if (has_fm16 && !validate_fm(tmp_fm16[0])) return false;
                     if (has_fm8  && !validate_fm(tmp_fm8[0]))  return false;
@@ -1423,6 +1595,10 @@ public:
                 var_stages = std::move(tmp_v);
                 if (has_ds32) {
                     ds_table32 = std::move(tmp_ds32);
+                    if (has_ds_pat8) ds_pat_ext32 = std::move(tmp_ds_pat_ext);
+                    else             ds_pat_ext32.clear();
+                    if (has_ds_l2)   ds_l2_head = std::move(tmp_ds_l2);
+                    else             ds_l2_head.clear();
                     ds_table.clear();
                     fm_table.clear();
                     fm_table8.clear();
@@ -1431,6 +1607,8 @@ public:
                 } else if (has_ds) {
                     ds_table = std::move(tmp_ds);
                     ds_table32.clear();
+                    ds_l2_head.clear();
+                    ds_pat_ext32.clear();
                     fm_table.clear();
                     fm_table8.clear();
                     fm_v2_head.clear();
@@ -1438,6 +1616,8 @@ public:
                 } else if (has_fm16) {
                     ds_table.clear();
                     ds_table32.clear();
+                    ds_l2_head.clear();
+                    ds_pat_ext32.clear();
                     fm_table = std::move(tmp_fm16);
                     fm_table8.clear();
                     if (has_fm_v2) {
@@ -1450,6 +1630,8 @@ public:
                 } else if (has_fm8) {
                     ds_table.clear();
                     ds_table32.clear();
+                    ds_l2_head.clear();
+                    ds_pat_ext32.clear();
                     fm_table8 = std::move(tmp_fm8);
                     fm_table.clear();
                     if (has_fm_v2) {
@@ -1462,6 +1644,8 @@ public:
                 } else {
                     ds_table.clear();
                     ds_table32.clear();
+                    ds_l2_head.clear();
+                    ds_pat_ext32.clear();
                     fm_table.clear();
                     fm_table8.clear();
                     fm_v2_head.clear();
@@ -1473,6 +1657,8 @@ public:
                 stages = std::move(tmp);
                 ds_table.clear();
                 ds_table32.clear();
+                ds_l2_head.clear();
+                ds_pat_ext32.clear();
                 fm_table.clear();
                 fm_table8.clear();
                 fm_v2_head.clear();
@@ -1968,7 +2154,7 @@ public:
         return -static_cast<int32_t>(q);
     }
 
-    template <typename DsTable>
+    template <typename DsTable, typename PatExtT = DualScreluPatExt32, typename L2HeadT = DualScreluL2Head>
     static inline int32_t eval_dual_screlu_q3_from_eff(const DsTable& ds,
                                                        int st,
                                                        const uint16_t eff[kNumPatterns],
@@ -1977,7 +2163,9 @@ public:
                                                        uint8_t pot_idx,
                                                        uint8_t stab_idx,
                                                        uint8_t my_mob = 0u,
-                                                       uint8_t opp_mob = 0u) noexcept {
+                                                       uint8_t opp_mob = 0u,
+                                                       const PatExtT* pat_ext = nullptr,
+                                                       const L2HeadT* l2_head = nullptr) noexcept {
         if (ds.stage_enabled[st] == 0u) return 0;
         static constexpr int kRank = DsTable::kRank;
         const auto& sd = ds.stages[st];
@@ -1999,6 +2187,16 @@ public:
             for (int p = 32; p < 36; ++p) add_vec(ds.v_pat[2][fm_idx_lr5(eff[p])]);
             for (int p = 44; p < 46; ++p) add_vec(ds.v_pat[3][fm_idx_lr5(eff[p])]);
             for (int p = 46; p < 48; ++p) add_vec(ds.v_pat[4][eff[p]]);
+            if constexpr (PatternVer == 3 && kRank == 32) {
+                if (pat_ext != nullptr && pat_ext->enabled != 0u) {
+                    for (int p = 36; p < 40; ++p) add_vec(pat_ext->v_pat_ext[0][fm_idx_lr5(eff[p])]);
+                    for (int p = 40; p < 44; ++p) add_vec(pat_ext->v_pat_ext[1][fm_idx_lr5(eff[p])]);
+                    for (int p = 52; p < 56; ++p) add_vec(pat_ext->v_pat_ext[2][eff[p]]);
+                }
+            }
+        }
+        if constexpr (!(PatternVer == 3 && kRank == 32)) {
+            (void)pat_ext;
         }
         add_vec(ds.v_surplus[disc_p]);
         add_vec(ds.v_parity[pmask]);
@@ -2009,14 +2207,44 @@ public:
             add_vec(ds.v_oppmob[opp_mob]);
         }
 
+        const bool use_l2 = (kRank == 32) && (l2_head != nullptr) &&
+                            (l2_head->enabled != 0u) && (l2_head->stage_enabled[st] != 0u);
+        int8_t u_q[64];
         int64_t dot = 0;
         for (int f = 0; f < kRank; ++f) {
             const int32_t sc   = std::clamp<int32_t>(S[f], -1024, 1024);
             const int16_t sq_q = static_cast<int16_t>(std::min<int32_t>((sc * sc + 16) >> 5, 32767));
             const int32_t w_ef = (sc >= 0) ? static_cast<int32_t>(sd.w_pos[f]) : static_cast<int32_t>(sd.w_neg[f]);
             dot += static_cast<int64_t>(w_ef) * static_cast<int64_t>(sq_q);
+            if constexpr (kRank == 32) {
+                if (use_l2) {
+                    const int8_t u_mag = static_cast<int8_t>(std::min<int32_t>((static_cast<int32_t>(sq_q) + 128) >> 8, 127));
+                    u_q[f]      = (sc > 0) ? u_mag : 0;
+                    u_q[32 + f] = (sc < 0) ? u_mag : 0;
+                }
+            }
         }
         int32_t out = asr64_8(dot + 128);
+        if constexpr (kRank == 32) {
+            if (use_l2) {
+                const auto& sd2 = l2_head->stages[st];
+                int32_t dot2 = 0;
+                for (int j = 0; j < kDsL2Dim; ++j) {
+                    int32_t acc_j = 0;
+                    for (int i = 0; i < 64; ++i) {
+                        acc_j += static_cast<int32_t>(sd2.w1[j][i]) * static_cast<int32_t>(u_q[i]);
+                    }
+                    const int32_t z2_q6 = asr32<7>(acc_j + 64) + static_cast<int32_t>(sd2.b1[j]);
+                    const int32_t c2_q6 = std::clamp<int32_t>(z2_q6, 0, 256);
+                    const int32_t a2_q8 = (c2_q6 * c2_q6 + 8) >> 4;
+                    dot2 += static_cast<int32_t>(sd2.w2[j]) * a2_q8;
+                }
+                out += asr32<8>(dot2 + 128);
+            }
+        } else {
+            (void)u_q;
+            (void)l2_head;
+        }
         if (ds.use_exact_mob != 0u) {
             const int mdiff = 32 + static_cast<int>(my_mob) - static_cast<int>(opp_mob);
             out += static_cast<int32_t>(sd.lin_mymob[my_mob])
@@ -2436,7 +2664,8 @@ public:
                             opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
                         }
                         return eval_dual_screlu_q3_from_regs(
-                            ds, st_id, v, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob);
+                            ds, st_id, v, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob,
+                            weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
                     };
                     total_q3 += weights_->has_dual_screlu32()
                         ? run_ds(weights_->ds_table32[0])
@@ -2459,7 +2688,8 @@ public:
                             opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
                         }
                         return eval_dual_screlu_q3_from_eff(
-                            ds, st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob);
+                            ds, st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob,
+                            weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
                     };
                     total_q3 += weights_->has_dual_screlu32()
                         ? run_ds(weights_->ds_table32[0])
@@ -2612,7 +2842,8 @@ public:
                             opp_mob = mob_idx(bb::get_moves(O, P));
                         }
                         return eval_dual_screlu_q3_from_eff(
-                            ds, stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                            ds, stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob,
+                            weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
                     };
                     total_q3 += weights_->has_dual_screlu32()
                         ? run_ds(weights_->ds_table32[0])
@@ -3620,7 +3851,7 @@ private:
         return q3;
     }
 
-    template <typename DsTable>
+    template <typename DsTable, typename PatExtT = DualScreluPatExt32, typename L2HeadT = DualScreluL2Head>
     static inline int32_t eval_dual_screlu_q3_from_regs(const DsTable& ds,
                                                         int st,
                                                         const uint16x8_t v[kNumNeonRegs],
@@ -3629,7 +3860,9 @@ private:
                                                         uint8_t pot_idx,
                                                         uint8_t stab_idx,
                                                         uint8_t my_mob = 0u,
-                                                        uint8_t opp_mob = 0u) noexcept {
+                                                        uint8_t opp_mob = 0u,
+                                                        const PatExtT* pat_ext = nullptr,
+                                                        const L2HeadT* l2_head = nullptr) noexcept {
         if (ds.stage_enabled[st] == 0u) return 0;
         const auto& sd = ds.stages[st];
         const int8_t *p0, *p1, *p2, *p3, *p4, *p5, *p6, *p7;
@@ -3734,6 +3967,8 @@ private:
                                       vget_low_s16(w_hi_e), vget_low_s16(sq_hi));
             acc = vmlal_high_s16(acc, w_lo_e, sq_lo);
             acc = vmlal_high_s16(acc, w_hi_e, sq_hi);
+            (void)pat_ext;
+            (void)l2_head;
             out = asr32<8>(vaddvq_s32(acc) + 128);
         } else {
             static_assert(kRank == 32, "eval_dual_screlu_q3_from_regs supports Rank 16 or 32");
@@ -3761,6 +3996,37 @@ private:
             add_pair32(p10, p11, b0_lo, b0_hi, b1_lo, b1_hi);
             add_pair32(p12, p13, a0_lo, a0_hi, a1_lo, a1_hi);
             add_pair32(p14, p15, b0_lo, b0_hi, b1_lo, b1_hi);
+            if constexpr (PatternVer == 3) {
+                if (pat_ext != nullptr && pat_ext->enabled != 0u) {
+                    const uint64_t q4_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 1);
+                    const uint64_t q5_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[5]), 0);
+                    const uint64_t q6_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[6]), 1);
+                    const int8_t* e0  = pat_ext->v_pat_ext[0][fm_idx_lr5(static_cast<uint16_t>(q4_hi))];
+                    const int8_t* e1  = pat_ext->v_pat_ext[0][fm_idx_lr5(static_cast<uint16_t>(q4_hi >> 16))];
+                    const int8_t* e2  = pat_ext->v_pat_ext[0][fm_idx_lr5(static_cast<uint16_t>(q4_hi >> 32))];
+                    const int8_t* e3  = pat_ext->v_pat_ext[0][fm_idx_lr5(static_cast<uint16_t>(q4_hi >> 48))];
+                    const int8_t* e4  = pat_ext->v_pat_ext[1][fm_idx_lr5(static_cast<uint16_t>(q5_lo))];
+                    const int8_t* e5  = pat_ext->v_pat_ext[1][fm_idx_lr5(static_cast<uint16_t>(q5_lo >> 16))];
+                    const int8_t* e6  = pat_ext->v_pat_ext[1][fm_idx_lr5(static_cast<uint16_t>(q5_lo >> 32))];
+                    const int8_t* e7  = pat_ext->v_pat_ext[1][fm_idx_lr5(static_cast<uint16_t>(q5_lo >> 48))];
+                    const int8_t* e8  = pat_ext->v_pat_ext[2][static_cast<uint16_t>(q6_hi)];
+                    const int8_t* e9  = pat_ext->v_pat_ext[2][static_cast<uint16_t>(q6_hi >> 16)];
+                    const int8_t* e10 = pat_ext->v_pat_ext[2][static_cast<uint16_t>(q6_hi >> 32)];
+                    const int8_t* e11 = pat_ext->v_pat_ext[2][static_cast<uint16_t>(q6_hi >> 48)];
+                    __builtin_prefetch(e4,  0, 1); __builtin_prefetch(e5,  0, 1);
+                    __builtin_prefetch(e6,  0, 1); __builtin_prefetch(e7,  0, 1);
+                    __builtin_prefetch(e8,  0, 1); __builtin_prefetch(e9,  0, 1);
+                    __builtin_prefetch(e10, 0, 1); __builtin_prefetch(e11, 0, 1);
+                    add_pair32(e0,  e1,  a0_lo, a0_hi, a1_lo, a1_hi);
+                    add_pair32(e2,  e3,  b0_lo, b0_hi, b1_lo, b1_hi);
+                    add_pair32(e4,  e5,  a0_lo, a0_hi, a1_lo, a1_hi);
+                    add_pair32(e6,  e7,  b0_lo, b0_hi, b1_lo, b1_hi);
+                    add_pair32(e8,  e9,  a0_lo, a0_hi, a1_lo, a1_hi);
+                    add_pair32(e10, e11, b0_lo, b0_hi, b1_lo, b1_hi);
+                }
+            } else {
+                (void)pat_ext;
+            }
             add_pair32(ds.v_surplus[disc_p], ds.v_parity[pmask],   a0_lo, a0_hi, a1_lo, a1_hi);
             add_pair32(ds.v_potmob[pot_idx], ds.v_estab[stab_idx], b0_lo, b0_hi, b1_lo, b1_hi);
             if (ds.use_exact_mob != 0u) {
@@ -3771,8 +4037,12 @@ private:
             const int16x8_t vmax  = vdupq_n_s16(1024);
             const int16x8_t vzero = vdupq_n_s16(0);
 
+            int8x16_t u0 = vdupq_n_s8(0), u1 = vdupq_n_s8(0), u2 = vdupq_n_s8(0), u3 = vdupq_n_s8(0);
+            const bool use_l2 = (l2_head != nullptr) && (l2_head->enabled != 0u) && (l2_head->stage_enabled[st] != 0u);
+
             auto half_dot = [&](int16x8_t a_lo, int16x8_t b_lo,
-                                int16x8_t a_hi, int16x8_t b_hi, int off) noexcept -> int32_t {
+                                int16x8_t a_hi, int16x8_t b_hi, int off,
+                                int8x16_t& out_pos, int8x16_t& out_neg) noexcept -> int32_t {
                 int16x8_t s_lo = vaddq_s16(vaddq_s16(a_lo, b_lo), vld1q_s16(sd.bias + off));
                 int16x8_t s_hi = vaddq_s16(vaddq_s16(a_hi, b_hi), vld1q_s16(sd.bias + off + 8));
                 s_lo = vminq_s16(vmaxq_s16(s_lo, vmin), vmax);
@@ -3783,6 +4053,17 @@ private:
                 const int16x8_t sq_hi = vcombine_s16(
                     vqrshrn_n_s32(vmull_s16(vget_low_s16(s_hi), vget_low_s16(s_hi)), 5),
                     vqrshrn_n_s32(vmull_high_s16(s_hi, s_hi), 5));
+                if (use_l2) {
+                    const int8x8_t u_lo = vqrshrn_n_s16(sq_lo, 8);
+                    const int8x8_t u_hi = vqrshrn_n_s16(sq_hi, 8);
+                    const int8x16_t u_all = vcombine_s8(u_lo, u_hi);
+                    const int8x16_t m_pos = vreinterpretq_s8_u8(vcombine_u8(
+                        vmovn_u16(vcgtq_s16(s_lo, vzero)), vmovn_u16(vcgtq_s16(s_hi, vzero))));
+                    const int8x16_t m_neg = vreinterpretq_s8_u8(vcombine_u8(
+                        vmovn_u16(vcltq_s16(s_lo, vzero)), vmovn_u16(vcltq_s16(s_hi, vzero))));
+                    out_pos = vandq_s8(u_all, m_pos);
+                    out_neg = vandq_s8(u_all, m_neg);
+                }
                 const int16x8_t w_lo_e = vbslq_s16(vcgeq_s16(s_lo, vzero),
                                                    vld1q_s16(sd.w_pos + off), vld1q_s16(sd.w_neg + off));
                 const int16x8_t w_hi_e = vbslq_s16(vcgeq_s16(s_hi, vzero),
@@ -3793,9 +4074,54 @@ private:
                 acc = vmlal_high_s16(acc, w_hi_e, sq_hi);
                 return vaddvq_s32(acc);
             };
-            const int64_t dot = static_cast<int64_t>(half_dot(a0_lo, b0_lo, a0_hi, b0_hi, 0))
-                              + static_cast<int64_t>(half_dot(a1_lo, b1_lo, a1_hi, b1_hi, 16));
+            const int64_t dot = static_cast<int64_t>(half_dot(a0_lo, b0_lo, a0_hi, b0_hi, 0,  u0, u2))
+                              + static_cast<int64_t>(half_dot(a1_lo, b1_lo, a1_hi, b1_hi, 16, u1, u3));
             out = asr64_8(dot + 128);
+            if (use_l2) {
+                const auto& sd2 = l2_head->stages[st];
+                int32_t dot2 = 0;
+                for (int j = 0; j < kDsL2Dim; j += 4) {
+#if defined(__ARM_FEATURE_DOTPROD)
+                    auto row_dot = [&](int r) noexcept -> int32x4_t {
+                        const int8_t* wr = sd2.w1[r];
+                        int32x4_t acc = vdotq_s32(vdupq_n_s32(0), vld1q_s8(wr),      u0);
+                        acc           = vdotq_s32(acc,            vld1q_s8(wr + 16), u1);
+                        acc           = vdotq_s32(acc,            vld1q_s8(wr + 32), u2);
+                        acc           = vdotq_s32(acc,            vld1q_s8(wr + 48), u3);
+                        return acc;
+                    };
+#else
+                    auto row_dot = [&](int r) noexcept -> int32x4_t {
+                        const int8_t* wr = sd2.w1[r];
+                        auto dot16 = [](int8x16_t wv, int8x16_t uv) noexcept -> int32x4_t {
+                            const int16x8_t p_lo = vmull_s8(vget_low_s8(wv), vget_low_s8(uv));
+                            const int16x8_t p_hi = vmull_high_s8(wv, uv);
+                            return vpadalq_s16(vpaddlq_s16(p_lo), p_hi);
+                        };
+                        int32x4_t acc = dot16(vld1q_s8(wr),      u0);
+                        acc = vaddq_s32(acc, dot16(vld1q_s8(wr + 16), u1));
+                        acc = vaddq_s32(acc, dot16(vld1q_s8(wr + 32), u2));
+                        acc = vaddq_s32(acc, dot16(vld1q_s8(wr + 48), u3));
+                        return acc;
+                    };
+#endif
+                    const int32x4_t r0 = row_dot(j + 0);
+                    const int32x4_t r1 = row_dot(j + 1);
+                    const int32x4_t r2 = row_dot(j + 2);
+                    const int32x4_t r3 = row_dot(j + 3);
+                    const int32x4_t acc4 = vpaddq_s32(vpaddq_s32(r0, r1), vpaddq_s32(r2, r3));
+                    int32_t acc_arr[4];
+                    vst1q_s32(acc_arr, acc4);
+                    for (int k = 0; k < 4; ++k) {
+                        const int jj = j + k;
+                        const int32_t z2_q6 = asr32<7>(acc_arr[k] + 64) + static_cast<int32_t>(sd2.b1[jj]);
+                        const int32_t c2_q6 = std::clamp<int32_t>(z2_q6, 0, 256);
+                        const int32_t a2_q8 = (c2_q6 * c2_q6 + 8) >> 4;
+                        dot2 += static_cast<int32_t>(sd2.w2[jj]) * a2_q8;
+                    }
+                }
+                out += asr32<8>(dot2 + 128);
+            }
         }
         if (ds.use_exact_mob != 0u) {
             const int mdiff = 32 + static_cast<int>(my_mob) - static_cast<int>(opp_mob);
@@ -3909,7 +4235,8 @@ private:
                         opp_mob = mob_idx(bb::get_moves(O, P));
                     }
                     return eval_dual_screlu_q3_from_regs(
-                        ds, st_id, v, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                        ds, st_id, v, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob,
+                        weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
                 };
                 total_q3 += weights_->has_dual_screlu32()
                     ? run_ds(weights_->ds_table32[0])
@@ -4008,7 +4335,8 @@ private:
                             opp_mob = mob_idx(bb::get_moves(O, P));
                         }
                         return eval_dual_screlu_q3_from_regs(
-                            ds, st_id, v, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                            ds, st_id, v, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob,
+                            weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
                     };
                     total_q3 += weights_->has_dual_screlu32()
                         ? run_ds(weights_->ds_table32[0])
@@ -4233,7 +4561,8 @@ private:
                             opp_mob = mob_idx(bb::get_moves(O, P));
                         }
                         return eval_dual_screlu_q3_from_eff(
-                            ds, stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                            ds, stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob,
+                            weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
                     };
                     total_q3 += weights_->has_dual_screlu32()
                         ? run_ds(weights_->ds_table32[0])
@@ -4384,7 +4713,8 @@ private:
                             opp_mob = mob_idx(bb::get_moves(O, P));
                         }
                         return eval_dual_screlu_q3_from_eff(
-                            ds, st_id, eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                            ds, st_id, eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob,
+                            weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
                     };
                     total_q3 += weights_->has_dual_screlu32()
                         ? run_ds(weights_->ds_table32[0])

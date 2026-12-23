@@ -158,6 +158,8 @@ struct P2CoreTrainConfig {
     bool     train_dual_screlu     = false;   // Mutually exclusive with train_folded_fm
     bool     ds_exact_mob          = true;    // false (--no-exact-mob): pure Dual-SCReLU (+0.7 ns, 0 get_moves)
     int      ds_rank               = 16;      // Phase E41: Dual-SCReLU hidden rank (16 or 32; default 16 = 0-bit compat)
+    bool     ds_l2                 = false;   // Phase E42: Enable L2(16, SCReLU) + Skip head (requires ds_rank == 32)
+    bool     ds_pat8               = false;   // Phase E42: Enable 8-type Dual-SCReLU (+T8,T9,T13; requires V3 & ds_rank == 32)
     // Phase E38: Pure Tabula-Rasa Multi-Teacher GLS Self-Distillation + Close-Weight + QAT EMA/Dampening
     std::vector<std::string> distill_teachers;      // Comma-separated same-arch .p2z paths (empty = disabled, max 8)
     float    distill_alpha        = 0.50f;          // Max soft teacher blend weight for ply < distill_max_ply
@@ -501,6 +503,55 @@ inline void eval_dual_screlu_loss_and_grads(const float v_sum[Rank],
         out_g_S[f] = gs;
     }
     out_ds = 0.5f * acc;
+}
+
+inline void eval_dual_screlu_l2_loss_and_grads(const float v_sum[32],
+                                               const float w1[16][64],
+                                               const float b1[16],
+                                               const float w2[16],
+                                               float g_val,
+                                               float& out_l2,
+                                               float out_g_w1[16][64],
+                                               float out_g_b1[16],
+                                               float out_g_w2[16],
+                                               float out_g_S_add[32]) noexcept {
+    float sc[32];
+    float u[64];
+    for (int f = 0; f < 32; ++f) {
+        const float s_c = std::clamp(v_sum[f], -16.0f, 16.0f);
+        sc[f] = s_c;
+        const float p = (s_c > 0.0f) ? s_c : 0.0f;
+        const float n = (s_c < 0.0f) ? (-s_c) : 0.0f;
+        u[f]      = (p * p) * (1.0f / 256.0f);
+        u[32 + f] = (n * n) * (1.0f / 256.0f);
+    }
+    float g_u[64]{};
+    float acc_l2 = 0.0f;
+    for (int j = 0; j < 16; ++j) {
+        float z2 = b1[j];
+        for (int i = 0; i < 64; ++i) z2 += w1[j][i] * u[i];
+        const float c2 = std::clamp(z2, 0.0f, 4.0f);
+        const float a2 = c2 * c2;
+        acc_l2 += w2[j] * a2;
+        out_g_w2[j] = g_val * a2;
+        const float g_z2 = (z2 > 0.0f && z2 < 4.0f) ? (g_val * 2.0f * w2[j] * c2) : 0.0f;
+        out_g_b1[j] = g_z2;
+        for (int i = 0; i < 64; ++i) {
+            out_g_w1[j][i] = g_z2 * u[i];
+            g_u[i] += w1[j][i] * g_z2;
+        }
+    }
+    out_l2 = acc_l2;
+    for (int f = 0; f < 32; ++f) {
+        const float s_raw = v_sum[f];
+        float gs = 0.0f;
+        if (s_raw > 0.0f && s_raw < 16.0f) {
+            gs = g_u[f] * (sc[f] * (1.0f / 128.0f));
+        } else if (s_raw < 0.0f && s_raw > -16.0f) {
+            gs = g_u[32 + f] * (sc[f] * (1.0f / 128.0f));
+        }
+        out_g_S_add[f] = gs;
+    }
 }
 
 // Phase E31: D4-equivariant Dual Ownership Auxiliary Head (Global 10-orbit + Local 16-inst/64-orbit)
@@ -5841,8 +5892,10 @@ public:
         std::unique_ptr<typename EvalT::FoldedFmTable8>   built_fm8;
         std::unique_ptr<typename EvalT::FoldedFmV2Head>   built_fm_v2_16;
         std::unique_ptr<typename EvalT::FoldedFmV2Head8>  built_fm_v2_8;
-        std::unique_ptr<typename EvalT::DualScreluTable>   built_ds;
-        std::unique_ptr<typename EvalT::DualScreluTable32> built_ds32;
+        std::unique_ptr<typename EvalT::DualScreluTable>    built_ds;
+        std::unique_ptr<typename EvalT::DualScreluTable32>  built_ds32;
+        std::unique_ptr<typename EvalT::DualScreluL2Head>   built_ds_l2;
+        std::unique_ptr<typename EvalT::DualScreluPatExt32> built_ds_pat_ext;
         bool has_built_fm = false;
         bool has_built_ds = false;
         bool has_built_nl = false;
@@ -5854,7 +5907,8 @@ public:
                                     uint8_t dp, uint8_t par_i, uint8_t pot_i, uint8_t est_i,
                                     uint8_t my_mob = 0u, uint8_t opp_mob = 0u) noexcept -> int32_t {
             if constexpr (EvalT::kPatternVer >= 3) {
-                if (built_ds32) return EvalT::eval_dual_screlu_q3_from_eff(*built_ds32, st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
+                if (built_ds32) return EvalT::eval_dual_screlu_q3_from_eff(*built_ds32, st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob,
+                                                                           built_ds_pat_ext.get(), built_ds_l2.get());
                 if (built_ds)   return EvalT::eval_dual_screlu_q3_from_eff(*built_ds,   st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
                 if (built_fm8)  return EvalT::eval_folded_fm_q3_from_eff(*built_fm8,  st_id, eff, dp, par_i, pot_i, est_i, built_fm_v2_8.get());
                 if (built_fm16) return EvalT::eval_folded_fm_q3_from_eff(*built_fm16, st_id, eff, dp, par_i, pot_i, est_i, built_fm_v2_16.get());
@@ -7192,7 +7246,10 @@ public:
                 constexpr int kHDim    = 2 * kRank;
                 constexpr int kFmTypes = EvalT::kFmNumTypes;
                 const bool use_mob     = cfg.ds_exact_mob;
-                const int  n_frows     = use_mob ? 22 : 20;
+                const bool use_pat8    = (EvalT::kPatternVer == 3 && kRank == 32 && cfg.ds_pat8);
+                const bool use_l2      = (kRank == 32 && cfg.ds_l2);
+                const int  n_pat_rows  = use_pat8 ? 28 : 16;
+                const int  n_frows     = n_pat_rows + 4 + (use_mob ? 2 : 0);
 
                 const auto& canon8_raw = EvalT::fm_canon8_tables();
                 std::array<std::vector<uint16_t>, kFmTypes> canon8_compact;
@@ -7211,6 +7268,26 @@ public:
                     }
                     c8_off[static_cast<size_t>(ft)] = total_pat_canon;
                     total_pat_canon += cnt_c;
+                }
+                constexpr int kExtTypes = EvalT::kDsExtNumTypes;
+                std::array<std::vector<uint16_t>, kExtTypes> ext_compact;
+                std::array<uint32_t, kExtTypes> ext_off{};
+                if (use_pat8) {
+                    const auto& ext_raw = EvalT::ds_ext_canon8_tables();
+                    for (int et = 0; et < kExtTypes; ++et) {
+                        ext_compact[static_cast<size_t>(et)].assign(
+                            static_cast<size_t>(EvalT::kFmStatesPerType), 0u);
+                        std::vector<int32_t> remap(static_cast<size_t>(EvalT::kFmStatesPerType), -1);
+                        uint32_t cnt_c = 0u;
+                        for (int s = 0; s < EvalT::kFmStatesPerType; ++s) {
+                            const uint16_t c = ext_raw[static_cast<size_t>(et)][static_cast<size_t>(s)];
+                            if (remap[c] < 0) remap[c] = static_cast<int32_t>(cnt_c++);
+                            ext_compact[static_cast<size_t>(et)][static_cast<size_t>(s)] =
+                                static_cast<uint16_t>(remap[c]);
+                        }
+                        ext_off[static_cast<size_t>(et)] = total_pat_canon;
+                        total_pat_canon += cnt_c;
+                    }
                 }
                 const uint32_t row_surplus = total_pat_canon;
                 const uint32_t row_parity  = row_surplus + static_cast<uint32_t>(kSurplusStates);
@@ -7238,7 +7315,7 @@ public:
                         z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
                         return z ^ (z >> 31);
                     };
-                    const double init_std = (kRank == 32) ? (0.05 / std::sqrt(2.0)) : 0.05;
+                    const double init_std = (kRank == 32) ? (use_pat8 ? (0.05 / std::sqrt(3.2)) : (0.05 / std::sqrt(2.0))) : 0.05;
                     auto rand_n05 = [&]() noexcept -> float {
                         const double u1 = std::max(1e-12, (static_cast<double>(next_u64() >> 11) + 0.5) * (1.0 / 9007199254740992.0));
                         const double u2 = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
@@ -7258,6 +7335,65 @@ public:
                 };
                 std::vector<DsLinMobStage> ds_lin_mob;
                 if (use_mob) ds_lin_mob.resize(static_cast<size_t>(n_stages));
+
+                struct DsL2Stage {
+                    float    w1[16][64]{};
+                    float    m_w1[16][64]{};
+                    float    v_w1[16][64]{};
+                    float    b1[16]{};
+                    float    m_b1[16]{};
+                    float    v_b1[16]{};
+                    float    w2[16]{};
+                    float    m_w2[16]{};
+                    float    v_w2[16]{};
+                    uint32_t step = 0u;
+                };
+                struct DsL2GradAcc {
+                    struct St {
+                        double   d_w1[16][64]{};
+                        double   d_b1[16]{};
+                        double   d_w2[16]{};
+                        uint32_t cnt = 0u;
+                    };
+                    std::vector<St> st;
+                    void init(int ns) { st.assign(static_cast<size_t>(ns), St{}); }
+                    void clear() {
+                        for (auto& x : st) {
+                            if (x.cnt == 0u) continue;
+                            std::memset(x.d_w1, 0, sizeof(x.d_w1));
+                            std::memset(x.d_b1, 0, sizeof(x.d_b1));
+                            std::memset(x.d_w2, 0, sizeof(x.d_w2));
+                            x.cnt = 0u;
+                        }
+                    }
+                };
+                std::vector<DsL2Stage> ds_l2;
+                std::vector<DsL2GradAcc> t_l2_acc;
+                if (use_l2) {
+                    ds_l2.resize(static_cast<size_t>(n_stages));
+                    t_l2_acc.resize(static_cast<size_t>(n_threads));
+                    for (auto& la : t_l2_acc) la.init(n_stages);
+                    uint64_t rng_l2 = cfg.seed ^ 0xE420123456789ABCULL;
+                    auto next_u64 = [&]() noexcept -> uint64_t {
+                        uint64_t z = (rng_l2 += 0x9E3779B97F4A7C15ULL);
+                        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+                        return z ^ (z >> 31);
+                    };
+                    auto rand_n = [&](double std_v) noexcept -> float {
+                        const double u1 = std::max(1e-12, (static_cast<double>(next_u64() >> 11) + 0.5) * (1.0 / 9007199254740992.0));
+                        const double u2 = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
+                        return static_cast<float>(std_v * std::sqrt(-2.0 * std::log(u1)) * std::cos(6.2831853071795864769 * u2));
+                    };
+                    for (int st = 0; st < n_stages; ++st) {
+                        auto& l2s = ds_l2[static_cast<size_t>(st)];
+                        for (int j = 0; j < 16; ++j) {
+                            for (int i = 0; i < 64; ++i) l2s.w1[j][i] = rand_n(0.15);
+                            l2s.b1[j] = 0.10f;
+                            l2s.w2[j] = rand_n(0.02);
+                        }
+                    }
+                }
 
                 const bool use_hl = (cfg.fm_hl_weight > 0.0f);
                 constexpr int kHlBins = 33;
@@ -7328,7 +7464,7 @@ public:
                 auto extract_ds_rows = [&](const uint16_t eff[kNumPatterns],
                                            uint8_t dp, uint8_t par_i, uint8_t pot_i, uint8_t est_i,
                                            uint8_t my_mob, uint8_t opp_mob,
-                                           uint32_t out_rows[22]) noexcept {
+                                           uint32_t out_rows[34]) noexcept {
                     constexpr auto kP = EvalT::kFmPatIdx;
                     int k = 0;
                     for (int i = 0;  i < 4;  ++i) out_rows[k++] = c8_off[0] + canon8_compact[0][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
@@ -7336,13 +7472,20 @@ public:
                     for (int i = 8;  i < 12; ++i) out_rows[k++] = c8_off[2] + canon8_compact[2][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
                     for (int i = 12; i < 14; ++i) out_rows[k++] = c8_off[3] + canon8_compact[3][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
                     for (int i = 14; i < 16; ++i) out_rows[k++] = c8_off[4] + canon8_compact[4][eff[kP[static_cast<size_t>(i)]]];
-                    out_rows[16] = row_surplus + static_cast<uint32_t>(dp);
-                    out_rows[17] = row_parity  + static_cast<uint32_t>(par_i);
-                    out_rows[18] = row_potmob  + static_cast<uint32_t>(pot_i);
-                    out_rows[19] = row_estab   + static_cast<uint32_t>(est_i);
+                    if constexpr (EvalT::kPatternVer == 3 && kRank == 32) {
+                        if (use_pat8) {
+                            for (int p = 36; p < 40; ++p) out_rows[k++] = ext_off[0] + ext_compact[0][EvalT::fm_idx_lr5(eff[p])];
+                            for (int p = 40; p < 44; ++p) out_rows[k++] = ext_off[1] + ext_compact[1][EvalT::fm_idx_lr5(eff[p])];
+                            for (int p = 52; p < 56; ++p) out_rows[k++] = ext_off[2] + ext_compact[2][eff[p]];
+                        }
+                    }
+                    out_rows[k++] = row_surplus + static_cast<uint32_t>(dp);
+                    out_rows[k++] = row_parity  + static_cast<uint32_t>(par_i);
+                    out_rows[k++] = row_potmob  + static_cast<uint32_t>(pot_i);
+                    out_rows[k++] = row_estab   + static_cast<uint32_t>(est_i);
                     if (use_mob) {
-                        out_rows[20] = row_mymob  + static_cast<uint32_t>(my_mob);
-                        out_rows[21] = row_oppmob + static_cast<uint32_t>(opp_mob);
+                        out_rows[k++] = row_mymob  + static_cast<uint32_t>(my_mob);
+                        out_rows[k++] = row_oppmob + static_cast<uint32_t>(opp_mob);
                     }
                 };
 
@@ -7457,6 +7600,57 @@ public:
                         }
                     }
 
+                    if (use_l2) {
+                        for (int st = 0; st < n_stages; ++st) {
+                            uint32_t total_cnt = 0u;
+                            for (int t = 0; t < n_threads; ++t) {
+                                total_cnt += t_l2_acc[static_cast<size_t>(t)].st[static_cast<size_t>(st)].cnt;
+                            }
+                            if (total_cnt == 0u) continue;
+                            double g_w1[16][64]{};
+                            double g_b1[16]{};
+                            double g_w2[16]{};
+                            for (int t = 0; t < n_threads; ++t) {
+                                const auto& src = t_l2_acc[static_cast<size_t>(t)].st[static_cast<size_t>(st)];
+                                if (src.cnt == 0u) continue;
+                                for (int j = 0; j < 16; ++j) {
+                                    g_b1[j] += src.d_b1[j];
+                                    g_w2[j] += src.d_w2[j];
+                                    for (int i = 0; i < 64; ++i) g_w1[j][i] += src.d_w1[j][i];
+                                }
+                            }
+                            auto& l2s = ds_l2[static_cast<size_t>(st)];
+                            ++l2s.step;
+                            const float bc1_f = static_cast<float>(1.0 / (1.0 - std::pow(0.9, static_cast<double>(l2s.step))));
+                            const float bc2_f = static_cast<float>(1.0 / (1.0 - std::pow(0.999, static_cast<double>(l2s.step))));
+                            for (int j = 0; j < 16; ++j) {
+                                {
+                                    const float gb = static_cast<float>(g_b1[j]) * inv_bn;
+                                    l2s.m_b1[j] = 0.9f * l2s.m_b1[j] + 0.1f * gb;
+                                    l2s.v_b1[j] = 0.999f * l2s.v_b1[j] + 0.001f * gb * gb;
+                                    const float upd = lr_cur * (l2s.m_b1[j] * bc1_f) / (std::sqrt(l2s.v_b1[j] * bc2_f) + 1.0e-6f);
+                                    l2s.b1[j] = std::clamp(l2s.b1[j] - upd, -16.0f, 16.0f);
+                                }
+                                {
+                                    const float gw2 = static_cast<float>(g_w2[j]) * inv_bn;
+                                    l2s.m_w2[j] = 0.9f * l2s.m_w2[j] + 0.1f * gw2;
+                                    l2s.v_w2[j] = 0.999f * l2s.v_w2[j] + 0.001f * gw2 * gw2;
+                                    const float upd = lr_cur * (l2s.m_w2[j] * bc1_f) / (std::sqrt(l2s.v_w2[j] * bc2_f) + 1.0e-6f)
+                                                    + lr_cur * cfg.fm_l2_reg * l2s.w2[j];
+                                    l2s.w2[j] = std::clamp(l2s.w2[j] - upd, -4.0f, 4.0f);
+                                }
+                                for (int i = 0; i < 64; ++i) {
+                                    const float gw1 = static_cast<float>(g_w1[j][i]) * inv_bn;
+                                    l2s.m_w1[j][i] = 0.9f * l2s.m_w1[j][i] + 0.1f * gw1;
+                                    l2s.v_w1[j][i] = 0.999f * l2s.v_w1[j][i] + 0.001f * gw1 * gw1;
+                                    const float upd = lr_cur * (l2s.m_w1[j][i] * bc1_f) / (std::sqrt(l2s.v_w1[j][i] * bc2_f) + 1.0e-6f)
+                                                    + lr_cur * cfg.fm_l2_reg * l2s.w1[j][i];
+                                    l2s.w1[j][i] = std::clamp(l2s.w1[j][i] - upd, -1.98f, 1.98f);
+                                }
+                            }
+                        }
+                    }
+
                     if (use_hl) {
                         double gw[kHlBins][kHDim]{};
                         double gb[kHlBins]{};
@@ -7558,7 +7752,7 @@ public:
                     }
                 };
 
-                auto forward_ds_only = [&](int st_id, const uint32_t frows[22],
+                auto forward_ds_only = [&](int st_id, const uint32_t frows[34],
                                            uint8_t my_mob, uint8_t opp_mob,
                                            float S[kRank], float s_clamped[kRank]) noexcept -> float {
                     const uint32_t r_wp = row_wpos + static_cast<uint32_t>(st_id);
@@ -7578,6 +7772,27 @@ public:
                         acc += ds_rows[r_wp].w[f] * (p * p) + ds_rows[r_wn].w[f] * (n * n);
                     }
                     float out = 0.5f * acc;
+                    if constexpr (kRank == 32) {
+                        if (use_l2) {
+                            const auto& l2s = ds_l2[static_cast<size_t>(st_id)];
+                            float u[64];
+                            for (int f = 0; f < 32; ++f) {
+                                const float sc = s_clamped[f];
+                                const float p  = (sc > 0.0f) ? sc : 0.0f;
+                                const float n  = (sc < 0.0f) ? (-sc) : 0.0f;
+                                u[f]      = (p * p) * (1.0f / 256.0f);
+                                u[32 + f] = (n * n) * (1.0f / 256.0f);
+                            }
+                            float out_l2 = 0.0f;
+                            for (int j = 0; j < 16; ++j) {
+                                float z2 = l2s.b1[j];
+                                for (int i = 0; i < 64; ++i) z2 += l2s.w1[j][i] * u[i];
+                                const float c2 = std::clamp(z2, 0.0f, 4.0f);
+                                out_l2 += l2s.w2[j] * (c2 * c2);
+                            }
+                            out += out_l2;
+                        }
+                    }
                     if (use_mob) {
                         const auto& ms = ds_lin_mob[static_cast<size_t>(st_id)];
                         const int mdiff = 32 + static_cast<int>(my_mob) - static_cast<int>(opp_mob);
@@ -7586,10 +7801,11 @@ public:
                     return out;
                 };
 
-                auto push_ds_backward = [&](std::vector<DsRowGrad>& dg_out, int st_id, const uint32_t frows[22],
+                auto push_ds_backward = [&](std::vector<DsRowGrad>& dg_out, int st_id, const uint32_t frows[34],
                                             const float S[kRank], float g_val, const float* aux_S_ptr,
                                             float s_clamped[kRank],
-                                            const float (*own_gv)[kRank] = nullptr) {
+                                            const float (*own_gv)[kRank] = nullptr,
+                                            DsL2GradAcc* l2_acc = nullptr) {
                     const uint32_t r_wp = row_wpos + static_cast<uint32_t>(st_id);
                     const uint32_t r_wn = row_wneg + static_cast<uint32_t>(st_id);
                     const uint32_t r_b  = row_bias + static_cast<uint32_t>(st_id);
@@ -7598,6 +7814,26 @@ public:
                     detail::eval_dual_screlu_loss_and_grads<kRank>(
                         S, ds_rows[r_wp].w, ds_rows[r_wn].w, g_val, aux_S_ptr,
                         ds_tmp, s_clamped, g_wp, g_wn, g_S);
+                    if constexpr (kRank == 32) {
+                        if (use_l2 && l2_acc != nullptr) {
+                            const auto& l2s = ds_l2[static_cast<size_t>(st_id)];
+                            float out_l2_tmp = 0.0f;
+                            float gw1[16][64], gb1[16], gw2[16], gS_l2[32];
+                            detail::eval_dual_screlu_l2_loss_and_grads(
+                                S, l2s.w1, l2s.b1, l2s.w2, g_val,
+                                out_l2_tmp, gw1, gb1, gw2, gS_l2);
+                            auto& dst = l2_acc->st[static_cast<size_t>(st_id)];
+                            dst.cnt += 1u;
+                            for (int j = 0; j < 16; ++j) {
+                                dst.d_b1[j] += static_cast<double>(gb1[j]);
+                                dst.d_w2[j] += static_cast<double>(gw2[j]);
+                                for (int i = 0; i < 64; ++i) dst.d_w1[j][i] += static_cast<double>(gw1[j][i]);
+                            }
+                            for (int f = 0; f < 32; ++f) g_S[f] += gS_l2[f];
+                        }
+                    } else {
+                        (void)l2_acc;
+                    }
                     DsRowGrad gwp{}; gwp.row = r_wp;
                     DsRowGrad gwn{}; gwn.row = r_wn;
                     DsRowGrad gb{};  gb.row  = r_b;
@@ -7640,11 +7876,12 @@ public:
                             hg_out.clear();
                             if (use_mob) t_mob_grads[static_cast<size_t>(tid)].clear();
                             if (use_own) t_own_acc[static_cast<size_t>(tid)].clear();
+                            if (use_l2)  t_l2_acc[static_cast<size_t>(tid)].clear();
                             const size_t s0 = b0 + (bn * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
                             const size_t s1 = b0 + (bn * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
                             uint16_t eff[kNumPatterns];
                             float g_grp[kNumGroups];
-                            uint32_t frows[22];
+                            uint32_t frows[34];
                             for (size_t i = s0; i < s1; ++i) {
                                 const uint64_t gidx = ds_order[i];
                                 const Sample32& s = at_merged(gidx);
@@ -7727,7 +7964,8 @@ public:
 
                                 push_ds_backward(dg_out, st_id, frows, S, g_val,
                                                  has_aux_s ? aux_S : nullptr,
-                                                 s_clamped, own_gv_ptr);
+                                                 s_clamped, own_gv_ptr,
+                                                 use_l2 ? &t_l2_acc[static_cast<size_t>(tid)] : nullptr);
                                 if (use_mob) {
                                     auto& mg_out = t_mob_grads[static_cast<size_t>(tid)];
                                     const uint8_t st8 = static_cast<uint8_t>(st_id);
@@ -7909,6 +8147,7 @@ public:
                                 hg_out.clear();
                                 if (use_mob) t_mob_grads[static_cast<size_t>(tid)].clear();
                                 if (use_own) t_own_acc[static_cast<size_t>(tid)].clear();
+                                if (use_l2)  t_l2_acc[static_cast<size_t>(tid)].clear();
                                 auto& jg_st = t_jlin_grads[static_cast<size_t>(tid)];
                                 for (int st = 0; st < n_stages; ++st) jg_st[static_cast<size_t>(st)].clear();
                                 if (do_jpair) {
@@ -7921,7 +8160,7 @@ public:
                                 const size_t s0 = b0 + (bn * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
                                 const size_t s1 = b0 + (bn * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
                                 uint16_t eff[kNumPatterns];
-                                uint32_t frows[22];
+                                uint32_t frows[34];
                                 for (size_t i = s0; i < s1; ++i) {
                                     const uint64_t gidx = ds_order[i];
                                     const Sample32& s = at_merged(gidx);
@@ -8004,7 +8243,8 @@ public:
 
                                     push_ds_backward(dg_out, st_id, frows, S, g_val,
                                                      has_aux_s ? aux_S : nullptr,
-                                                     s_clamped, own_gv_ptr);
+                                                     s_clamped, own_gv_ptr,
+                                                     use_l2 ? &t_l2_acc[static_cast<size_t>(tid)] : nullptr);
                                     if (use_mob) {
                                         auto& mg_out = t_mob_grads[static_cast<size_t>(tid)];
                                         const uint8_t st8 = static_cast<uint8_t>(st_id);
@@ -8033,7 +8273,7 @@ public:
                                     const size_t pk0 = (n_pr * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
                                     const size_t pk1 = (n_pr * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
                                     uint16_t e1[kNumPatterns], e2[kNumPatterns];
-                                    uint32_t fr1[22], fr2[22];
+                                    uint32_t fr1[34], fr2[34];
                                     for (size_t pk = pk0; pk < pk1; ++pk) {
                                         const uint64_t idx = jp_order[(jp_cursor + pk) % jp_sz];
                                         const bool is_old = (cfg.tail_window > 0ULL && idx < N1 && idx < tail_start);
@@ -8177,8 +8417,9 @@ public:
                                             }
                                         }
 
-                                        push_ds_backward(dpg_out, st_id, fr1, S1, gp1, nullptr, sc1);
-                                        push_ds_backward(dpg_out, st_id, fr2, S2, gp2, nullptr, sc2);
+                                        DsL2GradAcc* l2_p = use_l2 ? &t_l2_acc[static_cast<size_t>(tid)] : nullptr;
+                                        push_ds_backward(dpg_out, st_id, fr1, S1, gp1, nullptr, sc1, nullptr, l2_p);
+                                        push_ds_backward(dpg_out, st_id, fr2, S2, gp2, nullptr, sc2, nullptr, l2_p);
                                     }
                                 }
                             });
@@ -8334,7 +8575,7 @@ public:
                     trainer_pool->run([&](int tid) {
                         auto& va = t_vacc[static_cast<size_t>(tid)];
                         float g_grp[kNumGroups];
-                        uint32_t frows[22];
+                        uint32_t frows[34];
                         const size_t i0 = (vc_n * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
                         const size_t i1 = (vc_n * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
                         for (size_t i = i0; i < i1; ++i) {
@@ -8381,6 +8622,12 @@ public:
                             std::fill(std::begin(ds_lin_mob[static_cast<size_t>(st)].w),
                                       std::end(ds_lin_mob[static_cast<size_t>(st)].w), 0.0f);
                         }
+                        if (use_l2) {
+                            auto& l2s = ds_l2[static_cast<size_t>(st)];
+                            std::memset(l2s.w1, 0, sizeof(l2s.w1));
+                            std::memset(l2s.b1, 0, sizeof(l2s.b1));
+                            std::memset(l2s.w2, 0, sizeof(l2s.w2));
+                        }
                         if (do_joint) apply_jlin_to_stage(st, true);
                     }
                 }
@@ -8403,7 +8650,7 @@ public:
                         trainer_pool->run([&](int tid) {
                             detail::OwnAuxGradAcc<kRank> dummy_acc{};
                             uint16_t eff[kNumPatterns];
-                            uint32_t frows[22];
+                            uint32_t frows[34];
                             float S[kRank], sc[kRank];
                             float dummy_S[kRank], dummy_Q[kRank], dummy_gv[16][kRank];
                             const float* v_inst[16];
@@ -8522,8 +8769,48 @@ public:
                         }
                     }
                     EvalT::symmetrize_dual_screlu(ds);
-                    if constexpr (kRank == 32) built_ds32 = std::move(ds_ptr);
-                    else                       built_ds   = std::move(ds_ptr);
+                    if constexpr (kRank == 32) {
+                        built_ds32 = std::move(ds_ptr);
+                        if constexpr (EvalT::kPatternVer == 3) {
+                            if (use_pat8) {
+                                auto ext_ptr = std::make_unique<typename EvalT::DualScreluPatExt32>();
+                                ext_ptr->enabled = 1u;
+                                for (int et = 0; et < kExtTypes; ++et) {
+                                    for (int s = 0; s < EvalT::kFmStatesPerType; ++s) {
+                                        const uint32_t r = ext_off[static_cast<size_t>(et)] + ext_compact[static_cast<size_t>(et)][static_cast<size_t>(s)];
+                                        for (int f = 0; f < 32; ++f) {
+                                            ext_ptr->v_pat_ext[et][s][f] = q_v(ds_rows[r].w[f]);
+                                        }
+                                    }
+                                }
+                                EvalT::symmetrize_dual_screlu_pat_ext(*ext_ptr);
+                                built_ds_pat_ext = std::move(ext_ptr);
+                            }
+                        }
+                        if (use_l2) {
+                            auto l2_ptr = std::make_unique<typename EvalT::DualScreluL2Head>();
+                            l2_ptr->enabled = 1u;
+                            for (int st = 0; st < n_stages; ++st) {
+                                l2_ptr->stage_enabled[st] = st_en[static_cast<size_t>(st)];
+                                if (st_en[static_cast<size_t>(st)] == 0u) continue;
+                                const auto& src = ds_l2[static_cast<size_t>(st)];
+                                auto& dst = l2_ptr->stages[st];
+                                for (int j = 0; j < 16; ++j) {
+                                    for (int i = 0; i < 64; ++i) {
+                                        dst.w1[j][i] = static_cast<int8_t>(std::clamp<long>(
+                                            std::lround(static_cast<double>(src.w1[j][i]) * EvalT::kFmScaleV), -127L, 127L));
+                                    }
+                                    dst.b1[j] = static_cast<int16_t>(std::clamp<long>(
+                                        std::lround(static_cast<double>(src.b1[j]) * EvalT::kFmScaleV), -1024L, 1024L));
+                                    dst.w2[j] = static_cast<int16_t>(std::clamp<long>(
+                                        std::lround(static_cast<double>(src.w2[j]) * EvalT::kFmScaleAlpha), -4096L, 4096L));
+                                }
+                            }
+                            built_ds_l2 = std::move(l2_ptr);
+                        }
+                    } else {
+                        built_ds = std::move(ds_ptr);
+                    }
                     has_built_ds = true;
                 }
                 };
@@ -9507,6 +9794,8 @@ public:
             }
             if (built_ds32) {
                 qw->ds_table32.assign(1u, *built_ds32);
+                if (built_ds_pat_ext) qw->ds_pat_ext32.assign(1u, *built_ds_pat_ext);
+                if (built_ds_l2)      qw->ds_l2_head.assign(1u, *built_ds_l2);
             } else if (built_ds) {
                 qw->ds_table.assign(1u, *built_ds);
             } else if (built_fm8) {
