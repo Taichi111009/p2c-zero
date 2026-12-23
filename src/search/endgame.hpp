@@ -176,7 +176,21 @@ inline constexpr std::array<uint64_t, 64> ADJ_CORNER_MASK = make_adj_corner_mask
 
 inline constexpr int  kGlobalTTMinEmpties   = 11;
 inline constexpr int  kGlobalTTMinEmptiesST = 11;
-inline constexpr int  kLocalTTMinEmpties    = 5;
+#ifndef P2C_LOCAL_TT_MIN_EMPTIES
+#define P2C_LOCAL_TT_MIN_EMPTIES 5
+#endif
+#ifndef P2C_USE_NEON_RBIT_LAST1
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#define P2C_USE_NEON_RBIT_LAST1 1
+#else
+#define P2C_USE_NEON_RBIT_LAST1 0
+#endif
+#endif
+#ifndef P2C_EG_STAB4
+#define P2C_EG_STAB4 1
+#endif
+inline constexpr int  kLocalTTMinEmpties    = P2C_LOCAL_TT_MIN_EMPTIES;
+inline constexpr bool kUseNeonRbitLast1     = (P2C_USE_NEON_RBIT_LAST1 != 0);
 inline constexpr int  kLocalTTMaxEmpties    = 10;
 inline constexpr bool kUseLocalTT5NWS       = true;  // E33-B: restored (ARM64 5e NWS LocalTT net positive)
 inline constexpr int  kEtcMinEmpties        = 12;    // E33-B: restored (ARM64 12-13e ETC net positive)
@@ -473,7 +487,9 @@ inline int solve_1_exact(uint64_t P, int pos, uint64_t& nodes) noexcept {
     ++nodes;
     const int score   = 2 * bb::popcount(P) - 62;
     const int pass_sc = score - ((score <= 0) ? 2 : 0);
-    if constexpr (kUseRowClzLastFlip) {
+    if constexpr (kUseNeonRbitLast1) {
+        return bb::eval_last1_rbit_pair<false>(P, pos, score, pass_sc, -65);
+    } else if constexpr (kUseRowClzLastFlip) {
         const RowClzLastFlipMasks& rm = ROW_CLZ_LAST_FLIP_MASK[pos];
         const uint8_t p_row = static_cast<uint8_t>(P >> (static_cast<int>(rm.row) << 3));
         const int h_flips2  = static_cast<int>(COUNT_FLIP[rm.col][p_row]);
@@ -491,7 +507,20 @@ inline int solve_1_nws(uint64_t P, int alpha, int pos, uint64_t& nodes) noexcept
     ++nodes;
     const int score = 2 * bb::popcount(P) - 62;
 
-    if constexpr (kUseRowClzLastFlip) {
+    if constexpr (kUseNeonRbitLast1) {
+        const LastFlipMaskNeon& m = LAST_FLIP_MASK[pos];
+        const int ub = score + static_cast<int>(m.max_flip2);
+        if (ub <= alpha) return ub;
+        const int lb = score - 2 - static_cast<int>(m.max_flip2);
+        if (lb > alpha) return lb;
+        const int pass_sc = score - ((score <= 0) ? 2 : 0);
+        if (pass_sc <= alpha) {
+            if (((~P) & m.neighbor_mask) == 0ULL) return pass_sc;
+        } else {
+            if ((P & m.neighbor_mask) == 0ULL) return pass_sc;
+        }
+        return bb::eval_last1_rbit_pair<true>(P, pos, score, pass_sc, alpha);
+    } else if constexpr (kUseRowClzLastFlip) {
         const RowClzLastFlipMasks& rm = ROW_CLZ_LAST_FLIP_MASK[pos];
         const int ub = score + static_cast<int>(rm.max_flip2);
         if (ub <= alpha) return ub;
@@ -552,9 +581,10 @@ inline int last2_nws(uint64_t P, uint64_t O, int alpha,
                      int sq1, int sq2, uint64_t& nodes) noexcept {
     ++nodes;
     int best = 65;
+    const bb::FastFlipContext fctx(P, O);
 
     if ((O & FLIP_NEIGHBOR_MASK[sq1]) != 0ULL) {
-        const uint64_t fl1 = bb::calc_flip_unchecked(P, O, sq1);
+        const uint64_t fl1 = fctx.calc_flip_unchecked(sq1);
         if (fl1 != 0ULL) {
             best = solve_1_nws(O ^ fl1, alpha, sq2, nodes);
             if (best <= alpha) return best;
@@ -562,7 +592,7 @@ inline int last2_nws(uint64_t P, uint64_t O, int alpha,
     }
 
     if ((O & FLIP_NEIGHBOR_MASK[sq2]) != 0ULL) {
-        const uint64_t fl2 = bb::calc_flip_unchecked(P, O, sq2);
+        const uint64_t fl2 = fctx.calc_flip_unchecked(sq2);
         if (fl2 != 0ULL) {
             const int sc = solve_1_nws(O ^ fl2, alpha, sq1, nodes);
             return (sc < best) ? sc : best;
@@ -576,15 +606,16 @@ inline int last2_nws(uint64_t P, uint64_t O, int alpha,
     // P must pass: O plays inline (O maximizes O-perspective against alpha; fail-high if sc > alpha)
     ++nodes;
     int best_o = -65;
+    const bb::FastFlipContext fctx_o(O, P);
     if ((P & FLIP_NEIGHBOR_MASK[sq1]) != 0ULL) {
-        const uint64_t ofl1 = bb::calc_flip_unchecked(O, P, sq1);
+        const uint64_t ofl1 = fctx_o.calc_flip_unchecked(sq1);
         if (ofl1 != 0ULL) {
             best_o = -solve_1_nws(P ^ ofl1, -alpha - 1, sq2, nodes);
             if (best_o > alpha) return best_o;
         }
     }
     if ((P & FLIP_NEIGHBOR_MASK[sq2]) != 0ULL) {
-        const uint64_t ofl2 = bb::calc_flip_unchecked(O, P, sq2);
+        const uint64_t ofl2 = fctx_o.calc_flip_unchecked(sq2);
         if (ofl2 != 0ULL) {
             const int sc_o = -solve_1_nws(P ^ ofl2, -alpha - 1, sq1, nodes);
             return (sc_o > best_o) ? sc_o : best_o;
@@ -610,7 +641,7 @@ inline int last3_nws(uint64_t P, uint64_t O, int alpha,
         p1 ? (p2 ? sq3 : sq2) : (p2 ? sq3 : sq2)
     };
 
-    const bb::FlipContextHybrid fctx(P, O);
+    const bb::FastFlipContext fctx(P, O);
     int best = -65;
 
     if ((O & FLIP_NEIGHBOR_MASK[s[0]]) != 0ULL) {
@@ -658,7 +689,7 @@ inline int last4_nws(uint64_t P, uint64_t O, int alpha,
                      uint32_t lone_mask = 0u) noexcept {
     if (alpha >= 64) return 64;
     if (alpha < -64) return -64;
-    if constexpr (STABILITY_THRESHOLD[4] < 65) {
+    if constexpr (P2C_EG_STAB4 != 0 && STABILITY_THRESHOLD[4] < 65) {
         int stab_sc = 0;
         if (stability_cutoff_nws(O, P, alpha, 4, stab_sc)) {
             return stab_sc;
@@ -697,7 +728,7 @@ inline int last4_nws(uint64_t P, uint64_t O, int alpha,
         }
     }
 
-    const bb::FlipContextHybrid fctx(P, O);
+    const bb::FastFlipContext fctx(P, O);
     int best = 65;
 
     if ((O & FLIP_NEIGHBOR_MASK[o0]) != 0ULL) {
@@ -852,7 +883,7 @@ inline int last4_min(uint64_t P, uint64_t O, int alpha, int beta,
     if (beta == alpha + 1) {
         return last4_nws(P, O, alpha, sq1, sq2, sq3, sq4, parity, passed, nodes);
     }
-    if constexpr (STABILITY_THRESHOLD[4] < 65) {
+    if constexpr (P2C_EG_STAB4 != 0 && STABILITY_THRESHOLD[4] < 65) {
         int stab_sc = 0;
         if (stability_cutoff(O, P, alpha, beta, 4, stab_sc)) {
             return stab_sc;
@@ -1945,23 +1976,28 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
                                     uint64_t pre_key = 0ULL) noexcept {
     static_assert(Empties == 5 || Empties == 6, "Empties must be 5 or 6");
     ++nodes;
-    const bool allow_ltt5 = kUseLocalTT5NWS && (local_tt == nullptr || !local_tt->is_compact());
-    const bool use_ltt = (local_tt != nullptr) && !passed && (Empties >= kLocalTTMinEmpties) && (Empties == 6 || !IsNWS || allow_ltt5);
-    uint64_t key = 0ULL;
-    uint8_t tt_m1 = MOVE_NONE;
-    if (use_ltt) {
-        key = (pre_key != 0ULL) ? pre_key : hash_board(P, O);
-        int l_lo = -65, l_hi = 65;
-        if (local_tt->probe56(key, Empties, l_lo, l_hi, tt_m1)) {
-            if (l_lo > -65 && l_lo >= beta) return l_lo;
-            if (l_hi < 65  && l_hi <= alpha) return l_hi;
-            if (l_lo > -65 && l_hi < 65 && l_lo == l_hi) return l_lo;
-            if constexpr (!IsNWS) {
-                if (l_lo > alpha) alpha = l_lo;
-                if (l_hi < beta)  beta  = l_hi;
-                if (alpha >= beta) return (l_lo > -65) ? l_lo : l_hi;
+    [[maybe_unused]] const bool allow_ltt5 = kUseLocalTT5NWS && (local_tt == nullptr || !local_tt->is_compact());
+    [[maybe_unused]] bool use_ltt = false;
+    [[maybe_unused]] uint64_t key = 0ULL;
+    [[maybe_unused]] uint8_t tt_m1 = MOVE_NONE;
+    if constexpr (Empties >= kLocalTTMinEmpties) {
+        use_ltt = (local_tt != nullptr) && !passed && (Empties == 6 || !IsNWS || allow_ltt5);
+        if (use_ltt) {
+            key = (pre_key != 0ULL) ? pre_key : hash_board(P, O);
+            int l_lo = -65, l_hi = 65;
+            if (local_tt->probe56(key, Empties, l_lo, l_hi, tt_m1)) {
+                if (l_lo > -65 && l_lo >= beta) return l_lo;
+                if (l_hi < 65  && l_hi <= alpha) return l_hi;
+                if (l_lo > -65 && l_hi < 65 && l_lo == l_hi) return l_lo;
+                if constexpr (!IsNWS) {
+                    if (l_lo > alpha) alpha = l_lo;
+                    if (l_hi < beta)  beta  = l_hi;
+                    if (alpha >= beta) return (l_lo > -65) ? l_lo : l_hi;
+                }
             }
         }
+    } else {
+        (void)pre_key;
     }
 
     int stab_score = 0;
@@ -1975,10 +2011,10 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
         }
     }
 
-    const int a0 = alpha;
-    const int b0 = beta;
+    [[maybe_unused]] const int a0 = alpha;
+    [[maybe_unused]] const int b0 = beta;
     const bool lazy = (pre_moves == ~0ULL);
-    const bb::FlipContextHybrid fctx(P, O);
+    const bb::FastFlipContext fctx(P, O);
 
     int best = -65;
     uint8_t best_sq = MOVE_NONE;
@@ -2011,9 +2047,11 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
             } else {
                 const uint32_t child_qc = qcnt16 - QUADRANT_DEC[sq];
                 uint64_t child_key = 0ULL;
-                if (local_tt != nullptr && (!IsNWS || allow_ltt5)) {
-                    child_key = hash_board(cP, cO);
-                    local_tt->prefetch(child_key, 5);
+                if constexpr (5 >= kLocalTTMinEmpties) {
+                    if (local_tt != nullptr && (!IsNWS || allow_ltt5)) {
+                        child_key = hash_board(cP, cO);
+                        local_tt->prefetch(child_key, 5);
+                    }
                 }
                 if constexpr (IsNWS) {
                     sc = -solve_shallow_5_6_packed<true, 5>(cP, cO, -alpha - 1, -alpha, c_par,
@@ -2042,12 +2080,14 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
     };
 
     bool cutoff = false;
-    int idx_tt = -1;
-    if (tt_m1 < 64 && (((~(P | O)) >> tt_m1) & 1ULL) != 0ULL) {
-        const int cand = find_empty_idx_64(el64, tt_m1);
-        if (cand < Empties) {
-            idx_tt = cand;
-            cutoff = eval_idx(idx_tt);
+    [[maybe_unused]] int idx_tt = -1;
+    if constexpr (Empties >= kLocalTTMinEmpties) {
+        if (tt_m1 < 64 && (((~(P | O)) >> tt_m1) & 1ULL) != 0ULL) {
+            const int cand = find_empty_idx_64(el64, tt_m1);
+            if (cand < Empties) {
+                idx_tt = cand;
+                cutoff = eval_idx(idx_tt);
+            }
         }
     }
 
@@ -2075,7 +2115,9 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
             while (tm) {
                 const int idx = bb::ctz(static_cast<uint64_t>(tm));
                 tm &= (tm - 1u);
-                if (idx == idx_tt) continue;
+                if constexpr (Empties >= kLocalTTMinEmpties) {
+                    if (idx == idx_tt) continue;
+                }
                 if (eval_idx(idx)) {
                     cutoff = true;
                     break;
@@ -2085,8 +2127,10 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
     }
 
     if (best > -65) {
-        if (use_ltt && (cutoff || legal_cnt >= 2)) {
-            local_tt->store56(key, Empties, (best > a0) ? best : -65, (best < b0) ? best : 65, best_sq);
+        if constexpr (Empties >= kLocalTTMinEmpties) {
+            if (use_ltt && (cutoff || legal_cnt >= 2)) {
+                local_tt->store56(key, Empties, (best > a0) ? best : -65, (best < b0) ? best : 65, best_sq);
+            }
         }
         return best;
     }
@@ -2351,7 +2395,7 @@ inline int solve_local_endgame_7_10_impl(uint64_t P, uint64_t O, int alpha, int 
 
             Entry710 list[MAX_MOVES];
             int n = 0;
-            const bb::FlipContextHybrid fctx(P, O);
+            const bb::FastFlipContext fctx(P, O);
             uint64_t m = moves;
             while (m) {
                 const int sq = bb::ctz(m);
@@ -2561,7 +2605,7 @@ inline int32_t shallow_mo_1ply_ab_v3(uint64_t cP, uint64_t cO, uint64_t opp_move
         opp_moves & bad_x
     };
     int32_t best = -SCORE_INF;
-    const bb::FlipContextHybrid fctx(cP, cO);
+    const bb::FastFlipContext fctx(cP, cO);
     const int8_t* mo_w = mo_eval->stage_weights_v3(c_emp - 1);
     const int32_t mo_b = mo_eval->stage_bias_v3(c_emp - 1);
     for (int ph = 0; ph < 3; ++ph) {
@@ -3064,7 +3108,7 @@ inline int solve_endgame_tt_abort_impl(uint64_t P, uint64_t O, int alpha, int be
             EndgameMoveEntry list[MAX_MOVES];
             int n = 0;
 
-            const bb::FlipContextHybrid fctx(P, O);
+            const bb::FastFlipContext fctx(P, O);
             uint64_t m = moves;
             while (m) {
                 int sq = bb::ctz(m);
@@ -3478,7 +3522,7 @@ inline int solve_endgame_root_window_abort(uint64_t P, uint64_t O, int alpha, in
             EndgameMoveEntry list[MAX_MOVES];
             int n = 0;
 
-            const bb::FlipContextHybrid fctx(P, O);
+            const bb::FastFlipContext fctx(P, O);
             uint64_t m = moves;
             while (m) {
                 int sq = bb::ctz(m);

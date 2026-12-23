@@ -567,6 +567,94 @@ static void test_compute_parity_exact() {
     std::printf("[PASS] compute_parity pure-GPR 9-op XOR fold exact across 64 single-empty + 10k random boards\n");
 }
 
+
+static void test_phase_e44b_neon_rbit_exact() {
+    using namespace p2c;
+    using namespace p2c::search;
+    SplitMix64Core rng(0xE44B00CAFE123456ULL);
+
+    auto check_board = [&](uint64_t P, uint64_t O) {
+        const uint64_t m_ref = bb::scalar::get_moves(P, O);
+        const uint64_t m_act = bb::get_moves(P, O);
+        P2C_CHECK(m_act == m_ref);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        P2C_CHECK(bb::neon::get_moves_neon_rbit(P, O) == m_ref);
+        P2C_CHECK(bb::neon::get_moves_neon_rbit(P, O) == bb::neon::get_moves_okuhara(P, O));
+#endif
+        const bb::FlipContextNeonRbit fctx_r(P, O);
+        uint64_t emp = ~(P | O);
+        while (emp) {
+            const int sq = bb::ctz(emp);
+            emp &= (emp - 1ULL);
+            const uint64_t fl_ref = bb::scalar::calc_flip(P, O, sq);
+            const uint64_t fl_r   = fctx_r.calc_flip_unchecked(sq);
+            P2C_CHECK(fl_r == fl_ref);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            P2C_CHECK(bb::neon::calc_flip_neon_rbit(P, O, sq) == fl_ref);
+#endif
+        }
+    };
+
+    // Edge cases: initial, corners, edges, all-black, all-white, pass boards
+    {
+        const Board init = Board::initial();
+        check_board(init.P, init.O);
+        check_board(0x8100000000000081ULL, 0x4281000000008142ULL & ~0x8100000000000081ULL);
+        check_board(0xFF818181818181FFULL, 0x007E7E7E7E7E7E00ULL);
+        check_board(~1ULL, 0ULL);
+        check_board(0ULL, ~1ULL);
+        check_board(0x0000000000000001ULL, 0xFFFFFFFFFFFFFFFCULL);
+        check_board(0xFFFFFFFFFFFFFFFCULL, 0x0000000000000001ULL);
+    }
+
+    // 50,000 random boards
+    for (int iter = 0; iter < 50000; ++iter) {
+        const uint64_t occ = rng.next() | (rng.next() & 0x00FF00FF00FF00FFULL);
+        const uint64_t P   = occ & rng.next();
+        const uint64_t O   = occ & ~P;
+        check_board(P, O);
+    }
+
+    // 1-empty leaf: verify count_last_flip_rbit_one & eval_last1_rbit_pair<false/true> vs solve_1_exact / solve_1_nws
+    // across P-move, pass (O-move), double-pass, all 64 squares, and alpha in [-64..64]
+    uint64_t dummy_nodes = 0;
+    for (int iter = 0; iter < 4096; ++iter) {
+        const int pos = iter & 63;
+        const uint64_t mask = ~(1ULL << pos);
+        uint64_t P1 = rng.next() & mask;
+        if ((iter & 7) == 0) P1 = 0ULL;                    // force P pass
+        else if ((iter & 7) == 1) P1 = mask;               // force O pass
+        else if ((iter & 7) == 2) P1 &= ~p2c::FLIP_NEIGHBOR_MASK[pos]; // force P pass via no neighbor
+        const uint64_t O1 = (~P1) & mask;
+
+        const int ref_cnt = bb::popcount(bb::scalar::calc_flip(P1, O1, pos));
+        P2C_CHECK(bb::count_last_flip_rbit_one(P1, pos) == ref_cnt);
+        P2C_CHECK(bb::count_last_flip_fast(P1, pos) == ref_cnt);
+
+        const int score   = 2 * bb::popcount(P1) - 62;
+        const int pass_sc = score - ((score <= 0) ? 2 : 0);
+        const int ex_rbit = bb::eval_last1_rbit_pair<false>(P1, pos, score, pass_sc, -65);
+        const int ex_ref  = p2c::search::detail::solve_1_exact(P1, pos, dummy_nodes);
+        P2C_CHECK(ex_rbit == ex_ref);
+
+        // Verify exact NWS decision equivalence across all alpha in [-64..64] on subset, and key alphas on all
+        const int a_lo = (iter < 256) ? -64 : std::max(-64, ex_ref - 4);
+        const int a_hi = (iter < 256) ?  64 : std::min( 64, ex_ref + 4);
+        for (int a = a_lo; a <= a_hi; ++a) {
+            const int nws_rbit = bb::eval_last1_rbit_pair<true>(P1, pos, score, pass_sc, a);
+            const int nws_ref  = p2c::search::detail::solve_1_nws(P1, a, pos, dummy_nodes);
+            P2C_CHECK((nws_rbit > a) == (ex_ref > a));
+            P2C_CHECK((nws_rbit > a) == (nws_ref > a));
+            if (nws_rbit > a) {
+                P2C_CHECK(nws_rbit <= ex_ref);
+            } else {
+                P2C_CHECK(nws_rbit >= ex_ref);
+            }
+        }
+    }
+    std::printf("[PASS] Phase E44-B NEON-Rbit exact (50,000 boards get_moves + FlipContextNeonRbit + 4,096 1-empty leaves exact/NWS)\n");
+}
+
 int main() {
     test_div128();
     test_final_disc_diff();
@@ -584,6 +672,7 @@ int main() {
         P2C_CHECK(!search::stability_cutoff(b.P, b.O, 0, 1, 65, out_sc));
     }
     test_mpc_safety();
+    test_phase_e44b_neon_rbit_exact();
     std::printf("All test_core checks PASSED!\n");
     return 0;
 }

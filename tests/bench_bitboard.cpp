@@ -5,6 +5,7 @@
 
 #include "core/bitboard_simd.hpp"
 #include "core/board.hpp"
+#include "search/endgame.hpp"
 
 using namespace p2c;
 
@@ -93,9 +94,16 @@ int main() {
         for (const auto& s : samples) acc += bb::neon::get_moves_okuhara(s.P, s.O);
         return acc;
     });
+    run_bench_ns("neon::get_moves_neon_rbit", kRounds, kSamples, [&](int) {
+        uint64_t acc = 0;
+        for (const auto& s : samples) acc += bb::neon::get_moves_neon_rbit(s.P, s.O);
+        return acc;
+    });
     for (const auto& s : samples) {
-        if (bb::neon::get_moves_neon_ks(s.P, s.O) != bb::neon::get_moves_okuhara(s.P, s.O)) {
-            std::fprintf(stderr, "MISMATCH get_moves_okuhara!\n");
+        const uint64_t ref = bb::neon::get_moves_okuhara(s.P, s.O);
+        if (bb::neon::get_moves_neon_ks(s.P, s.O) != ref ||
+            bb::neon::get_moves_neon_rbit(s.P, s.O) != ref) {
+            std::fprintf(stderr, "MISMATCH get_moves_neon_rbit!\n");
             return 1;
         }
     }
@@ -128,15 +136,62 @@ int main() {
         for (const auto& s : samples) acc += bb::neon::calc_flip_unchecked(s.P, s.O, s.sq);
         return acc;
     });
+    double ns_rbit = run_bench_ns("neon::calc_flip_neon_rbit", kRounds, kSamples, [&](int) {
+        uint64_t acc = 0;
+        for (const auto& s : samples) acc += bb::neon::calc_flip_neon_rbit(s.P, s.O, s.sq);
+        return acc;
+    });
+    run_bench_ns("FlipContextHybrid", kRounds, kSamples, [&](int) {
+        uint64_t acc = 0;
+        for (const auto& s : samples) {
+            bb::FlipContextHybrid fctx(s.P, s.O);
+            acc += fctx.calc_flip_unchecked(s.sq);
+        }
+        return acc;
+    });
+    run_bench_ns("FlipContextNeonRbit", kRounds, kSamples, [&](int) {
+        uint64_t acc = 0;
+        for (const auto& s : samples) {
+            bb::FlipContextNeonRbit fctx(s.P, s.O);
+            acc += fctx.calc_flip_unchecked(s.sq);
+        }
+        return acc;
+    });
     run_bench_ns("neon::calc_flip", kRounds, kSamples, [&](int) {
         uint64_t acc = 0;
         for (const auto& s : samples) acc += bb::neon::calc_flip(s.P, s.O, s.sq);
         return acc;
     });
-    std::printf("  -> Faster ARM64 calc_flip: %s (ks=%.3f hq=%.3f unchk=%.3f)\n",
-                (ns_sq <= ns_hq && ns_sq <= ns_ks) ? "neon::calc_flip_unchecked" :
-                ((ns_hq <= ns_ks) ? "neon::calc_flip_rbit_hq" : "neon::calc_flip_neon_ks"),
-                ns_ks, ns_hq, ns_sq);
+    std::printf("  -> ARM64 calc_flip: ks=%.3f hq=%.3f unchk=%.3f rbit=%.3f\n",
+                ns_ks, ns_hq, ns_sq, ns_rbit);
+    // 1-empty leaf benchmark: COUNT_FLIP LUT vs eval_last1_rbit_pair
+    std::vector<std::pair<uint64_t, int>> last1_samples;
+    last1_samples.reserve(kSamples);
+    for (const auto& s : samples) {
+        const uint64_t p1 = s.P & ~(1ULL << s.sq);
+        last1_samples.push_back({p1, s.sq});
+    }
+    run_bench_ns("last1 COUNT_FLIP LUT", kRounds, kSamples, [&](int) {
+        uint64_t acc = 0;
+        for (const auto& ls : last1_samples) {
+            const int sc = 2 * bb::popcount(ls.first) - 62;
+            const int ps = sc - ((sc <= 0) ? 2 : 0);
+            const auto& m = search::detail::LAST_FLIP_MASK[ls.second];
+            const uint8_t pr = static_cast<uint8_t>(ls.first >> m.row_shift);
+            const int hf = static_cast<int>(search::detail::COUNT_FLIP[m.col][pr]);
+            acc += static_cast<uint64_t>(search::detail::count_last_flip_lut_pair<false>(ls.first, m, pr, hf, sc, ps, -65));
+        }
+        return acc;
+    });
+    run_bench_ns("last1 eval_last1_rbit_pair", kRounds, kSamples, [&](int) {
+        uint64_t acc = 0;
+        for (const auto& ls : last1_samples) {
+            const int sc = 2 * bb::popcount(ls.first) - 62;
+            const int ps = sc - ((sc <= 0) ? 2 : 0);
+            acc += static_cast<uint64_t>(bb::eval_last1_rbit_pair<false>(ls.first, ls.second, sc, ps, -65));
+        }
+        return acc;
+    });
 #elif defined(__AVX2__)
     run_bench_ns("avx2::calc_flip", kRounds, kSamples, [&](int) {
         uint64_t acc = 0;
