@@ -5374,6 +5374,233 @@ static void test_xot_holdout_300_integrity() {
     std::printf("[PASS] data/xot_holdout_300.txt integrity (300/300 unique D4, 0 overlap with xot_openings.txt)\n");
 }
 
+
+static void test_phase_e43b_reserve_clock_and_cmh(const std::vector<p2c::arena::XotOpening>& openings) {
+    using namespace p2c;
+    using namespace p2c::search;
+    CHECK(!openings.empty());
+
+    // 1. 0-bit compatibility: default SearchConfig{} vs nullptr in compute_move_time_budget for e=1..60
+    {
+        const SearchConfig def_cfg{};
+        for (int rem : {300, 600, 1000, 3000}) {
+            for (int e = 1; e <= 60; ++e) {
+                int s0 = 0, h0 = 0, s1 = 0, h1 = 0;
+                compute_move_time_budget(rem, e, s0, h0, nullptr);
+                compute_move_time_budget(rem, e, s1, h1, &def_cfg);
+                CHECK(s0 == s1 && h0 == h1);
+            }
+        }
+    }
+
+    // 2. Parameter KV round-trip & clamping
+    {
+        SearchConfig c{};
+        double v = -1.0;
+        CHECK(apply_search_param_kv(c, "tm_eg_reserve_ms", 300.0));
+        CHECK(get_search_param_kv(c, "tm_eg_reserve_ms", v) && std::abs(v - 300.0) < 1e-9);
+        CHECK(apply_search_param_kv(c, "tm_eg_reserve_ms", 9999.0));
+        CHECK(c.tm_eg_reserve_ms == 800);
+        CHECK(apply_search_param_kv(c, "tm_eg_reserve_ms", -50.0));
+        CHECK(c.tm_eg_reserve_ms == 0);
+
+        CHECK(apply_search_param_kv(c, "eg_wld_23_24_kappa", 3.50));
+        CHECK(get_search_param_kv(c, "eg_wld_23_24_kappa", v) && std::abs(v - 3.50) < 1e-6);
+        CHECK(apply_search_param_kv(c, "eg_wld_23_24_kappa", 10.0));
+        CHECK(std::abs(c.eg_wld_23_24_kappa - 6.0f) < 1e-6f);
+        CHECK(apply_search_param_kv(c, "eg_wld_23_24_kappa", 0.1));
+        CHECK(std::abs(c.eg_wld_23_24_kappa - 1.0f) < 1e-6f);
+
+        CHECK(apply_search_param_kv(c, "cmh_scale", 1.25));
+        CHECK(get_search_param_kv(c, "cmh_scale", v) && std::abs(v - 1.25) < 1e-6);
+        CHECK(apply_search_param_kv(c, "cmh_scale", 5.0));
+        CHECK(std::abs(c.cmh_scale - 2.0f) < 1e-6f);
+        CHECK(apply_search_param_kv(c, "cmh_scale", -1.0));
+        CHECK(std::abs(c.cmh_scale - 0.0f) < 1e-6f);
+    }
+
+    // 3. Reserve-Split clock invariants
+    int s52_res = 0, h52_res = 0, s51_res = 0, h51_res = 0;
+    int sim_rem_at_22 = 0;
+    {
+        SearchConfig res_cfg{};
+        res_cfg.tm_eg_reserve_ms = 300;
+        res_cfg.tm_w_open        = 1.38f;
+        res_cfg.tm_w_eg_21_24    = 2.00f;
+        res_cfg.tm_hard_mult     = 0.92f;
+
+        int s52_def = 0, h52_def = 0, s51_def = 0, h51_def = 0;
+        compute_move_time_budget(3000, 52, s52_def, h52_def, nullptr);
+        compute_move_time_budget(3000, 51, s51_def, h51_def, nullptr);
+        compute_move_time_budget(3000, 52, s52_res, h52_res, &res_cfg);
+        compute_move_time_budget(3000, 51, s51_res, h51_res, &res_cfg);
+        CHECK(s52_res > s52_def);
+        CHECK(s51_res > s51_def);
+        CHECK(s51_res >= s52_res && s51_res * 100 <= s52_res * 120);
+
+        for (int rem : {400, 600, 1000, 3000}) {
+            const int reserve = std::min(15, std::max(0, rem / 32));
+            const int usable  = std::max(5, rem - reserve);
+            for (int e = 23; e <= 52; ++e) {
+                int s = 0, h = 0;
+                compute_move_time_budget(rem, e, s, h, &res_cfg);
+                const int fl = eg_reserve_floor_ms(e, usable, res_cfg.tm_eg_reserve_ms);
+                CHECK(s >= 5 && h >= s);
+                CHECK((rem - h >= fl) || (s == h));
+            }
+        }
+
+        // Simulate hard game from rem=3000 consuming hard_ms every move from 52e down to 24e
+        int rem_sim = 3000;
+        int rem_at_24 = 0;
+        for (int e = 52; e >= 24; e -= 2) {
+            if (e == 24) rem_at_24 = rem_sim;
+            int s = 0, h = 0;
+            compute_move_time_budget(rem_sim, e, s, h, &res_cfg);
+            rem_sim -= h;
+        }
+        int rem_leg = 3000;
+        for (int e = 52; e >= 24; e -= 2) {
+            int s = 0, h = 0;
+            compute_move_time_budget(rem_leg, e, s, h, nullptr);
+            rem_leg -= h;
+        }
+        int rem_soft = 3000;
+        for (int e = 52; e >= 24; e -= 2) {
+            int s = 0, h = 0;
+            compute_move_time_budget(rem_soft, e, s, h, &res_cfg);
+            rem_soft -= s;
+        }
+        sim_rem_at_22 = rem_sim;
+        CHECK(rem_at_24 >= 280);
+        CHECK(sim_rem_at_22 >= 200 && sim_rem_at_22 >= rem_leg * 3);
+        CHECK(rem_soft >= 400);
+
+        // Vault unlocks at e <= 22: matches legacy allocation for <=22e
+        for (int e : {22, 20, 18}) {
+            int s_r = 0, h_r = 0, s_d = 0, h_d = 0;
+            SearchConfig no_res_same = res_cfg;
+            no_res_same.tm_eg_reserve_ms = 0;
+            compute_move_time_budget(sim_rem_at_22, e, s_r, h_r, &res_cfg);
+            compute_move_time_budget(sim_rem_at_22, e, s_d, h_d, &no_res_same);
+            CHECK(s_r == s_d && h_r == h_d);
+            CHECK(s_r >= 10 && h_r >= s_r);
+        }
+    }
+
+    // 4. CMH 0-bit compat (cmh_scale=0.0f vs default) & active CMH + WLD guard smoke
+    MpcTable mpc;
+    CHECK(mpc.load_csv("data/mpc_default.csv"));
+
+    const Board mid_b = openings[0].board;
+    const int mid_ply = openings[0].ply;
+    {
+        SearchConfig c_def{};
+        c_def.max_depth = 8;
+        c_def.num_threads = 1;
+        c_def.endgame_exact_empties = 14;
+        c_def.endgame_mpc_empties = 22;
+        c_def.mpc_enabled = true;
+
+        SearchConfig c_zero = c_def;
+        c_zero.cmh_scale = 0.0f;
+
+        TranspositionTable tt0(8);
+        SearchEngine<eval::MobilityEval> eng0(tt0, &mpc, eval::MobilityEval{});
+        const SearchResult r0 = eng0.search(mid_b.P, mid_b.O, mid_ply, c_def);
+
+        TranspositionTable tt1(8);
+        SearchEngine<eval::MobilityEval> eng1(tt1, &mpc, eval::MobilityEval{});
+        const SearchResult r1 = eng1.search(mid_b.P, mid_b.O, mid_ply, c_zero);
+        CHECK(r0.best_move == r1.best_move && r0.score == r1.score && r0.nodes == r1.nodes);
+    }
+
+    // Midgame d=10 with cmh_scale=1.0f + tm_eg_reserve_ms=300
+    uint64_t mid_nodes = 0;
+    int mid_move = MOVE_NONE;
+    {
+        SearchConfig c_cmh{};
+        c_cmh.max_depth = 10;
+        c_cmh.num_threads = 1;
+        c_cmh.mpc_enabled = true;
+        c_cmh.cmh_scale = 1.0f;
+        c_cmh.eg_wld_23_24_kappa = 3.5f;
+        c_cmh.tm_eg_reserve_ms = 300;
+        TranspositionTable tt(8);
+        SearchEngine<eval::MobilityEval> eng(tt, &mpc, eval::MobilityEval{});
+        const SearchResult r = eng.search(mid_b.P, mid_b.O, mid_ply, c_cmh);
+        const uint64_t leg = bb::get_moves(mid_b.P, mid_b.O);
+        CHECK(r.best_move >= 0 && r.best_move < 64 && ((leg >> r.best_move) & 1ULL));
+        CHECK(std::abs(r.score) <= SCORE_MAX);
+        mid_nodes = r.nodes;
+        mid_move  = r.best_move;
+    }
+
+    // 24e endgame ladder smoke with eg_wld_23_24_kappa=3.5f + tm_eg_reserve_ms=300 + cmh_scale=1.0f
+    Board eg24 = openings[1 % openings.size()].board;
+    int ply24 = openings[1 % openings.size()].ply;
+    {
+        uint64_t rng = 0xE43B2424CAFE1234ULL;
+        while (bb::popcount(~(eg24.P | eg24.O)) > 24) {
+            uint64_t mv = bb::get_moves(eg24.P, eg24.O);
+            if (!mv) {
+                if (!bb::get_moves(eg24.O, eg24.P)) break;
+                eg24 = Board{eg24.O, eg24.P};
+                continue;
+            }
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            const int cnt = bb::popcount(mv);
+            int pick = static_cast<int>(rng % static_cast<uint64_t>(cnt));
+            int sq = 0;
+            while (mv) {
+                const int s = bb::ctz(mv);
+                mv &= (mv - 1ULL);
+                if (pick-- == 0) { sq = s; break; }
+            }
+            const uint64_t fl = bb::calc_flip(eg24.P, eg24.O, sq);
+            eg24 = Board{eg24.O ^ fl, eg24.P ^ fl ^ (1ULL << sq)};
+            ++ply24;
+        }
+        CHECK(bb::popcount(~(eg24.P | eg24.O)) == 24);
+        uint64_t leg24 = bb::get_moves(eg24.P, eg24.O);
+        if (!leg24) {
+            eg24 = Board{eg24.O, eg24.P};
+            leg24 = bb::get_moves(eg24.P, eg24.O);
+        }
+        CHECK(leg24 != 0ULL);
+
+        SearchConfig c_eg{};
+        c_eg.max_depth = 12;
+        c_eg.num_threads = 1;
+        c_eg.mpc_enabled = true;
+        c_eg.multi_stage_mpc = true;
+        c_eg.endgame_ladder = true;
+        c_eg.endgame_exact_empties = 22;
+        c_eg.endgame_mpc_empties = 28;
+        c_eg.remaining_game_ms = 600;
+        c_eg.tm_eg_reserve_ms = 300;
+        c_eg.eg_wld_23_24_kappa = 3.5f;
+        c_eg.cmh_scale = 1.0f;
+        int s24 = 0, h24 = 0;
+        compute_move_time_budget(600, 24, s24, h24, &c_eg);
+        c_eg.soft_time_limit_ms = s24;
+        c_eg.time_limit_ms = h24;
+
+        TranspositionTable tt(8);
+        SearchEngine<eval::MobilityEval> eng(tt, &mpc, eval::MobilityEval{});
+        const auto t0 = std::chrono::steady_clock::now();
+        const SearchResult r = eng.search(eg24.P, eg24.O, ply24, c_eg);
+        const double dt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(r.best_move >= 0 && r.best_move < 64 && ((leg24 >> r.best_move) & 1ULL));
+        CHECK(std::abs(r.score) <= SCORE_MAX);
+        CHECK(dt_ms <= static_cast<double>(h24) + 150.0);
+
+        std::printf("[PASS] Phase E43-B Reserve-Split clock (52e=%dms 51e=%dms sim22e=%dms) + 23..24e WLD kappa=3.5 (24e mv=%d in %.1fms/%dms) + CMH (d10 mv=%d nodes=%llu)\n",
+                    s52_res, s51_res, sim_rem_at_22, r.best_move, dt_ms, h24, mid_move,
+                    static_cast<unsigned long long>(mid_nodes));
+    }
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -5427,6 +5654,7 @@ int main() {
     test_phase_e37b_stack_canon_and_cut_asym(openings);
     test_phase_e37c_d3nws_iir_and_multicut(openings);
     test_xot_holdout_300_integrity();
+    test_phase_e43b_reserve_clock_and_cmh(openings);
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;
 }

@@ -94,6 +94,9 @@ struct SearchConfig {
     bool    mid_multicut           = false; // E37-C: Midgame Cut-node parity-preserving Multi-Cut (M, C, R=2)
     int     multicut_m             = 6;     // E37-C: Max candidate moves probed in Multi-Cut [2, 12]
     int     multicut_c             = 3;     // E37-C: Cutoff count threshold in Multi-Cut [2, 6]
+    int     tm_eg_reserve_ms       = 0;     // E43-B: Protected <=22e endgame clock vault in ms (0 = legacy 0-bit compat)
+    float   eg_wld_23_24_kappa     = 1.80f; // E43-B: Endgame ladder kappa for lvl=2 -> WLD at 23..24e (1.80 = legacy)
+    float   cmh_scale              = 0.0f;  // E43-B: 2D Countermove-History ordering scale [0.0, 2.0] (0.0 = disabled)
 };
 
 struct SearchResult {
@@ -217,6 +220,16 @@ inline std::vector<uint8_t> build_eg_ladder_stages(int empties, bool has_eg_mpc,
     return {5, 4};
 }
 
+// E43-B: Endgame clock vault floor helper
+inline int eg_reserve_floor_ms(int empties, int usable_ms, int eg_res_ms) noexcept {
+    if (eg_res_ms <= 0 || empties < 23 || usable_ms <= 10) return 0;
+    const int vault_22 = std::min(eg_res_ms, usable_ms / 2);
+    if (empties >= 25) {
+        return std::min(std::max(0, usable_ms - 5), vault_22 + (eg_res_ms / 3));
+    }
+    return vault_22;
+}
+
 // E16-C2 / E22-C: Odd-boundary symmetric game-clock allocator (Black & White w_sum = 22.45 exact match).
 inline void compute_move_time_budget(int remaining_ms, int empties,
                                      int& out_soft_ms, int& out_hard_ms,
@@ -256,6 +269,26 @@ inline void compute_move_time_budget(int remaining_ms, int empties,
         if (e >= 19) return odd ? 0.40 : 0.80;              // Protects 19e/20e exact solve
         return odd ? 0.05 : 0.12;                           // 17e/18e exact reserve
     };
+
+    const int eg_res_ms = (tm_cfg != nullptr && tm_cfg->tm_eg_reserve_ms > 0) ? tm_cfg->tm_eg_reserve_ms : 0;
+    if (eg_res_ms > 0 && emp_c >= 23) {
+        const int vault_22 = std::min(eg_res_ms, usable / 2);
+        const int floor_e  = eg_reserve_floor_ms(emp_c, usable, eg_res_ms);
+        const int pool     = std::max(5, usable - vault_22);
+        double w_sum_mid = 0.05;
+        for (int e = emp_c; e >= 23; e -= 2) w_sum_mid += weight_for(e);
+        const double raw_soft = static_cast<double>(pool) * (weight_for(emp_c) / w_sum_mid);
+        const int soft_cap = std::max(5, static_cast<int>(static_cast<double>(pool) * 0.45));
+        const int soft = std::clamp(static_cast<int>(std::lround(raw_soft)), 5, soft_cap);
+        const double hard_mult = 2.0 * hard_scale;
+        const double hard_frac = (emp_c >= 25) ? 0.45 : 0.50;
+        int hard_cap = std::max(soft, static_cast<int>(static_cast<double>(pool) * hard_frac));
+        hard_cap = std::min(hard_cap, std::max(soft, usable - floor_e));
+        const int hard = std::clamp(static_cast<int>(std::lround(static_cast<double>(soft) * hard_mult)), soft, hard_cap);
+        out_soft_ms = soft;
+        out_hard_ms = hard;
+        return;
+    }
 
     double w_sum = 0.05;
     for (int e = emp_c; e >= 17; e -= 2) {
@@ -327,6 +360,9 @@ inline bool apply_search_param_kv(SearchConfig& cfg, const std::string& key, dou
     if (key == "mid_multicut")           { cfg.mid_multicut           = (val >= 0.5); return true; }
     if (key == "multicut_m")             { cfg.multicut_m             = std::clamp(static_cast<int>(std::lround(val)), 2, 12); return true; }
     if (key == "multicut_c")             { cfg.multicut_c             = std::clamp(static_cast<int>(std::lround(val)), 2, 6); return true; }
+    if (key == "tm_eg_reserve_ms")       { cfg.tm_eg_reserve_ms       = std::clamp(static_cast<int>(std::lround(val)), 0, 800); return true; }
+    if (key == "eg_wld_23_24_kappa")     { cfg.eg_wld_23_24_kappa     = static_cast<float>(std::clamp(val, 1.00, 6.00)); return true; }
+    if (key == "cmh_scale")              { cfg.cmh_scale              = static_cast<float>(std::clamp(val, 0.00, 2.00)); return true; }
     return false;
 }
 
@@ -365,6 +401,9 @@ inline bool get_search_param_kv(const SearchConfig& cfg, const std::string& key,
     if (key == "mid_multicut")           { out_val = cfg.mid_multicut ? 1.0 : 0.0; return true; }
     if (key == "multicut_m")             { out_val = static_cast<double>(cfg.multicut_m); return true; }
     if (key == "multicut_c")             { out_val = static_cast<double>(cfg.multicut_c); return true; }
+    if (key == "tm_eg_reserve_ms")       { out_val = static_cast<double>(cfg.tm_eg_reserve_ms); return true; }
+    if (key == "eg_wld_23_24_kappa")     { out_val = static_cast<double>(cfg.eg_wld_23_24_kappa); return true; }
+    if (key == "cmh_scale")              { out_val = static_cast<double>(cfg.cmh_scale); return true; }
     return false;
 }
 
@@ -678,6 +717,7 @@ struct ThreadState {
     std::array<std::array<uint8_t, 2>, 64> killers{};
     std::array<std::array<int, 64>, 2> history{};
     std::array<std::array<uint8_t, 64>, 2> countermoves{};
+    std::array<std::array<std::array<int16_t, 64>, 64>, 2> cmh{};
 
     static constexpr int kMaxScratchDepth = 96;
     struct OrderedMove {
@@ -711,6 +751,16 @@ struct ThreadState {
         for (auto& k : killers) k = {MOVE_NONE, MOVE_NONE};
         for (auto& h : history) h.fill(0);
         for (auto& cm : countermoves) cm.fill(MOVE_NONE);
+        for (auto& side : cmh) for (auto& row : side) row.fill(0);
+    }
+
+    void update_cmh(int ply, uint8_t prev_sq, uint8_t sq, int depth, bool is_cutoff = true) noexcept {
+        if (prev_sq >= 64 || sq >= 64) return;
+        int16_t& h = cmh[ply & 1][prev_sq][sq];
+        const int bonus = std::clamp(depth * 6, 6, 64);
+        const int delta = is_cutoff ? bonus : -bonus;
+        const int cur = static_cast<int>(h);
+        h = static_cast<int16_t>(std::clamp(cur + delta - (cur * std::abs(delta)) / 128, -128, 128));
     }
 
     void update_killer(int ply, uint8_t sq) noexcept {
@@ -1523,9 +1573,15 @@ public:
 
         auto maybe_extend_midgame_crisis = [&](double soft_mult, bool allow_hard_bump) noexcept {
             if (!midgame_id || !has_soft) return;
-            const double safe_rem_floor = (cfg.remaining_game_ms > 0)
-                ? std::max(hard_cap, static_cast<double>(cfg.remaining_game_ms) - 80.0)
-                : hard_cap;
+            double safe_rem_floor = hard_cap;
+            if (cfg.remaining_game_ms > 0) {
+                int floor_rem = 0;
+                if (cfg.tm_eg_reserve_ms > 0) {
+                    const int usable_rem = std::max(5, cfg.remaining_game_ms - std::min(15, std::max(0, cfg.remaining_game_ms / 32)));
+                    floor_rem = eg_reserve_floor_ms(empties, usable_rem, cfg.tm_eg_reserve_ms);
+                }
+                safe_rem_floor = std::max(hard_cap, static_cast<double>(cfg.remaining_game_ms) - std::max(80.0, static_cast<double>(floor_rem)));
+            }
             const double rem_frac_cap = (cfg.remaining_game_ms > 0)
                 ? (static_cast<double>(cfg.remaining_game_ms) * 0.28)
                 : hard_cap;
@@ -1882,14 +1938,14 @@ public:
             } else {
             std::vector<uint8_t> stages = build_eg_ladder_stages(empties, has_eg_mpc, rem_for_sd);
 
-            auto next_kappa = [](uint8_t cur_lvl, uint8_t nxt_lvl) constexpr noexcept -> double {
+            auto next_kappa = [&](uint8_t cur_lvl, uint8_t nxt_lvl) noexcept -> double {
                 if (cur_lvl == 5 && nxt_lvl == 4) return 1.65;
                 if (cur_lvl == 4 && nxt_lvl == 3) return 1.95;
                 if (cur_lvl == 5 && nxt_lvl == 3) return 2.60;
                 if (cur_lvl == 3 && nxt_lvl == 2) return 2.40;
                 if (cur_lvl == 3 && nxt_lvl == kLadderStageWld) return 2.20;
                 if (cur_lvl == 3 && nxt_lvl == kLadderStageExact) return 3.80;
-                if (cur_lvl == 2 && nxt_lvl == kLadderStageWld) return 1.80;
+                if (cur_lvl == 2 && nxt_lvl == kLadderStageWld) return (empties >= 23) ? static_cast<double>(cfg.eg_wld_23_24_kappa) : 1.80;
                 if (cur_lvl == kLadderStageWld && nxt_lvl == kLadderStageExact) return 2.80;
                 if (cur_lvl == 2 && nxt_lvl == 1) return 2.25;
                 if (cur_lvl == 2 && nxt_lvl == kLadderStageExact) return 4.50;
@@ -4569,6 +4625,12 @@ private:
                             ts.update_history(ply, failed_moves[fi], 3, false);
                         }
                         ts.update_countermove(ply, prev_sq, sq8);
+                        if (cfg.cmh_scale > 0.0f && prev_sq < 64) {
+                            ts.update_cmh(ply, prev_sq, sq8, 3, true);
+                            for (int fi = 0; fi < num_failed; ++fi) {
+                                ts.update_cmh(ply, prev_sq, failed_moves[fi], 3, false);
+                            }
+                        }
                         return true;
                     }
                 }
@@ -4619,6 +4681,8 @@ private:
                 const uint8_t k0 = ts.killers[ply & 63][0];
                 const uint8_t k1 = ts.killers[ply & 63][1];
                 const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
+                const int cmh_q4 = (cfg.cmh_scale > 0.0f && prev_sq < 64)
+                    ? static_cast<int>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)) : 0;
                 uint64_t m = moves;
                 while (m) {
                     const int sq = bb::ctz(m);
@@ -4635,8 +4699,10 @@ private:
                     const uint64_t c_moves = bb::get_moves(cP, cO);
                     const int opp_wmob = bb::popcount(c_moves) + bb::popcount_corners(c_moves);
                     const int kc_bonus = (sq == k0) ? 48 : ((sq == k1) ? 32 : ((sq == cm) ? 24 : 0));
+                    const int cmh_val = (cmh_q4 > 0)
+                        ? ((static_cast<int>(ts.cmh[ply & 1][prev_sq][sq]) * cmh_q4) >> 4) : 0;
                     int ord = ts.history[ply & 1][sq] + detail::STATIC_SQ_BONUS[sq]
-                            - opp_wmob * 16 + kc_bonus;
+                            - opp_wmob * 16 + kc_bonus + cmh_val;
                     if (ts.tid > 0) {
                         ord += ((sq * 5 + ts.tid * 11) & 15);
                     }
@@ -4900,6 +4966,8 @@ private:
         const int32_t eg_v3_b = use_eg_mo_v3 ? mo_eval_->stage_bias_v3(empties - 1) : 0;
         const int8_t* mid_v3_w = use_mid_mo ? mid_mo_eval_->stage_weights(ply + 1) : nullptr;
         const int32_t mid_v3_b = use_mid_mo ? mid_mo_eval_->stage_bias(ply + 1) : 0;
+        const int cmh_q4 = (cfg.cmh_scale > 0.0f && prev_sq < 64)
+            ? static_cast<int>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)) : 0;
 
         for (int i = 0; i < n; ++i) {
             const uint8_t sq = list[i].sq;
@@ -4923,6 +4991,8 @@ private:
             const int base = ts.history[ply & 1][sq] + detail::STATIC_SQ_BONUS[sq]
                            - mob_pen + etc_bonus[i] + kc_bonus;
             base_arr[i] = base;
+            const int cmh_val = (cmh_q4 > 0)
+                ? ((static_cast<int>(ts.cmh[ply & 1][prev_sq][sq]) * cmh_q4) >> 4) : 0;
             int ord;
             if (use_eval_mo) {
                 if (use_eg_mo) {
@@ -4936,22 +5006,22 @@ private:
                             ? mo_eval_->evaluate_d1_child(eg_mo_st, sq, fl, empties - 1)
                             : mo_eval_->evaluate(cP, cO, empties - 1);
                     }
-                    ord = -child_eval + (base >> 2);
+                    ord = -child_eval + (base >> 2) + (cmh_val >> 1);
                 } else if (use_mid_mo) {
                     child_mo3[i] = eval::EndgameMoEval::step_from_inv_v3(*shared_inv_mo3, sq, list[i].fl);
                     const int child_eval = mid_mo_eval_->evaluate_state_with_ptr(child_mo3[i], mid_v3_w, mid_v3_b);
-                    ord = -child_eval + (base >> 2);
+                    ord = -child_eval + (base >> 2) + (cmh_val >> 1);
                 } else if constexpr (detail::has_mo_delta_v<Eval>) {
                     const int child_eval = eval.eval_mo_delta_neon(mo_st, sq, list[i].fl, ply + 1);
-                    ord = -child_eval + (base >> 2);
+                    ord = -child_eval + (base >> 2) + (cmh_val >> 1);
                 } else if constexpr (detail::has_reg_diff_v<Eval>) {
                     const int child_eval = eval.eval_linear64_delta_neon(mo_st, sq, list[i].fl, ply + 1);
-                    ord = -child_eval + (base >> 2);
+                    ord = -child_eval + (base >> 2) + (cmh_val >> 1);
                 } else {
-                    ord = base;
+                    ord = base + cmh_val;
                 }
             } else {
-                ord = base;
+                ord = base + cmh_val;
             }
             if (ts.tid > 0) {
                 ord += ((sq * 5 + ts.tid * 11) & 15);
@@ -5663,6 +5733,8 @@ private:
                 const uint8_t k0 = ts.killers[ply & 63][0];
                 const uint8_t k1 = ts.killers[ply & 63][1];
                 const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
+                const int cmh_q4 = (cfg.cmh_scale > 0.0f && prev_sq < 64)
+                    ? static_cast<int>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)) : 0;
                 uint64_t m = all_moves;
                 while (m) {
                     const int sq = bb::ctz(m);
@@ -5682,8 +5754,10 @@ private:
                     } else {
                         const int opp_wmob = bb::popcount(c_moves) + bb::popcount_corners(c_moves);
                         const int kc_bonus = (sq == k0) ? 48 : ((sq == k1) ? 32 : ((sq == cm) ? 24 : 0));
+                        const int cmh_val = (cmh_q4 > 0)
+                            ? ((static_cast<int>(ts.cmh[ply & 1][prev_sq][sq]) * cmh_q4) >> 4) : 0;
                         ord = ts.history[ply & 1][sq] + detail::STATIC_SQ_BONUS[sq]
-                            - opp_wmob * 16 + kc_bonus;
+                            - opp_wmob * 16 + kc_bonus + cmh_val;
                     }
                     mc_list[mc_n++] = McMove{fl, c_moves, ord, static_cast<uint8_t>(sq)};
                 }
@@ -5899,6 +5973,12 @@ private:
                             ts.update_history(ply, failed_moves[fi], depth, false);
                         }
                         ts.update_countermove(ply, prev_sq, sq8);
+                        if (cfg.cmh_scale > 0.0f && prev_sq < 64) {
+                            ts.update_cmh(ply, prev_sq, sq8, depth, true);
+                            for (int fi = 0; fi < num_failed; ++fi) {
+                                ts.update_cmh(ply, prev_sq, failed_moves[fi], depth, false);
+                            }
+                        }
                         return true;
                     }
                 }
