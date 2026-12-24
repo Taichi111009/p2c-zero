@@ -186,7 +186,10 @@ inline constexpr int  kGlobalTTMinEmptiesST = 11;
 #define P2C_EG_STAB4 1
 #endif
 #ifndef P2C_USE_LTT5_NWS
-#define P2C_USE_LTT5_NWS 1
+#define P2C_USE_LTT5_NWS 0
+#endif
+#ifndef P2C_EG_STAB_ONE_SIDED
+#define P2C_EG_STAB_ONE_SIDED 1
 #endif
 #ifndef P2C_SHALLOW_BITMASK_PARITY
 #define P2C_SHALLOW_BITMASK_PARITY 1
@@ -198,6 +201,16 @@ inline constexpr int  kLocalTTMinEmpties    = P2C_LOCAL_TT_MIN_EMPTIES;
 inline constexpr bool kUseNeonRbitLast1     = (P2C_USE_NEON_RBIT_LAST1 != 0);
 inline constexpr int  kLocalTTMaxEmpties    = 10;
 inline constexpr bool kUseLocalTT5NWS       = (P2C_USE_LTT5_NWS != 0);
+
+__attribute__((always_inline))
+inline bool eg_stability_cutoff_nws(uint64_t P, uint64_t O, int alpha,
+                                    int empties, int& out_score) noexcept {
+#if P2C_EG_STAB_ONE_SIDED
+    return stability_cutoff_nws_1sided(P, O, alpha, empties, out_score);
+#else
+    return stability_cutoff_nws(P, O, alpha, empties, out_score);
+#endif
+}
 inline constexpr int  kEtcMinEmpties        = 12;    // E33-B: restored (ARM64 12-13e ETC net positive)
 inline constexpr int  kMoEvalMinEmpties     = 13;   // lowered from 15 (0-ply EGMO3)
 inline constexpr int  kMo1PlyMinEmpties     = 18;   // 18..20e top-4, 21+e top-6
@@ -698,7 +711,7 @@ inline int last4_nws(uint64_t P, uint64_t O, int alpha,
     if (alpha < -64) return -64;
     if constexpr (P2C_EG_STAB4 != 0 && STABILITY_THRESHOLD[4] < 65) {
         int stab_sc = 0;
-        if (stability_cutoff_nws(O, P, alpha, 4, stab_sc)) {
+        if (eg_stability_cutoff_nws(O, P, alpha, 4, stab_sc)) {
             return stab_sc;
         }
     }
@@ -2011,7 +2024,7 @@ inline int solve_shallow_5_6_packed(uint64_t P, uint64_t O, int alpha, int beta,
 
     int stab_score = 0;
     if constexpr (IsNWS) {
-        if (stability_cutoff_nws(P, O, alpha, Empties, stab_score)) {
+        if (eg_stability_cutoff_nws(P, O, alpha, Empties, stab_score)) {
             return stab_score;
         }
     } else {
@@ -2367,7 +2380,7 @@ inline int solve_local_endgame_7_10_impl(uint64_t P, uint64_t O, int alpha, int 
 
     int stab_score = 0;
     if constexpr (IsNWS) {
-        if (stability_cutoff_nws(P, O, alpha, empties, stab_score)) {
+        if (eg_stability_cutoff_nws(P, O, alpha, empties, stab_score)) {
             return stab_score;
         }
     } else {
@@ -3116,7 +3129,7 @@ inline int solve_endgame_tt_abort_impl(uint64_t P, uint64_t O, int alpha, int be
 
     int stab_score = 0;
     if constexpr (IsNWS) {
-        if (stability_cutoff_nws(P, O, alpha, empties, stab_score)) {
+        if (eg_stability_cutoff_nws(P, O, alpha, empties, stab_score)) {
             return stab_score;
         }
     } else {

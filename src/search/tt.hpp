@@ -100,11 +100,13 @@ public:
         }
     }
 
-    size_t bucket_index(uint64_t key) const noexcept {
+    __attribute__((always_inline))
+    inline size_t bucket_index(uint64_t key) const noexcept {
         return static_cast<size_t>((key >> 1) & mask_);
     }
 
-    void prefetch(uint64_t key) const noexcept {
+    __attribute__((always_inline))
+    inline void prefetch(uint64_t key) const noexcept {
         __builtin_prefetch(&buckets_[bucket_index(key)], 0, 1);
     }
 
@@ -123,6 +125,7 @@ public:
     }
 
     // Single-thread fast path probe (non-atomic, NEON 4-way key compare)
+    __attribute__((always_inline))
     inline bool probe_st(uint64_t key, TTData& out) const noexcept {
         const TTBucket& b = buckets_[bucket_index(key)];
 #if defined(__ARM_NEON) || defined(__aarch64__)

@@ -457,6 +457,41 @@ inline bool stability_cutoff_nws(uint64_t P, uint64_t O, int alpha,
     return stability_cutoff_nws_slow(P, O, alpha, empties, out_score);
 }
 
+// Phase E45: Dedicated one-sided (fail-low) stability cutoff for endgame NWS search.
+// Leaves two-sided stability_cutoff_nws() intact for test_layer1 and general callers.
+__attribute__((noinline))
+inline bool stability_cutoff_nws_1sided_slow(uint64_t P, uint64_t O, int alpha,
+                                             int empties, int& out_score) noexcept {
+    const int cnt_O = bb::popcount(O);
+    if (64 - 2 * cnt_O > alpha) {
+        return false;
+    }
+    const uint64_t sO_edge = seed_edge_runs_zero_lut(O, 0ULL, 0ULL);
+    const int upper_edge = 64 - 2 * bb::popcount(sO_edge);
+    if (upper_edge <= alpha) {
+        out_score = upper_edge;
+        return true;
+    }
+    const bool use_elut = (kUseEdgeStabilityLut10Plus && empties >= 10);
+    const uint64_t sO = get_stable_discs_seeded(O, compute_full_lines(P | O), sO_edge, P, use_elut);
+    if (sO == sO_edge) return false;
+    const int upper = 64 - 2 * bb::popcount(sO);
+    if (upper <= alpha) {
+        out_score = upper;
+        return true;
+    }
+    return false;
+}
+
+__attribute__((always_inline))
+inline bool stability_cutoff_nws_1sided(uint64_t P, uint64_t O, int alpha,
+                                        int empties, int& out_score) noexcept {
+    const int thr = (empties >= 0 && empties <= 64) ? STABILITY_THRESHOLD[empties] : 99;
+    if (__builtin_expect(alpha < thr, 1)) return false;
+    if (__builtin_expect((O & 0x8100000000000081ULL) == 0ULL, 1)) return false;
+    return stability_cutoff_nws_1sided_slow(P, O, alpha, empties, out_score);
+}
+
 inline bool stability_cutoff(uint64_t P, uint64_t O, int alpha, int beta, int& out_score) noexcept {
     return stability_cutoff(P, O, alpha, beta, 64 - bb::popcount(P | O), out_score);
 }

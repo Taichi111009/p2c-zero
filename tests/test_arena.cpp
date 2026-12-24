@@ -5601,6 +5601,51 @@ static void test_phase_e43b_reserve_clock_and_cmh(const std::vector<p2c::arena::
     }
 }
 
+static void test_phase_e45_midgame_fastpaths_and_kv(const std::vector<XotOpening>& openings) {
+    // 1. KV roundtrip for d2_tt_probe (default true, toggle false/true)
+    {
+        SearchConfig cfg{};
+        CHECK(cfg.d2_tt_probe == true);
+        double v = -1.0;
+        CHECK(get_search_param_kv(cfg, "d2_tt_probe", v) && v == 1.0);
+        CHECK(apply_search_param_kv(cfg, "d2_tt_probe", 0.0));
+        CHECK(cfg.d2_tt_probe == false);
+        CHECK(get_search_param_kv(cfg, "d2_tt_probe", v) && v == 0.0);
+        CHECK(apply_search_param_kv(cfg, "d2_tt_probe", 1.0));
+        CHECK(cfg.d2_tt_probe == true);
+    }
+
+    // 2. Midgame d=8 smoke exercising E45 fast d=4 + skip_pot_mob + inline TT/child lambdas (d2_tt_probe on/off)
+    {
+        MpcTable mpc;
+        CHECK(mpc.load_csv("data/mpc_default.csv"));
+        TranspositionTable tt(8);
+        SearchEngine<MobilityEval> engine(tt, &mpc, MobilityEval{});
+        const Board b = openings.empty() ? Board::initial() : openings[0].board;
+        const int ply = openings.empty() ? 0 : openings[0].ply;
+        const uint64_t legal = bb::get_moves(b.P, b.O);
+
+        SearchConfig cfg{};
+        cfg.max_depth = 8;
+        cfg.num_threads = 1;
+        cfg.mpc_enabled = true;
+        cfg.d2_tt_probe = true;
+        const auto r_on = engine.search(b.P, b.O, ply, cfg);
+        CHECK(r_on.best_move < 64 && ((legal >> r_on.best_move) & 1ULL) != 0ULL);
+        CHECK(std::abs(r_on.score) <= SCORE_MAX);
+
+        tt.clear();
+        cfg.d2_tt_probe = false;
+        const auto r_off = engine.search(b.P, b.O, ply, cfg);
+        CHECK(r_off.best_move < 64 && ((legal >> r_off.best_move) & 1ULL) != 0ULL);
+        CHECK(std::abs(r_off.score) <= SCORE_MAX);
+
+        std::printf("[PASS] Phase E45 midgame fastpaths & d2_tt_probe KV (d=8 on: mv=%d sc=%d nodes=%llu | off: mv=%d sc=%d nodes=%llu)\n",
+                    static_cast<int>(r_on.best_move), r_on.score, static_cast<unsigned long long>(r_on.nodes),
+                    static_cast<int>(r_off.best_move), r_off.score, static_cast<unsigned long long>(r_off.nodes));
+    }
+}
+
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
@@ -5655,6 +5700,7 @@ int main() {
     test_phase_e37c_d3nws_iir_and_multicut(openings);
     test_xot_holdout_300_integrity();
     test_phase_e43b_reserve_clock_and_cmh(openings);
+    test_phase_e45_midgame_fastpaths_and_kv(openings);
     std::printf("ALL ARENA / E2E TESTS PASSED.\n");
     return 0;
 }

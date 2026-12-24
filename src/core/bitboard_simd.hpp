@@ -1019,7 +1019,7 @@ struct FlipContextSqTable {
 };
 
 #ifndef P2C_USE_FLIP_SQ_TABLE
-#define P2C_USE_FLIP_SQ_TABLE 1
+#define P2C_USE_FLIP_SQ_TABLE 0
 #endif
 #ifndef P2C_USE_NEON_RBIT_FLIP
 #define P2C_USE_NEON_RBIT_FLIP 0
