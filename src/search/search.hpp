@@ -35,7 +35,7 @@ namespace p2c::search {
 #define P2C_MID_SKIP_POT_MOB 1
 #endif
 #ifndef P2C_MID_FAST_D4
-#define P2C_MID_FAST_D4 1
+#define P2C_MID_FAST_D4 0
 #endif
 #ifndef P2C_MID_ETC_NO_PROBE
 #define P2C_MID_ETC_NO_PROBE 0
@@ -750,13 +750,28 @@ struct ThreadState {
         uint8_t ord[MAX_MOVES];
     };
     std::unique_ptr<PlyScratch[]> scratch_pool;
+    std::vector<std::unique_ptr<PlyScratch>> extra_scratch;
     int scratch_depth = 0;
 
-    PlyScratch& ensure_scratch(int sd) {
-        if (__builtin_expect(!scratch_pool, 0)) {
+    [[gnu::noinline]]
+    PlyScratch& ensure_scratch_slow(int sd) {
+        if (!scratch_pool) {
             scratch_pool = std::make_unique<PlyScratch[]>(kMaxScratchDepth);
         }
-        return scratch_pool[sd];
+        if (sd < kMaxScratchDepth) return scratch_pool[sd];
+        const size_t extra_idx = static_cast<size_t>(sd - kMaxScratchDepth);
+        while (extra_scratch.size() <= extra_idx) {
+            extra_scratch.push_back(std::make_unique<PlyScratch>());
+        }
+        return *extra_scratch[extra_idx];
+    }
+
+    __attribute__((always_inline))
+    inline PlyScratch& ensure_scratch(int sd) {
+        if (__builtin_expect(scratch_pool && sd < kMaxScratchDepth, 1)) {
+            return scratch_pool[sd];
+        }
+        return ensure_scratch_slow(sd);
     }
 
     void clear_heuristics() noexcept {
@@ -1619,7 +1634,7 @@ public:
         for (int d = start_d; d <= warmup_depth; ) {
             const uint64_t iter_nodes_before = main_ts.nodes;
             const auto iter_t0 = std::chrono::steady_clock::now();
-            if (has_deadline && iter_t0 >= deadline) {
+            if ((d > start_d || best_res.completed_depth > 0) && has_deadline && iter_t0 >= deadline) {
                 stop_flag_.store(true, std::memory_order_relaxed);
                 break;
             }
@@ -2572,6 +2587,23 @@ public:
     }
 
 private:
+    [[gnu::noinline]]
+    static bool abort_check_slow(const AbortGuard& ab) noexcept {
+        if (ab.stop->load(std::memory_order_relaxed)) return true;
+        if (ab.is_main && ab.has_deadline && std::chrono::steady_clock::now() >= ab.deadline) {
+            ab.stop->store(true, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
+
+    __attribute__((always_inline))
+    static inline bool check_abort_fast(const AbortGuard& ab, uint64_t nodes) noexcept {
+        return __builtin_expect((nodes & 1023ULL) == 0ULL && ab.stop != nullptr, 0)
+            ? abort_check_slow(ab)
+            : false;
+    }
+
     __attribute__((always_inline))
     inline bool tt_probe_fast(uint64_t key, TTData& out, bool single_thread) const noexcept {
         return single_thread ? tt_.probe_st(key, out) : tt_.probe(key, out);
@@ -3728,6 +3760,7 @@ private:
     }
 
     // E18-B: 2-Q NEON 1-ply shallow lookahead MO using 6-stage MidMoEval (NO_SELECTIVITY, no TT writes)
+    [[gnu::noinline]]
     int eval_1ply_mo_mid3(uint64_t cP, uint64_t cO, uint64_t c_moves, int child_ply,
                           int child_beta_cut,
                           const eval::EndgameMoEval::MoState3& child_st,
@@ -3779,6 +3812,62 @@ private:
         return best;
     }
 
+    [[gnu::noinline]]
+    int eval_d1_leaf_pass(uint64_t P, uint64_t O, int sq, uint64_t fl,
+                          uint64_t cP, uint64_t cO, int ply, int empties,
+                          bool stateless_only, const SearchConfig& cfg,
+                          Eval& eval, const detail::ThreadState& ts) noexcept {
+        const uint64_t back_moves = bb::get_moves(cO, cP);
+        if (back_moves == 0ULL) {
+            return final_disc_diff(cP, cO) * SCORE_UNIT;
+        }
+        eval::EvalOutput eo;
+        if (stateless_only) {
+            eo = eval.evaluate_stateless(cO, cP, ply + 1);
+        } else {
+            if constexpr (Eval::kIncremental) {
+                eval.make_move(P, O, sq, fl);
+                eval.make_pass();
+            }
+            eo = eval.evaluate_with_moves(cO, cP, ply + 1, back_moves);
+            if constexpr (Eval::kIncremental) {
+                eval.unmake_pass();
+                eval.unmake_move(P, O, sq, fl);
+            }
+        }
+        return -apply_corr(eo.score, cO, cP, ply + 1, empties - 1, MOVE_NONE, cfg, ts);
+    }
+
+    template <typename E = Eval>
+    [[gnu::noinline]]
+    int eval_d1_fg_record(const detail::pre_inv_state_t<E>& d1_st, int sq, uint64_t fl,
+                          uint64_t cP, uint64_t cO, int ply, int alpha, int fg_mode,
+                          bool use_fg, uint64_t c_moves, int empties,
+                          const SearchConfig& cfg, E& eval, detail::ThreadState& ts) noexcept {
+        if constexpr (detail::has_cascade_fg_v<E>) {
+            int16_t ys1 = 0, yg2 = 0, yfull = 0;
+            uint16_t sig = 0;
+            eval.evaluate_d1_child_components(d1_st, sq, fl, cP, cO, ply + 1, c_moves,
+                                              ys1, yg2, yfull, sig);
+            ts.fg_collector->template record_leaf<E>(
+                static_cast<uint8_t>(E::stage_for_ply(ply + 1)),
+                static_cast<uint8_t>(fg_mode),
+                static_cast<uint8_t>(empties - 1),
+                -alpha - 1, ys1, yg2, yfull, sig
+            );
+            const int raw_sc = use_fg
+                ? static_cast<int>(eval.evaluate_d1_child(d1_st, sq, fl, cP, cO, ply + 1,
+                                                          -alpha - 1, -alpha, fg_mode, true, c_moves,
+                                                          nullptr, nullptr, empties - 1).score)
+                : static_cast<int>(yfull);
+            return apply_corr(raw_sc, cP, cO, ply + 1, empties - 1, static_cast<uint8_t>(sq), cfg, ts);
+        } else {
+            (void)d1_st; (void)sq; (void)fl; (void)cP; (void)cO; (void)ply; (void)alpha;
+            (void)fg_mode; (void)use_fg; (void)c_moves; (void)empties; (void)cfg; (void)eval; (void)ts;
+            return 0;
+        }
+    }
+
     // E5-A: Dedicated zero-sort, pre-inverted 0-unmake depth==1 NWS hot path
     // Uses 1 TT probe/store per d=1 parent (prefetched by d=2 parent) + tt_m1/tt_m2 priority
     // + killer/countermove updates, keeping zero OrderedMove/sort and zero unmake_move.
@@ -3789,7 +3878,7 @@ private:
                        uint8_t mpc_probe_depth = 0,
                        const detail::pre_inv_state_t<Eval>* pre_d1_st = nullptr) noexcept {
         ++ts.nodes;
-        if (ts.abort.check(ts.nodes)) return SCORE_ABORT;
+        if (check_abort_fast(ts.abort, ts.nodes)) return SCORE_ABORT;
 
         const uint64_t moves = (pre_moves != ~0ULL) ? pre_moves : bb::get_moves(P, O);
         if (moves == 0ULL) {
@@ -3855,7 +3944,7 @@ private:
         uint8_t best_sq = MOVE_NONE;
         const bb::FlipContextHybrid fctx(P, O);
 
-        auto eval_one_move = [&](int sq) __attribute__((always_inline)) -> bool {
+        auto eval_one_move = [&](int sq) -> bool {
             const uint64_t fl = fctx.calc_flip_unchecked(sq);
             const uint64_t cP = O ^ fl;
             if (cP == 0ULL) {
@@ -3877,27 +3966,9 @@ private:
                     child_sc = apply_corr(eo.score, cP, cO, ply + 1, empties - 1, sq8, cfg, ts);
                 } else {
                     const uint64_t c_moves = bb::get_moves(cP, cO);
-                    if (c_moves == 0ULL) {
-                        const uint64_t back_moves = bb::get_moves(cO, cP);
-                        if (back_moves == 0ULL) {
-                            child_sc = final_disc_diff(cP, cO) * SCORE_UNIT;
-                        } else {
-                            eval::EvalOutput eo;
-                            if (pre_d1_st != nullptr) {
-                                eo = eval.evaluate_stateless(cO, cP, ply + 1);
-                            } else {
-                                if constexpr (Eval::kIncremental) {
-                                    eval.make_move(P, O, sq, fl);
-                                    eval.make_pass();
-                                }
-                                eo = eval.evaluate_with_moves(cO, cP, ply + 1, back_moves);
-                                if constexpr (Eval::kIncremental) {
-                                    eval.unmake_pass();
-                                    eval.unmake_move(P, O, sq, fl);
-                                }
-                            }
-                            child_sc = -apply_corr(eo.score, cO, cP, ply + 1, empties - 1, MOVE_NONE, cfg, ts);
-                        }
+                    if (__builtin_expect(c_moves == 0ULL, 0)) {
+                        child_sc = eval_d1_leaf_pass(P, O, sq, fl, cP, cO, ply, empties,
+                                                     pre_d1_st != nullptr, cfg, eval, ts);
                     } else {
                         const eval::EvalOutput eo = eval.evaluate_d1_child(
                             d1_st, sq, fl, cP, cO, ply + 1,
@@ -3908,47 +3979,15 @@ private:
                 }
             } else {
                 const uint64_t c_moves = bb::get_moves(cP, cO);
-                if (c_moves == 0ULL) {
-                    const uint64_t back_moves = bb::get_moves(cO, cP);
-                    if (back_moves == 0ULL) {
-                        child_sc = final_disc_diff(cP, cO) * SCORE_UNIT;
-                    } else {
-                        eval::EvalOutput eo;
-                        if (pre_d1_st != nullptr) {
-                            eo = eval.evaluate_stateless(cO, cP, ply + 1);
-                        } else {
-                            if constexpr (Eval::kIncremental) {
-                                eval.make_move(P, O, sq, fl);
-                                eval.make_pass();
-                            }
-                            eo = eval.evaluate_with_moves(cO, cP, ply + 1, back_moves);
-                            if constexpr (Eval::kIncremental) {
-                                eval.unmake_pass();
-                                eval.unmake_move(P, O, sq, fl);
-                            }
-                        }
-                        child_sc = -apply_corr(eo.score, cO, cP, ply + 1, empties - 1, MOVE_NONE, cfg, ts);
-                    }
+                if (__builtin_expect(c_moves == 0ULL, 0)) {
+                    child_sc = eval_d1_leaf_pass(P, O, sq, fl, cP, cO, ply, empties,
+                                                 pre_d1_st != nullptr, cfg, eval, ts);
                 } else {
                     if constexpr (detail::has_cascade_fg_v<Eval>) {
                         if (__builtin_expect(ts.fg_collector != nullptr, 0) &&
                             empties - 1 > 20 && std::abs(-alpha - 1) < SCORE_MAX) {
-                            int16_t ys1 = 0, yg2 = 0, yfull = 0;
-                            uint16_t sig = 0;
-                            eval.evaluate_d1_child_components(d1_st, sq, fl, cP, cO, ply + 1, c_moves,
-                                                              ys1, yg2, yfull, sig);
-                            ts.fg_collector->template record_leaf<Eval>(
-                                static_cast<uint8_t>(Eval::stage_for_ply(ply + 1)),
-                                static_cast<uint8_t>(fg_mode),
-                                static_cast<uint8_t>(empties - 1),
-                                -alpha - 1, ys1, yg2, yfull, sig
-                            );
-                            const int raw_sc = use_fg
-                                ? static_cast<int>(eval.evaluate_d1_child(d1_st, sq, fl, cP, cO, ply + 1,
-                                                                          -alpha - 1, -alpha, fg_mode, true, c_moves,
-                                                                          nullptr, nullptr, empties - 1).score)
-                                : static_cast<int>(yfull);
-                            child_sc = apply_corr(raw_sc, cP, cO, ply + 1, empties - 1, sq8, cfg, ts);
+                            child_sc = eval_d1_fg_record(d1_st, sq, fl, cP, cO, ply, alpha,
+                                                         fg_mode, use_fg, c_moves, empties, cfg, eval, ts);
                         } else {
                             const eval::EvalOutput eo = eval.evaluate_d1_child(
                                 d1_st, sq, fl, cP, cO, ply + 1,
@@ -3991,51 +4030,58 @@ private:
             return false;
         };
 
-        // 1. Try TT best moves first (exact order: tt_m1 -> tt_m2)
+        // 1. Try TT best moves first (when Eval uses TT at d=1), then pure-register bitmask tiers
         uint64_t rem = moves;
         bool cut = false;
-        if (tt_m1 < 64 && ((rem >> tt_m1) & 1ULL)) {
-            rem &= ~(1ULL << tt_m1);
-            cut = eval_one_move(static_cast<int>(tt_m1));
-        }
-        if (!cut && tt_m2 < 64 && ((rem >> tt_m2) & 1ULL)) {
-            rem &= ~(1ULL << tt_m2);
-            cut = eval_one_move(static_cast<int>(tt_m2));
+        if constexpr (detail::needs_leaf_moves_v<Eval>) {
+            if (tt_m1 < 64 && ((rem >> tt_m1) & 1ULL)) {
+                rem &= ~(1ULL << tt_m1);
+                cut = eval_one_move(static_cast<int>(tt_m1));
+            }
+            if (!cut && tt_m2 < 64 && ((rem >> tt_m2) & 1ULL)) {
+                rem &= ~(1ULL << tt_m2);
+                cut = eval_one_move(static_cast<int>(tt_m2));
+            }
         }
 
-        // 2. Remaining moves via pure-register bitmask tiers (no OrderedMove / no sort):
+        // 2. Remaining moves via single non-unrolled state loop:
         //    Corners -> Killer0/Countermove -> Normal -> Empty-corner X-squares
         if (!cut && rem != 0ULL) {
-            constexpr uint64_t kCorners = 0x8100000000000081ULL;
-            const uint64_t empty_c = (~(P | O)) & kCorners;
-            const uint64_t bad_x = ((empty_c & 0x0000000000000001ULL) << 9)
-                                 | ((empty_c & 0x0000000000000080ULL) << 7)
-                                 | ((empty_c & 0x0100000000000000ULL) >> 7)
-                                 | ((empty_c & 0x8000000000000000ULL) >> 9);
+            uint64_t cur_m = rem;
+            int tier = 4;
+            uint64_t m_kc = 0ULL, m_norm = 0ULL, m_badx = 0ULL;
+            if ((rem & (rem - 1ULL)) != 0ULL) {
+                constexpr uint64_t kCorners = 0x8100000000000081ULL;
+                const uint64_t empty_c = (~(P | O)) & kCorners;
+                const uint64_t bad_x = ((empty_c & 0x0000000000000001ULL) << 9)
+                                     | ((empty_c & 0x0000000000000080ULL) << 7)
+                                     | ((empty_c & 0x0100000000000000ULL) >> 7)
+                                     | ((empty_c & 0x8000000000000000ULL) >> 9);
 
-            const uint64_t m_corners = rem & kCorners;
-            uint64_t kc_bits = 0ULL;
-            if ((rem & (rem - 1)) != 0ULL) {
+                const uint64_t m_corners = rem & kCorners;
+                uint64_t kc_bits = 0ULL;
                 const uint8_t k0 = ts.killers[ply & 63][0];
                 const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
                 if (k0 < 64) kc_bits |= (1ULL << k0);
                 if (cm < 64) kc_bits |= (1ULL << cm);
+                m_kc   = (rem & ~kCorners) & kc_bits;
+                m_norm = rem & ~(kCorners | m_kc | bad_x);
+                m_badx = (rem & bad_x) & ~m_kc;
+                cur_m  = m_corners;
+                tier   = 0;
             }
-            const uint64_t m_kc   = (rem & ~kCorners) & kc_bits;
-            const uint64_t m_norm = rem & ~(kCorners | m_kc | bad_x);
-            const uint64_t m_badx = (rem & bad_x) & ~m_kc;
-
-            const std::array<uint64_t, 4> tier_masks = {m_corners, m_kc, m_norm, m_badx};
-            for (uint64_t m : tier_masks) {
-                while (m) {
-                    const int sq = bb::ctz(m);
-                    m &= (m - 1);
-                    if (eval_one_move(sq)) {
-                        cut = true;
-                        break;
-                    }
+            for (;;) {
+                if (cur_m == 0ULL) {
+                    if (++tier >= 4) break;
+                    cur_m = (tier == 1) ? m_kc : ((tier == 2) ? m_norm : m_badx);
+                    continue;
                 }
-                if (cut) break;
+                const int sq = bb::ctz(cur_m);
+                cur_m &= (cur_m - 1);
+                if (eval_one_move(sq)) {
+                    cut = true;
+                    break;
+                }
             }
         }
 
@@ -4048,27 +4094,173 @@ private:
         return best;
     }
 
+    [[gnu::noinline]]
+    bool d2_static_mpc_cut(uint64_t P, uint64_t O, uint64_t moves, int alpha, int beta,
+                           int ply, int empties, uint8_t prev_sq,
+                           const SearchConfig& cfg, const Eval& eval,
+                           const detail::ThreadState& ts,
+                           const detail::pre_inv_state_t<Eval>& d2_st,
+                           int& out_ret) const noexcept {
+        MpcEntry me{};
+        if (!mpc_->get_entry(ply, 2, me)) return false;
+        const float t_d2 = std::max(cfg.mpc_t_base + cfg.static_mpc_d2_t_offset, 1.30f);
+        int static_sc;
+        int s_margin;
+        if constexpr (!detail::needs_leaf_moves_v<Eval> && detail::has_d2_to_d1_v<Eval> &&
+                      detail::has_eval_score_from_d2_state_v<Eval>) {
+            s_margin = mpc_->calc_margin(me, t_d2, ply, empties, 0u, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+            if constexpr (Eval::kHasFastGate && detail::has_eval_score_from_d2_state_lazy_v<Eval>) {
+                if (cfg.fast_gate && ts.corr_hist == nullptr &&
+                    std::abs(me.a - 1.0f) < 1e-4f && std::abs(me.b) < 1e-4f) {
+                    const float fg_sig = mpc_->fast_gate_sigma(ply / 10);
+                    const int fg_margin = static_cast<int>(std::ceil(cfg.fast_gate_mult * fg_sig));
+                    static_sc = static_cast<int>(eval.eval_score_from_d2_state_lazy(
+                        ply, d2_st, alpha - s_margin, beta + s_margin, fg_margin));
+                } else {
+                    static_sc = static_cast<int>(eval.eval_score_from_d2_state(ply, d2_st));
+                }
+            } else {
+                static_sc = static_cast<int>(eval.eval_score_from_d2_state(ply, d2_st));
+            }
+            static_sc = apply_corr(static_sc, P, O, ply, empties, prev_sq, cfg, ts);
+        } else {
+            (void)d2_st;
+            const eval::EvalOutput seo = eval.evaluate_with_moves(P, O, ply, moves);
+            static_sc = apply_corr(static_cast<int>(seo.score), P, O, ply, empties, prev_sq, cfg, ts);
+            const uint16_t leaf_sig = Eval::kHasSigma ? seo.sigma : 0u;
+            s_margin = mpc_->calc_margin(me, t_d2, ply, empties, leaf_sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+        }
+        const int pred = MpcTable::predict_score(me, static_sc);
+        if (beta + s_margin <= SCORE_MAX && pred >= beta + s_margin) {
+            out_ret = beta;
+            return true;
+        }
+        if (alpha - s_margin >= -SCORE_MAX && pred <= alpha - s_margin) {
+            out_ret = alpha;
+            return true;
+        }
+        return false;
+    }
+
+    template <bool SingleThread>
+    [[gnu::noinline]]
+    bool d2_search_rest(uint64_t P, uint64_t O, uint64_t rem, int alpha, int ply, int empties,
+                        uint8_t mpc_lvl, uint8_t prev_sq, uint8_t mpc_probe_depth,
+                        const bb::FlipContextHybrid& fctx,
+                        const detail::pre_inv_state_t<Eval>& d2_st,
+                        const SearchConfig& cfg, Eval& eval, detail::ThreadState& ts,
+                        int& best, uint8_t& best_sq, bool& aborted) noexcept {
+        constexpr uint64_t kCorners = 0x8100000000000081ULL;
+        const uint64_t empty_c = (~(P | O)) & kCorners;
+        const uint64_t bad_x = ((empty_c & 0x0000000000000001ULL) << 9)
+                             | ((empty_c & 0x0000000000000080ULL) << 7)
+                             | ((empty_c & 0x0100000000000000ULL) >> 7)
+                             | ((empty_c & 0x8000000000000000ULL) >> 9);
+        struct D2Move {
+            uint64_t fl;
+            uint64_t c_moves;
+            int      ord;
+            uint8_t  sq;
+        };
+        D2Move d2_list[MAX_MOVES];
+        int d2_n = 0;
+        uint64_t m = rem;
+        while (m) {
+            const int sq = bb::ctz(m);
+            m &= (m - 1ULL);
+            const uint64_t fl = fctx.calc_flip_unchecked(sq);
+            const uint64_t cP = O ^ fl;
+            if (cP == 0ULL) {
+                best = SCORE_MAX;
+                best_sq = static_cast<uint8_t>(sq);
+                return true;
+            }
+            const uint64_t cO = P ^ fl ^ (1ULL << sq);
+            if constexpr (detail::needs_leaf_moves_v<Eval>) {
+                tt_.prefetch(hash_board(cP, cO));
+            }
+            const uint64_t c_moves = bb::get_moves(cP, cO);
+            const int opp_wmob = bb::popcount(c_moves) + bb::popcount_corners(c_moves);
+            int ord = -opp_wmob * 16;
+            if (((bad_x >> sq) & 1ULL) != 0ULL) ord -= 48;
+            d2_list[d2_n++] = D2Move{fl, c_moves, ord, static_cast<uint8_t>(sq)};
+        }
+        uint8_t d2_ord[MAX_MOVES];
+        for (int i = 0; i < d2_n; ++i) d2_ord[i] = static_cast<uint8_t>(i);
+        for (int i = 0; i < d2_n; ++i) {
+            int bi = i;
+            for (int j = i + 1; j < d2_n; ++j) {
+                if (d2_list[d2_ord[j]].ord > d2_list[d2_ord[bi]].ord) bi = j;
+            }
+            if (bi != i) std::swap(d2_ord[i], d2_ord[bi]);
+            const auto& dm = d2_list[d2_ord[i]];
+            const uint64_t cP = O ^ dm.fl;
+            const uint64_t cO = P ^ dm.fl ^ (1ULL << dm.sq);
+            int child_sc;
+            if constexpr (!detail::needs_leaf_moves_v<Eval> && detail::has_d2_to_d1_v<Eval>) {
+                if (__builtin_expect(dm.c_moves != 0ULL, 1)) {
+                    detail::pre_inv_state_t<Eval> child_d1_st{};
+                    eval.compute_d2_to_d1_state(d2_st, dm.sq, dm.fl, child_d1_st);
+                    child_sc = pvs_depth1_nws(
+                        cP, cO, -alpha - 1, ply + 1, empties - 1, mpc_lvl, cfg, eval, ts,
+                        dm.sq, dm.c_moves, mpc_probe_depth, &child_d1_st
+                    );
+                } else {
+                    if constexpr (Eval::kIncremental) eval.make_move(P, O, dm.sq, dm.fl);
+                    child_sc = pvs_depth1_nws(
+                        cP, cO, -alpha - 1, ply + 1, empties - 1, mpc_lvl, cfg, eval, ts,
+                        dm.sq, dm.c_moves, mpc_probe_depth
+                    );
+                    if constexpr (Eval::kIncremental) eval.unmake_move(P, O, dm.sq, dm.fl);
+                }
+            } else {
+                if constexpr (Eval::kIncremental) eval.make_move(P, O, dm.sq, dm.fl);
+                child_sc = pvs_depth1_nws(
+                    cP, cO, -alpha - 1, ply + 1, empties - 1, mpc_lvl, cfg, eval, ts,
+                    dm.sq, dm.c_moves, mpc_probe_depth
+                );
+                if constexpr (Eval::kIncremental) eval.unmake_move(P, O, dm.sq, dm.fl);
+            }
+            if (std::abs(child_sc) >= SCORE_ABORT) {
+                aborted = true;
+                return true;
+            }
+            const int sc = -child_sc;
+            if (sc > best) {
+                best = sc;
+                best_sq = dm.sq;
+                if (best > alpha) {
+                    ts.update_killer(ply, best_sq);
+                    ts.update_countermove(ply, prev_sq, best_sq);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     // Step 5: Dedicated zero-sort, TT-probe/store depth==2 NWS hot path.
     // Eliminates OrderedMove[36], move_order/sort, MPC/LMR checks, and uses zero-make d2->d1 chaining.
-    int pvs_depth2_nws(uint64_t P, uint64_t O, int alpha, int ply, int empties,
-                       uint8_t mpc_lvl, const SearchConfig& cfg, Eval& eval,
-                       detail::ThreadState& ts,
-                       uint8_t prev_sq = MOVE_NONE, uint64_t pre_moves = ~0ULL,
-                       uint8_t mpc_probe_depth = 0, uint64_t pre_key = 0ULL,
-                       bool tt_already_probed = false,
-                       uint8_t pre_tt_m1 = MOVE_NONE,
-                       uint8_t pre_tt_m2 = MOVE_NONE) noexcept {
+    template <bool SingleThread>
+    [[gnu::noinline]]
+    int pvs_depth2_nws_impl(uint64_t P, uint64_t O, int alpha, int ply, int empties,
+                            uint8_t mpc_lvl, const SearchConfig& cfg, Eval& eval,
+                            detail::ThreadState& ts,
+                            uint8_t prev_sq = MOVE_NONE, uint64_t pre_moves = ~0ULL,
+                            uint8_t mpc_probe_depth = 0, uint64_t pre_key = 0ULL,
+                            bool tt_already_probed = false,
+                            uint8_t pre_tt_m1 = MOVE_NONE,
+                            uint8_t pre_tt_m2 = MOVE_NONE) noexcept {
         ++ts.nodes;
-        if (ts.abort.check(ts.nodes)) return SCORE_ABORT;
+        if (check_abort_fast(ts.abort, ts.nodes)) return SCORE_ABORT;
 
-        const bool st = (cfg.num_threads <= 1);
         const int beta = alpha + 1;
         uint8_t tt_m1 = pre_tt_m1;
         uint8_t tt_m2 = pre_tt_m2;
         if (!tt_already_probed && pre_moves != 0ULL && cfg.d2_tt_probe) {
             const uint64_t key = (pre_key != 0ULL) ? pre_key : hash_board(P, O);
             TTData td{};
-            if (tt_probe_fast(key, td, st)) {
+            if (tt_probe_fast(key, td, SingleThread)) {
                 tt_m1 = td.best_move;
                 tt_m2 = td.second_move;
                 if (td.is_exact && td.mpc_level == 0 && td.depth >= empties) {
@@ -4086,14 +4278,15 @@ private:
         }
 
         const uint64_t moves = (pre_moves != ~0ULL) ? pre_moves : bb::get_moves(P, O);
-        if (moves == 0ULL) {
+        if (__builtin_expect(moves == 0ULL, 0)) {
             const uint64_t opp_moves = bb::get_moves(O, P);
             if (opp_moves == 0ULL) {
                 return final_disc_diff(P, O) * SCORE_UNIT;
             }
             if constexpr (Eval::kIncremental) eval.make_pass();
-            const int sc = pvs_depth2_nws(O, P, -alpha - 1, ply, empties, mpc_lvl, cfg, eval, ts,
-                                          MOVE_NONE, opp_moves, mpc_probe_depth);
+            const int sc = pvs_depth2_nws_impl<SingleThread>(
+                O, P, -alpha - 1, ply, empties, mpc_lvl, cfg, eval, ts,
+                MOVE_NONE, opp_moves, mpc_probe_depth);
             if constexpr (Eval::kIncremental) eval.unmake_pass();
             if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
             return -sc;
@@ -4104,44 +4297,12 @@ private:
             eval.prepare_d2_state(d2_st);
         }
 
-        if (cfg.static_mpc && cfg.mpc_enabled && mpc_ != nullptr && mpc_lvl > 0 &&
+        if (__builtin_expect(cfg.static_mpc, 0) && cfg.mpc_enabled && mpc_ != nullptr && mpc_lvl > 0 &&
             mpc_probe_depth == 0 && empties > 2 &&
             std::abs(alpha) < SCORE_MAX && std::abs(beta) < SCORE_MAX) {
-            MpcEntry me{};
-            if (mpc_->get_entry(ply, 2, me)) {
-                const float t_d2 = std::max(cfg.mpc_t_base + cfg.static_mpc_d2_t_offset, 1.30f);
-                int static_sc;
-                int s_margin;
-                if constexpr (!detail::needs_leaf_moves_v<Eval> && detail::has_d2_to_d1_v<Eval> &&
-                              detail::has_eval_score_from_d2_state_v<Eval>) {
-                    s_margin = mpc_->calc_margin(me, t_d2, ply, empties, 0u, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
-                    if constexpr (Eval::kHasFastGate && detail::has_eval_score_from_d2_state_lazy_v<Eval>) {
-                        if (cfg.fast_gate && ts.corr_hist == nullptr &&
-                            std::abs(me.a - 1.0f) < 1e-4f && std::abs(me.b) < 1e-4f) {
-                            const float fg_sig = mpc_->fast_gate_sigma(ply / 10);
-                            const int fg_margin = static_cast<int>(std::ceil(cfg.fast_gate_mult * fg_sig));
-                            static_sc = static_cast<int>(eval.eval_score_from_d2_state_lazy(
-                                ply, d2_st, alpha - s_margin, beta + s_margin, fg_margin));
-                        } else {
-                            static_sc = static_cast<int>(eval.eval_score_from_d2_state(ply, d2_st));
-                        }
-                    } else {
-                        static_sc = static_cast<int>(eval.eval_score_from_d2_state(ply, d2_st));
-                    }
-                    static_sc = apply_corr(static_sc, P, O, ply, empties, prev_sq, cfg, ts);
-                } else {
-                    const eval::EvalOutput seo = eval.evaluate_with_moves(P, O, ply, moves);
-                    static_sc = apply_corr(static_cast<int>(seo.score), P, O, ply, empties, prev_sq, cfg, ts);
-                    const uint16_t leaf_sig = Eval::kHasSigma ? seo.sigma : 0u;
-                    s_margin = mpc_->calc_margin(me, t_d2, ply, empties, leaf_sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
-                }
-                const int pred = MpcTable::predict_score(me, static_sc);
-                if (beta + s_margin <= SCORE_MAX && pred >= beta + s_margin) {
-                    return beta;
-                }
-                if (alpha - s_margin >= -SCORE_MAX && pred <= alpha - s_margin) {
-                    return alpha;
-                }
+            int sm_ret = 0;
+            if (d2_static_mpc_cut(P, O, moves, alpha, beta, ply, empties, prev_sq, cfg, eval, ts, d2_st, sm_ret)) {
+                return sm_ret;
             }
         }
 
@@ -4150,10 +4311,10 @@ private:
         bool aborted = false;
         const bb::FlipContextHybrid fctx(P, O);
 
-        auto search_child_d1 = [&](int sq, uint64_t fl, uint64_t cP, uint64_t cO, uint64_t c_moves) __attribute__((always_inline)) -> bool {
+        auto search_child_d1 = [&](int sq, uint64_t fl, uint64_t cP, uint64_t cO, uint64_t c_moves) -> bool {
             int child_sc;
             if constexpr (!detail::needs_leaf_moves_v<Eval> && detail::has_d2_to_d1_v<Eval>) {
-                if (c_moves != 0ULL) {
+                if (__builtin_expect(c_moves != 0ULL, 1)) {
                     detail::pre_inv_state_t<Eval> child_d1_st{};
                     eval.compute_d2_to_d1_state(d2_st, sq, fl, child_d1_st);
                     child_sc = pvs_depth1_nws(
@@ -4194,153 +4355,305 @@ private:
             return false;
         };
 
-        auto search_one_move = [&](int sq) __attribute__((always_inline)) -> bool {
+        uint64_t rem = moves;
+        bool cut = false;
+        constexpr uint64_t kCorners = 0x8100000000000081ULL;
+        const uint8_t k0 = ts.killers[ply & 63][0];
+        const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
+        int phase = 0;
+        uint64_t cur_mask = 0ULL;
+        for (;;) {
+            int sq;
+            if (cur_mask != 0ULL) {
+                sq = bb::ctz(cur_mask);
+                cur_mask &= (cur_mask - 1ULL);
+            } else if (phase == 0) {
+                ++phase;
+                if (tt_m1 < 64 && ((rem >> tt_m1) & 1ULL)) { rem &= ~(1ULL << tt_m1); sq = tt_m1; }
+                else continue;
+            } else if (phase == 1) {
+                ++phase;
+                if (tt_m2 < 64 && ((rem >> tt_m2) & 1ULL)) { rem &= ~(1ULL << tt_m2); sq = tt_m2; }
+                else continue;
+            } else if (phase == 2) {
+                ++phase;
+                cur_mask = rem & kCorners;
+                rem &= ~cur_mask;
+                continue;
+            } else if (phase == 3) {
+                ++phase;
+                if (k0 < 64 && ((rem >> k0) & 1ULL)) { rem &= ~(1ULL << k0); sq = k0; }
+                else continue;
+            } else if (phase == 4) {
+                ++phase;
+                if (cm < 64 && ((rem >> cm) & 1ULL)) { rem &= ~(1ULL << cm); sq = cm; }
+                else continue;
+            } else if (phase == 5) {
+                ++phase;
+                const uint64_t r1 = rem & (rem - 1ULL);
+                const uint64_t r2 = r1 & (r1 - 1ULL);
+                const uint64_t r3 = r2 & (r2 - 1ULL);
+                if (r3 == 0ULL && rem != 0ULL) { cur_mask = rem; rem = 0ULL; continue; }
+                break;
+            } else {
+                break;
+            }
             const uint64_t fl = fctx.calc_flip_unchecked(sq);
             const uint64_t cP = O ^ fl;
             if (cP == 0ULL) {
                 best = SCORE_MAX;
                 best_sq = static_cast<uint8_t>(sq);
-                return true;
+                cut = true;
+                break;
             }
             const uint64_t cO = P ^ fl ^ (1ULL << sq);
             if constexpr (detail::needs_leaf_moves_v<Eval>) {
                 tt_.prefetch(hash_board(cP, cO));
             }
             const uint64_t c_moves = bb::get_moves(cP, cO);
-            return search_child_d1(sq, fl, cP, cO, c_moves);
-        };
-
-        uint64_t rem = moves;
-        bool cut = false;
-        if (tt_m1 < 64 && ((rem >> tt_m1) & 1ULL)) {
-            rem &= ~(1ULL << tt_m1);
-            cut = search_one_move(static_cast<int>(tt_m1));
-        }
-        if (!cut && tt_m2 < 64 && ((rem >> tt_m2) & 1ULL)) {
-            rem &= ~(1ULL << tt_m2);
-            cut = search_one_move(static_cast<int>(tt_m2));
+            if (search_child_d1(sq, fl, cP, cO, c_moves)) {
+                cut = true;
+                break;
+            }
         }
 
         if (!cut && rem != 0ULL) {
-            constexpr uint64_t kCorners = 0x8100000000000081ULL;
-            uint64_t m_corners = rem & kCorners;
-            if (m_corners != 0ULL) {
-                rem &= ~m_corners;
-                while (m_corners) {
-                    const int sq = bb::ctz(m_corners);
-                    m_corners &= (m_corners - 1ULL);
-                    if (search_one_move(sq)) {
-                        cut = true;
-                        break;
-                    }
-                }
-            }
-            const uint8_t k0 = ts.killers[ply & 63][0];
-            const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
-            if (!cut && k0 < 64 && ((rem >> k0) & 1ULL)) {
-                rem &= ~(1ULL << k0);
-                cut = search_one_move(static_cast<int>(k0));
-            }
-            if (!cut && cm < 64 && ((rem >> cm) & 1ULL)) {
-                rem &= ~(1ULL << cm);
-                cut = search_one_move(static_cast<int>(cm));
-            }
-            if (!cut && rem != 0ULL) {
-                const uint64_t r1 = rem & (rem - 1ULL);
-                const uint64_t r2 = r1 & (r1 - 1ULL);
-                const uint64_t r3 = r2 & (r2 - 1ULL);
-                if (r3 == 0ULL) {
-                    while (rem) {
-                        const int sq = bb::ctz(rem);
-                        rem &= (rem - 1ULL);
-                        if (search_one_move(sq)) {
-                            cut = true;
-                            break;
-                        }
-                    }
-                } else {
-                    const uint64_t empty_c = (~(P | O)) & kCorners;
-                    const uint64_t bad_x = ((empty_c & 0x0000000000000001ULL) << 9)
-                                         | ((empty_c & 0x0000000000000080ULL) << 7)
-                                         | ((empty_c & 0x0100000000000000ULL) >> 7)
-                                         | ((empty_c & 0x8000000000000000ULL) >> 9);
-                    struct D2Move {
-                        uint64_t fl;
-                        uint64_t cP;
-                        uint64_t cO;
-                        uint64_t c_moves;
-                        int      ord;
-                        uint8_t  sq;
-                    };
-                    D2Move d2_list[MAX_MOVES];
-                    int d2_n = 0;
-                    uint64_t m = rem;
-                    while (m) {
-                        const int sq = bb::ctz(m);
-                        m &= (m - 1ULL);
-                        const uint64_t fl = fctx.calc_flip_unchecked(sq);
-                        const uint64_t cP = O ^ fl;
-                        if (cP == 0ULL) {
-                            best = SCORE_MAX;
-                            best_sq = static_cast<uint8_t>(sq);
-                            cut = true;
-                            break;
-                        }
-                        const uint64_t cO = P ^ fl ^ (1ULL << sq);
-                        if constexpr (detail::needs_leaf_moves_v<Eval>) {
-                            tt_.prefetch(hash_board(cP, cO));
-                        }
-                        const uint64_t c_moves = bb::get_moves(cP, cO);
-                        const int opp_wmob = bb::popcount(c_moves) + bb::popcount_corners(c_moves);
-                        int ord = -opp_wmob * 16;
-                        if (((bad_x >> sq) & 1ULL) != 0ULL) ord -= 48;
-                        d2_list[d2_n++] = D2Move{fl, cP, cO, c_moves, ord, static_cast<uint8_t>(sq)};
-                    }
-                    if (!cut) {
-                        uint8_t d2_ord[MAX_MOVES];
-                        for (int i = 0; i < d2_n; ++i) d2_ord[i] = static_cast<uint8_t>(i);
-                        for (int i = 0; i < d2_n; ++i) {
-                            int bi = i;
-                            for (int j = i + 1; j < d2_n; ++j) {
-                                if (d2_list[d2_ord[j]].ord > d2_list[d2_ord[bi]].ord) bi = j;
-                            }
-                            if (bi != i) std::swap(d2_ord[i], d2_ord[bi]);
-                            const auto& dm = d2_list[d2_ord[i]];
-                            if (search_child_d1(dm.sq, dm.fl, dm.cP, dm.cO, dm.c_moves)) {
-                                cut = true;
-                                break;
-                            }
-                        }
-                    }
-                }
+            if (d2_search_rest<SingleThread>(P, O, rem, alpha, ply, empties, mpc_lvl, prev_sq,
+                                             mpc_probe_depth, fctx, d2_st, cfg, eval, ts,
+                                             best, best_sq, aborted)) {
+                cut = true;
             }
         }
         if (aborted) return SCORE_ABORT;
         return best;
     }
 
-    // E37-C: Flat specialized depth==3 non-PV NWS midgame search (0-bit identical to pvs() depth==3)
-    int pvs_depth3_nws(uint64_t P, uint64_t O, int alpha, int ply, int empties,
+    int pvs_depth2_nws(uint64_t P, uint64_t O, int alpha, int ply, int empties,
                        uint8_t mpc_lvl, const SearchConfig& cfg, Eval& eval,
                        detail::ThreadState& ts,
                        uint8_t prev_sq = MOVE_NONE, uint64_t pre_moves = ~0ULL,
-                       uint8_t mpc_probe_depth = 0, float mpc_t_override = 0.0f,
-                       uint64_t pre_key = 0ULL, bool cut_node = false) noexcept {
+                       uint8_t mpc_probe_depth = 0, uint64_t pre_key = 0ULL,
+                       bool tt_already_probed = false,
+                       uint8_t pre_tt_m1 = MOVE_NONE,
+                       uint8_t pre_tt_m2 = MOVE_NONE) noexcept {
+        return (cfg.num_threads <= 1)
+            ? pvs_depth2_nws_impl<true>(P, O, alpha, ply, empties, mpc_lvl, cfg, eval, ts,
+                                          prev_sq, pre_moves, mpc_probe_depth, pre_key,
+                                          tt_already_probed, pre_tt_m1, pre_tt_m2)
+            : pvs_depth2_nws_impl<false>(P, O, alpha, ply, empties, mpc_lvl, cfg, eval, ts,
+                                           prev_sq, pre_moves, mpc_probe_depth, pre_key,
+                                           tt_already_probed, pre_tt_m1, pre_tt_m2);
+    }
+
+    template <bool SingleThread>
+    [[gnu::noinline]]
+    bool d3_try_mid_mpc(uint64_t P, uint64_t O, uint64_t moves, uint64_t key,
+                        int alpha, int beta, int ply, int empties,
+                        uint8_t mpc_lvl, uint8_t mpc_probe_depth, float mpc_t_override,
+                        bool cut_node, const SearchConfig& cfg, Eval& eval,
+                        detail::ThreadState& ts, uint8_t& tt_m1, uint8_t& tt_m1_depth,
+                        int& out_ret) noexcept {
+        MpcEntry me{};
+        if (!mpc_->get_entry(ply, 3, me)) return false;
+        constexpr int ds = 1;
+        const uint8_t base_mid_lvl = resolve_midgame_mpc_level(cfg);
+        float cur_mid_t = (mpc_lvl < base_mid_lvl)
+            ? std::max(cfg.mpc_t_base, MpcTable::selectivity_t(mpc_lvl))
+            : cfg.mpc_t_base;
+        if (mpc_t_override > 0.0f) {
+            cur_mid_t = std::max(cur_mid_t, mpc_t_override);
+        }
+        cur_mid_t += cfg.mid_mpc_d3_t_offset;
+
+        const float s_0_to_ds = mpc_->mid_sigma_units(ply, ds, 0);
+        const int gate_pad = static_cast<int>(std::ceil(cfg.mid_mpc_gate_k * s_0_to_ds));
+        bool pass_stage1 = true;
+        const bool ua_active = cfg.use_ua_mpc && (cfg.ua_mpc_strength > 0.0f) && mpc_->has_ua(false);
+        const bool asym_mid_mpc = cfg.cut_asym_mpc && (mpc_probe_depth == 0) && (cfg.cut_mpc_t_delta > 0.0f);
+        const float t_mid_beta = asym_mid_mpc
+            ? (cut_node ? std::max(0.35f, cur_mid_t - cfg.cut_mpc_t_delta) : cur_mid_t)
+            : cur_mid_t;
+        const float t_mid_alpha = asym_mid_mpc
+            ? (cur_mid_t + cfg.cut_mpc_t_delta)
+            : cur_mid_t;
+        int margin = 0;
+        int margin_beta = 0;
+        int margin_alpha = 0;
+        auto compute_margins = [&](uint16_t sig) noexcept {
+            if (!asym_mid_mpc) {
+                margin = mpc_->calc_margin(me, cur_mid_t, ply, empties, sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                margin_beta = margin;
+                margin_alpha = margin;
+            } else {
+                margin_beta  = mpc_->calc_margin(me, t_mid_beta,  ply, empties, sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                margin_alpha = mpc_->calc_margin(me, t_mid_alpha, ply, empties, sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                margin = std::min(margin_beta, margin_alpha);
+            }
+        };
+        auto check_stage1_ua = [&](int eval_sc1, int base_margin) noexcept -> bool {
+            const int min_m = static_cast<int>(std::floor(static_cast<float>(base_margin) * mpc_->ua_min_scale(false)));
+            return (eval_sc1 >= beta)
+                ? ((beta + min_m <= SCORE_MAX) && (eval_sc1 >= beta + min_m - gate_pad))
+                : ((alpha - min_m >= -SCORE_MAX) && (eval_sc1 <= alpha - min_m + gate_pad));
+        };
+
+        eval::EvalOutput static_eo{0, 0};
+        uint16_t leaf_sig_used = 0u;
+        if constexpr (Eval::kHasSigma && detail::has_eval_score_only_v<Eval> && detail::has_eval_sigma_only_v<Eval>) {
+            const int16_t sc_only = eval.evaluate_score_only(ply);
+            static_eo = eval::EvalOutput{sc_only, 0u};
+            if (!eval.use_sigma()) {
+                leaf_sig_used = 0u;
+                compute_margins(0u);
+                if (ua_active && !check_stage1_ua(static_cast<int>(sc_only), margin)) {
+                    pass_stage1 = false;
+                }
+            } else {
+                const int eval_sc1 = static_cast<int>(sc_only);
+                const float t_mid_min = asym_mid_mpc ? std::min(t_mid_beta, t_mid_alpha) : cur_mid_t;
+                int min_margin = mpc_->calc_margin(me, t_mid_min, ply, empties, 1u, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                if (ua_active) {
+                    min_margin = static_cast<int>(std::floor(static_cast<float>(min_margin) * mpc_->ua_min_scale(false)));
+                }
+                const bool may_probe = (eval_sc1 >= beta)
+                    ? ((beta + min_margin <= SCORE_MAX) && (eval_sc1 >= beta + min_margin - gate_pad))
+                    : ((alpha - min_margin >= -SCORE_MAX) && (eval_sc1 <= alpha - min_margin + gate_pad));
+                if (!may_probe) {
+                    pass_stage1 = false;
+                } else {
+                    leaf_sig_used = eval.evaluate_sigma_only(ply);
+                    static_eo.sigma = leaf_sig_used;
+                    compute_margins(leaf_sig_used);
+                }
+            }
+        } else {
+            static_eo = eval.evaluate_with_moves(P, O, ply, moves);
+            leaf_sig_used = Eval::kHasSigma ? static_eo.sigma : 0u;
+            compute_margins(leaf_sig_used);
+            if (ua_active && !check_stage1_ua(static_cast<int>(static_eo.score), margin)) {
+                pass_stage1 = false;
+            }
+        }
+
+        if (!pass_stage1) return false;
+
+        if (ua_active) {
+            const float ua_min = mpc_->ua_min_scale(false);
+            const int eval_sc_chk = static_cast<int>(static_eo.score);
+            const int m_chk = static_cast<int>(std::floor(
+                static_cast<float>((eval_sc_chk >= beta) ? margin_beta : margin_alpha) * ua_min));
+            const bool can_cut = (eval_sc_chk >= beta)
+                ? ((beta + m_chk <= SCORE_MAX) && (eval_sc_chk >= beta + m_chk - gate_pad))
+                : ((alpha - m_chk >= -SCORE_MAX) && (eval_sc_chk <= alpha - m_chk + gate_pad));
+            if (!can_cut) return false;
+
+            const float ua_scale_used = mpc_->calc_ua_scale(
+                false, P, O,
+                bb::popcount(moves), bb::popcount(bb::get_moves(O, P)),
+                empties, static_eo.score, cfg.ua_mpc_strength);
+            margin_beta  = static_cast<int>(std::ceil(static_cast<float>(margin_beta)  * ua_scale_used));
+            margin_alpha = static_cast<int>(std::ceil(static_cast<float>(margin_alpha) * ua_scale_used));
+            margin = std::min(margin_beta, margin_alpha);
+        }
+
+        const uint8_t next_probe_depth = static_cast<uint8_t>(mpc_probe_depth + 1);
+        int mpc_ret = 0;
+        bool mpc_done = false;
+        const int eval_sc = static_cast<int>(static_eo.score);
+        bool mpc_probed = false;
+
+        if (eval_sc >= beta) {
+            const int bound_b = beta + margin_beta;
+            if (bound_b <= SCORE_MAX && eval_sc >= bound_b - gate_pad) {
+                const int t_b = (me.a == 1.0f && me.b == 0.0f)
+                    ? bound_b
+                    : static_cast<int>(std::ceil((static_cast<float>(bound_b) - me.b) * me.inv_a));
+                if (t_b <= SCORE_MAX) {
+                    mpc_probed = true;
+                    const int probe_b = std::clamp(t_b, -SCORE_MAX + 1, SCORE_MAX);
+                    const int sc = pvs_depth1_nws(P, O, probe_b - 1, ply, empties, 0, cfg, eval, ts,
+                                                  MOVE_NONE, moves, next_probe_depth);
+                    if (std::abs(sc) >= SCORE_ABORT) {
+                        mpc_ret = SCORE_ABORT;
+                        mpc_done = true;
+                    } else if (sc >= probe_b && MpcTable::predict_score(me, sc) >= bound_b) {
+                        mpc_ret = beta;
+                        mpc_done = true;
+                    }
+                }
+            }
+        } else {
+            const int bound_a = alpha - margin_alpha;
+            if (bound_a >= -SCORE_MAX && eval_sc <= bound_a + gate_pad) {
+                const int t_a = (me.a == 1.0f && me.b == 0.0f)
+                    ? bound_a
+                    : static_cast<int>(std::floor((static_cast<float>(bound_a) - me.b) * me.inv_a));
+                if (t_a >= -SCORE_MAX) {
+                    mpc_probed = true;
+                    const int probe_a = std::clamp(t_a, -SCORE_MAX, SCORE_MAX - 1);
+                    const int sc = pvs_depth1_nws(P, O, probe_a, ply, empties, 0, cfg, eval, ts,
+                                                  MOVE_NONE, moves, next_probe_depth);
+                    if (std::abs(sc) >= SCORE_ABORT) {
+                        mpc_ret = SCORE_ABORT;
+                        mpc_done = true;
+                    } else if (sc <= probe_a && MpcTable::predict_score(me, sc) <= bound_a) {
+                        mpc_ret = alpha;
+                        mpc_done = true;
+                    }
+                }
+            }
+        }
+
+        if (mpc_done) {
+            if (std::abs(mpc_ret) < SCORE_ABORT && cfg.mpc_tt_store && mpc_probe_depth == 0 && mpc_lvl > 0) {
+                const int16_t lo = (mpc_ret >= beta)
+                    ? static_cast<int16_t>(std::clamp(beta, -SCORE_MAX, SCORE_MAX))
+                    : static_cast<int16_t>(-SCORE_INF);
+                const int16_t hi = (mpc_ret >= beta)
+                    ? static_cast<int16_t>(SCORE_INF)
+                    : static_cast<int16_t>(std::clamp(alpha, -SCORE_MAX, SCORE_MAX));
+                tt_store_fast(key, 3u, false, mpc_lvl, lo, hi, MOVE_NONE, gen_, SingleThread, 0);
+            }
+            out_ret = mpc_ret;
+            return true;
+        }
+        if (mpc_probed && (tt_m1 == MOVE_NONE || tt_m1_depth < 1u)) {
+            TTData ptd{};
+            if (tt_probe_fast(key, ptd, SingleThread) && ptd.best_move < 64 && ((moves >> ptd.best_move) & 1ULL)) {
+                tt_m1 = ptd.best_move;
+                tt_m1_depth = ptd.is_exact ? 63u : ptd.depth;
+            }
+        }
+        return false;
+    }
+
+    // E37-C: Flat specialized depth==3 non-PV NWS midgame search (0-bit identical to pvs() depth==3)
+    template <bool SingleThread>
+    [[gnu::noinline]]
+    int pvs_depth3_nws_impl(uint64_t P, uint64_t O, int alpha, int ply, int empties,
+                            uint8_t mpc_lvl, const SearchConfig& cfg, Eval& eval,
+                            detail::ThreadState& ts,
+                            uint8_t prev_sq = MOVE_NONE, uint64_t pre_moves = ~0ULL,
+                            uint8_t mpc_probe_depth = 0, float mpc_t_override = 0.0f,
+                            uint64_t pre_key = 0ULL, bool cut_node = false,
+                            bool tt_already_probed = false,
+                            uint8_t pre_tt_m1 = MOVE_NONE,
+                            uint8_t pre_tt_m2 = MOVE_NONE,
+                            uint8_t pre_tt_m1_depth = 0) noexcept {
         const uint64_t nodes_before = ts.nodes;
         ++ts.nodes;
-        if (ts.abort.check(ts.nodes)) return SCORE_ABORT;
+        if (check_abort_fast(ts.abort, ts.nodes)) return SCORE_ABORT;
 
-        const bool st = (cfg.num_threads <= 1);
         const int beta = alpha + 1;
         const uint64_t key = (pre_key != 0ULL) ? pre_key : hash_board(P, O);
 
-        uint8_t tt_m1 = MOVE_NONE;
-        uint8_t tt_m2 = MOVE_NONE;
-        uint8_t tt_m1_depth = 0;
+        uint8_t tt_m1 = pre_tt_m1;
+        uint8_t tt_m2 = pre_tt_m2;
+        uint8_t tt_m1_depth = pre_tt_m1_depth;
 
-        if (pre_moves != 0ULL) {
+        if (!tt_already_probed && pre_moves != 0ULL) {
             TTData td{};
-            if (tt_probe_fast(key, td, st)) {
+            if (tt_probe_fast(key, td, SingleThread)) {
                 tt_m1 = td.best_move;
                 tt_m2 = td.second_move;
                 if (tt_m1 < 64) {
@@ -4361,7 +4674,7 @@ private:
         }
 
         uint64_t moves = (pre_moves != ~0ULL) ? pre_moves : bb::get_moves(P, O);
-        if (moves == 0ULL) {
+        if (__builtin_expect(moves == 0ULL, 0)) {
             const uint64_t opp_moves = bb::get_moves(O, P);
             if (opp_moves == 0ULL) {
                 return final_disc_diff(P, O) * SCORE_UNIT;
@@ -4369,198 +4682,24 @@ private:
             if constexpr (Eval::kIncremental) {
                 eval.make_pass();
             }
-            const int sc = pvs_depth3_nws(O, P, -beta, ply, empties, mpc_lvl, cfg, eval, ts,
-                                          MOVE_NONE, opp_moves, mpc_probe_depth, mpc_t_override, 0ULL, !cut_node);
+            const int sc = pvs_depth3_nws_impl<SingleThread>(
+                O, P, -beta, ply, empties, mpc_lvl, cfg, eval, ts,
+                MOVE_NONE, opp_moves, mpc_probe_depth, mpc_t_override, 0ULL, !cut_node);
             if constexpr (Eval::kIncremental) {
                 eval.unmake_pass();
             }
             if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
             return -sc;
         }
-        const uint64_t all_moves = moves;
 
         // Midgame d=3 -> ds=1 MPC (0-bit identical to pvs() depth==3)
         if (cfg.mid_mpc_d3 && mpc_lvl > 0 && cfg.mpc_enabled && mpc_ != nullptr &&
             std::abs(alpha) < SCORE_MAX && std::abs(beta) < SCORE_MAX) {
-            MpcEntry me{};
-            if (mpc_->get_entry(ply, 3, me)) {
-                constexpr int ds = 1;
-                const uint8_t base_mid_lvl = resolve_midgame_mpc_level(cfg);
-                float cur_mid_t = (mpc_lvl < base_mid_lvl)
-                    ? std::max(cfg.mpc_t_base, MpcTable::selectivity_t(mpc_lvl))
-                    : cfg.mpc_t_base;
-                if (mpc_t_override > 0.0f) {
-                    cur_mid_t = std::max(cur_mid_t, mpc_t_override);
-                }
-                cur_mid_t += cfg.mid_mpc_d3_t_offset;
-
-                const float s_0_to_ds = mpc_->mid_sigma_units(ply, ds, 0);
-                const int gate_pad = static_cast<int>(std::ceil(cfg.mid_mpc_gate_k * s_0_to_ds));
-                bool pass_stage1 = true;
-                const bool ua_active = cfg.use_ua_mpc && (cfg.ua_mpc_strength > 0.0f) && mpc_->has_ua(false);
-                const bool asym_mid_mpc = cfg.cut_asym_mpc && (mpc_probe_depth == 0) && (cfg.cut_mpc_t_delta > 0.0f);
-                const float t_mid_beta = asym_mid_mpc
-                    ? (cut_node ? std::max(0.35f, cur_mid_t - cfg.cut_mpc_t_delta) : cur_mid_t)
-                    : cur_mid_t;
-                const float t_mid_alpha = asym_mid_mpc
-                    ? (cur_mid_t + cfg.cut_mpc_t_delta)
-                    : cur_mid_t;
-                int margin = 0;
-                int margin_beta = 0;
-                int margin_alpha = 0;
-                auto compute_margins = [&](uint16_t sig) noexcept {
-                    if (!asym_mid_mpc) {
-                        margin = mpc_->calc_margin(me, cur_mid_t, ply, empties, sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
-                        margin_beta = margin;
-                        margin_alpha = margin;
-                    } else {
-                        margin_beta  = mpc_->calc_margin(me, t_mid_beta,  ply, empties, sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
-                        margin_alpha = mpc_->calc_margin(me, t_mid_alpha, ply, empties, sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
-                        margin = std::min(margin_beta, margin_alpha);
-                    }
-                };
-                auto check_stage1_ua = [&](int eval_sc1, int base_margin) noexcept -> bool {
-                    const int min_m = static_cast<int>(std::floor(static_cast<float>(base_margin) * mpc_->ua_min_scale(false)));
-                    return (eval_sc1 >= beta)
-                        ? ((beta + min_m <= SCORE_MAX) && (eval_sc1 >= beta + min_m - gate_pad))
-                        : ((alpha - min_m >= -SCORE_MAX) && (eval_sc1 <= alpha - min_m + gate_pad));
-                };
-
-                eval::EvalOutput static_eo{0, 0};
-                uint16_t leaf_sig_used = 0u;
-                if constexpr (Eval::kHasSigma && detail::has_eval_score_only_v<Eval> && detail::has_eval_sigma_only_v<Eval>) {
-                    const int16_t sc_only = eval.evaluate_score_only(ply);
-                    static_eo = eval::EvalOutput{sc_only, 0u};
-                    if (!eval.use_sigma()) {
-                        leaf_sig_used = 0u;
-                        compute_margins(0u);
-                        if (ua_active && !check_stage1_ua(static_cast<int>(sc_only), margin)) {
-                            pass_stage1 = false;
-                        }
-                    } else {
-                        const int eval_sc1 = static_cast<int>(sc_only);
-                        const float t_mid_min = asym_mid_mpc ? std::min(t_mid_beta, t_mid_alpha) : cur_mid_t;
-                        int min_margin = mpc_->calc_margin(me, t_mid_min, ply, empties, 1u, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
-                        if (ua_active) {
-                            min_margin = static_cast<int>(std::floor(static_cast<float>(min_margin) * mpc_->ua_min_scale(false)));
-                        }
-                        const bool may_probe = (eval_sc1 >= beta)
-                            ? ((beta + min_margin <= SCORE_MAX) && (eval_sc1 >= beta + min_margin - gate_pad))
-                            : ((alpha - min_margin >= -SCORE_MAX) && (eval_sc1 <= alpha - min_margin + gate_pad));
-                        if (!may_probe) {
-                            pass_stage1 = false;
-                        } else {
-                            leaf_sig_used = eval.evaluate_sigma_only(ply);
-                            static_eo.sigma = leaf_sig_used;
-                            compute_margins(leaf_sig_used);
-                        }
-                    }
-                } else {
-                    static_eo = eval.evaluate_with_moves(P, O, ply, moves);
-                    leaf_sig_used = Eval::kHasSigma ? static_eo.sigma : 0u;
-                    compute_margins(leaf_sig_used);
-                    if (ua_active && !check_stage1_ua(static_cast<int>(static_eo.score), margin)) {
-                        pass_stage1 = false;
-                    }
-                }
-
-                if (pass_stage1) {
-                    if (ua_active) {
-                        const float ua_scale_used = mpc_->calc_ua_scale(
-                            false, P, O,
-                            bb::popcount(all_moves), bb::popcount(bb::get_moves(O, P)),
-                            empties, static_eo.score, cfg.ua_mpc_strength);
-                        margin_beta  = static_cast<int>(std::ceil(static_cast<float>(margin_beta)  * ua_scale_used));
-                        margin_alpha = static_cast<int>(std::ceil(static_cast<float>(margin_alpha) * ua_scale_used));
-                        margin = std::min(margin_beta, margin_alpha);
-                    }
-
-                    const uint8_t next_probe_depth = static_cast<uint8_t>(mpc_probe_depth + 1);
-                    int mpc_ret = 0;
-                    bool mpc_done = false;
-
-                    auto try_beta_probe = [&]() -> bool {
-                        const int bound_b = beta + margin_beta;
-                        if (bound_b > SCORE_MAX) return false;
-                        const int t_b = (me.a == 1.0f && me.b == 0.0f)
-                            ? bound_b
-                            : static_cast<int>(std::ceil((static_cast<float>(bound_b) - me.b) * me.inv_a));
-                        if (t_b > SCORE_MAX) return false;
-                        const int probe_b = std::clamp(t_b, -SCORE_MAX + 1, SCORE_MAX);
-                        const int sc = pvs_depth1_nws(P, O, probe_b - 1, ply, empties, 0, cfg, eval, ts,
-                                                      MOVE_NONE, moves, next_probe_depth);
-                        if (std::abs(sc) >= SCORE_ABORT) {
-                            mpc_ret = SCORE_ABORT;
-                            mpc_done = true;
-                            return true;
-                        }
-                        if (sc >= probe_b && MpcTable::predict_score(me, sc) >= bound_b) {
-                            mpc_ret = beta;
-                            mpc_done = true;
-                            return true;
-                        }
-                        return false;
-                    };
-
-                    auto try_alpha_probe = [&]() -> bool {
-                        const int bound_a = alpha - margin_alpha;
-                        if (bound_a < -SCORE_MAX) return false;
-                        const int t_a = (me.a == 1.0f && me.b == 0.0f)
-                            ? bound_a
-                            : static_cast<int>(std::floor((static_cast<float>(bound_a) - me.b) * me.inv_a));
-                        if (t_a < -SCORE_MAX) return false;
-                        const int probe_a = std::clamp(t_a, -SCORE_MAX, SCORE_MAX - 1);
-                        const int sc = pvs_depth1_nws(P, O, probe_a, ply, empties, 0, cfg, eval, ts,
-                                                      MOVE_NONE, moves, next_probe_depth);
-                        if (std::abs(sc) >= SCORE_ABORT) {
-                            mpc_ret = SCORE_ABORT;
-                            mpc_done = true;
-                            return true;
-                        }
-                        if (sc <= probe_a && MpcTable::predict_score(me, sc) <= bound_a) {
-                            mpc_ret = alpha;
-                            mpc_done = true;
-                            return true;
-                        }
-                        return false;
-                    };
-
-                    const int eval_sc = static_cast<int>(static_eo.score);
-                    const bool can_beta  = (beta + margin_beta <= SCORE_MAX) && (eval_sc >= beta + margin_beta - gate_pad);
-                    const bool can_alpha = (alpha - margin_alpha >= -SCORE_MAX) && (eval_sc <= alpha - margin_alpha + gate_pad);
-                    bool mpc_probed = false;
-                    if (eval_sc >= beta) {
-                        if (can_beta) {
-                            mpc_probed = true;
-                            (void)try_beta_probe();
-                        }
-                    } else {
-                        if (can_alpha) {
-                            mpc_probed = true;
-                            (void)try_alpha_probe();
-                        }
-                    }
-
-                    if (mpc_done) {
-                        if (std::abs(mpc_ret) < SCORE_ABORT && cfg.mpc_tt_store && mpc_probe_depth == 0 && mpc_lvl > 0) {
-                            const int16_t lo = (mpc_ret >= beta)
-                                ? static_cast<int16_t>(std::clamp(beta, -SCORE_MAX, SCORE_MAX))
-                                : static_cast<int16_t>(-SCORE_INF);
-                            const int16_t hi = (mpc_ret >= beta)
-                                ? static_cast<int16_t>(SCORE_INF)
-                                : static_cast<int16_t>(std::clamp(alpha, -SCORE_MAX, SCORE_MAX));
-                            tt_store_fast(key, 3u, false, mpc_lvl, lo, hi, MOVE_NONE, gen_, st, 0);
-                        }
-                        return mpc_ret;
-                    }
-                    if (mpc_probed && (tt_m1 == MOVE_NONE || tt_m1_depth < 1u)) {
-                        TTData ptd{};
-                        if (tt_probe_fast(key, ptd, st) && ptd.best_move < 64 && ((moves >> ptd.best_move) & 1ULL)) {
-                            tt_m1 = ptd.best_move;
-                            tt_m1_depth = ptd.is_exact ? 63u : ptd.depth;
-                        }
-                    }
-                }
+            int mpc_ret = 0;
+            if (d3_try_mid_mpc<SingleThread>(P, O, moves, key, alpha, beta, ply, empties,
+                                             mpc_lvl, mpc_probe_depth, mpc_t_override, cut_node,
+                                             cfg, eval, ts, tt_m1, tt_m1_depth, mpc_ret)) {
+                return mpc_ret;
             }
         }
 
@@ -4568,25 +4707,25 @@ private:
         const int b0 = beta;
         int best = -SCORE_INF;
         uint8_t best_sq = MOVE_NONE;
-        bool aborted = false;
         uint8_t failed_moves[32];
         int num_failed = 0;
 
-        auto run_d3_child = [&](int sq, uint64_t fl, uint64_t cP, uint64_t cO,
-                                uint64_t c_moves = ~0ULL) __attribute__((always_inline)) -> bool {
-            const uint64_t child_key = hash_board(cP, cO);
-            tt_.prefetch(child_key);
+        auto eval_d3_child = [&](int sq, uint64_t fl, uint64_t cP, uint64_t cO,
+                                 uint64_t c_moves, int cur_alpha,
+                                 uint64_t known_child_key = 0ULL) -> int {
             const uint8_t sq8 = static_cast<uint8_t>(sq);
-            const int child_alpha = -alpha - 1;
-            const int child_beta  = -alpha;
+            const int child_alpha = -cur_alpha - 1;
+            const int child_beta  = -cur_alpha;
             const int child_empties = empties - 1;
             bool child_tt_hit = false;
             int child_tt_sc = 0;
             uint8_t c_tt_m1 = MOVE_NONE, c_tt_m2 = MOVE_NONE;
+            uint64_t child_key = known_child_key;
             const bool pre_d2_probe = (cfg.d2_tt_probe && c_moves != 0ULL);
             if (pre_d2_probe) {
+                if (child_key == 0ULL) child_key = hash_board(cP, cO);
                 TTData ctd{};
-                if (tt_probe_fast(child_key, ctd, st)) {
+                if (tt_probe_fast(child_key, ctd, SingleThread)) {
                     c_tt_m1 = ctd.best_move;
                     c_tt_m2 = ctd.second_move;
                     if (ctd.is_exact && ctd.mpc_level == 0 && ctd.depth >= child_empties) {
@@ -4602,32 +4741,142 @@ private:
                     }
                 }
             }
-            int sc = 0;
             if (child_tt_hit) {
                 ++ts.nodes;
-                if (ts.abort.check(ts.nodes)) {
-                    aborted = true;
+                if (check_abort_fast(ts.abort, ts.nodes)) return SCORE_ABORT;
+                return -child_tt_sc;
+            }
+            if constexpr (Eval::kIncremental) {
+                eval.make_move(P, O, sq, fl);
+            }
+            const int sc = pvs_depth2_nws_impl<SingleThread>(
+                cP, cO, child_alpha, ply + 1, child_empties, mpc_lvl, cfg, eval, ts,
+                sq8, c_moves, mpc_probe_depth, child_key,
+                pre_d2_probe, c_tt_m1, c_tt_m2);
+            if constexpr (Eval::kIncremental) {
+                eval.unmake_move(P, O, sq, fl);
+            }
+            if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
+            return -sc;
+        };
+
+        const bb::FlipContextHybrid fctx(P, O);
+        struct D3Move {
+            uint64_t fl;
+            uint64_t c_moves;
+            int      ord;
+            uint8_t  sq;
+        };
+        D3Move list[MAX_MOVES];
+        int n = 0;
+        bool need_list = false;
+
+        // Phase 0: tt_m1, Phase 1: tt_m2, Phase 2: single move or sorted list
+        int phase = 0;
+        int list_i = 0;
+        uint64_t list0_key = 0ULL;
+        for (;;) {
+            int sq;
+            uint64_t fl, cP, cO, c_moves;
+            uint64_t child_known_key = 0ULL;
+            if (phase < 2) {
+                const uint8_t msq = (phase == 0) ? tt_m1 : tt_m2;
+                ++phase;
+                if (msq >= 64 || ((moves >> msq) & 1ULL) == 0ULL) continue;
+                moves &= ~(1ULL << msq);
+                sq = msq;
+                fl = fctx.calc_flip_unchecked(sq);
+                cP = O ^ fl;
+                if (cP == 0ULL) {
+                    tt_store_fast(key, 3u, false, mpc_lvl,
+                                  static_cast<int16_t>(SCORE_MAX), static_cast<int16_t>(SCORE_INF),
+                                  static_cast<uint8_t>(sq), gen_, SingleThread);
+                    return SCORE_MAX;
+                }
+                cO = P ^ fl ^ (1ULL << sq);
+                c_moves = ~0ULL;
+            } else if (phase == 2) {
+                ++phase;
+                if (moves == 0ULL) break;
+                if ((moves & (moves - 1ULL)) == 0ULL) {
+                    sq = bb::ctz(moves);
+                    fl = fctx.calc_flip_unchecked(sq);
+                    cP = O ^ fl;
+                    if (cP == 0ULL) {
+                        tt_store_fast(key, 3u, false, mpc_lvl,
+                                      static_cast<int16_t>(SCORE_MAX), static_cast<int16_t>(SCORE_INF),
+                                      static_cast<uint8_t>(sq), gen_, SingleThread);
+                        return SCORE_MAX;
+                    }
+                    cO = P ^ fl ^ (1ULL << sq);
+                    c_moves = ~0ULL;
                 } else {
-                    sc = -child_tt_sc;
+                    need_list = true;
+                    const uint8_t k0 = ts.killers[ply & 63][0];
+                    const uint8_t k1 = ts.killers[ply & 63][1];
+                    const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
+                    const int cmh_q4 = (cfg.cmh_scale > 0.0f && prev_sq < 64)
+                        ? static_cast<int>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)) : 0;
+                    uint64_t m = moves;
+                    while (m) {
+                        const int msq = bb::ctz(m);
+                        m &= (m - 1ULL);
+                        const uint64_t mfl = fctx.calc_flip_unchecked(msq);
+                        const uint64_t mcP = O ^ mfl;
+                        if (mcP == 0ULL) {
+                            tt_store_fast(key, 3u, false, mpc_lvl,
+                                          static_cast<int16_t>(SCORE_MAX), static_cast<int16_t>(SCORE_INF),
+                                          static_cast<uint8_t>(msq), gen_, SingleThread);
+                            return SCORE_MAX;
+                        }
+                        const uint64_t mcO = P ^ mfl ^ (1ULL << msq);
+                        const uint64_t mc_moves = bb::get_moves(mcP, mcO);
+                        const int opp_wmob = bb::popcount(mc_moves) + bb::popcount_corners(mc_moves);
+                        const int kc_bonus = (msq == k0) ? 48 : ((msq == k1) ? 32 : ((msq == cm) ? 24 : 0));
+                        const int cmh_val = (cmh_q4 > 0)
+                            ? ((static_cast<int>(ts.cmh[ply & 1][prev_sq][msq]) * cmh_q4) >> 4) : 0;
+                        int ord = ts.history[ply & 1][msq] + detail::STATIC_SQ_BONUS[msq]
+                                - opp_wmob * 16 + kc_bonus + cmh_val;
+                        if (ts.tid > 0) {
+                            ord += ((msq * 5 + ts.tid * 11) & 15);
+                        }
+                        list[n++] = D3Move{mfl, mc_moves, ord, static_cast<uint8_t>(msq)};
+                    }
+                    int best_d3 = 0;
+                    for (int j = 1; j < n; ++j) {
+                        if (list[j].ord > list[best_d3].ord) best_d3 = j;
+                    }
+                    if (best_d3 != 0) std::swap(list[0], list[best_d3]);
+                    if (cfg.d2_tt_probe && list[0].c_moves != 0ULL) {
+                        const uint64_t l0_cP = O ^ list[0].fl;
+                        const uint64_t l0_cO = P ^ list[0].fl ^ (1ULL << list[0].sq);
+                        list0_key = hash_board(l0_cP, l0_cO);
+                        tt_.prefetch(list0_key);
+                    }
+                    continue;
                 }
             } else {
-                if constexpr (Eval::kIncremental) {
-                    eval.make_move(P, O, sq, fl);
-                }
-                sc = pvs_depth2_nws(cP, cO, child_alpha, ply + 1, child_empties, mpc_lvl, cfg, eval, ts,
-                                    sq8, c_moves, mpc_probe_depth, child_key,
-                                    pre_d2_probe, c_tt_m1, c_tt_m2);
-                if constexpr (Eval::kIncremental) {
-                    eval.unmake_move(P, O, sq, fl);
-                }
-                if (std::abs(sc) >= SCORE_ABORT) {
-                    aborted = true;
+                if (!need_list || list_i >= n) break;
+                if (list_i > 0) {
+                    int best_idx = list_i;
+                    for (int j = list_i + 1; j < n; ++j) {
+                        if (list[j].ord > list[best_idx].ord) best_idx = j;
+                    }
+                    if (best_idx != list_i) std::swap(list[list_i], list[best_idx]);
                 } else {
-                    sc = -sc;
+                    child_known_key = list0_key;
                 }
+                const auto& dm = list[list_i++];
+                sq = dm.sq;
+                fl = dm.fl;
+                cP = O ^ fl;
+                cO = P ^ fl ^ (1ULL << sq);
+                c_moves = dm.c_moves;
             }
-            if (aborted) return true;
 
+            const int sc = eval_d3_child(sq, fl, cP, cO, c_moves, alpha, child_known_key);
+            if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
+            const uint8_t sq8 = static_cast<uint8_t>(sq);
             if (sc > best) {
                 best = sc;
                 best_sq = sq8;
@@ -4646,103 +4895,15 @@ private:
                                 ts.update_cmh(ply, prev_sq, failed_moves[fi], 3, false);
                             }
                         }
-                        return true;
+                        break;
                     }
                 }
             }
             if (num_failed < 32) {
                 failed_moves[num_failed++] = sq8;
             }
-            return false;
-        };
-
-        const bb::FlipContextHybrid fctx(P, O);
-        bool cutoff = false;
-        if (tt_m1 < 64 && ((moves >> tt_m1) & 1ULL)) {
-            moves &= ~(1ULL << tt_m1);
-            const uint64_t fl = fctx.calc_flip_unchecked(tt_m1);
-            cutoff = run_d3_child(tt_m1, fl, O ^ fl, P ^ fl ^ (1ULL << tt_m1));
-            if (aborted) return SCORE_ABORT;
+            if (phase == 3 && !need_list) break;
         }
-        if (!cutoff && tt_m2 < 64 && ((moves >> tt_m2) & 1ULL)) {
-            moves &= ~(1ULL << tt_m2);
-            const uint64_t fl = fctx.calc_flip_unchecked(tt_m2);
-            cutoff = run_d3_child(tt_m2, fl, O ^ fl, P ^ fl ^ (1ULL << tt_m2));
-            if (aborted) return SCORE_ABORT;
-        }
-
-        if (!cutoff && moves != 0ULL) {
-            if ((moves & (moves - 1ULL)) == 0ULL) {
-                const int sq = bb::ctz(moves);
-                const uint64_t fl = fctx.calc_flip_unchecked(sq);
-                const uint64_t cP = O ^ fl;
-                if (cP == 0ULL) {
-                    tt_store_fast(key, 3u, false, mpc_lvl,
-                                  static_cast<int16_t>(SCORE_MAX), static_cast<int16_t>(SCORE_INF),
-                                  static_cast<uint8_t>(sq), gen_, st);
-                    return SCORE_MAX;
-                }
-                run_d3_child(sq, fl, cP, P ^ fl ^ (1ULL << sq));
-                if (aborted) return SCORE_ABORT;
-            } else {
-                struct D3Move {
-                    uint64_t fl;
-                    uint64_t c_moves;
-                    int      ord;
-                    uint8_t  sq;
-                };
-                D3Move list[MAX_MOVES];
-                int n = 0;
-                const uint8_t k0 = ts.killers[ply & 63][0];
-                const uint8_t k1 = ts.killers[ply & 63][1];
-                const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
-                const int cmh_q4 = (cfg.cmh_scale > 0.0f && prev_sq < 64)
-                    ? static_cast<int>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)) : 0;
-                uint64_t m = moves;
-                while (m) {
-                    const int sq = bb::ctz(m);
-                    m &= (m - 1ULL);
-                    const uint64_t fl = fctx.calc_flip_unchecked(sq);
-                    const uint64_t cP = O ^ fl;
-                    if (cP == 0ULL) {
-                        tt_store_fast(key, 3u, false, mpc_lvl,
-                                      static_cast<int16_t>(SCORE_MAX), static_cast<int16_t>(SCORE_INF),
-                                      static_cast<uint8_t>(sq), gen_, st);
-                        return SCORE_MAX;
-                    }
-                    const uint64_t cO = P ^ fl ^ (1ULL << sq);
-                    const uint64_t c_moves = bb::get_moves(cP, cO);
-                    const int opp_wmob = bb::popcount(c_moves) + bb::popcount_corners(c_moves);
-                    const int kc_bonus = (sq == k0) ? 48 : ((sq == k1) ? 32 : ((sq == cm) ? 24 : 0));
-                    const int cmh_val = (cmh_q4 > 0)
-                        ? ((static_cast<int>(ts.cmh[ply & 1][prev_sq][sq]) * cmh_q4) >> 4) : 0;
-                    int ord = ts.history[ply & 1][sq] + detail::STATIC_SQ_BONUS[sq]
-                            - opp_wmob * 16 + kc_bonus + cmh_val;
-                    if (ts.tid > 0) {
-                        ord += ((sq * 5 + ts.tid * 11) & 15);
-                    }
-                    list[n++] = D3Move{fl, c_moves, ord, static_cast<uint8_t>(sq)};
-                }
-                uint8_t ord_idx[MAX_MOVES];
-                for (int i = 0; i < n; ++i) ord_idx[i] = static_cast<uint8_t>(i);
-                for (int i = 0; i < n; ++i) {
-                    int best_idx = i;
-                    for (int j = i + 1; j < n; ++j) {
-                        if (list[ord_idx[j]].ord > list[ord_idx[best_idx]].ord) {
-                            best_idx = j;
-                        }
-                    }
-                    if (best_idx != i) std::swap(ord_idx[i], ord_idx[best_idx]);
-                    const auto& dm = list[ord_idx[i]];
-                    if (run_d3_child(dm.sq, dm.fl, O ^ dm.fl, P ^ dm.fl ^ (1ULL << dm.sq), dm.c_moves)) {
-                        if (aborted) return SCORE_ABORT;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if (aborted) return SCORE_ABORT;
 
         const int16_t store_lo = (best > a0)
                                      ? static_cast<int16_t>(std::clamp(best, -SCORE_MAX, SCORE_MAX))
@@ -4751,165 +4912,344 @@ private:
                                      ? static_cast<int16_t>(std::clamp(best, -SCORE_MAX, SCORE_MAX))
                                      : static_cast<int16_t>(SCORE_INF);
         const uint8_t store_cost = encode_tt_cost(ts.nodes - nodes_before);
-        tt_store_fast(key, 3u, false, mpc_lvl, store_lo, store_hi, best_sq, gen_, st, store_cost);
+        tt_store_fast(key, 3u, false, mpc_lvl, store_lo, store_hi, best_sq, gen_, SingleThread, store_cost);
         return best;
     }
 
+    int pvs_depth3_nws(uint64_t P, uint64_t O, int alpha, int ply, int empties,
+                       uint8_t mpc_lvl, const SearchConfig& cfg, Eval& eval,
+                       detail::ThreadState& ts,
+                       uint8_t prev_sq = MOVE_NONE, uint64_t pre_moves = ~0ULL,
+                       uint8_t mpc_probe_depth = 0, float mpc_t_override = 0.0f,
+                       uint64_t pre_key = 0ULL, bool cut_node = false) noexcept {
+        return (cfg.num_threads <= 1)
+            ? pvs_depth3_nws_impl<true>(P, O, alpha, ply, empties, mpc_lvl, cfg, eval, ts,
+                                          prev_sq, pre_moves, mpc_probe_depth, mpc_t_override,
+                                          pre_key, cut_node)
+            : pvs_depth3_nws_impl<false>(P, O, alpha, ply, empties, mpc_lvl, cfg, eval, ts,
+                                           prev_sq, pre_moves, mpc_probe_depth, mpc_t_override,
+                                           pre_key, cut_node);
+    }
 
-    struct PvsRestCtx {
-        uint64_t P;
-        uint64_t O;
-        uint64_t key;
-        uint64_t nodes_before;
-        uint64_t moves;
-        const SearchConfig* cfg;
-        Eval* eval;
-        detail::ThreadState* ts;
-        int* alpha;
-        int* best;
-        int* move_index;
-        int* out_imm_score;
-        uint8_t* best_sq;
-        bool* aborted;
-        int depth;
-        int beta;
-        int ply;
-        int empties;
-        uint8_t mpc_lvl;
-        uint8_t prev_sq;
-        uint8_t mpc_probe_depth;
-        bool is_pv;
-        bool st;
-        bool do_etc;
-    };
+    [[gnu::noinline]]
+    int pvs_eg_mo_legacy_eval(uint64_t P, uint64_t O, uint64_t cP, uint64_t cO,
+                              int sq, uint64_t fl, int empties,
+                              const eval::EndgameMoEval::D1State& eg_mo_st,
+                              bool use_v2) const noexcept {
+        return use_v2
+            ? mo_eval_->evaluate_d1_child(eg_mo_st, sq, fl, empties - 1)
+            : mo_eval_->evaluate(cP, cO, empties - 1);
+        (void)P; (void)O;
+    }
 
-    template <typename GetInvMo3Fn, typename RunChildFn>
-    __attribute__((noinline))
-    bool pvs_search_rest(PvsRestCtx& ctx,
-                         GetInvMo3Fn& get_inv_mo3,
-                         RunChildFn& run_child_move) noexcept {
-        const uint64_t P = ctx.P;
-        const uint64_t O = ctx.O;
-        const int depth = ctx.depth;
-        int& alpha = *ctx.alpha;
-        const int beta = ctx.beta;
-        const int ply = ctx.ply;
-        const int empties = ctx.empties;
-        const bool is_pv = ctx.is_pv;
-        const bool st = ctx.st;
-        const uint8_t mpc_lvl = ctx.mpc_lvl;
-        const uint64_t key = ctx.key;
-        const uint64_t nodes_before = ctx.nodes_before;
-        const bool do_etc = ctx.do_etc;
-        const uint64_t moves = ctx.moves;
-        const uint8_t prev_sq = ctx.prev_sq;
-        const uint8_t mpc_probe_depth = ctx.mpc_probe_depth;
-        const SearchConfig& cfg = *ctx.cfg;
-        Eval& eval = *ctx.eval;
-        detail::ThreadState& ts = *ctx.ts;
-        int& best = *ctx.best;
-        uint8_t& best_sq = *ctx.best_sq;
-        int& move_index = *ctx.move_index;
-        bool& aborted = *ctx.aborted;
-        int& out_imm_score = *ctx.out_imm_score;
-        const bool use_eval_mo = (depth >= 5) || (is_pv && depth >= 4);
-
-#if P2C_MID_FAST_D4
-        if (!is_pv && !do_etc && !use_eval_mo && depth == 4) {
-            struct D4Move {
-                uint64_t fl;
-                uint64_t c_moves;
-                int      ord;
-                uint8_t  sq;
-            };
-            static_assert(sizeof(D4Move) == 24, "D4Move must be 24 bytes");
-            D4Move d4_list[MAX_MOVES];
-            int d4_n = 0;
-            const bb::FlipContextHybrid fctx(P, O);
-            const uint8_t k0 = ts.killers[ply & 63][0];
-            const uint8_t k1 = ts.killers[ply & 63][1];
-            const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
-            const int cmh_q4 = (cfg.cmh_scale > 0.0f && prev_sq < 64)
-                ? static_cast<int>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)) : 0;
-            uint64_t m = moves;
-            while (m) {
-                const int sq = bb::ctz(m);
-                m &= (m - 1ULL);
-                const uint64_t fl = fctx.calc_flip_unchecked(sq);
-                const uint64_t cP = O ^ fl;
-                if (cP == 0ULL) {
-                    tt_store_fast(key, 4u, false, mpc_lvl,
-                                  static_cast<int16_t>(SCORE_MAX), static_cast<int16_t>(SCORE_INF),
-                                  static_cast<uint8_t>(sq), gen_, st);
-                    out_imm_score = SCORE_MAX;
-                    return true;
-                }
-                const uint64_t cO = P ^ fl ^ (1ULL << sq);
-                const uint64_t c_moves = bb::get_moves(cP, cO);
-                const int opp_wmob = bb::popcount(c_moves) + bb::popcount_corners(c_moves);
-                const int kc_bonus = (sq == k0) ? 48 : ((sq == k1) ? 32 : ((sq == cm) ? 24 : 0));
-                const int cmh_val = (cmh_q4 > 0)
-                    ? ((static_cast<int>(ts.cmh[ply & 1][prev_sq][sq]) * cmh_q4) >> 4) : 0;
-                int ord = ts.history[ply & 1][sq] + detail::STATIC_SQ_BONUS[sq]
-                        - opp_wmob * 16 + kc_bonus + cmh_val;
-                if (ts.tid > 0) {
-                    ord += ((sq * 5 + ts.tid * 11) & 15);
-                }
-                d4_list[d4_n++] = D4Move{fl, c_moves, ord, static_cast<uint8_t>(sq)};
-            }
-            uint8_t d4_ord[MAX_MOVES];
-            for (int i = 0; i < d4_n; ++i) d4_ord[i] = static_cast<uint8_t>(i);
-            for (int i = 0; i < d4_n; ++i) {
-                int best_idx = i;
-                for (int j = i + 1; j < d4_n; ++j) {
-                    if (d4_list[d4_ord[j]].ord > d4_list[d4_ord[best_idx]].ord) {
-                        best_idx = j;
-                    }
-                }
-                if (best_idx != i) std::swap(d4_ord[i], d4_ord[best_idx]);
-                const auto& dm = d4_list[d4_ord[i]];
-                const uint64_t cP = O ^ dm.fl;
-                const uint64_t cO = P ^ dm.fl ^ (1ULL << dm.sq);
-                if (run_child_move(dm.sq, dm.fl, cP, cO, dm.c_moves, false, 0ULL, nullptr)) {
-                    if (aborted) {
-                        out_imm_score = SCORE_ABORT;
-                        return true;
-                    }
-                    break;
+    [[gnu::noinline]]
+    void pvs_eg_1ply_mo_refine(uint64_t P, uint64_t O, int n, int alpha, int beta,
+                               int empties, const SearchConfig& cfg, detail::ThreadState& ts,
+                               detail::ThreadState::OrderedMove* list,
+                               const eval::EndgameMoEval::MoState3* child_mo3,
+                               const int16_t* base_arr, uint8_t* idx_arr) const noexcept {
+        const int top_k = std::min(n, std::max(1, cfg.eg_1ply_top_k));
+        for (int i = 0; i < n; ++i) idx_arr[i] = static_cast<uint8_t>(i);
+        for (int k = 0; k < top_k; ++k) {
+            int best_j = k;
+            for (int j = k + 1; j < n; ++j) {
+                if (list[idx_arr[j]].order_score > list[idx_arr[best_j]].order_score) {
+                    best_j = j;
                 }
             }
-            return false;
+            if (best_j != k) std::swap(idx_arr[k], idx_arr[best_j]);
         }
-#endif
+        const int32_t sort_alpha_eg = static_cast<int32_t>(std::max(-SCORE_MAX, -beta - 384));
+        const int32_t sort_beta_eg  = static_cast<int32_t>(std::min(SCORE_MAX, -alpha + 384));
+        int32_t best_opp_eval = SCORE_INF;
+        for (int k = 0; k < top_k; ++k) {
+            const int idx = idx_arr[k];
+            const uint64_t fl = list[idx].fl;
+            const uint64_t cP = O ^ fl;
+            const uint64_t cO = P ^ fl ^ (1ULL << list[idx].sq);
+            const int32_t dyn_beta_eg = (best_opp_eval < SCORE_INF - 512)
+                ? std::min(sort_beta_eg, best_opp_eval + 384)
+                : sort_beta_eg;
+            const int32_t child_eval1 = detail::shallow_mo_1ply_ab_v3(
+                cP, cO, list[idx].c_moves, empties - 1,
+                mo_eval_.get(), child_mo3[idx], sort_alpha_eg, dyn_beta_eg, ts.nodes
+            );
+            if (child_eval1 < best_opp_eval) best_opp_eval = child_eval1;
+            int ord = -static_cast<int>(child_eval1) + (base_arr[idx] >> 2);
+            if (ts.tid > 0) {
+                ord += ((list[idx].sq * 5 + ts.tid * 11) & 15);
+            }
+            list[idx].order_score = ord;
+        }
+    }
 
-        struct ScratchGuard {
-            detail::ThreadState& ts;
-            bool pushed = false;
-            std::unique_ptr<detail::ThreadState::PlyScratch> heap_fallback;
-            detail::ThreadState::PlyScratch* ptr = nullptr;
-            explicit ScratchGuard(detail::ThreadState& t) noexcept : ts(t) {
-                if (__builtin_expect(ts.scratch_depth < detail::ThreadState::kMaxScratchDepth, 1)) {
-                    ptr = &ts.ensure_scratch(ts.scratch_depth++);
-                    pushed = true;
-                } else {
-                    heap_fallback = std::make_unique<detail::ThreadState::PlyScratch>();
-                    ptr = heap_fallback.get();
+    template <bool IsPV>
+    [[gnu::noinline]]
+    void pvs_mid_1ply_mo_refine(uint64_t P, uint64_t O, int n, int ply, int child_beta_cut,
+                                const SearchConfig& cfg, detail::ThreadState& ts,
+                                detail::ThreadState::OrderedMove* list,
+                                const eval::EndgameMoEval::MoState3* child_mo3,
+                                const int16_t* base_arr, uint8_t* idx_arr) const noexcept {
+        const int top_k = (cfg.mo_1ply_top_k > 0)
+            ? std::min(n, cfg.mo_1ply_top_k + (IsPV ? 1 : 0))
+            : n;
+        for (int i = 0; i < n; ++i) idx_arr[i] = static_cast<uint8_t>(i);
+        for (int k = 0; k < top_k; ++k) {
+            int best_j = k;
+            for (int j = k + 1; j < n; ++j) {
+                if (list[idx_arr[j]].order_score > list[idx_arr[best_j]].order_score) {
+                    best_j = j;
                 }
             }
-            ~ScratchGuard() noexcept {
-                if (pushed) --ts.scratch_depth;
+            if (best_j != k) std::swap(idx_arr[k], idx_arr[best_j]);
+        }
+        int best_parent_eval = -SCORE_INF;
+        for (int k = 0; k < top_k; ++k) {
+            const int idx = idx_arr[k];
+            const uint64_t fl = list[idx].fl;
+            const uint64_t cP = O ^ fl;
+            const uint64_t cO = P ^ fl ^ (1ULL << list[idx].sq);
+            const int dyn_beta_cut = (best_parent_eval > -SCORE_INF + 512)
+                ? std::min(child_beta_cut, -best_parent_eval + 384)
+                : child_beta_cut;
+            const int child_eval = eval_1ply_mo_mid3(
+                cP, cO, list[idx].c_moves, ply + 1,
+                dyn_beta_cut, child_mo3[idx], *mid_mo_eval_, ts
+            );
+            if (-child_eval > best_parent_eval) {
+                best_parent_eval = -child_eval;
             }
-        } scratch_guard(ts);
-        auto& scratch = *scratch_guard.ptr;
+            int ord = (1 << 20) - child_eval + (base_arr[idx] >> 2);
+            if (ts.tid > 0) {
+                ord += ((list[idx].sq * 5 + ts.tid * 11) & 15);
+            }
+            list[idx].order_score = ord;
+        }
+    }
+
+    template <bool IsPV>
+    [[gnu::noinline]]
+    void pvs_prepare_moves_legacy_ord(uint64_t P, uint64_t O, int n, int depth, int alpha,
+                                      int ply, int empties, bool use_eval_mo, bool use_eg_mo,
+                                      bool use_eg_mo_v2, bool use_1ply_mo, uint8_t prev_sq,
+                                      const SearchConfig& cfg, const Eval& eval,
+                                      detail::ThreadState& ts,
+                                      detail::ThreadState::PlyScratch& scratch) const noexcept {
+        auto* const list     = scratch.list;
+        auto* const base_arr = scratch.base_arr;
+        auto* const idx_arr  = scratch.idx_arr;
+        const int sort_alpha = std::max(-SCORE_MAX, alpha - 384);
+        const int child_beta_cut = -sort_alpha;
+        const int cmh_q4 = (cfg.cmh_scale > 0.0f && prev_sq < 64)
+            ? static_cast<int>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)) : 0;
+
+        eval::EndgameMoEval::D1State eg_mo_st{};
+        if (use_eg_mo_v2) {
+            eval::EndgameMoEval::prepare_d1_state(P, O, eg_mo_st);
+        }
+        [[maybe_unused]] detail::pre_inv_state_t<Eval> mo_st{};
+        [[maybe_unused]] detail::pre_inv_state_t<Eval> mo_d2_st{};
+        if constexpr (detail::has_d2_to_d1_v<Eval> && detail::has_mo_delta_v<Eval>) {
+            if (use_1ply_mo) {
+                eval.prepare_d1_state(mo_st);
+                eval.prepare_d2_state(mo_d2_st);
+            } else if (use_eval_mo && !use_eg_mo) {
+                eval.prepare_d1_state(mo_st);
+            }
+        } else if constexpr (detail::has_reg_diff_v<Eval>) {
+            if (use_eval_mo && !use_eg_mo) {
+                eval.prepare_d1_state(mo_st);
+            }
+        }
+
+        for (int i = 0; i < n; ++i) {
+            const uint8_t sq = list[i].sq;
+            const uint64_t fl = list[i].fl;
+            const uint64_t cP = O ^ fl;
+            const uint64_t cO = P ^ fl ^ (1ULL << sq);
+            const int base = base_arr[i];
+            const int cmh_val = (cmh_q4 > 0)
+                ? ((static_cast<int>(ts.cmh[ply & 1][prev_sq][sq]) * cmh_q4) >> 4) : 0;
+            int ord;
+            if (use_eval_mo) {
+                if (use_eg_mo) {
+                    const int child_eval = pvs_eg_mo_legacy_eval(P, O, cP, cO, sq, fl, empties, eg_mo_st, use_eg_mo_v2);
+                    ord = -child_eval + (base >> 2) + (cmh_val >> 1);
+                } else if constexpr (detail::has_mo_delta_v<Eval>) {
+                    const int child_eval = eval.eval_mo_delta_neon(mo_st, sq, fl, ply + 1);
+                    ord = -child_eval + (base >> 2) + (cmh_val >> 1);
+                } else if constexpr (detail::has_reg_diff_v<Eval>) {
+                    const int child_eval = eval.eval_linear64_delta_neon(mo_st, sq, fl, ply + 1);
+                    ord = -child_eval + (base >> 2) + (cmh_val >> 1);
+                } else {
+                    ord = base + cmh_val;
+                }
+            } else {
+                ord = base + cmh_val;
+            }
+            if (ts.tid > 0) {
+                ord += ((sq * 5 + ts.tid * 11) & 15);
+            }
+            list[i].order_score = ord;
+        }
+
+        if (use_1ply_mo) {
+            const int top_k = (cfg.mo_1ply_top_k > 0)
+                ? std::min(n, cfg.mo_1ply_top_k + (IsPV ? 1 : 0))
+                : n;
+            for (int i = 0; i < n; ++i) idx_arr[i] = static_cast<uint8_t>(i);
+            for (int k = 0; k < top_k; ++k) {
+                int best_j = k;
+                for (int j = k + 1; j < n; ++j) {
+                    if (list[idx_arr[j]].order_score > list[idx_arr[best_j]].order_score) best_j = j;
+                }
+                if (best_j != k) std::swap(idx_arr[k], idx_arr[best_j]);
+            }
+            int best_parent_eval = -SCORE_INF;
+            for (int k = 0; k < top_k; ++k) {
+                const int idx = idx_arr[k];
+                const uint64_t fl = list[idx].fl;
+                const uint64_t cP = O ^ fl;
+                const uint64_t cO = P ^ fl ^ (1ULL << list[idx].sq);
+                const int dyn_beta_cut = (best_parent_eval > -SCORE_INF + 512)
+                    ? std::min(child_beta_cut, -best_parent_eval + 384)
+                    : child_beta_cut;
+                int child_eval = 0;
+                if constexpr (detail::has_d2_to_d1_v<Eval> && detail::has_mo_delta_v<Eval>) {
+                    detail::pre_inv_state_t<Eval> child_d1_st{};
+                    eval.compute_d2_to_d1_state(mo_d2_st, list[idx].sq, fl, child_d1_st);
+                    child_eval = eval_1ply_mo_nott(
+                        cP, cO, list[idx].c_moves, ply + 1,
+                        dyn_beta_cut, child_d1_st, eval, ts
+                    );
+                }
+                if (-child_eval > best_parent_eval) best_parent_eval = -child_eval;
+                int ord = (1 << 20) - child_eval + (base_arr[idx] >> 2);
+                if (ts.tid > 0) ord += ((list[idx].sq * 5 + ts.tid * 11) & 15);
+                list[idx].order_score = ord;
+            }
+            for (int k = top_k; k < n; ++k) {
+                list[idx_arr[k]].order_score -= (1 << 20);
+            }
+        }
+        (void)depth;
+    }
+
+    template <bool SingleThread, bool IsPV>
+    [[gnu::noinline]]
+    int pvs_prepare_moves(uint64_t P, uint64_t O, uint64_t moves, uint64_t key,
+                          uint64_t nodes_before, int depth, int alpha, int beta,
+                          int ply, int empties, uint8_t mpc_lvl, uint8_t prev_sq,
+                          uint8_t mpc_probe_depth, bool do_etc, bool child_needs_mo3,
+                          bool& has_inv_mo3, eval::EndgameMoEval::MoState3& inv_mo3,
+                          const eval::EndgameMoEval::MoState3* pre_mo3,
+                          const SearchConfig& cfg, Eval& eval, detail::ThreadState& ts,
+                          detail::ThreadState::PlyScratch& scratch,
+                          int& best, uint8_t& best_sq, int& move_index,
+                          bool& out_has_child_mo3, int& out_imm_score) noexcept {
+        const bool use_eval_mo = (depth >= 5) || (depth == 4 && (IsPV || empties <= 34));
         auto* const list      = scratch.list;
         auto* const child_mo3 = scratch.child_mo3;
         auto* const etc_bonus = scratch.etc_bonus;
         auto* const base_arr  = scratch.base_arr;
         auto* const idx_arr   = scratch.idx_arr;
-        auto* const ord_idx   = scratch.ord;
+
+        const bool mid_mo_ready = (mid_mo_eval_ != nullptr && mid_mo_eval_->is_valid());
+        if (!do_etc && depth < empties && depth < (IsPV ? 9 : 10) &&
+            (!use_eval_mo || mid_mo_ready)) {
+            const uint8_t k0 = ts.killers[ply & 63][0];
+            const uint8_t k1 = ts.killers[ply & 63][1];
+            const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
+            const bool use_mid_mo = use_eval_mo;
+            out_has_child_mo3 = use_mid_mo;
+            const bool need_store_child_mo3 = use_mid_mo && child_needs_mo3;
+            if (use_mid_mo && !has_inv_mo3) {
+                const auto cur_mo3 = (pre_mo3 != nullptr)
+                    ? *pre_mo3
+                    : eval::EndgameMoEval::init_state_v3(P, O);
+                inv_mo3 = eval::EndgameMoEval::invert_v3(cur_mo3);
+                has_inv_mo3 = true;
+            }
+            const int8_t* mid_v3_w = use_mid_mo ? mid_mo_eval_->stage_weights(ply + 1) : nullptr;
+            const int32_t mid_v3_b = use_mid_mo ? mid_mo_eval_->stage_bias(ply + 1) : 0;
+            const int cmh_q4 = (cfg.cmh_scale > 0.0f && prev_sq < 64)
+                ? ((cfg.cmh_scale == 1.0f) ? 16 : static_cast<int>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)))
+                : 0;
+            const int* const hist_ply = ts.history[ply & 1].data();
+            const int16_t* const cmh_row  = (cmh_q4 > 0) ? ts.cmh[ply & 1][prev_sq].data() : nullptr;
+
+            int n = 0;
+            int best_0 = 0;
+            int best_ord = std::numeric_limits<int>::min();
+            const bb::FlipContextHybrid fctx(P, O);
+            uint64_t m = moves;
+            while (m) {
+                const int sq = bb::ctz(m);
+                m &= (m - 1);
+                const uint64_t fl = fctx.calc_flip_unchecked(sq);
+                const uint64_t cP = O ^ fl;
+                if (cP == 0ULL) {
+                    tt_store_fast(key, static_cast<uint8_t>(std::min(depth, 63)), false, mpc_lvl,
+                                  static_cast<int16_t>(SCORE_MAX), static_cast<int16_t>(SCORE_INF),
+                                  static_cast<uint8_t>(sq), gen_, SingleThread);
+                    out_imm_score = SCORE_MAX;
+                    return -1;
+                }
+                const uint64_t cO = P ^ fl ^ (1ULL << sq);
+                const uint64_t c_moves = bb::get_moves(cP, cO);
+                const int opp_wmob = bb::popcount(c_moves) + bb::popcount_corners(c_moves);
+                const int kc_bonus = (sq == k0) ? 48 : ((sq == k1) ? 32 : ((sq == cm) ? 24 : 0));
+#if P2C_MID_SKIP_POT_MOB
+                const int mob_pen = use_mid_mo ? (opp_wmob * 24) : (opp_wmob * 16);
+#else
+                const int mob_pen = (depth >= 5)
+                    ? (opp_wmob * 24 + bb::get_weighted_potential_mobility(cP, cO) * 12)
+                    : (opp_wmob * 16);
+#endif
+                const int base = hist_ply[sq] + detail::STATIC_SQ_BONUS[sq] - mob_pen + kc_bonus;
+                const int cmh_val = (cmh_row != nullptr)
+                    ? ((static_cast<int>(cmh_row[sq]) * cmh_q4) >> 4) : 0;
+                int ord;
+                if (use_mid_mo) {
+                    const auto c_st = eval::EndgameMoEval::step_from_inv_v3(inv_mo3, sq, fl);
+                    if (need_store_child_mo3) child_mo3[n] = c_st;
+                    const int child_eval = mid_mo_eval_->evaluate_state_with_ptr(c_st, mid_v3_w, mid_v3_b);
+                    ord = -child_eval + (base >> 2) + (cmh_val >> 1);
+                } else {
+                    ord = base + cmh_val;
+                }
+                if (ts.tid > 0) {
+                    ord += ((sq * 5 + ts.tid * 11) & 15);
+                }
+                list[n].fl = fl;
+                list[n].c_moves = c_moves;
+                list[n].key = 0ULL;
+                list[n].order_score = ord;
+                list[n].sq = static_cast<uint8_t>(sq);
+                scratch.ord[n] = static_cast<uint8_t>(n);
+                if (ord > best_ord) {
+                    best_ord = ord;
+                    best_0 = n;
+                }
+                ++n;
+            }
+            if (n <= 0) {
+                out_has_child_mo3 = false;
+                return 0;
+            }
+            if (best_0 != 0) std::swap(scratch.ord[0], scratch.ord[best_0]);
+            if (depth >= 2 && (empties > 16 || depth < empties)) {
+                const uint64_t bfl = list[best_0].fl;
+                const uint64_t bcP = O ^ bfl;
+                const uint64_t bcO = P ^ bfl ^ (1ULL << list[best_0].sq);
+                const uint64_t bck = hash_board(bcP, bcO);
+                list[best_0].key = bck;
+                tt_.prefetch(bck);
+            }
+            return n;
+        }
 
         int n = 0;
-
         const bb::FlipContextHybrid fctx(P, O);
         uint64_t m = moves;
         while (m) {
@@ -4920,33 +5260,40 @@ private:
             if (cP == 0ULL) {
                 tt_store_fast(key, static_cast<uint8_t>(std::min(depth, 63)), false, mpc_lvl,
                               static_cast<int16_t>(SCORE_MAX), static_cast<int16_t>(SCORE_INF),
-                              static_cast<uint8_t>(sq), gen_, st);
+                              static_cast<uint8_t>(sq), gen_, SingleThread);
                 out_imm_score = SCORE_MAX;
-                return true;
+                return -1;
             }
             const uint64_t cO = P ^ fl ^ (1ULL << sq);
             uint64_t ck = 0ULL;
             if (do_etc) {
                 ck = hash_board(cP, cO);
                 tt_.prefetch(ck);
+                etc_bonus[n] = 0;
             }
-            list[n] = detail::ThreadState::OrderedMove{fl, ~0ULL, ck, 0, static_cast<uint8_t>(sq), {0, 0, 0}};
-            etc_bonus[n] = 0;
+            list[n].fl  = fl;
+            list[n].key = ck;
+            list[n].sq  = static_cast<uint8_t>(sq);
             ++n;
         }
 
         if (do_etc) {
+            if (!has_inv_mo3 && pre_mo3 != nullptr && use_eval_mo && n >= 2 &&
+                ((depth >= empties && mo_eval_ != nullptr && mo_eval_->loaded && mo_eval_->is_v3()) ||
+                 (depth < empties && mid_mo_eval_ != nullptr && mid_mo_eval_->is_valid()))) {
+                inv_mo3 = eval::EndgameMoEval::invert_v3(*pre_mo3);
+                has_inv_mo3 = true;
+            }
             const int c_depth   = depth - 1;
             const int c_empties = empties - 1;
             for (int i = 0; i < n; ++i) {
                 TTData ctd{};
-                if (!tt_probe_fast(list[i].key, ctd, st)) continue;
+                if (!tt_probe_fast(list[i].key, ctd, SingleThread)) continue;
 
                 const bool exact_ok = (ctd.is_exact && ctd.mpc_level == 0 && ctd.depth >= c_empties);
                 const bool mid_ok   = (!ctd.is_exact && ctd.depth >= c_depth && ctd.mpc_level <= mpc_lvl);
                 const bool valid_ok = exact_ok || mid_ok;
 
-                // 1. Proven beta cutoff
                 if (valid_ok && ctd.score_hi < SCORE_INF) {
                     const int child_hi_neg = ctd.is_exact
                         ? (-static_cast<int>(ctd.score_hi) * SCORE_UNIT)
@@ -4955,13 +5302,12 @@ private:
                         const int16_t cb = static_cast<int16_t>(std::clamp(child_hi_neg, -SCORE_MAX, SCORE_MAX));
                         const uint8_t etc_cost = encode_tt_cost(ts.nodes - nodes_before);
                         tt_store_fast(key, static_cast<uint8_t>(std::min(depth, 63)), false, mpc_lvl,
-                                      cb, static_cast<int16_t>(SCORE_INF), list[i].sq, gen_, st, etc_cost);
+                                      cb, static_cast<int16_t>(SCORE_INF), list[i].sq, gen_, SingleThread, etc_cost);
                         out_imm_score = child_hi_neg;
-                        return true;
+                        return -1;
                     }
                 }
 
-                // 2. Proven fail-low (<= alpha) move pruning (equivalent to child TT immediate cutoff)
                 if (valid_ok && ctd.score_lo > -SCORE_INF) {
                     const int parent_hi = ctd.is_exact
                         ? (-static_cast<int>(ctd.score_lo) * SCORE_UNIT)
@@ -4979,7 +5325,6 @@ private:
                     }
                 }
 
-                // 3. Ordering ETC bonus (independent check so exact fail-low gets negative penalty)
                 const bool c_rel = ctd.is_exact || (ctd.depth >= c_depth - 2 && ctd.mpc_level <= mpc_lvl);
                 if (ctd.score_hi < SCORE_INF) {
                     const int parent_lo = ctd.is_exact
@@ -5010,7 +5355,10 @@ private:
             }
         }
 
-        if (n <= 0) return false;
+        if (n <= 0) {
+            out_has_child_mo3 = false;
+            return 0;
+        }
 
         const uint8_t k0 = ts.killers[ply & 63][0];
         const uint8_t k1 = ts.killers[ply & 63][1];
@@ -5019,34 +5367,22 @@ private:
         const bool use_eg_mo_v3 = (use_eg_mo && mo_eval_->is_v3());
         const bool use_eg_mo_v2 = (use_eg_mo && !use_eg_mo_v3 && mo_eval_->is_v2());
         const bool use_eg_1ply_mo = use_eg_mo_v3 && (mpc_probe_depth == 0) &&
-            (is_pv ? (empties >= 20 && n >= 4)
-                   : (empties >= cfg.eg_1ply_min_empties && n >= 5 && alpha > -SCORE_MAX + 512));
+            (IsPV ? (empties >= 20 && n >= 4)
+                  : (empties >= cfg.eg_1ply_min_empties && n >= 5 && alpha > -SCORE_MAX + 512));
         const bool use_mid_mo = (use_eval_mo && !use_eg_mo && depth < empties &&
                                  mid_mo_eval_ != nullptr && mid_mo_eval_->is_valid());
         const bool use_1ply_mo = (use_mid_mo || (detail::has_d2_to_d1_v<Eval> && detail::has_mo_delta_v<Eval>)) &&
                                  !use_eg_mo && (depth < empties) && (n >= 3) &&
-                                 (depth >= (is_pv ? 9 : 10));
+                                 (depth >= (IsPV ? 9 : 10));
         const bool has_child_mo3 = (use_eg_mo_v3 || use_mid_mo);
-        const eval::EndgameMoEval::MoState3* shared_inv_mo3 = has_child_mo3 ? &get_inv_mo3() : nullptr;
-        eval::EndgameMoEval::D1State eg_mo_st{};
-        if (use_eg_mo_v2) {
-            eval::EndgameMoEval::prepare_d1_state(P, O, eg_mo_st);
-        }
-        [[maybe_unused]] detail::pre_inv_state_t<Eval> mo_st{};
-        [[maybe_unused]] detail::pre_inv_state_t<Eval> mo_d2_st{};
-        if (!use_mid_mo) {
-            if constexpr (detail::has_d2_to_d1_v<Eval> && detail::has_mo_delta_v<Eval>) {
-                if (use_1ply_mo) {
-                    eval.prepare_d1_state(mo_st);
-                    eval.prepare_d2_state(mo_d2_st);
-                } else if (use_eval_mo && !use_eg_mo) {
-                    eval.prepare_d1_state(mo_st);
-                }
-            } else if constexpr (detail::has_reg_diff_v<Eval>) {
-                if (use_eval_mo && !use_eg_mo) {
-                    eval.prepare_d1_state(mo_st);
-                }
-            }
+        out_has_child_mo3 = has_child_mo3;
+        const bool need_store_child_mo3 = has_child_mo3 && (child_needs_mo3 || use_1ply_mo || use_eg_1ply_mo);
+        if (has_child_mo3 && !has_inv_mo3) {
+            const auto cur_mo3 = (pre_mo3 != nullptr)
+                ? *pre_mo3
+                : eval::EndgameMoEval::init_state_v3(P, O);
+            inv_mo3 = eval::EndgameMoEval::invert_v3(cur_mo3);
+            has_inv_mo3 = true;
         }
         const int sort_alpha = std::max(-SCORE_MAX, alpha - 384);
         const int child_beta_cut = -sort_alpha;
@@ -5055,7 +5391,9 @@ private:
         const int8_t* mid_v3_w = use_mid_mo ? mid_mo_eval_->stage_weights(ply + 1) : nullptr;
         const int32_t mid_v3_b = use_mid_mo ? mid_mo_eval_->stage_bias(ply + 1) : 0;
         const int cmh_q4 = (cfg.cmh_scale > 0.0f && prev_sq < 64)
-            ? static_cast<int>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)) : 0;
+            ? ((cfg.cmh_scale == 1.0f) ? 16 : static_cast<int>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)))
+            : 0;
+        const bool fast_mo_path = !use_eval_mo || use_eg_mo_v3 || use_mid_mo;
 
         for (int i = 0; i < n; ++i) {
             const uint8_t sq = list[i].sq;
@@ -5087,37 +5425,25 @@ private:
                 mob_pen = opp_wmob * 16;
             }
 #endif
+            const int etc_b = do_etc ? static_cast<int>(etc_bonus[i]) : 0;
             const int base = ts.history[ply & 1][sq] + detail::STATIC_SQ_BONUS[sq]
-                           - mob_pen + static_cast<int>(etc_bonus[i]) + kc_bonus;
+                           - mob_pen + etc_b + kc_bonus;
             base_arr[i] = static_cast<int16_t>(std::clamp(base, -30000, 30000));
+            if (__builtin_expect(!fast_mo_path, 0)) continue;
             const int cmh_val = (cmh_q4 > 0)
                 ? ((static_cast<int>(ts.cmh[ply & 1][prev_sq][sq]) * cmh_q4) >> 4) : 0;
             int ord;
             if (use_eval_mo) {
-                if (use_eg_mo) {
-                    int child_eval;
-                    if (use_eg_mo_v3) {
-                        const auto c_st = eval::EndgameMoEval::step_from_inv_v3(*shared_inv_mo3, sq, fl);
-                        child_mo3[i] = c_st;
-                        child_eval = mo_eval_->evaluate_state_v3_with_ptr(c_st, eg_v3_w, eg_v3_b);
-                    } else {
-                        child_eval = use_eg_mo_v2
-                            ? mo_eval_->evaluate_d1_child(eg_mo_st, sq, fl, empties - 1)
-                            : mo_eval_->evaluate(cP, cO, empties - 1);
-                    }
-                    ord = -child_eval + (base >> 2) + (cmh_val >> 1);
-                } else if (use_mid_mo) {
-                    child_mo3[i] = eval::EndgameMoEval::step_from_inv_v3(*shared_inv_mo3, sq, list[i].fl);
-                    const int child_eval = mid_mo_eval_->evaluate_state_with_ptr(child_mo3[i], mid_v3_w, mid_v3_b);
-                    ord = -child_eval + (base >> 2) + (cmh_val >> 1);
-                } else if constexpr (detail::has_mo_delta_v<Eval>) {
-                    const int child_eval = eval.eval_mo_delta_neon(mo_st, sq, list[i].fl, ply + 1);
-                    ord = -child_eval + (base >> 2) + (cmh_val >> 1);
-                } else if constexpr (detail::has_reg_diff_v<Eval>) {
-                    const int child_eval = eval.eval_linear64_delta_neon(mo_st, sq, list[i].fl, ply + 1);
+                if (use_eg_mo_v3) {
+                    const auto c_st = eval::EndgameMoEval::step_from_inv_v3(inv_mo3, sq, fl);
+                    if (need_store_child_mo3) child_mo3[i] = c_st;
+                    const int child_eval = mo_eval_->evaluate_state_v3_with_ptr(c_st, eg_v3_w, eg_v3_b);
                     ord = -child_eval + (base >> 2) + (cmh_val >> 1);
                 } else {
-                    ord = base + cmh_val;
+                    const auto c_st = eval::EndgameMoEval::step_from_inv_v3(inv_mo3, sq, fl);
+                    if (need_store_child_mo3) child_mo3[i] = c_st;
+                    const int child_eval = mid_mo_eval_->evaluate_state_with_ptr(c_st, mid_v3_w, mid_v3_b);
+                    ord = -child_eval + (base >> 2) + (cmh_val >> 1);
                 }
             } else {
                 ord = base + cmh_val;
@@ -5128,139 +5454,808 @@ private:
             list[i].order_score = ord;
         }
 
-        // E18-B: 2-stage top-K 1-ply MO refinement with dynamic beta cutoff tightening
-        if (use_1ply_mo) {
-            const int top_k = (cfg.mo_1ply_top_k > 0)
-                ? std::min(n, cfg.mo_1ply_top_k + (is_pv ? 1 : 0))
-                : n;
-            for (int i = 0; i < n; ++i) idx_arr[i] = static_cast<uint8_t>(i);
-            for (int k = 0; k < top_k; ++k) {
-                int best_j = k;
-                for (int j = k + 1; j < n; ++j) {
-                    if (list[idx_arr[j]].order_score > list[idx_arr[best_j]].order_score) {
-                        best_j = j;
-                    }
-                }
-                if (best_j != k) std::swap(idx_arr[k], idx_arr[best_j]);
-            }
-            int best_parent_eval = -SCORE_INF;
-            for (int k = 0; k < top_k; ++k) {
-                const int idx = idx_arr[k];
-                const uint64_t fl = list[idx].fl;
-                const uint64_t cP = O ^ fl;
-                const uint64_t cO = P ^ fl ^ (1ULL << list[idx].sq);
-                const int dyn_beta_cut = (best_parent_eval > -SCORE_INF + 512)
-                    ? std::min(child_beta_cut, -best_parent_eval + 384)
-                    : child_beta_cut;
-                int child_eval = 0;
-                if (use_mid_mo) {
-                    child_eval = eval_1ply_mo_mid3(
-                        cP, cO, list[idx].c_moves, ply + 1,
-                        dyn_beta_cut, child_mo3[idx], *mid_mo_eval_, ts
-                    );
-                } else if constexpr (detail::has_d2_to_d1_v<Eval> && detail::has_mo_delta_v<Eval>) {
-                    detail::pre_inv_state_t<Eval> child_d1_st{};
-                    eval.compute_d2_to_d1_state(mo_d2_st, list[idx].sq, fl, child_d1_st);
-                    child_eval = eval_1ply_mo_nott(
-                        cP, cO, list[idx].c_moves, ply + 1,
-                        dyn_beta_cut, child_d1_st, eval, ts
-                    );
-                }
-                if (-child_eval > best_parent_eval) {
-                    best_parent_eval = -child_eval;
-                }
-                int ord = -child_eval + (base_arr[idx] >> 2);
-                if (ts.tid > 0) {
-                    ord += ((list[idx].sq * 5 + ts.tid * 11) & 15);
-                }
-                list[idx].order_score = ord;
-            }
-            if (!use_mid_mo) {
-                for (int k = top_k; k < n; ++k) {
-                    list[idx_arr[k]].order_score -= (1 << 20);
-                }
-            }
+        if (__builtin_expect(!fast_mo_path, 0)) {
+            pvs_prepare_moves_legacy_ord<IsPV>(
+                P, O, n, depth, alpha, ply, empties, use_eval_mo, use_eg_mo,
+                use_eg_mo_v2, use_1ply_mo, prev_sq, cfg, eval, ts, scratch
+            );
+        } else if (use_1ply_mo) {
+            pvs_mid_1ply_mo_refine<IsPV>(P, O, n, ply, child_beta_cut, cfg, ts,
+                                         list, child_mo3, base_arr, idx_arr);
         }
 
-        // Phase E21-C / E22-B: Gated Top-K 1-ply EGMO3 refinement in selective endgame
-        if (use_eg_1ply_mo) {
-            const int top_k = std::min(n, std::max(1, cfg.eg_1ply_top_k));
-            for (int i = 0; i < n; ++i) idx_arr[i] = static_cast<uint8_t>(i);
-            for (int k = 0; k < top_k; ++k) {
-                int best_j = k;
-                for (int j = k + 1; j < n; ++j) {
-                    if (list[idx_arr[j]].order_score > list[idx_arr[best_j]].order_score) {
-                        best_j = j;
-                    }
-                }
-                if (best_j != k) std::swap(idx_arr[k], idx_arr[best_j]);
-            }
-            const int32_t sort_alpha_eg = static_cast<int32_t>(std::max(-SCORE_MAX, -beta - 384));
-            const int32_t sort_beta_eg  = static_cast<int32_t>(std::min(SCORE_MAX, -alpha + 384));
-            int32_t best_opp_eval = SCORE_INF;
-            for (int k = 0; k < top_k; ++k) {
-                const int idx = idx_arr[k];
-                const uint64_t fl = list[idx].fl;
-                const uint64_t cP = O ^ fl;
-                const uint64_t cO = P ^ fl ^ (1ULL << list[idx].sq);
-                const int32_t dyn_beta_eg = (best_opp_eval < SCORE_INF - 512)
-                    ? std::min(sort_beta_eg, best_opp_eval + 384)
-                    : sort_beta_eg;
-                const int32_t child_eval1 = detail::shallow_mo_1ply_ab_v3(
-                    cP, cO, list[idx].c_moves, empties - 1,
-                    mo_eval_.get(), child_mo3[idx], sort_alpha_eg, dyn_beta_eg, ts.nodes
-                );
-                if (child_eval1 < best_opp_eval) best_opp_eval = child_eval1;
-                int ord = -static_cast<int>(child_eval1) + (base_arr[idx] >> 2);
-                if (ts.tid > 0) {
-                    ord += ((list[idx].sq * 5 + ts.tid * 11) & 15);
-                }
-                list[idx].order_score = ord;
-            }
+        if (__builtin_expect(use_eg_1ply_mo, 0)) {
+            pvs_eg_1ply_mo_refine(P, O, n, alpha, beta, empties, cfg, ts, list, child_mo3, base_arr, idx_arr);
         }
 
-        for (int i = 0; i < n; ++i) ord_idx[i] = static_cast<uint8_t>(i);
+        int best_0 = 0;
         for (int i = 0; i < n; ++i) {
-            int best_idx = i;
-            for (int j = i + 1; j < n; ++j) {
-                if (list[ord_idx[j]].order_score > list[ord_idx[best_idx]].order_score) {
-                    best_idx = j;
+            scratch.ord[i] = static_cast<uint8_t>(i);
+            if (list[i].order_score > list[best_0].order_score) best_0 = i;
+        }
+        if (best_0 != 0) std::swap(scratch.ord[0], scratch.ord[best_0]);
+        if (!do_etc && depth >= 2 && (empties > 16 || depth < empties) && list[best_0].key == 0ULL) {
+            const uint64_t bfl = list[best_0].fl;
+            const uint64_t bcP = O ^ bfl;
+            const uint64_t bcO = P ^ bfl ^ (1ULL << list[best_0].sq);
+            const uint64_t bck = hash_board(bcP, bcO);
+            list[best_0].key = bck;
+            tt_.prefetch(bck);
+        }
+        return n;
+    }
+
+    template <bool SingleThread>
+    [[gnu::noinline]]
+    int pvs_exact_handoff(uint64_t P, uint64_t O, int alpha, int beta, int empties,
+                          uint64_t pre_moves, bool eg_mpc_active,
+                          detail::ThreadState& ts) noexcept {
+        if (alpha >= SCORE_MAX) return SCORE_MAX;
+        if (beta <= -SCORE_MAX) return -SCORE_MAX;
+        int a_eg = std::clamp(floor_div128(alpha), -64, 64);
+        int b_eg = std::clamp(ceil_div128(beta), -64, 64);
+        if (a_eg >= b_eg) b_eg = a_eg + 1;
+        const uint8_t parity = compute_parity(P, O);
+        struct LocalTTCompactGuard {
+            LocalEndgameTT* ltt;
+            bool prev;
+            LocalTTCompactGuard(LocalEndgameTT* p, bool compact) noexcept
+                : ltt(p), prev(p ? p->is_compact() : false) {
+                if (ltt) ltt->set_compact_mode(compact);
+            }
+            ~LocalTTCompactGuard() noexcept {
+                if (ltt) ltt->set_compact_mode(prev);
+            }
+        } compact_guard(ts.local_tt, eg_mpc_active);
+        const int eg = detail::solve_endgame_tt_abort<SingleThread>(
+            P, O, a_eg, b_eg, parity, empties, tt_, gen_, ts.nodes, ts.abort, ts.tid,
+            ts.local_tt, mo_eval_.get(), pre_moves);
+        if (std::abs(eg) >= SCORE_ABORT) return SCORE_ABORT;
+        return eg * SCORE_UNIT;
+    }
+
+    [[gnu::noinline]]
+    int pvs_leaf_eval(uint64_t P, uint64_t O, uint64_t moves, int alpha, int beta,
+                      int ply, int empties, bool is_pv, uint8_t mpc_lvl,
+                      uint8_t prev_sq, uint8_t mpc_probe_depth,
+                      const SearchConfig& cfg, Eval& eval, detail::ThreadState& ts) const noexcept {
+        if constexpr (detail::has_cascade_fg_v<Eval>) {
+            if (__builtin_expect(ts.fg_collector != nullptr, 0) &&
+                !is_pv && beta == alpha + 1 && empties > 20 && std::abs(alpha) < SCORE_MAX) {
+                int16_t ys1 = 0, yg2 = 0, yfull = 0;
+                uint16_t sig = 0;
+                eval.evaluate_components(P, O, ply, moves, ys1, yg2, yfull, sig);
+                ts.fg_collector->template record_leaf<Eval>(
+                    static_cast<uint8_t>(Eval::stage_for_ply(ply)),
+                    static_cast<uint8_t>(mpc_probe_depth > 0 ? 1 : 0),
+                    static_cast<uint8_t>(empties),
+                    alpha, ys1, yg2, yfull, sig
+                );
+                if (!cfg.fast_gate || mpc_lvl == 0) {
+                    return apply_corr(yfull, P, O, ply, empties, prev_sq, cfg, ts);
                 }
             }
-            if (best_idx != i) {
-                std::swap(ord_idx[i], ord_idx[best_idx]);
+            if (!is_pv && beta == alpha + 1 && cfg.fast_gate && (mpc_lvl > 0) &&
+                std::abs(alpha) < SCORE_MAX && std::abs(beta) < SCORE_MAX) {
+                const int fg_mode = (mpc_probe_depth > 0) ? 1 : 0;
+                bool lazy_hit = false;
+                const eval::EvalOutput eo = eval.evaluate_cascade_lazy(
+                    P, O, ply, moves, alpha, beta, fg_mode, lazy_hit, nullptr, empties
+                );
+                return apply_corr(eo.score, P, O, ply, empties, prev_sq, cfg, ts);
             }
-            const int idx = ord_idx[i];
-            const uint64_t fl = list[idx].fl;
-            const uint64_t cP = O ^ fl;
-            const uint64_t cO = P ^ fl ^ (1ULL << list[idx].sq);
-            if (run_child_move(list[idx].sq, fl, cP, cO,
-                               list[idx].c_moves, do_etc, list[idx].key,
-                               has_child_mo3 ? &child_mo3[idx] : nullptr)) {
-                if (aborted) {
-                    out_imm_score = SCORE_ABORT;
+        } else if constexpr (Eval::kHasFastGate) {
+            if (!is_pv && cfg.fast_gate &&
+                std::abs(alpha) < SCORE_MAX && std::abs(beta) < SCORE_MAX) {
+                const float fg_sig = (mpc_ != nullptr) ? mpc_->fast_gate_sigma(ply / 10) : 640.0f;
+                const int fg_margin = static_cast<int>(std::ceil(cfg.fast_gate_mult * fg_sig));
+                bool lazy_hit = false;
+                eval::EvalOutput eo;
+                if constexpr (detail::has_reg_diff_v<Eval>) {
+                    eo = eval.evaluate_lazy_with_moves(P, O, ply, moves, alpha, beta, fg_margin, lazy_hit);
+                } else {
+                    eo = eval.evaluate_lazy(P, O, ply, alpha, beta, fg_margin, lazy_hit);
+                }
+                return apply_corr(eo.score, P, O, ply, empties, prev_sq, cfg, ts);
+            }
+        }
+        eval::EvalOutput eo = eval.evaluate_with_moves(P, O, ply, moves);
+        return apply_corr(eo.score, P, O, ply, empties, prev_sq, cfg, ts);
+    }
+
+    template <bool SingleThread>
+    [[gnu::noinline]]
+    bool pvs_try_mpc(uint64_t P, uint64_t O, uint64_t moves, uint64_t key,
+                     int depth, int alpha, int beta, int ply, int empties,
+                     uint8_t mpc_lvl, uint8_t prev_sq, uint8_t mpc_probe_depth,
+                     float mpc_t_override, const eval::EndgameMoEval::MoState3* pre_mo3,
+                     bool cut_node, const SearchConfig& cfg, Eval& eval,
+                     detail::ThreadState& ts, eval::EvalOutput& static_eo,
+                     bool& has_static_eval, uint8_t& tt_m1, uint8_t& tt_m1_depth,
+                     int& out_ret) noexcept {
+        MpcEntry me{};
+        int ds = 0;
+        int margin = 0;
+        bool mpc_ready = false;
+        bool is_eg_mpc = false;
+        float cur_eg_t = cfg.endgame_mpc_t;
+        float cur_mid_t = cfg.mpc_t_base;
+        const float eg_sigma_mult = std::clamp(1.0f + cfg.eg_k_scale, 0.50f, 2.00f);
+        uint16_t leaf_sig_used = 0;
+
+        auto init_mpc_t = [&](bool is_eg) noexcept {
+            is_eg_mpc = is_eg;
+            const uint8_t base_mid_lvl = resolve_midgame_mpc_level(cfg);
+            cur_eg_t = cfg.multi_stage_mpc ? MpcTable::selectivity_t(mpc_lvl) : cfg.endgame_mpc_t;
+            cur_mid_t = (mpc_lvl < base_mid_lvl)
+                ? std::max(cfg.mpc_t_base, MpcTable::selectivity_t(mpc_lvl))
+                : cfg.mpc_t_base;
+            if (mpc_t_override > 0.0f) {
+                cur_eg_t  = std::max(cur_eg_t, mpc_t_override);
+                cur_mid_t = std::max(cur_mid_t, mpc_t_override);
+            }
+            if (!is_eg && depth == 3) {
+                cur_mid_t += cfg.mid_mpc_d3_t_offset;
+            }
+        };
+
+        if (depth >= empties && cfg.endgame_mpc_empties > 0 &&
+            empties >= MpcTable::kEgMpcMinEmpties && empties <= MpcTable::kEgMpcMaxEmpties) {
+            if (mpc_->get_eg_entry(empties, me)) {
+                init_mpc_t(true);
+                ds = eg_mpc_shallow_depth(empties);
+                mpc_ready = (ds >= 1);
+            }
+        } else if (depth < empties && depth >= (cfg.mid_mpc_d3 ? 3 : 4) && depth <= MpcTable::kMaxDepth) {
+            if (mpc_->get_entry(ply, depth, me)) {
+                init_mpc_t(false);
+                ds = eg_d2_shallow_depth(depth);
+                mpc_ready = (ds >= 1);
+            }
+        } else if (cfg.static_mpc && mpc_probe_depth == 0 && depth < empties && depth == 2) {
+            if (mpc_->get_entry(ply, 2, me)) {
+                if (!has_static_eval) {
+                    static_eo = eval.evaluate_with_moves(P, O, ply, moves);
+                    static_eo.score = static_cast<int16_t>(
+                        apply_corr(static_eo.score, P, O, ply, empties, prev_sq, cfg, ts));
+                    has_static_eval = true;
+                }
+                const uint16_t leaf_sig = Eval::kHasSigma ? static_eo.sigma : 0;
+                const int s_margin = mpc_->calc_margin(me, cfg.mpc_t_base, ply, empties, leaf_sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                const int pred = MpcTable::predict_score(me, static_eo.score);
+                if (beta + s_margin <= SCORE_MAX && pred >= beta + s_margin) {
+                    out_ret = beta;
                     return true;
                 }
-                break;
+                if (alpha - s_margin >= -SCORE_MAX && pred <= alpha - s_margin) {
+                    out_ret = alpha;
+                    return true;
+                }
+            }
+        }
+
+        if (!mpc_ready) return false;
+
+        const float s_0_to_ds = mpc_->mid_sigma_units(ply, ds, 0);
+        const float gate_k = is_eg_mpc ? cfg.eg_mpc_gate_k : cfg.mid_mpc_gate_k;
+        const int gate_pad = static_cast<int>(std::ceil(gate_k * s_0_to_ds));
+        bool pass_stage1 = true;
+        const bool ua_active = cfg.use_ua_mpc && (cfg.ua_mpc_strength > 0.0f) && mpc_->has_ua(is_eg_mpc);
+        float ua_scale_used = 1.0f;
+        const bool asym_mid_mpc = cfg.cut_asym_mpc && !is_eg_mpc &&
+                                  (mpc_probe_depth == 0) && (cfg.cut_mpc_t_delta > 0.0f);
+        const float t_mid_beta  = asym_mid_mpc
+            ? (cut_node ? std::max(0.35f, cur_mid_t - cfg.cut_mpc_t_delta) : cur_mid_t)
+            : cur_mid_t;
+        const float t_mid_alpha = asym_mid_mpc
+            ? (cur_mid_t + cfg.cut_mpc_t_delta)
+            : cur_mid_t;
+        int margin_beta = margin;
+        int margin_alpha = margin;
+        auto compute_margins = [&](uint16_t sig) noexcept {
+            if (is_eg_mpc) {
+                margin = mpc_->calc_eg_margin(me, cur_eg_t, ply, sig, eg_sigma_mult);
+                margin_beta = margin;
+                margin_alpha = margin;
+            } else if (!asym_mid_mpc) {
+                margin = mpc_->calc_margin(me, cur_mid_t, ply, empties, sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                margin_beta = margin;
+                margin_alpha = margin;
+            } else {
+                margin_beta  = mpc_->calc_margin(me, t_mid_beta,  ply, empties, sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                margin_alpha = mpc_->calc_margin(me, t_mid_alpha, ply, empties, sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                margin = std::min(margin_beta, margin_alpha);
+            }
+        };
+        auto check_stage1_ua = [&](int eval_sc1, int base_margin) noexcept -> bool {
+            const int min_m = static_cast<int>(std::floor(static_cast<float>(base_margin) * mpc_->ua_min_scale(is_eg_mpc)));
+            bool may_static_cut = false;
+            if (!is_eg_mpc && mpc_probe_depth == 0 && depth >= 6 && depth < empties) {
+                const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + cfg.static_mpc_d8_t_offset + ((depth < 8) ? 0.25f : 0.0f);
+                const int min_margin0 = static_cast<int>(std::ceil(t0 * std::hypot(me.sigma, s_0_to_ds)));
+                const int pred0 = MpcTable::predict_score(me, eval_sc1);
+                may_static_cut = (beta + min_margin0 <= SCORE_MAX && pred0 >= beta + min_margin0) ||
+                                 (alpha - min_margin0 >= -SCORE_MAX && pred0 <= alpha - min_margin0);
+            }
+            const bool may_probe = (eval_sc1 >= beta)
+                ? ((beta + min_m <= SCORE_MAX) && (eval_sc1 >= beta + min_m - gate_pad))
+                : ((alpha - min_m >= -SCORE_MAX) && (eval_sc1 <= alpha - min_m + gate_pad));
+            return may_static_cut || may_probe;
+        };
+
+        if constexpr (Eval::kHasSigma && detail::has_eval_score_only_v<Eval> && detail::has_eval_sigma_only_v<Eval>) {
+            const int16_t sc_only = static_cast<int16_t>(
+                apply_corr(eval.evaluate_score_only(ply), P, O, ply, empties, prev_sq, cfg, ts));
+            static_eo = eval::EvalOutput{sc_only, 0u};
+            has_static_eval = true;
+            if (!eval.use_sigma()) {
+                leaf_sig_used = 0u;
+                compute_margins(0u);
+                if (ua_active && !check_stage1_ua(static_cast<int>(sc_only), margin)) {
+                    pass_stage1 = false;
+                }
+            } else {
+                const int eval_sc1 = static_cast<int>(sc_only);
+                const float t_mid_min = asym_mid_mpc ? std::min(t_mid_beta, t_mid_alpha) : cur_mid_t;
+                int min_margin = is_eg_mpc
+                    ? mpc_->calc_eg_margin(me, cur_eg_t, ply, 1u, eg_sigma_mult)
+                    : mpc_->calc_margin(me, t_mid_min, ply, empties, 1u, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
+                if (ua_active) {
+                    min_margin = static_cast<int>(std::floor(static_cast<float>(min_margin) * mpc_->ua_min_scale(is_eg_mpc)));
+                }
+                bool may_static_cut = false;
+                if (!is_eg_mpc && mpc_probe_depth == 0 && depth >= 6 && depth < empties) {
+                    const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + cfg.static_mpc_d8_t_offset + ((depth < 8) ? 0.25f : 0.0f);
+                    const int min_margin0 = static_cast<int>(std::ceil(t0 * std::hypot(me.sigma, s_0_to_ds)));
+                    const int pred0 = MpcTable::predict_score(me, eval_sc1);
+                    may_static_cut = (beta + min_margin0 <= SCORE_MAX && pred0 >= beta + min_margin0) ||
+                                     (alpha - min_margin0 >= -SCORE_MAX && pred0 <= alpha - min_margin0);
+                }
+                const bool may_probe = (eval_sc1 >= beta)
+                    ? ((beta + min_margin <= SCORE_MAX) && (eval_sc1 >= beta + min_margin - gate_pad))
+                    : ((alpha - min_margin >= -SCORE_MAX) && (eval_sc1 <= alpha - min_margin + gate_pad));
+                if (!may_static_cut && !may_probe) {
+                    pass_stage1 = false;
+                } else {
+                    leaf_sig_used = eval.evaluate_sigma_only(ply);
+                    static_eo.sigma = leaf_sig_used;
+                    compute_margins(leaf_sig_used);
+                }
+            }
+        } else {
+            if (!has_static_eval) {
+                static_eo = eval.evaluate_with_moves(P, O, ply, moves);
+                static_eo.score = static_cast<int16_t>(
+                    apply_corr(static_eo.score, P, O, ply, empties, prev_sq, cfg, ts));
+                has_static_eval = true;
+            }
+            leaf_sig_used = Eval::kHasSigma ? static_eo.sigma : 0u;
+            compute_margins(leaf_sig_used);
+            if (ua_active && !check_stage1_ua(static_cast<int>(static_eo.score), margin)) {
+                pass_stage1 = false;
+            }
+        }
+
+        if (!pass_stage1) return false;
+
+        if (!is_eg_mpc && mpc_probe_depth == 0 && depth >= 6 && depth < empties) {
+            const float s_leaf = std::max(
+                s_0_to_ds,
+                (leaf_sig_used > 0) ? static_cast<float>(leaf_sig_used) : mpc_->mean_leaf_sigma(ply / 10)
+            );
+            const float sigma_0 = std::hypot(me.sigma, s_leaf);
+            const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + cfg.static_mpc_d8_t_offset + ((depth < 8) ? 0.25f : 0.0f);
+            const int margin0 = static_cast<int>(std::ceil(t0 * sigma_0));
+            const int pred0 = MpcTable::predict_score(me, static_eo.score);
+            if (beta + margin0 <= SCORE_MAX && pred0 >= beta + margin0) {
+                out_ret = beta;
+                return true;
+            }
+            if (alpha - margin0 >= -SCORE_MAX && pred0 <= alpha - margin0) {
+                out_ret = alpha;
+                return true;
+            }
+        }
+
+        if (ua_active) {
+            const float ua_min = mpc_->ua_min_scale(is_eg_mpc);
+            const int eval_sc_chk = static_cast<int>(static_eo.score);
+            const int m_chk = static_cast<int>(std::floor(
+                static_cast<float>((eval_sc_chk >= beta) ? margin_beta : margin_alpha) * ua_min));
+            const bool can_cut = (eval_sc_chk >= beta)
+                ? ((beta + m_chk <= SCORE_MAX) && (eval_sc_chk >= beta + m_chk - gate_pad))
+                : ((alpha - m_chk >= -SCORE_MAX) && (eval_sc_chk <= alpha - m_chk + gate_pad));
+            if (!can_cut) return false;
+
+            ua_scale_used = mpc_->calc_ua_scale(
+                is_eg_mpc, P, O,
+                bb::popcount(moves), bb::popcount(bb::get_moves(O, P)),
+                empties, static_eo.score, cfg.ua_mpc_strength);
+            margin_beta  = static_cast<int>(std::ceil(static_cast<float>(margin_beta)  * ua_scale_used));
+            margin_alpha = static_cast<int>(std::ceil(static_cast<float>(margin_alpha) * ua_scale_used));
+            margin = std::min(margin_beta, margin_alpha);
+        }
+
+        TreeStrapCollector* const saved_ts = ts.ts_collector;
+        ts.ts_collector = nullptr;
+        const bool allow_rec = (!cfg.mpc_no_recursive && mpc_probe_depth == 0 &&
+            (is_eg_mpc ? (ds >= 4) : (cfg.mid_mpc_recursive && ds >= 4 && empties >= depth + 3)));
+        float child_t = 0.0f;
+        uint8_t probe_mpc_lvl = 0;
+        if (allow_rec) {
+            child_t = is_eg_mpc
+                ? std::min(std::max(cur_eg_t, 2.30f), cur_eg_t + cfg.eg_child_t_offset)
+                : std::max(cur_mid_t + 0.55f, 1.65f);
+            probe_mpc_lvl = std::min<uint8_t>(mpc_lvl, MpcTable::midgame_mpc_level_for_t(child_t));
+            if (probe_mpc_lvl > 0) {
+                const float sigma_in = mpc_->mid_sigma_units(ply, ds, eg_d2_shallow_depth(ds));
+                const float rec_var_w = is_eg_mpc ? cfg.rec_var_w_eg : 0.25f;
+                me.sigma = std::sqrt(me.sigma * me.sigma + rec_var_w * sigma_in * sigma_in);
+                compute_margins(leaf_sig_used);
+                if (ua_active) {
+                    margin_beta  = static_cast<int>(std::ceil(static_cast<float>(margin_beta)  * ua_scale_used));
+                    margin_alpha = static_cast<int>(std::ceil(static_cast<float>(margin_alpha) * ua_scale_used));
+                    margin = std::min(margin_beta, margin_alpha);
+                }
+            }
+        }
+        const uint8_t next_probe_depth = static_cast<uint8_t>(mpc_probe_depth + 1);
+        int mpc_ret = 0;
+        bool mpc_done = false;
+        const int eval_sc = static_cast<int>(static_eo.score);
+        bool mpc_probed = false;
+
+        if (eval_sc >= beta) {
+            const int bound_b = beta + margin_beta;
+            if (bound_b <= SCORE_MAX && eval_sc >= bound_b - gate_pad) {
+                const int t_b = (me.a == 1.0f && me.b == 0.0f)
+                    ? bound_b
+                    : static_cast<int>(std::ceil((static_cast<float>(bound_b) - me.b) * me.inv_a));
+                if (t_b <= SCORE_MAX) {
+                    mpc_probed = true;
+                    const int probe_b = std::clamp(t_b, -SCORE_MAX + 1, SCORE_MAX);
+                    int sc;
+                    if (!is_eg_mpc && ds < empties && ds <= 3 && cfg.disable_lmr &&
+                        cfg.etc_min_depth > 3 && ts.corr_hist == nullptr) {
+                        if (ds == 1) {
+                            sc = pvs_depth1_nws(P, O, probe_b - 1, ply, empties, probe_mpc_lvl,
+                                                cfg, eval, ts, MOVE_NONE, moves, next_probe_depth);
+                        } else if (ds == 2) {
+                            sc = pvs_depth2_nws_impl<SingleThread>(P, O, probe_b - 1, ply, empties,
+                                                                   probe_mpc_lvl, cfg, eval, ts,
+                                                                   MOVE_NONE, moves, next_probe_depth, key);
+                        } else {
+                            sc = pvs_depth3_nws_impl<SingleThread>(P, O, probe_b - 1, ply, empties,
+                                                                   probe_mpc_lvl, cfg, eval, ts,
+                                                                   MOVE_NONE, moves, next_probe_depth,
+                                                                   child_t, key, cut_node);
+                        }
+                    } else {
+                        sc = pvs_impl<SingleThread, false>(
+                            P, O, ds, probe_b - 1, probe_b, ply, probe_mpc_lvl, cfg, eval, ts,
+                            MOVE_NONE, moves, next_probe_depth, child_t, key, pre_mo3, cut_node);
+                    }
+                    if (std::abs(sc) >= SCORE_ABORT) {
+                        mpc_ret = SCORE_ABORT;
+                        mpc_done = true;
+                    } else if (sc >= probe_b && MpcTable::predict_score(me, sc) >= bound_b) {
+                        mpc_ret = beta;
+                        mpc_done = true;
+                    }
+                }
+            }
+        } else {
+            const int bound_a = alpha - margin_alpha;
+            if (bound_a >= -SCORE_MAX && eval_sc <= bound_a + gate_pad) {
+                const int t_a = (me.a == 1.0f && me.b == 0.0f)
+                    ? bound_a
+                    : static_cast<int>(std::floor((static_cast<float>(bound_a) - me.b) * me.inv_a));
+                if (t_a >= -SCORE_MAX) {
+                    mpc_probed = true;
+                    const int probe_a = std::clamp(t_a, -SCORE_MAX, SCORE_MAX - 1);
+                    int sc;
+                    if (!is_eg_mpc && ds < empties && ds <= 3 && cfg.disable_lmr &&
+                        cfg.etc_min_depth > 3 && ts.corr_hist == nullptr) {
+                        if (ds == 1) {
+                            sc = pvs_depth1_nws(P, O, probe_a, ply, empties, probe_mpc_lvl,
+                                                cfg, eval, ts, MOVE_NONE, moves, next_probe_depth);
+                        } else if (ds == 2) {
+                            sc = pvs_depth2_nws_impl<SingleThread>(P, O, probe_a, ply, empties,
+                                                                   probe_mpc_lvl, cfg, eval, ts,
+                                                                   MOVE_NONE, moves, next_probe_depth, key);
+                        } else {
+                            sc = pvs_depth3_nws_impl<SingleThread>(P, O, probe_a, ply, empties,
+                                                                   probe_mpc_lvl, cfg, eval, ts,
+                                                                   MOVE_NONE, moves, next_probe_depth,
+                                                                   child_t, key, cut_node);
+                        }
+                    } else {
+                        sc = pvs_impl<SingleThread, false>(
+                            P, O, ds, probe_a, probe_a + 1, ply, probe_mpc_lvl, cfg, eval, ts,
+                            MOVE_NONE, moves, next_probe_depth, child_t, key, pre_mo3, cut_node);
+                    }
+                    if (std::abs(sc) >= SCORE_ABORT) {
+                        mpc_ret = SCORE_ABORT;
+                        mpc_done = true;
+                    } else if (sc <= probe_a && MpcTable::predict_score(me, sc) <= bound_a) {
+                        mpc_ret = alpha;
+                        mpc_done = true;
+                    }
+                }
+            }
+        }
+
+        ts.ts_collector = saved_ts;
+        if (mpc_done) {
+            if (std::abs(mpc_ret) < SCORE_ABORT && cfg.mpc_tt_store && mpc_probe_depth == 0 && mpc_lvl > 0) {
+                const int16_t lo = (mpc_ret >= beta)
+                    ? static_cast<int16_t>(std::clamp(beta, -SCORE_MAX, SCORE_MAX))
+                    : static_cast<int16_t>(-SCORE_INF);
+                const int16_t hi = (mpc_ret >= beta)
+                    ? static_cast<int16_t>(SCORE_INF)
+                    : static_cast<int16_t>(std::clamp(alpha, -SCORE_MAX, SCORE_MAX));
+                tt_store_fast(key, static_cast<uint8_t>(std::min(depth, 63)), false, mpc_lvl,
+                              lo, hi, MOVE_NONE, gen_, SingleThread, 0);
+            }
+            out_ret = mpc_ret;
+            return true;
+        }
+        if (mpc_probed && (tt_m1 == MOVE_NONE || tt_m1_depth < static_cast<uint8_t>(ds))) {
+            TTData ptd{};
+            if (tt_probe_fast(key, ptd, SingleThread) && ptd.best_move < 64 && ((moves >> ptd.best_move) & 1ULL)) {
+                tt_m1 = ptd.best_move;
+                tt_m1_depth = ptd.is_exact ? 63u : ptd.depth;
             }
         }
         return false;
     }
 
-    int pvs(uint64_t P, uint64_t O, int depth, int alpha, int beta,
-            int ply, bool is_pv, uint8_t mpc_lvl,
-            const SearchConfig& cfg, Eval& eval, detail::ThreadState& ts,
-            uint8_t prev_sq = MOVE_NONE, uint64_t pre_moves = ~0ULL,
-            uint8_t mpc_probe_depth = 0, float mpc_t_override = 0.0f,
-            uint64_t pre_key = 0ULL,
-            const eval::EndgameMoEval::MoState3* pre_mo3 = nullptr,
-            bool cut_node = false) noexcept {
+    template <bool SingleThread>
+    [[gnu::noinline]]
+    bool pvs_mid_multicut(uint64_t P, uint64_t O, uint64_t all_moves, int depth, int beta,
+                          int ply, uint8_t mpc_lvl, uint8_t prev_sq, float mpc_t_override,
+                          uint8_t tt_m1, uint8_t tt_m2, const SearchConfig& cfg,
+                          Eval& eval, detail::ThreadState& ts, int& out_ret) noexcept {
+        const int mc_c = std::clamp(cfg.multicut_c, 2, 6);
+        const int mc_m = std::max(mc_c, std::clamp(cfg.multicut_m, 2, 12));
+        if (bb::popcount(all_moves) < mc_c) return false;
+        constexpr int kMcR = 2;
+        const int d_mc = depth - 1 - kMcR;
+        struct McMove {
+            uint64_t fl;
+            uint64_t c_moves;
+            int      ord;
+            uint8_t  sq;
+        };
+        McMove mc_list[MAX_MOVES];
+        int mc_n = 0;
+        const bb::FlipContextHybrid fctx(P, O);
+        const uint8_t k0 = ts.killers[ply & 63][0];
+        const uint8_t k1 = ts.killers[ply & 63][1];
+        const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
+        const int cmh_q4 = (cfg.cmh_scale > 0.0f && prev_sq < 64)
+            ? static_cast<int>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)) : 0;
+        uint64_t m = all_moves;
+        while (m) {
+            const int sq = bb::ctz(m);
+            m &= (m - 1ULL);
+            const uint64_t fl = fctx.calc_flip_unchecked(sq);
+            const uint64_t cP = O ^ fl;
+            if (cP == 0ULL) {
+                out_ret = SCORE_MAX;
+                return true;
+            }
+            const uint64_t cO = P ^ fl ^ (1ULL << sq);
+            const uint64_t c_moves = bb::get_moves(cP, cO);
+            int ord;
+            if (sq == tt_m1) {
+                ord = (1 << 30);
+            } else if (sq == tt_m2) {
+                ord = (1 << 29);
+            } else {
+                const int opp_wmob = bb::popcount(c_moves) + bb::popcount_corners(c_moves);
+                const int kc_bonus = (sq == k0) ? 48 : ((sq == k1) ? 32 : ((sq == cm) ? 24 : 0));
+                const int cmh_val = (cmh_q4 > 0)
+                    ? ((static_cast<int>(ts.cmh[ply & 1][prev_sq][sq]) * cmh_q4) >> 4) : 0;
+                ord = ts.history[ply & 1][sq] + detail::STATIC_SQ_BONUS[sq]
+                    - opp_wmob * 16 + kc_bonus + cmh_val;
+            }
+            mc_list[mc_n++] = McMove{fl, c_moves, ord, static_cast<uint8_t>(sq)};
+        }
+        const int mc_limit = std::min(mc_n, mc_m);
+        int cut_cnt = 0;
+        for (int i = 0; i < mc_limit; ++i) {
+            if (cut_cnt + (mc_limit - i) < mc_c) break;
+            int best_j = i;
+            for (int j = i + 1; j < mc_n; ++j) {
+                if (mc_list[j].ord > mc_list[best_j].ord) best_j = j;
+            }
+            if (best_j != i) std::swap(mc_list[i], mc_list[best_j]);
+            const auto& mv = mc_list[i];
+            const uint64_t cP = O ^ mv.fl;
+            const uint64_t cO = P ^ mv.fl ^ (1ULL << mv.sq);
+            if constexpr (Eval::kIncremental) {
+                eval.make_move(P, O, mv.sq, mv.fl);
+            }
+            const int sc_raw = pvs_impl<SingleThread, false>(
+                cP, cO, d_mc, -beta, -beta + 1, ply + 1, mpc_lvl,
+                cfg, eval, ts, mv.sq, mv.c_moves, /*mpc_probe_depth=*/1,
+                mpc_t_override, 0ULL, nullptr, false);
+            if constexpr (Eval::kIncremental) {
+                eval.unmake_move(P, O, mv.sq, mv.fl);
+            }
+            if (std::abs(sc_raw) >= SCORE_ABORT) {
+                out_ret = SCORE_ABORT;
+                return true;
+            }
+            if (-sc_raw >= beta) {
+                if (++cut_cnt >= mc_c) {
+                    out_ret = beta;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    template <bool SingleThread>
+    [[gnu::noinline]]
+    int pvs_d4_to_d3(uint64_t P, uint64_t O, int sq, uint64_t fl,
+                     uint64_t c_moves, uint64_t child_key, int alpha, int ply, int empties,
+                     uint8_t mpc_lvl, uint8_t mpc_probe_depth, float mpc_t_override,
+                     bool cut_node, const SearchConfig& cfg, Eval& eval,
+                     detail::ThreadState& ts) noexcept {
+        const uint8_t sq8 = static_cast<uint8_t>(sq);
+        const uint64_t cP = O ^ fl;
+        const uint64_t cO = P ^ fl ^ (1ULL << sq);
+        const int child_alpha = -alpha - 1;
+        const int child_beta  = -alpha;
+        const int child_empties = empties - 1;
+        bool child_tt_hit = false;
+        int child_tt_sc = 0;
+        uint8_t c_tt_m1 = MOVE_NONE, c_tt_m2 = MOVE_NONE, c_tt_m1_depth = 0;
+        const bool probe_d3 = (c_moves != 0ULL);
+        if (probe_d3) {
+            TTData ctd{};
+            if (tt_probe_fast(child_key, ctd, SingleThread)) {
+                c_tt_m1 = ctd.best_move;
+                c_tt_m2 = ctd.second_move;
+                if (c_tt_m1 < 64) {
+                    c_tt_m1_depth = ctd.is_exact ? 63u : ctd.depth;
+                }
+                if (ctd.is_exact && ctd.mpc_level == 0 && ctd.depth >= child_empties) {
+                    const int lo = (ctd.score_lo <= -SCORE_INF) ? -SCORE_INF : static_cast<int>(ctd.score_lo) * SCORE_UNIT;
+                    const int hi = (ctd.score_hi >=  SCORE_INF) ?  SCORE_INF : static_cast<int>(ctd.score_hi) * SCORE_UNIT;
+                    if (lo >= child_beta)       { child_tt_hit = true; child_tt_sc = lo; }
+                    else if (hi <= child_alpha) { child_tt_hit = true; child_tt_sc = hi; }
+                    else if (lo == hi)          { child_tt_hit = true; child_tt_sc = lo; }
+                } else if (!ctd.is_exact && ctd.depth >= 3 && ctd.mpc_level <= mpc_lvl) {
+                    if (ctd.score_lo >= child_beta)                                    { child_tt_hit = true; child_tt_sc = ctd.score_lo; }
+                    else if (ctd.score_hi <= child_alpha)                              { child_tt_hit = true; child_tt_sc = ctd.score_hi; }
+                    else if (ctd.mpc_level == mpc_lvl && ctd.score_lo == ctd.score_hi) { child_tt_hit = true; child_tt_sc = ctd.score_lo; }
+                }
+            }
+        }
+        if (child_tt_hit) {
+            ++ts.nodes;
+            if (check_abort_fast(ts.abort, ts.nodes)) {
+                return SCORE_ABORT;
+            }
+            return -child_tt_sc;
+        }
+        if constexpr (Eval::kIncremental) {
+            eval.make_move(P, O, sq, fl);
+        }
+        const int sc = pvs_depth3_nws_impl<SingleThread>(
+            cP, cO, child_alpha, ply + 1, child_empties, mpc_lvl, cfg, eval, ts,
+            sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, !cut_node,
+            probe_d3, c_tt_m1, c_tt_m2, c_tt_m1_depth);
+        if constexpr (Eval::kIncremental) {
+            eval.unmake_move(P, O, sq, fl);
+        }
+        if (std::abs(sc) >= SCORE_ABORT) {
+            return SCORE_ABORT;
+        }
+        return -sc;
+    }
+
+    template <bool SingleThread>
+    [[gnu::noinline]]
+    int pvs_d3_to_d2_rare(uint64_t P, uint64_t O, int sq, uint64_t fl,
+                          uint64_t c_moves, uint64_t child_key, int alpha, int ply, int empties,
+                          uint8_t mpc_lvl, uint8_t mpc_probe_depth, const SearchConfig& cfg,
+                          Eval& eval, detail::ThreadState& ts) noexcept {
+        const uint8_t sq8 = static_cast<uint8_t>(sq);
+        const uint64_t cP = O ^ fl;
+        const uint64_t cO = P ^ fl ^ (1ULL << sq);
+        const int child_alpha = -alpha - 1;
+        const int child_beta  = -alpha;
+        const int child_empties = empties - 1;
+        bool child_tt_hit = false;
+        int child_tt_sc = 0;
+        uint8_t c_tt_m1 = MOVE_NONE, c_tt_m2 = MOVE_NONE;
+        const bool pre_d2_probe = (cfg.d2_tt_probe && c_moves != 0ULL);
+        if (pre_d2_probe) {
+            TTData ctd{};
+            if (tt_probe_fast(child_key, ctd, SingleThread)) {
+                c_tt_m1 = ctd.best_move;
+                c_tt_m2 = ctd.second_move;
+                if (ctd.is_exact && ctd.mpc_level == 0 && ctd.depth >= child_empties) {
+                    const int lo = (ctd.score_lo <= -SCORE_INF) ? -SCORE_INF : static_cast<int>(ctd.score_lo) * SCORE_UNIT;
+                    const int hi = (ctd.score_hi >=  SCORE_INF) ?  SCORE_INF : static_cast<int>(ctd.score_hi) * SCORE_UNIT;
+                    if (lo >= child_beta)       { child_tt_hit = true; child_tt_sc = lo; }
+                    else if (hi <= child_alpha) { child_tt_hit = true; child_tt_sc = hi; }
+                    else if (lo == hi)          { child_tt_hit = true; child_tt_sc = lo; }
+                } else if (!ctd.is_exact && ctd.depth >= 2 && ctd.mpc_level <= mpc_lvl) {
+                    if (ctd.score_lo >= child_beta)                                    { child_tt_hit = true; child_tt_sc = ctd.score_lo; }
+                    else if (ctd.score_hi <= child_alpha)                              { child_tt_hit = true; child_tt_sc = ctd.score_hi; }
+                    else if (ctd.mpc_level == mpc_lvl && ctd.score_lo == ctd.score_hi) { child_tt_hit = true; child_tt_sc = ctd.score_lo; }
+                }
+            }
+        }
+        if (child_tt_hit) {
+            ++ts.nodes;
+            if (check_abort_fast(ts.abort, ts.nodes)) {
+                return SCORE_ABORT;
+            }
+            return -child_tt_sc;
+        }
+        if constexpr (Eval::kIncremental) {
+            eval.make_move(P, O, sq, fl);
+        }
+        const int sc = pvs_depth2_nws_impl<SingleThread>(
+            cP, cO, child_alpha, ply + 1, child_empties, mpc_lvl, cfg, eval, ts,
+            sq8, c_moves, mpc_probe_depth, child_key, pre_d2_probe, c_tt_m1, c_tt_m2);
+        if constexpr (Eval::kIncremental) {
+            eval.unmake_move(P, O, sq, fl);
+        }
+        if (std::abs(sc) >= SCORE_ABORT) {
+            return SCORE_ABORT;
+        }
+        return -sc;
+    }
+
+    template <bool SingleThread>
+    [[gnu::noinline]]
+    bool pvs_pv_iid(uint64_t P, uint64_t O, int depth, int alpha, int beta, int ply,
+                    uint8_t mpc_lvl, uint8_t prev_sq, uint64_t moves,
+                    uint8_t mpc_probe_depth, float mpc_t_override, uint64_t key,
+                    const eval::EndgameMoEval::MoState3* pre_mo3,
+                    const SearchConfig& cfg, Eval& eval, detail::ThreadState& ts,
+                    uint8_t& tt_m1, uint8_t& tt_m2) noexcept {
+        const int d_iid = std::max(4, depth - 4);
+        const int iid_sc = pvs_impl<SingleThread, true>(
+            P, O, d_iid, alpha, beta, ply, mpc_lvl, cfg, eval, ts,
+            prev_sq, moves, mpc_probe_depth, mpc_t_override, key, pre_mo3, false);
+        if (std::abs(iid_sc) >= SCORE_ABORT) return false;
+        TTData itd{};
+        if (pv_tt_probe_fast(key, itd, SingleThread) && itd.best_move < 64 && ((moves >> itd.best_move) & 1ULL)) {
+            tt_m1 = itd.best_move;
+            if (itd.second_move < 64 && itd.second_move != tt_m1 && ((moves >> itd.second_move) & 1ULL)) {
+                tt_m2 = itd.second_move;
+            }
+        } else if (tt_probe_fast(key, itd, SingleThread) && itd.best_move < 64 && ((moves >> itd.best_move) & 1ULL)) {
+            tt_m1 = itd.best_move;
+            if (itd.second_move < 64 && itd.second_move != tt_m1 && ((moves >> itd.second_move) & 1ULL)) {
+                tt_m2 = itd.second_move;
+            }
+        }
+        return true;
+    }
+
+    [[gnu::noinline]]
+    void pvs_update_corr_and_ts(uint64_t P, uint64_t O, uint64_t key, uint64_t all_moves,
+                                int depth, int best, int a0, int b0, int ply, int empties,
+                                uint8_t prev_sq, uint8_t mpc_probe_depth,
+                                bool has_static_eval, eval::EvalOutput static_eo,
+                                const SearchConfig& cfg, const Eval& eval,
+                                detail::ThreadState& ts) const noexcept {
+        if (ts.corr_hist != nullptr && mpc_probe_depth == 0 && depth >= 3 &&
+            std::abs(best) < SCORE_MAX - 128) {
+            const int corr_static = has_static_eval
+                ? static_cast<int>(static_eo.score)
+                : apply_corr(eval_static_score_only(eval, P, O, ply, all_moves),
+                             P, O, ply, empties, prev_sq, cfg, ts);
+            const bool bound_ok = (best > a0 && best < b0) ||
+                                  (best >= b0 && best > corr_static) ||
+                                  (best <= a0 && best < corr_static);
+            if (bound_ok) {
+                ts.corr_hist->update(P, O, ply, empties, prev_sq, depth, best - corr_static);
+            }
+        }
+        if (ts.ts_collector != nullptr && depth >= ts.ts_collector->min_depth &&
+            std::abs(best) < SCORE_MAX) {
+            ts.ts_collector->record(key, P, O, best, a0, b0, ply, depth);
+        }
+    }
+
+    template <bool SingleThread, bool IsPV>
+    [[gnu::noinline]]
+    int pvs_pass_node(uint64_t P, uint64_t O, int depth, int alpha, int beta,
+                      int ply, uint8_t mpc_lvl, const SearchConfig& cfg, Eval& eval,
+                      detail::ThreadState& ts, uint8_t mpc_probe_depth, float mpc_t_override,
+                      const eval::EndgameMoEval::MoState3* pre_mo3, bool cut_node) noexcept {
+        const uint64_t opp_moves = bb::get_moves(O, P);
+        if (opp_moves == 0ULL) {
+            return final_disc_diff(P, O) * SCORE_UNIT;
+        }
+        if constexpr (Eval::kIncremental) {
+            eval.make_pass();
+        }
+        eval::EndgameMoEval::MoState3 pass_mo3{};
+        const eval::EndgameMoEval::MoState3* pass_mo3_ptr = nullptr;
+        if (pre_mo3 != nullptr) {
+            pass_mo3 = eval::EndgameMoEval::invert_v3(*pre_mo3);
+            pass_mo3_ptr = &pass_mo3;
+        }
+        const int sc = pvs_impl<SingleThread, IsPV>(
+            O, P, depth, -beta, -alpha, ply, mpc_lvl, cfg, eval, ts,
+            MOVE_NONE, opp_moves, mpc_probe_depth, mpc_t_override, 0ULL, pass_mo3_ptr,
+            IsPV ? false : !cut_node);
+        if constexpr (Eval::kIncremental) {
+            eval.unmake_pass();
+        }
+        if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
+        return -sc;
+    }
+
+    template <bool SingleThread>
+    [[gnu::noinline]]
+    int pvs_lmr_nws_child(uint64_t P, uint64_t O, uint64_t all_moves, uint64_t cP, uint64_t cO,
+                          int depth, int alpha, int ply, int empties, int move_index,
+                          uint8_t mpc_lvl, uint8_t prev_sq, uint8_t sq8, uint64_t c_moves,
+                          uint8_t mpc_probe_depth, float mpc_t_override, uint64_t child_key,
+                          const eval::EndgameMoEval::MoState3* child_mo3_ptr, bool cut_node,
+                          const SearchConfig& cfg, Eval& eval, detail::ThreadState& ts,
+                          eval::EvalOutput& static_eo, bool& has_static_eval) noexcept {
+        int red = 0;
+        if (mpc_lvl > 0 && mpc_probe_depth == 0 && depth < empties && move_index >= 3 && depth >= 3) {
+            if (!has_static_eval) {
+                static_eo = eval.evaluate_with_moves(P, O, ply, all_moves);
+                static_eo.score = static_cast<int16_t>(
+                    apply_corr(static_eo.score, P, O, ply, empties, prev_sq, cfg, ts));
+                has_static_eval = true;
+            }
+            const int gap = alpha - static_cast<int>(static_eo.score);
+            if (cfg.midgame_lmr_v2) {
+                if (move_index >= 10 && depth >= 7 && gap > 1024) red = 3;
+                else if (move_index >= 6 && depth >= 5 && gap > 768) red = 2;
+                else if (gap > 512) red = 1;
+            } else if (gap > 512) {
+                red = 1;
+            }
+        }
+        const int red_depth = (red > 0) ? std::max(1, depth - 1 - red) : (depth - 1);
+        int sc = pvs_impl<SingleThread, false>(
+            cP, cO, red_depth, -alpha - 1, -alpha, ply + 1, mpc_lvl, cfg, eval, ts,
+            sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr, !cut_node);
+        if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
+        sc = -sc;
+        if (__builtin_expect(red > 0 && sc > alpha, 0)) {
+            sc = pvs_impl<SingleThread, false>(
+                cP, cO, depth - 1, -alpha - 1, -alpha, ply + 1, mpc_lvl, cfg, eval, ts,
+                sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr, !cut_node);
+            if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
+            sc = -sc;
+        }
+        return sc;
+    }
+
+    template <bool SingleThread, bool IsPV>
+    int pvs_impl(uint64_t P, uint64_t O, int depth, int alpha, int beta,
+                 int ply, uint8_t mpc_lvl,
+                 const SearchConfig& cfg, Eval& eval, detail::ThreadState& ts,
+                 uint8_t prev_sq = MOVE_NONE, uint64_t pre_moves = ~0ULL,
+                 uint8_t mpc_probe_depth = 0, float mpc_t_override = 0.0f,
+                 uint64_t pre_key = 0ULL,
+                 const eval::EndgameMoEval::MoState3* pre_mo3 = nullptr,
+                 bool cut_node = false) noexcept {
         const uint64_t nodes_before = ts.nodes;
         ++ts.nodes;
-        if (ts.abort.check(ts.nodes)) return SCORE_ABORT;
+        if (check_abort_fast(ts.abort, ts.nodes)) return SCORE_ABORT;
 
         const int empties = 64 - bb::popcount(P | O);
-        if (empties == 0) {
+        if (__builtin_expect(empties == 0, 0)) {
             return final_disc_diff(P, O) * SCORE_UNIT;
         }
 
@@ -5273,38 +6268,13 @@ private:
             : cfg.endgame_exact_empties;
 
         // Exact endgame handoff with safe floor_div128 / ceil_div128 window conversion
-        if (empties <= eg_handoff && depth >= empties) {
-            if (alpha >= SCORE_MAX) return SCORE_MAX;
-            if (beta <= -SCORE_MAX) return -SCORE_MAX;
-            int a_eg = std::clamp(floor_div128(alpha), -64, 64);
-            int b_eg = std::clamp(ceil_div128(beta), -64, 64);
-            if (a_eg >= b_eg) b_eg = a_eg + 1;
-            const uint8_t parity = compute_parity(P, O);
-            struct LocalTTCompactGuard {
-                LocalEndgameTT* ltt;
-                bool prev;
-                LocalTTCompactGuard(LocalEndgameTT* p, bool compact) noexcept
-                    : ltt(p), prev(p ? p->is_compact() : false) {
-                    if (ltt) ltt->set_compact_mode(compact);
-                }
-                ~LocalTTCompactGuard() noexcept {
-                    if (ltt) ltt->set_compact_mode(prev);
-                }
-            } compact_guard(ts.local_tt, eg_mpc_active);
-            int eg = (cfg.num_threads <= 1)
-                ? detail::solve_endgame_tt_abort<true>(
-                      P, O, a_eg, b_eg, parity, empties, tt_, gen_, ts.nodes, ts.abort, ts.tid,
-                      ts.local_tt, mo_eval_.get(), pre_moves)
-                : detail::solve_endgame_tt_abort<false>(
-                      P, O, a_eg, b_eg, parity, empties, tt_, gen_, ts.nodes, ts.abort, ts.tid,
-                      ts.local_tt, mo_eval_.get(), pre_moves);
-            if (std::abs(eg) >= SCORE_ABORT) return SCORE_ABORT;
-            return eg * SCORE_UNIT;
+        if (__builtin_expect(empties <= eg_handoff && depth >= empties, 0)) {
+            return pvs_exact_handoff<SingleThread>(P, O, alpha, beta, empties, pre_moves, eg_mpc_active, ts);
         }
 
         // Sound O(1) stability cutoff during full-to-endgame search
-        if (depth >= empties && empties <= MpcTable::kEgMpcMaxEmpties &&
-            std::abs(alpha) <= SCORE_MAX && std::abs(beta) <= SCORE_MAX) {
+        if (__builtin_expect(depth >= empties && empties <= MpcTable::kEgMpcMaxEmpties &&
+                             std::abs(alpha) <= SCORE_MAX && std::abs(beta) <= SCORE_MAX, 0)) {
             const int a_eg = std::clamp(floor_div128(alpha), -64, 64);
             const int b_eg = std::clamp(ceil_div128(beta), -64, 64);
             int stab_sc = 0;
@@ -5313,99 +6283,37 @@ private:
             }
         }
 
-        // E5-A: Fast-path dispatch for depth==1 non-PV NWS nodes (zero TT / zero sort / zero unmake)
-        if (!is_pv && beta == alpha + 1 && depth == 1 && depth < empties &&
-            ts.ts_collector == nullptr) {
-            --ts.nodes; // pvs_depth1_nws increments ts.nodes itself
-            return pvs_depth1_nws(P, O, alpha, ply, empties, mpc_lvl, cfg, eval, ts,
-                                  prev_sq, pre_moves, mpc_probe_depth);
-        }
-        // Step 5: Fast-path dispatch for depth==2 non-PV NWS nodes (zero sort / TT-probe-only)
-        if (!is_pv && beta == alpha + 1 && depth == 2 && depth < empties &&
-            ts.ts_collector == nullptr) {
-            --ts.nodes; // pvs_depth2_nws increments ts.nodes itself
-            return pvs_depth2_nws(P, O, alpha, ply, empties, mpc_lvl, cfg, eval, ts,
-                                  prev_sq, pre_moves, mpc_probe_depth, pre_key);
-        }
-        // E37-C: Fast-path dispatch for depth==3 non-PV NWS midgame nodes (zero-MO / zero-ETC / zero-ScratchGuard)
-        if (!is_pv && beta == alpha + 1 && depth == 3 && depth < empties &&
-            ts.ts_collector == nullptr && cfg.disable_lmr &&
-            cfg.etc_min_depth > 3 && ts.corr_hist == nullptr) {
-            --ts.nodes; // pvs_depth3_nws increments ts.nodes itself
-            return pvs_depth3_nws(P, O, alpha, ply, empties, mpc_lvl, cfg, eval, ts,
-                                  prev_sq, pre_moves, mpc_probe_depth, mpc_t_override, pre_key, cut_node);
+        if constexpr (!IsPV) {
+            if (beta == alpha + 1 && depth < empties && ts.ts_collector == nullptr) {
+                if (depth == 1) {
+                    --ts.nodes;
+                    return pvs_depth1_nws(P, O, alpha, ply, empties, mpc_lvl, cfg, eval, ts,
+                                          prev_sq, pre_moves, mpc_probe_depth);
+                }
+                if (depth == 2) {
+                    --ts.nodes;
+                    return pvs_depth2_nws_impl<SingleThread>(P, O, alpha, ply, empties, mpc_lvl, cfg, eval, ts,
+                                                             prev_sq, pre_moves, mpc_probe_depth, pre_key);
+                }
+                if (depth == 3 && cfg.disable_lmr && cfg.etc_min_depth > 3 && ts.corr_hist == nullptr) {
+                    --ts.nodes;
+                    return pvs_depth3_nws_impl<SingleThread>(P, O, alpha, ply, empties, mpc_lvl, cfg, eval, ts,
+                                                             prev_sq, pre_moves, mpc_probe_depth, mpc_t_override, pre_key, cut_node);
+                }
+            }
         }
 
-        if (depth <= 0) {
+        if (__builtin_expect(depth <= 0, 0)) {
             const uint64_t moves = (pre_moves != ~0ULL) ? pre_moves : bb::get_moves(P, O);
             if (moves == 0ULL) {
-                const uint64_t opp_moves = bb::get_moves(O, P);
-                if (opp_moves == 0ULL) {
-                    return final_disc_diff(P, O) * SCORE_UNIT;
-                }
-                if constexpr (Eval::kIncremental) {
-                    eval.make_pass();
-                }
-                eval::EndgameMoEval::MoState3 pass_mo3{};
-                const eval::EndgameMoEval::MoState3* pass_mo3_ptr = nullptr;
-                if (pre_mo3 != nullptr) {
-                    pass_mo3 = eval::EndgameMoEval::invert_v3(*pre_mo3);
-                    pass_mo3_ptr = &pass_mo3;
-                }
-                int sc = pvs(O, P, depth, -beta, -alpha, ply, is_pv, mpc_lvl, cfg, eval, ts,
-                             MOVE_NONE, opp_moves, mpc_probe_depth, mpc_t_override, 0ULL, pass_mo3_ptr,
-                             is_pv ? false : !cut_node);
-                if constexpr (Eval::kIncremental) {
-                    eval.unmake_pass();
-                }
-                if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
-                return -sc;
+                return pvs_pass_node<SingleThread, IsPV>(
+                    P, O, depth, alpha, beta, ply, mpc_lvl, cfg, eval, ts,
+                    mpc_probe_depth, mpc_t_override, pre_mo3, cut_node);
             }
-            if constexpr (detail::has_cascade_fg_v<Eval>) {
-                if (__builtin_expect(ts.fg_collector != nullptr, 0) &&
-                    !is_pv && beta == alpha + 1 && empties > 20 && std::abs(alpha) < SCORE_MAX) {
-                    int16_t ys1 = 0, yg2 = 0, yfull = 0;
-                    uint16_t sig = 0;
-                    eval.evaluate_components(P, O, ply, moves, ys1, yg2, yfull, sig);
-                    ts.fg_collector->template record_leaf<Eval>(
-                        static_cast<uint8_t>(Eval::stage_for_ply(ply)),
-                        static_cast<uint8_t>(mpc_probe_depth > 0 ? 1 : 0),
-                        static_cast<uint8_t>(empties),
-                        alpha, ys1, yg2, yfull, sig
-                    );
-                    if (!cfg.fast_gate || mpc_lvl == 0) {
-                        return apply_corr(yfull, P, O, ply, empties, prev_sq, cfg, ts);
-                    }
-                }
-                if (!is_pv && beta == alpha + 1 && cfg.fast_gate && (mpc_lvl > 0) &&
-                    std::abs(alpha) < SCORE_MAX && std::abs(beta) < SCORE_MAX) {
-                    const int fg_mode = (mpc_probe_depth > 0) ? 1 : 0;
-                    bool lazy_hit = false;
-                    const eval::EvalOutput eo = eval.evaluate_cascade_lazy(
-                        P, O, ply, moves, alpha, beta, fg_mode, lazy_hit, nullptr, empties
-                    );
-                    return apply_corr(eo.score, P, O, ply, empties, prev_sq, cfg, ts);
-                }
-            } else if constexpr (Eval::kHasFastGate) {
-                if (!is_pv && cfg.fast_gate &&
-                    std::abs(alpha) < SCORE_MAX && std::abs(beta) < SCORE_MAX) {
-                    const float fg_sig = (mpc_ != nullptr) ? mpc_->fast_gate_sigma(ply / 10) : 640.0f;
-                    const int fg_margin = static_cast<int>(std::ceil(cfg.fast_gate_mult * fg_sig));
-                    bool lazy_hit = false;
-                    eval::EvalOutput eo;
-                    if constexpr (detail::has_reg_diff_v<Eval>) {
-                        eo = eval.evaluate_lazy_with_moves(P, O, ply, moves, alpha, beta, fg_margin, lazy_hit);
-                    } else {
-                        eo = eval.evaluate_lazy(P, O, ply, alpha, beta, fg_margin, lazy_hit);
-                    }
-                    return apply_corr(eo.score, P, O, ply, empties, prev_sq, cfg, ts);
-                }
-            }
-            eval::EvalOutput eo = eval.evaluate_with_moves(P, O, ply, moves);
-            return apply_corr(eo.score, P, O, ply, empties, prev_sq, cfg, ts);
+            return pvs_leaf_eval(P, O, moves, alpha, beta, ply, empties, IsPV, mpc_lvl,
+                                 prev_sq, mpc_probe_depth, cfg, eval, ts);
         }
 
-        const bool st = (cfg.num_threads <= 1);
         const uint64_t key = (pre_key != 0ULL) ? pre_key : hash_board(P, O);
         TTData td{};
         uint8_t tt_m1 = MOVE_NONE;
@@ -5413,18 +6321,20 @@ private:
         uint8_t tt_m1_depth = 0;
 
         if (pre_moves != 0ULL) {
-            if (is_pv && depth >= 2) {
-                TTData pv_td{};
-                if (pv_tt_probe_fast(key, pv_td, st)) {
-                    tt_m1 = pv_td.best_move;
-                    tt_m2 = pv_td.second_move;
-                    if (tt_m1 < 64) {
-                        tt_m1_depth = pv_td.is_exact ? 63u : pv_td.depth;
+            if constexpr (IsPV) {
+                if (depth >= 2) {
+                    TTData pv_td{};
+                    if (pv_tt_probe_fast(key, pv_td, SingleThread)) {
+                        tt_m1 = pv_td.best_move;
+                        tt_m2 = pv_td.second_move;
+                        if (tt_m1 < 64) {
+                            tt_m1_depth = pv_td.is_exact ? 63u : pv_td.depth;
+                        }
                     }
                 }
             }
 
-            if (tt_probe_fast(key, td, st)) {
+            if (tt_probe_fast(key, td, SingleThread)) {
                 if (tt_m1 == MOVE_NONE) {
                     tt_m1 = td.best_move;
                     tt_m2 = td.second_move;
@@ -5438,7 +6348,7 @@ private:
                         tt_m2 = td.second_move;
                     }
                 }
-                if (!is_pv) {
+                if constexpr (!IsPV) {
                     if (td.is_exact && td.mpc_level == 0 && td.depth >= empties) {
                         int lo = (td.score_lo <= -SCORE_INF) ? -SCORE_INF : static_cast<int>(td.score_lo) * SCORE_UNIT;
                         int hi = (td.score_hi >=  SCORE_INF) ?  SCORE_INF : static_cast<int>(td.score_hi) * SCORE_UNIT;
@@ -5463,428 +6373,62 @@ private:
         }
 
         uint64_t moves = (pre_moves != ~0ULL) ? pre_moves : bb::get_moves(P, O);
-        if (moves == 0ULL) {
-            const uint64_t opp_moves = bb::get_moves(O, P);
-            if (opp_moves == 0ULL) {
-                return final_disc_diff(P, O) * SCORE_UNIT;
-            }
-            if constexpr (Eval::kIncremental) {
-                eval.make_pass();
-            }
-            eval::EndgameMoEval::MoState3 pass_mo3{};
-            const eval::EndgameMoEval::MoState3* pass_mo3_ptr = nullptr;
-            if (pre_mo3 != nullptr) {
-                pass_mo3 = eval::EndgameMoEval::invert_v3(*pre_mo3);
-                pass_mo3_ptr = &pass_mo3;
-            }
-            int sc = pvs(O, P, depth, -beta, -alpha, ply, is_pv, mpc_lvl, cfg, eval, ts,
-                         MOVE_NONE, opp_moves, mpc_probe_depth, mpc_t_override, 0ULL, pass_mo3_ptr,
-                         is_pv ? false : !cut_node);
-            if constexpr (Eval::kIncremental) {
-                eval.unmake_pass();
-            }
-            if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
-            return -sc;
+        if (__builtin_expect(moves == 0ULL, 0)) {
+            return pvs_pass_node<SingleThread, IsPV>(
+                P, O, depth, alpha, beta, ply, mpc_lvl, cfg, eval, ts,
+                mpc_probe_depth, mpc_t_override, pre_mo3, cut_node);
         }
         const uint64_t all_moves = moves;
 
         // E37-C: Midgame Internal Iterative Reductions (IIR) on PV/Cut-node without valid TT move
         bool iir_applied = false;
         const bool has_valid_tt_m1 = (tt_m1 < 64 && ((all_moves >> tt_m1) & 1ULL) != 0ULL);
-        if (cfg.mid_iir && !has_valid_tt_m1 && (is_pv || cut_node) &&
+        if (cfg.mid_iir && !has_valid_tt_m1 && (IsPV || cut_node) &&
             depth >= cfg.iir_min_depth && depth < empties && empties >= 24 &&
             mpc_probe_depth == 0 && ts.ts_collector == nullptr) {
             depth -= 1;
             iir_applied = true;
         }
 
-        // Lazy static eval: before MPC only when Eval::kHasSigma, else lazily at move_index == 3 for LMR
+        // Precompute & prefetch tt_m1 child key before MPC/IID so DRAM TT latency overlaps static eval
+        uint8_t  pre_tt_m1_sq  = MOVE_NONE;
+        uint64_t pre_tt_m1_fl  = 0ULL;
+        uint64_t pre_tt_m1_cP  = 0ULL;
+        uint64_t pre_tt_m1_cO  = 0ULL;
+        uint64_t pre_tt_m1_key = 0ULL;
+        if (has_valid_tt_m1 && depth >= 2 && (empties - 1 > eg_handoff || depth - 1 < empties - 1)) {
+            pre_tt_m1_sq  = tt_m1;
+            pre_tt_m1_fl  = bb::calc_flip_unchecked(P, O, tt_m1);
+            pre_tt_m1_cP  = O ^ pre_tt_m1_fl;
+            pre_tt_m1_cO  = P ^ pre_tt_m1_fl ^ (1ULL << tt_m1);
+            pre_tt_m1_key = hash_board(pre_tt_m1_cP, pre_tt_m1_cO);
+            tt_.prefetch(pre_tt_m1_key);
+        }
+
         eval::EvalOutput static_eo{0, 0};
         bool has_static_eval = false;
 
-        // Multi-ProbCut (non-PV nodes): Endgame MPC (15..30 empties) or Midgame MPC (d=3..16)
-        if (!is_pv && mpc_lvl > 0 && cfg.mpc_enabled && mpc_ != nullptr &&
-            std::abs(alpha) < SCORE_MAX && std::abs(beta) < SCORE_MAX) {
-            MpcEntry me{};
-            int ds = 0;
-            int margin = 0;
-            bool mpc_ready = false;
-            bool is_eg_mpc = false;
-            float cur_eg_t = cfg.endgame_mpc_t;
-            float cur_mid_t = cfg.mpc_t_base;
-            const float eg_sigma_mult = std::clamp(1.0f + cfg.eg_k_scale, 0.50f, 2.00f);
-            uint16_t leaf_sig_used = 0;
-
-            auto init_mpc_t = [&](bool is_eg) noexcept {
-                is_eg_mpc = is_eg;
-                const uint8_t base_mid_lvl = resolve_midgame_mpc_level(cfg);
-                cur_eg_t = cfg.multi_stage_mpc ? MpcTable::selectivity_t(mpc_lvl) : cfg.endgame_mpc_t;
-                cur_mid_t = (mpc_lvl < base_mid_lvl)
-                    ? std::max(cfg.mpc_t_base, MpcTable::selectivity_t(mpc_lvl))
-                    : cfg.mpc_t_base;
-                if (mpc_t_override > 0.0f) {
-                    cur_eg_t  = std::max(cur_eg_t, mpc_t_override);
-                    cur_mid_t = std::max(cur_mid_t, mpc_t_override);
-                }
-                if (!is_eg && depth == 3) {
-                    cur_mid_t += cfg.mid_mpc_d3_t_offset;
-                }
-            };
-
-            if (depth >= empties && cfg.endgame_mpc_empties > 0 &&
-                empties >= MpcTable::kEgMpcMinEmpties && empties <= MpcTable::kEgMpcMaxEmpties) {
-                if (mpc_->get_eg_entry(empties, me)) {
-                    init_mpc_t(true);
-                    ds = eg_mpc_shallow_depth(empties);
-                    mpc_ready = (ds >= 1);
-                }
-            } else if (depth < empties && depth >= (cfg.mid_mpc_d3 ? 3 : 4) && depth <= MpcTable::kMaxDepth) {
-                if (mpc_->get_entry(ply, depth, me)) {
-                    init_mpc_t(false);
-                    ds = eg_d2_shallow_depth(depth);
-                    mpc_ready = (ds >= 1);
-                }
-            } else if (cfg.static_mpc && mpc_probe_depth == 0 && depth < empties && depth == 2) {
-                if (mpc_->get_entry(ply, 2, me)) {
-                    if (!has_static_eval) {
-                        static_eo = eval.evaluate_with_moves(P, O, ply, moves);
-                        static_eo.score = static_cast<int16_t>(
-                            apply_corr(static_eo.score, P, O, ply, empties, prev_sq, cfg, ts));
-                        has_static_eval = true;
-                    }
-                    const uint16_t leaf_sig = Eval::kHasSigma ? static_eo.sigma : 0;
-                    const int s_margin = mpc_->calc_margin(me, cfg.mpc_t_base, ply, empties, leaf_sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
-                    const int pred = MpcTable::predict_score(me, static_eo.score);
-                    if (beta + s_margin <= SCORE_MAX && pred >= beta + s_margin) {
-                        return beta;
-                    }
-                    if (alpha - s_margin >= -SCORE_MAX && pred <= alpha - s_margin) {
-                        return alpha;
-                    }
+        if constexpr (!IsPV) {
+            if (mpc_lvl > 0 && cfg.mpc_enabled && mpc_ != nullptr &&
+                std::abs(alpha) < SCORE_MAX && std::abs(beta) < SCORE_MAX) {
+                int mpc_ret = 0;
+                if (pvs_try_mpc<SingleThread>(P, O, moves, key, depth, alpha, beta, ply, empties,
+                                              mpc_lvl, prev_sq, mpc_probe_depth, mpc_t_override,
+                                              pre_mo3, cut_node, cfg, eval, ts, static_eo,
+                                              has_static_eval, tt_m1, tt_m1_depth, mpc_ret)) {
+                    return mpc_ret;
                 }
             }
 
-            if (mpc_ready) {
-                const float s_0_to_ds = mpc_->mid_sigma_units(ply, ds, 0);
-                const float gate_k = is_eg_mpc ? cfg.eg_mpc_gate_k : cfg.mid_mpc_gate_k;
-                const int gate_pad = static_cast<int>(std::ceil(gate_k * s_0_to_ds));
-                bool pass_stage1 = true;
-                const bool ua_active = cfg.use_ua_mpc && (cfg.ua_mpc_strength > 0.0f) && mpc_->has_ua(is_eg_mpc);
-                float ua_scale_used = 1.0f;
-                const bool asym_mid_mpc = cfg.cut_asym_mpc && !is_eg_mpc && !is_pv &&
-                                          (mpc_probe_depth == 0) && (cfg.cut_mpc_t_delta > 0.0f);
-                const float t_mid_beta  = asym_mid_mpc
-                    ? (cut_node ? std::max(0.35f, cur_mid_t - cfg.cut_mpc_t_delta) : cur_mid_t)
-                    : cur_mid_t;
-                const float t_mid_alpha = asym_mid_mpc
-                    ? (cur_mid_t + cfg.cut_mpc_t_delta)
-                    : cur_mid_t;
-                int margin_beta = margin;
-                int margin_alpha = margin;
-                auto compute_margins = [&](uint16_t sig) noexcept {
-                    if (is_eg_mpc) {
-                        margin = mpc_->calc_eg_margin(me, cur_eg_t, ply, sig, eg_sigma_mult);
-                        margin_beta = margin;
-                        margin_alpha = margin;
-                    } else if (!asym_mid_mpc) {
-                        margin = mpc_->calc_margin(me, cur_mid_t, ply, empties, sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
-                        margin_beta = margin;
-                        margin_alpha = margin;
-                    } else {
-                        margin_beta  = mpc_->calc_margin(me, t_mid_beta,  ply, empties, sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
-                        margin_alpha = mpc_->calc_margin(me, t_mid_alpha, ply, empties, sig, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
-                        margin = std::min(margin_beta, margin_alpha);
-                    }
-                };
-                auto check_stage1_ua = [&](int eval_sc1, int base_margin) noexcept -> bool {
-                    const int min_m = static_cast<int>(std::floor(static_cast<float>(base_margin) * mpc_->ua_min_scale(is_eg_mpc)));
-                    bool may_static_cut = false;
-                    if (cfg.static_mpc && !is_eg_mpc && mpc_probe_depth == 0 && depth >= 8 && depth < empties) {
-                        const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + cfg.static_mpc_d8_t_offset;
-                        const int min_margin0 = static_cast<int>(std::ceil(t0 * std::hypot(me.sigma, s_0_to_ds)));
-                        const int pred0 = MpcTable::predict_score(me, eval_sc1);
-                        may_static_cut = (beta + min_margin0 <= SCORE_MAX && pred0 >= beta + min_margin0) ||
-                                         (alpha - min_margin0 >= -SCORE_MAX && pred0 <= alpha - min_margin0);
-                    }
-                    const bool may_probe = (eval_sc1 >= beta)
-                        ? ((beta + min_m <= SCORE_MAX) && (eval_sc1 >= beta + min_m - gate_pad))
-                        : ((alpha - min_m >= -SCORE_MAX) && (eval_sc1 <= alpha - min_m + gate_pad));
-                    return may_static_cut || may_probe;
-                };
-
-                if constexpr (Eval::kHasSigma && detail::has_eval_score_only_v<Eval> && detail::has_eval_sigma_only_v<Eval>) {
-                    const int16_t sc_only = static_cast<int16_t>(
-                        apply_corr(eval.evaluate_score_only(ply), P, O, ply, empties, prev_sq, cfg, ts));
-                    static_eo = eval::EvalOutput{sc_only, 0u};
-                    has_static_eval = true;
-                    if (!eval.use_sigma()) {
-                        leaf_sig_used = 0u;
-                        compute_margins(0u);
-                        if (ua_active && !check_stage1_ua(static_cast<int>(sc_only), margin)) {
-                            pass_stage1 = false;
-                        }
-                    } else {
-                        const int eval_sc1 = static_cast<int>(sc_only);
-                        // Lower-bound margin with leaf_sig=1u (clamped to minimum scale 0.85 / 0.90)
-                        const float t_mid_min = asym_mid_mpc ? std::min(t_mid_beta, t_mid_alpha) : cur_mid_t;
-                        int min_margin = is_eg_mpc
-                            ? mpc_->calc_eg_margin(me, cur_eg_t, ply, 1u, eg_sigma_mult)
-                            : mpc_->calc_margin(me, t_mid_min, ply, empties, 1u, cfg.mpc_dyn_t, cfg.mpc_dyn_t_slope);
-                        if (ua_active) {
-                            min_margin = static_cast<int>(std::floor(static_cast<float>(min_margin) * mpc_->ua_min_scale(is_eg_mpc)));
-                        }
-                        bool may_static_cut = false;
-                        if (cfg.static_mpc && !is_eg_mpc && mpc_probe_depth == 0 && depth >= 8 && depth < empties) {
-                            const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + cfg.static_mpc_d8_t_offset;
-                            const int min_margin0 = static_cast<int>(std::ceil(t0 * std::hypot(me.sigma, s_0_to_ds)));
-                            const int pred0 = MpcTable::predict_score(me, eval_sc1);
-                            may_static_cut = (beta + min_margin0 <= SCORE_MAX && pred0 >= beta + min_margin0) ||
-                                             (alpha - min_margin0 >= -SCORE_MAX && pred0 <= alpha - min_margin0);
-                        }
-                        const bool may_probe = (eval_sc1 >= beta)
-                            ? ((beta + min_margin <= SCORE_MAX) && (eval_sc1 >= beta + min_margin - gate_pad))
-                            : ((alpha - min_margin >= -SCORE_MAX) && (eval_sc1 <= alpha - min_margin + gate_pad));
-                        if (!may_static_cut && !may_probe) {
-                            pass_stage1 = false;
-                        } else {
-                            leaf_sig_used = eval.evaluate_sigma_only(ply);
-                            static_eo.sigma = leaf_sig_used;
-                            compute_margins(leaf_sig_used);
-                        }
-                    }
-                } else {
-                    if (!has_static_eval) {
-                        static_eo = eval.evaluate_with_moves(P, O, ply, moves);
-                        static_eo.score = static_cast<int16_t>(
-                            apply_corr(static_eo.score, P, O, ply, empties, prev_sq, cfg, ts));
-                        has_static_eval = true;
-                    }
-                    leaf_sig_used = Eval::kHasSigma ? static_eo.sigma : 0u;
-                    compute_margins(leaf_sig_used);
-                    if (ua_active && !check_stage1_ua(static_cast<int>(static_eo.score), margin)) {
-                        pass_stage1 = false;
-                    }
-                }
-
-                if (pass_stage1) {
-                    if (cfg.static_mpc && !is_eg_mpc && mpc_probe_depth == 0 && depth >= 8 && depth < empties) {
-                        const float s_leaf = std::max(
-                            s_0_to_ds,
-                            (leaf_sig_used > 0) ? static_cast<float>(leaf_sig_used) : mpc_->mean_leaf_sigma(ply / 10)
-                        );
-                        const float sigma_0 = std::hypot(me.sigma, s_leaf);
-                        const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + cfg.static_mpc_d8_t_offset;
-                        const int margin0 = static_cast<int>(std::ceil(t0 * sigma_0));
-                        const int pred0 = MpcTable::predict_score(me, static_eo.score);
-                        if (beta + margin0 <= SCORE_MAX && pred0 >= beta + margin0) {
-                            return beta;
-                        }
-                        if (alpha - margin0 >= -SCORE_MAX && pred0 <= alpha - margin0) {
-                            return alpha;
-                        }
-                    }
-
-                    if (ua_active) {
-                        ua_scale_used = mpc_->calc_ua_scale(
-                            is_eg_mpc, P, O,
-                            bb::popcount(all_moves), bb::popcount(bb::get_moves(O, P)),
-                            empties, static_eo.score, cfg.ua_mpc_strength);
-                        margin_beta  = static_cast<int>(std::ceil(static_cast<float>(margin_beta)  * ua_scale_used));
-                        margin_alpha = static_cast<int>(std::ceil(static_cast<float>(margin_alpha) * ua_scale_used));
-                        margin = std::min(margin_beta, margin_alpha);
-                    }
-
-                    // Disable TreeStrap collector during shallow MPC probes; cap recursion to 1 strict level
-                    TreeStrapCollector* const saved_ts = ts.ts_collector;
-                    ts.ts_collector = nullptr;
-                    const bool allow_rec = (!cfg.mpc_no_recursive && mpc_probe_depth == 0 &&
-                        (is_eg_mpc ? (ds >= 4) : (cfg.mid_mpc_recursive && ds >= 4 && empties >= depth + 3)));
-                    float child_t = 0.0f;
-                    uint8_t probe_mpc_lvl = 0;
-                    if (allow_rec) {
-                        child_t = is_eg_mpc
-                            ? std::min(std::max(cur_eg_t, 2.30f), cur_eg_t + cfg.eg_child_t_offset)
-                            : std::max(cur_mid_t + 0.55f, 1.65f);
-                        probe_mpc_lvl = std::min<uint8_t>(mpc_lvl, MpcTable::midgame_mpc_level_for_t(child_t));
-                        if (probe_mpc_lvl > 0) {
-                            const float sigma_in = mpc_->mid_sigma_units(ply, ds, eg_d2_shallow_depth(ds));
-                            const float rec_var_w = is_eg_mpc ? cfg.rec_var_w_eg : 0.25f;
-                            me.sigma = std::sqrt(me.sigma * me.sigma + rec_var_w * sigma_in * sigma_in);
-                            compute_margins(leaf_sig_used);
-                            if (ua_active) {
-                                margin_beta  = static_cast<int>(std::ceil(static_cast<float>(margin_beta)  * ua_scale_used));
-                                margin_alpha = static_cast<int>(std::ceil(static_cast<float>(margin_alpha) * ua_scale_used));
-                                margin = std::min(margin_beta, margin_alpha);
-                            }
-                        }
-                    }
-                    const uint8_t next_probe_depth = static_cast<uint8_t>(mpc_probe_depth + 1);
-                    int mpc_ret = 0;
-                    bool mpc_done = false;
-
-                    auto try_beta_probe = [&]() -> bool {
-                        const int bound_b = beta + margin_beta;
-                        if (bound_b > SCORE_MAX) return false;
-                        const int t_b = (me.a == 1.0f && me.b == 0.0f)
-                            ? bound_b
-                            : static_cast<int>(std::ceil((static_cast<float>(bound_b) - me.b) * me.inv_a));
-                        if (t_b > SCORE_MAX) return false;
-                        const int probe_b = std::clamp(t_b, -SCORE_MAX + 1, SCORE_MAX);
-                        const int sc = pvs(P, O, ds, probe_b - 1, probe_b, ply, false, probe_mpc_lvl, cfg, eval, ts,
-                                           MOVE_NONE, moves, next_probe_depth, child_t, key, pre_mo3, cut_node);
-                        if (std::abs(sc) >= SCORE_ABORT) {
-                            mpc_ret = SCORE_ABORT;
-                            mpc_done = true;
-                            return true;
-                        }
-                        if (sc >= probe_b && MpcTable::predict_score(me, sc) >= bound_b) {
-                            mpc_ret = beta;
-                            mpc_done = true;
-                            return true;
-                        }
-                        return false;
-                    };
-
-                    auto try_alpha_probe = [&]() -> bool {
-                        const int bound_a = alpha - margin_alpha;
-                        if (bound_a < -SCORE_MAX) return false;
-                        const int t_a = (me.a == 1.0f && me.b == 0.0f)
-                            ? bound_a
-                            : static_cast<int>(std::floor((static_cast<float>(bound_a) - me.b) * me.inv_a));
-                        if (t_a < -SCORE_MAX) return false;
-                        const int probe_a = std::clamp(t_a, -SCORE_MAX, SCORE_MAX - 1);
-                        const int sc = pvs(P, O, ds, probe_a, probe_a + 1, ply, false, probe_mpc_lvl, cfg, eval, ts,
-                                           MOVE_NONE, moves, next_probe_depth, child_t, key, pre_mo3, cut_node);
-                        if (std::abs(sc) >= SCORE_ABORT) {
-                            mpc_ret = SCORE_ABORT;
-                            mpc_done = true;
-                            return true;
-                        }
-                        if (sc <= probe_a && MpcTable::predict_score(me, sc) <= bound_a) {
-                            mpc_ret = alpha;
-                            mpc_done = true;
-                            return true;
-                        }
-                        return false;
-                    };
-
-                    // E18-A non-whiff pre-gate (EG-MPC: 1.00, midgame: 0.55) with exclusive direction branch
-                    const int eval_sc = static_cast<int>(static_eo.score);
-                    const bool can_beta  = (beta + margin_beta <= SCORE_MAX) && (eval_sc >= beta + margin_beta - gate_pad);
-                    const bool can_alpha = (alpha - margin_alpha >= -SCORE_MAX) && (eval_sc <= alpha - margin_alpha + gate_pad);
-                    bool mpc_probed = false;
-                    if (eval_sc >= beta) {
-                        if (can_beta) {
-                            mpc_probed = true;
-                            (void)try_beta_probe();
-                        }
-                    } else {
-                        if (can_alpha) {
-                            mpc_probed = true;
-                            (void)try_alpha_probe();
-                        }
-                    }
-
-                    ts.ts_collector = saved_ts;
-                    if (mpc_done) {
-                        if (std::abs(mpc_ret) < SCORE_ABORT && cfg.mpc_tt_store && mpc_probe_depth == 0 && mpc_lvl > 0) {
-                            const int16_t lo = (mpc_ret >= beta)
-                                ? static_cast<int16_t>(std::clamp(beta, -SCORE_MAX, SCORE_MAX))
-                                : static_cast<int16_t>(-SCORE_INF);
-                            const int16_t hi = (mpc_ret >= beta)
-                                ? static_cast<int16_t>(SCORE_INF)
-                                : static_cast<int16_t>(std::clamp(alpha, -SCORE_MAX, SCORE_MAX));
-                            tt_store_fast(key, static_cast<uint8_t>(std::min(depth, 63)), false, mpc_lvl,
-                                          lo, hi, MOVE_NONE, gen_, st, 0);
-                        }
-                        return mpc_ret;
-                    }
-                    if (mpc_probed && (tt_m1 == MOVE_NONE || tt_m1_depth < static_cast<uint8_t>(ds))) {
-                        TTData ptd{};
-                        if (tt_probe_fast(key, ptd, st) && ptd.best_move < 64 && ((moves >> ptd.best_move) & 1ULL)) {
-                            tt_m1 = ptd.best_move;
-                            tt_m1_depth = ptd.is_exact ? 63u : ptd.depth;
-                        }
-                    }
-                }
-            }
-        }
-
-        // E37-C: Midgame Cut-node parity-preserving Multi-Cut (M, C, R=2)
-        if (cfg.mid_multicut && !is_pv && cut_node && beta == alpha + 1 &&
-            mpc_probe_depth == 0 && depth >= 6 && depth < empties && empties >= 24 &&
-            std::abs(beta) < SCORE_MAX - 128 && ts.ts_collector == nullptr &&
-            (!has_static_eval || static_cast<int>(static_eo.score) >= beta - 384)) {
-            const int mc_c = std::clamp(cfg.multicut_c, 2, 6);
-            const int mc_m = std::max(mc_c, std::clamp(cfg.multicut_m, 2, 12));
-            if (bb::popcount(all_moves) >= mc_c) {
-                constexpr int kMcR = 2;
-                const int d_mc = depth - 1 - kMcR;
-                struct McMove {
-                    uint64_t fl;
-                    uint64_t c_moves;
-                    int      ord;
-                    uint8_t  sq;
-                };
-                McMove mc_list[MAX_MOVES];
-                int mc_n = 0;
-                const bb::FlipContextHybrid fctx(P, O);
-                const uint8_t k0 = ts.killers[ply & 63][0];
-                const uint8_t k1 = ts.killers[ply & 63][1];
-                const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
-                const int cmh_q4 = (cfg.cmh_scale > 0.0f && prev_sq < 64)
-                    ? static_cast<int>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)) : 0;
-                uint64_t m = all_moves;
-                while (m) {
-                    const int sq = bb::ctz(m);
-                    m &= (m - 1ULL);
-                    const uint64_t fl = fctx.calc_flip_unchecked(sq);
-                    const uint64_t cP = O ^ fl;
-                    if (cP == 0ULL) {
-                        return SCORE_MAX;
-                    }
-                    const uint64_t cO = P ^ fl ^ (1ULL << sq);
-                    const uint64_t c_moves = bb::get_moves(cP, cO);
-                    int ord;
-                    if (sq == tt_m1) {
-                        ord = (1 << 30);
-                    } else if (sq == tt_m2) {
-                        ord = (1 << 29);
-                    } else {
-                        const int opp_wmob = bb::popcount(c_moves) + bb::popcount_corners(c_moves);
-                        const int kc_bonus = (sq == k0) ? 48 : ((sq == k1) ? 32 : ((sq == cm) ? 24 : 0));
-                        const int cmh_val = (cmh_q4 > 0)
-                            ? ((static_cast<int>(ts.cmh[ply & 1][prev_sq][sq]) * cmh_q4) >> 4) : 0;
-                        ord = ts.history[ply & 1][sq] + detail::STATIC_SQ_BONUS[sq]
-                            - opp_wmob * 16 + kc_bonus + cmh_val;
-                    }
-                    mc_list[mc_n++] = McMove{fl, c_moves, ord, static_cast<uint8_t>(sq)};
-                }
-                const int mc_limit = std::min(mc_n, mc_m);
-                int cut_cnt = 0;
-                for (int i = 0; i < mc_limit; ++i) {
-                    if (cut_cnt + (mc_limit - i) < mc_c) break;
-                    int best_j = i;
-                    for (int j = i + 1; j < mc_n; ++j) {
-                        if (mc_list[j].ord > mc_list[best_j].ord) best_j = j;
-                    }
-                    if (best_j != i) std::swap(mc_list[i], mc_list[best_j]);
-                    const auto& mv = mc_list[i];
-                    const uint64_t cP = O ^ mv.fl;
-                    const uint64_t cO = P ^ mv.fl ^ (1ULL << mv.sq);
-                    if constexpr (Eval::kIncremental) {
-                        eval.make_move(P, O, mv.sq, mv.fl);
-                    }
-                    const int sc_raw = pvs(cP, cO, d_mc, -beta, -beta + 1, ply + 1, false, mpc_lvl,
-                                           cfg, eval, ts, mv.sq, mv.c_moves, /*mpc_probe_depth=*/1,
-                                           mpc_t_override, 0ULL, nullptr, !cut_node);
-                    if constexpr (Eval::kIncremental) {
-                        eval.unmake_move(P, O, mv.sq, mv.fl);
-                    }
-                    if (std::abs(sc_raw) >= SCORE_ABORT) return SCORE_ABORT;
-                    if (-sc_raw >= beta) {
-                        if (++cut_cnt >= mc_c) return beta;
-                    }
+            if (__builtin_expect(cfg.mid_multicut, 0) && cut_node && beta == alpha + 1 &&
+                mpc_probe_depth == 0 && depth >= 6 && depth < empties && empties >= 24 &&
+                std::abs(beta) < SCORE_MAX - 128 && ts.ts_collector == nullptr &&
+                (!has_static_eval || static_cast<int>(static_eo.score) >= beta - 384)) {
+                int mc_ret = 0;
+                if (pvs_mid_multicut<SingleThread>(P, O, all_moves, depth, beta, ply, mpc_lvl,
+                                                   prev_sq, mpc_t_override, tt_m1, tt_m2,
+                                                   cfg, eval, ts, mc_ret)) {
+                    return mc_ret;
                 }
             }
         }
@@ -5893,106 +6437,203 @@ private:
         const int b0 = beta;
         int best = -SCORE_INF;
         uint8_t best_sq = MOVE_NONE;
-        bool aborted = false;
         int move_index = 0;
 
         const bool eg_mo3_avail  = (mo_eval_ != nullptr && mo_eval_->loaded && mo_eval_->is_v3());
         const bool mid_mo3_avail = (mid_mo_eval_ != nullptr && mid_mo_eval_->is_valid());
         const bool need_mo3_here = (depth >= empties) ? eg_mo3_avail : mid_mo3_avail;
-        const bool child_needs_mo3 = need_mo3_here && ((depth - 1 >= 5) || (is_pv && depth - 1 >= 4));
+        const bool child_needs_mo3 = need_mo3_here &&
+            ((depth - 1 >= 5) || (depth - 1 == 4 && (IsPV || empties - 1 <= 34)));
         eval::EndgameMoEval::MoState3 inv_mo3{};
         bool has_inv_mo3 = false;
-        auto get_inv_mo3 = [&]() noexcept __attribute__((always_inline)) -> const eval::EndgameMoEval::MoState3& {
-            if (!has_inv_mo3) {
-                const auto cur_mo3 = (pre_mo3 != nullptr)
-                    ? *pre_mo3
-                    : eval::EndgameMoEval::init_state_v3(P, O);
-                inv_mo3 = eval::EndgameMoEval::invert_v3(cur_mo3);
-                has_inv_mo3 = true;
-            }
-            return inv_mo3;
-        };
 
         uint8_t failed_moves[32];
         int num_failed = 0;
 
-        auto run_child_move = [&](int sq, uint64_t fl, uint64_t cP, uint64_t cO,
-                                  uint64_t c_moves = ~0ULL,
-                                  bool already_prefetched = false,
-                                  uint64_t child_key = 0ULL,
-                                  const eval::EndgameMoEval::MoState3* pre_child_mo3 = nullptr) __attribute__((always_inline)) -> bool {
-            if (__builtin_expect(!cfg.disable_lmr, 0) && mpc_lvl > 0 && mpc_probe_depth == 0 && !is_pv && depth < empties && move_index >= 3 && depth >= 3 && !has_static_eval) {
-                static_eo = eval.evaluate_with_moves(P, O, ply, all_moves);
-                static_eo.score = static_cast<int16_t>(
-                    apply_corr(static_eo.score, P, O, ply, empties, prev_sq, cfg, ts));
-                has_static_eval = true;
+        // E13-B: PV-only lightweight IID (parity-preserving d_iid = max(4, depth - 4))
+        if constexpr (IsPV) {
+            if (!iir_applied && depth >= 8 && depth < empties && tt_m1 == MOVE_NONE && ts.ts_collector == nullptr) {
+                if (!pvs_pv_iid<SingleThread>(P, O, depth, alpha, beta, ply, mpc_lvl, prev_sq, moves,
+                                              mpc_probe_depth, mpc_t_override, key, pre_mo3, cfg, eval, ts,
+                                              tt_m1, tt_m2)) {
+                    return SCORE_ABORT;
+                }
             }
+        }
+
+        const bool do_etc = (!IsPV && depth >= cfg.etc_min_depth && empties > eg_handoff
+#if P2C_MID_ETC_NO_PROBE
+                             && mpc_probe_depth == 0
+#endif
+                            );
+
+        // Unified zero-closure child-move loop:
+        //   phase 0: tt_m1, phase 1: tt_m2, phase 2: single-move or pvs_prepare_moves, phase 3: prepared list
+        int phase = 0;
+        int prep_n = 0;
+        int prep_i = 0;
+        bool has_child_mo3 = false;
+        detail::ThreadState::PlyScratch* scratch_ptr = nullptr;
+        struct ScratchDepthGuard {
+            int& sd;
+            bool pushed = false;
+            explicit ScratchDepthGuard(int& s) noexcept : sd(s) {}
+            ~ScratchDepthGuard() noexcept { if (pushed) --sd; }
+        } sd_guard(ts.scratch_depth);
+
+        for (;;) {
+            int sq;
+            uint64_t fl, cP, cO;
+            uint64_t c_moves = ~0ULL;
+            bool already_prefetched = false;
+            uint64_t child_key = 0ULL;
+            eval::EndgameMoEval::MoState3 child_mo3_local{};
+            const eval::EndgameMoEval::MoState3* child_mo3_ptr = nullptr;
+
+            if (phase < 2) {
+                const uint8_t msq = (phase == 0) ? tt_m1 : tt_m2;
+                const bool use_pre = (phase == 0 && msq == pre_tt_m1_sq && msq < 64);
+                ++phase;
+                if (msq >= 64 || ((moves >> msq) & 1ULL) == 0ULL) continue;
+                moves &= ~(1ULL << msq);
+                sq = msq;
+                if (use_pre) {
+                    fl = pre_tt_m1_fl;
+                    cP = pre_tt_m1_cP;
+                    cO = pre_tt_m1_cO;
+                    child_key = pre_tt_m1_key;
+                    already_prefetched = true;
+                } else {
+                    fl = bb::calc_flip_unchecked(P, O, sq);
+                    cP = O ^ fl;
+                    cO = P ^ fl ^ (1ULL << sq);
+                }
+            } else if (phase == 2) {
+                ++phase;
+                if (moves == 0ULL) break;
+                if ((moves & (moves - 1ULL)) == 0ULL) {
+                    sq = bb::ctz(moves);
+                    moves = 0ULL;
+                    fl = bb::calc_flip_unchecked(P, O, sq);
+                    cP = O ^ fl;
+                    if (cP == 0ULL) {
+                        tt_store_fast(key, static_cast<uint8_t>(std::min(depth, 63)), false, mpc_lvl,
+                                      static_cast<int16_t>(SCORE_MAX), static_cast<int16_t>(SCORE_INF),
+                                      static_cast<uint8_t>(sq), gen_, SingleThread);
+                        return SCORE_MAX;
+                    }
+                    cO = P ^ fl ^ (1ULL << sq);
+                } else {
+                    scratch_ptr = &ts.ensure_scratch(ts.scratch_depth++);
+                    sd_guard.pushed = true;
+                    int imm_score = 0;
+                    prep_n = pvs_prepare_moves<SingleThread, IsPV>(
+                        P, O, moves, key, nodes_before, depth, alpha, beta, ply, empties,
+                        mpc_lvl, prev_sq, mpc_probe_depth, do_etc, child_needs_mo3,
+                        has_inv_mo3, inv_mo3, pre_mo3, cfg, eval, ts, *scratch_ptr,
+                        best, best_sq, move_index, has_child_mo3, imm_score);
+                    if (prep_n < 0) return imm_score;
+                    if (prep_n == 0) break;
+                    continue;
+                }
+            } else {
+                if (scratch_ptr == nullptr || prep_i >= prep_n) break;
+                auto* const list = scratch_ptr->list;
+                auto* const ord_idx = scratch_ptr->ord;
+                if (prep_i > 0) {
+                    int best_idx = prep_i;
+                    for (int j = prep_i + 1; j < prep_n; ++j) {
+                        if (list[ord_idx[j]].order_score > list[ord_idx[best_idx]].order_score) {
+                            best_idx = j;
+                        }
+                    }
+                    if (best_idx != prep_i) std::swap(ord_idx[prep_i], ord_idx[best_idx]);
+                }
+                const int idx = ord_idx[prep_i++];
+                sq = list[idx].sq;
+                fl = list[idx].fl;
+                cP = O ^ fl;
+                cO = P ^ fl ^ (1ULL << sq);
+                c_moves = list[idx].c_moves;
+                child_key = list[idx].key;
+                already_prefetched = (child_key != 0ULL);
+                if (has_child_mo3 && child_needs_mo3) {
+                    child_mo3_ptr = &scratch_ptr->child_mo3[idx];
+                }
+            }
+
             const bool need_child_tt = (depth > 1 && (empties - 1 > eg_handoff || depth - 1 < empties - 1));
             if (need_child_tt && child_key == 0ULL) {
                 child_key = hash_board(cP, cO);
-                if (!already_prefetched) {
-                    tt_.prefetch(child_key);
-                }
+                tt_.prefetch(child_key);
             } else if (need_child_tt && !already_prefetched) {
                 tt_.prefetch(child_key);
             }
-            eval::EndgameMoEval::MoState3 child_mo3_local{};
-            const eval::EndgameMoEval::MoState3* child_mo3_ptr = pre_child_mo3;
-            if (child_mo3_ptr == nullptr && child_needs_mo3) {
-                child_mo3_local = eval::EndgameMoEval::step_from_inv_v3(get_inv_mo3(), sq, fl);
+            if (child_mo3_ptr == nullptr && child_needs_mo3 &&
+                (has_inv_mo3 || pre_mo3 != nullptr || phase > 2)) {
+                if (!has_inv_mo3) {
+                    const auto cur_mo3 = (pre_mo3 != nullptr)
+                        ? *pre_mo3
+                        : eval::EndgameMoEval::init_state_v3(P, O);
+                    inv_mo3 = eval::EndgameMoEval::invert_v3(cur_mo3);
+                    has_inv_mo3 = true;
+                }
+                child_mo3_local = eval::EndgameMoEval::step_from_inv_v3(inv_mo3, sq, fl);
                 child_mo3_ptr = &child_mo3_local;
             }
+
             const uint8_t sq8 = static_cast<uint8_t>(sq);
             int sc = 0;
-            // Phase E35-A: d=3 -> d=2 NWS pre-make TT probe & direct pvs_depth2_nws dispatch
-            if (__builtin_expect(!is_pv && beta == alpha + 1 && depth == 3 && depth < empties &&
-                ts.ts_collector == nullptr && cfg.disable_lmr, 0)) {
-                const int child_alpha = -alpha - 1;
-                const int child_beta  = -alpha;
-                const int child_empties = empties - 1;
-                bool child_tt_hit = false;
-                int child_tt_sc = 0;
-                uint8_t c_tt_m1 = MOVE_NONE, c_tt_m2 = MOVE_NONE;
-                const bool pre_d2_probe = (cfg.d2_tt_probe && c_moves != 0ULL);
-                if (pre_d2_probe) {
-                    TTData ctd{};
-                    if (tt_probe_fast(child_key, ctd, st)) {
-                        c_tt_m1 = ctd.best_move;
-                        c_tt_m2 = ctd.second_move;
-                        if (ctd.is_exact && ctd.mpc_level == 0 && ctd.depth >= child_empties) {
-                            const int lo = (ctd.score_lo <= -SCORE_INF) ? -SCORE_INF : static_cast<int>(ctd.score_lo) * SCORE_UNIT;
-                            const int hi = (ctd.score_hi >=  SCORE_INF) ?  SCORE_INF : static_cast<int>(ctd.score_hi) * SCORE_UNIT;
-                            if (lo >= child_beta)       { child_tt_hit = true; child_tt_sc = lo; }
-                            else if (hi <= child_alpha) { child_tt_hit = true; child_tt_sc = hi; }
-                            else if (lo == hi)          { child_tt_hit = true; child_tt_sc = lo; }
-                        } else if (!ctd.is_exact && ctd.depth >= 2 && ctd.mpc_level <= mpc_lvl) {
-                            if (ctd.score_lo >= child_beta)                                    { child_tt_hit = true; child_tt_sc = ctd.score_lo; }
-                            else if (ctd.score_hi <= child_alpha)                              { child_tt_hit = true; child_tt_sc = ctd.score_hi; }
-                            else if (ctd.mpc_level == mpc_lvl && ctd.score_lo == ctd.score_hi) { child_tt_hit = true; child_tt_sc = ctd.score_lo; }
-                        }
-                    }
-                }
-                if (child_tt_hit) {
-                    ++ts.nodes;
-                    if (ts.abort.check(ts.nodes)) {
-                        aborted = true;
-                    } else {
-                        sc = -child_tt_sc;
-                    }
+
+            if constexpr (!IsPV) {
+                if (__builtin_expect(beta == alpha + 1 && depth == 3 && depth < empties &&
+                    ts.ts_collector == nullptr && cfg.disable_lmr, 0)) {
+                    sc = pvs_d3_to_d2_rare<SingleThread>(
+                        P, O, sq, fl, c_moves, child_key, alpha, ply, empties,
+                        mpc_lvl, mpc_probe_depth, cfg, eval, ts);
+                    if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
+                } else if (beta == alpha + 1 && depth == 4 && empties > 4 &&
+                           ts.ts_collector == nullptr && cfg.disable_lmr &&
+                           cfg.etc_min_depth > 3 && ts.corr_hist == nullptr) {
+                    sc = pvs_d4_to_d3<SingleThread>(
+                        P, O, sq, fl, c_moves, child_key, alpha, ply, empties,
+                        mpc_lvl, mpc_probe_depth, mpc_t_override, cut_node, cfg, eval, ts);
+                    if (std::abs(sc) >= SCORE_ABORT) return SCORE_ABORT;
                 } else {
                     if constexpr (Eval::kIncremental) {
                         eval.make_move(P, O, sq, fl);
                     }
-                    sc = pvs_depth2_nws(cP, cO, child_alpha, ply + 1, child_empties, mpc_lvl, cfg, eval, ts,
-                                        sq8, c_moves, mpc_probe_depth, child_key,
-                                        pre_d2_probe, c_tt_m1, c_tt_m2);
+                    if (move_index == 0) {
+                        sc = pvs_impl<SingleThread, false>(
+                            cP, cO, depth - 1, -beta, -alpha, ply + 1, mpc_lvl, cfg, eval, ts,
+                            sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr, !cut_node);
+                        if (std::abs(sc) >= SCORE_ABORT) {
+                            if constexpr (Eval::kIncremental) eval.unmake_move(P, O, sq, fl);
+                            return SCORE_ABORT;
+                        }
+                        sc = -sc;
+                    } else if (__builtin_expect(cfg.disable_lmr, 1)) {
+                        sc = pvs_impl<SingleThread, false>(
+                            cP, cO, depth - 1, -alpha - 1, -alpha, ply + 1, mpc_lvl, cfg, eval, ts,
+                            sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr, !cut_node);
+                        if (std::abs(sc) >= SCORE_ABORT) {
+                            if constexpr (Eval::kIncremental) eval.unmake_move(P, O, sq, fl);
+                            return SCORE_ABORT;
+                        }
+                        sc = -sc;
+                    } else {
+                        sc = pvs_lmr_nws_child<SingleThread>(
+                            P, O, all_moves, cP, cO, depth, alpha, ply, empties, move_index,
+                            mpc_lvl, prev_sq, sq8, c_moves, mpc_probe_depth, mpc_t_override,
+                            child_key, child_mo3_ptr, cut_node, cfg, eval, ts,
+                            static_eo, has_static_eval);
+                        if (std::abs(sc) >= SCORE_ABORT) {
+                            if constexpr (Eval::kIncremental) eval.unmake_move(P, O, sq, fl);
+                            return SCORE_ABORT;
+                        }
+                    }
                     if constexpr (Eval::kIncremental) {
                         eval.unmake_move(P, O, sq, fl);
-                    }
-                    if (std::abs(sc) >= SCORE_ABORT) {
-                        aborted = true;
-                    } else {
-                        sc = -sc;
                     }
                 }
             } else {
@@ -6000,64 +6641,38 @@ private:
                     eval.make_move(P, O, sq, fl);
                 }
                 if (move_index == 0) {
-                    const bool child_cut = is_pv ? false : !cut_node;
-                    sc = pvs(cP, cO, depth - 1, -beta, -alpha, ply + 1, is_pv, mpc_lvl, cfg, eval, ts,
-                             sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr, child_cut);
+                    sc = pvs_impl<SingleThread, true>(
+                        cP, cO, depth - 1, -beta, -alpha, ply + 1, mpc_lvl, cfg, eval, ts,
+                        sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr, false);
                     if (std::abs(sc) >= SCORE_ABORT) {
-                        aborted = true;
-                    } else {
-                        sc = -sc;
+                        if constexpr (Eval::kIncremental) eval.unmake_move(P, O, sq, fl);
+                        return SCORE_ABORT;
                     }
+                    sc = -sc;
                 } else {
-                    int red = 0;
-                    if (__builtin_expect(!cfg.disable_lmr, 0) && mpc_lvl > 0 && mpc_probe_depth == 0 && !is_pv && depth < empties && move_index >= 3 && depth >= 3) {
-                        const int gap = alpha - static_cast<int>(static_eo.score);
-                        if (cfg.midgame_lmr_v2) {
-                            if (move_index >= 10 && depth >= 7 && gap > 1024) {
-                                red = 3;
-                            } else if (move_index >= 6 && depth >= 5 && gap > 768) {
-                                red = 2;
-                            } else if (gap > 512) {
-                                red = 1;
-                            }
-                        } else if (gap > 512) {
-                            red = 1;
-                        }
-                    }
-                    const int red_depth = (red > 0) ? std::max(1, depth - 1 - red) : (depth - 1);
-                    const bool child_cut = is_pv ? true : !cut_node;
-                    sc = pvs(cP, cO, red_depth, -alpha - 1, -alpha, ply + 1, false, mpc_lvl, cfg, eval, ts,
-                             sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr, child_cut);
+                    sc = pvs_impl<SingleThread, false>(
+                        cP, cO, depth - 1, -alpha - 1, -alpha, ply + 1, mpc_lvl, cfg, eval, ts,
+                        sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr, true);
                     if (std::abs(sc) >= SCORE_ABORT) {
-                        aborted = true;
-                    } else {
+                        if constexpr (Eval::kIncremental) eval.unmake_move(P, O, sq, fl);
+                        return SCORE_ABORT;
+                    }
+                    sc = -sc;
+                    if (sc > alpha && sc < beta) {
+                        sc = pvs_impl<SingleThread, true>(
+                            cP, cO, depth - 1, -beta, -alpha, ply + 1, mpc_lvl, cfg, eval, ts,
+                            sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr, false);
+                        if (std::abs(sc) >= SCORE_ABORT) {
+                            if constexpr (Eval::kIncremental) eval.unmake_move(P, O, sq, fl);
+                            return SCORE_ABORT;
+                        }
                         sc = -sc;
-                        if (red > 0 && sc > alpha) {
-                            // Mandatory full-depth re-search on LMR fail-high
-                            sc = pvs(cP, cO, depth - 1, -alpha - 1, -alpha, ply + 1, false, mpc_lvl, cfg, eval, ts,
-                                     sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr, child_cut);
-                            if (std::abs(sc) >= SCORE_ABORT) {
-                                aborted = true;
-                            } else {
-                                sc = -sc;
-                            }
-                        }
-                        if (!aborted && is_pv && sc > alpha && sc < beta) {
-                            sc = pvs(cP, cO, depth - 1, -beta, -alpha, ply + 1, true, mpc_lvl, cfg, eval, ts,
-                                     sq8, c_moves, mpc_probe_depth, mpc_t_override, child_key, child_mo3_ptr, false);
-                            if (std::abs(sc) >= SCORE_ABORT) {
-                                aborted = true;
-                            } else {
-                                sc = -sc;
-                            }
-                        }
                     }
                 }
                 if constexpr (Eval::kIncremental) {
                     eval.unmake_move(P, O, sq, fl);
                 }
             }
-            if (aborted) return true;
 
             ++move_index;
             if (sc > best) {
@@ -6078,122 +6693,62 @@ private:
                                 ts.update_cmh(ply, prev_sq, failed_moves[fi], depth, false);
                             }
                         }
-                        return true;
+                        break;
                     }
                 }
             }
             if (num_failed < 32) {
                 failed_moves[num_failed++] = sq8;
             }
-            return false;
-        };
-
-        // E13-B: PV-only lightweight IID (parity-preserving d_iid = max(4, depth - 4))
-        if (!iir_applied && is_pv && depth >= 8 && depth < empties && tt_m1 == MOVE_NONE && ts.ts_collector == nullptr) {
-            const int d_iid = std::max(4, depth - 4);
-            const int iid_sc = pvs(P, O, d_iid, alpha, beta, ply, true, mpc_lvl, cfg, eval, ts,
-                                   prev_sq, moves, mpc_probe_depth, mpc_t_override, key, pre_mo3, false);
-            if (std::abs(iid_sc) >= SCORE_ABORT) return SCORE_ABORT;
-            TTData itd{};
-            if (pv_tt_probe_fast(key, itd, st) && itd.best_move < 64 && ((moves >> itd.best_move) & 1ULL)) {
-                tt_m1 = itd.best_move;
-                if (itd.second_move < 64 && itd.second_move != tt_m1 && ((moves >> itd.second_move) & 1ULL)) {
-                    tt_m2 = itd.second_move;
-                }
-            } else if (tt_probe_fast(key, itd, st) && itd.best_move < 64 && ((moves >> itd.best_move) & 1ULL)) {
-                tt_m1 = itd.best_move;
-                if (itd.second_move < 64 && itd.second_move != tt_m1 && ((moves >> itd.second_move) & 1ULL)) {
-                    tt_m2 = itd.second_move;
-                }
-            }
         }
 
-        // Lazy TT moves before B4_HYBRID sorting
-        bool cutoff = false;
-        if (tt_m1 < 64 && ((moves >> tt_m1) & 1ULL)) {
-            moves &= ~(1ULL << tt_m1);
-            uint64_t fl = bb::calc_flip_unchecked(P, O, tt_m1);
-            cutoff = run_child_move(tt_m1, fl, O ^ fl, P ^ fl ^ (1ULL << tt_m1));
-            if (aborted) return SCORE_ABORT;
-        }
-        if (!cutoff && tt_m2 < 64 && ((moves >> tt_m2) & 1ULL)) {
-            moves &= ~(1ULL << tt_m2);
-            uint64_t fl = bb::calc_flip_unchecked(P, O, tt_m2);
-            cutoff = run_child_move(tt_m2, fl, O ^ fl, P ^ fl ^ (1ULL << tt_m2));
-            if (aborted) return SCORE_ABORT;
+        if (__builtin_expect(ts.corr_hist != nullptr || ts.ts_collector != nullptr, 0)) {
+            pvs_update_corr_and_ts(P, O, key, all_moves, depth, best, a0, b0, ply, empties,
+                                   prev_sq, mpc_probe_depth, has_static_eval, static_eo, cfg, eval, ts);
         }
 
-        if (!cutoff && moves != 0ULL) {
-            const bool do_etc = (!is_pv && depth >= cfg.etc_min_depth && empties > eg_handoff
-#if P2C_MID_ETC_NO_PROBE
-                                 && mpc_probe_depth == 0
-#endif
-                                );
-
-            if ((moves & (moves - 1ULL)) == 0ULL) {
-                int sq = bb::ctz(moves);
-                uint64_t fl = bb::calc_flip_unchecked(P, O, sq);
-                uint64_t cP = O ^ fl;
-                if (cP == 0ULL) {
-                    tt_store_fast(key, static_cast<uint8_t>(std::min(depth, 63)), false, mpc_lvl,
-                                  static_cast<int16_t>(SCORE_MAX), static_cast<int16_t>(SCORE_INF),
-                                  static_cast<uint8_t>(sq), gen_, st);
-                    return SCORE_MAX;
-                }
-                run_child_move(sq, fl, cP, P ^ fl ^ (1ULL << sq));
-                if (aborted) return SCORE_ABORT;
-            } else {
-                int imm_score = 0;
-                PvsRestCtx rctx{
-                    P, O, key, nodes_before, moves,
-                    &cfg, &eval, &ts,
-                    &alpha, &best, &move_index, &imm_score,
-                    &best_sq, &aborted,
-                    depth, beta, ply, empties,
-                    mpc_lvl, prev_sq, mpc_probe_depth,
-                    is_pv, st, do_etc
-                };
-                if (pvs_search_rest(rctx, get_inv_mo3, run_child_move)) {
-                    return imm_score;
-                }
-            }
-        }
-
-        if (aborted) return SCORE_ABORT;
-
-        if (ts.corr_hist != nullptr && mpc_probe_depth == 0 && depth >= 3 &&
-            std::abs(best) < SCORE_MAX - 128) {
-            const int corr_static = has_static_eval
-                ? static_cast<int>(static_eo.score)
-                : apply_corr(eval_static_score_only(eval, P, O, ply, all_moves),
-                             P, O, ply, empties, prev_sq, cfg, ts);
-            const bool bound_ok = (best > a0 && best < b0) ||
-                                  (best >= b0 && best > corr_static) ||
-                                  (best <= a0 && best < corr_static);
-            if (bound_ok) {
-                ts.corr_hist->update(P, O, ply, empties, prev_sq, depth, best - corr_static);
-            }
-        }
-
-        if (ts.ts_collector != nullptr && depth >= ts.ts_collector->min_depth &&
-            std::abs(best) < SCORE_MAX) {
-            ts.ts_collector->record(key, P, O, best, a0, b0, ply, depth);
-        }
-
-        int16_t store_lo = (best > a0)
-                               ? static_cast<int16_t>(std::clamp(best, -SCORE_MAX, SCORE_MAX))
-                               : static_cast<int16_t>(-SCORE_INF);
-        int16_t store_hi = (best < b0)
-                               ? static_cast<int16_t>(std::clamp(best, -SCORE_MAX, SCORE_MAX))
-                               : static_cast<int16_t>(SCORE_INF);
+        const int16_t store_lo = (best > a0)
+                                     ? static_cast<int16_t>(std::clamp(best, -SCORE_MAX, SCORE_MAX))
+                                     : static_cast<int16_t>(-SCORE_INF);
+        const int16_t store_hi = (best < b0)
+                                     ? static_cast<int16_t>(std::clamp(best, -SCORE_MAX, SCORE_MAX))
+                                     : static_cast<int16_t>(SCORE_INF);
         const uint8_t store_cost = encode_tt_cost(ts.nodes - nodes_before);
         tt_store_fast(key, static_cast<uint8_t>(std::min(depth, 63)), false, mpc_lvl,
-                      store_lo, store_hi, best_sq, gen_, st, store_cost);
-        if (is_pv && depth >= 2) {
-            pv_tt_store_fast(key, static_cast<uint8_t>(std::min(depth, 63)), false, mpc_lvl,
-                             store_lo, store_hi, best_sq, gen_, st, store_cost);
+                      store_lo, store_hi, best_sq, gen_, SingleThread, store_cost);
+        if constexpr (IsPV) {
+            if (depth >= 2) {
+                pv_tt_store_fast(key, static_cast<uint8_t>(std::min(depth, 63)), false, mpc_lvl,
+                                 store_lo, store_hi, best_sq, gen_, SingleThread, store_cost);
+            }
         }
         return best;
+    }
+
+    int pvs(uint64_t P, uint64_t O, int depth, int alpha, int beta,
+            int ply, bool is_pv, uint8_t mpc_lvl,
+            const SearchConfig& cfg, Eval& eval, detail::ThreadState& ts,
+            uint8_t prev_sq = MOVE_NONE, uint64_t pre_moves = ~0ULL,
+            uint8_t mpc_probe_depth = 0, float mpc_t_override = 0.0f,
+            uint64_t pre_key = 0ULL,
+            const eval::EndgameMoEval::MoState3* pre_mo3 = nullptr,
+            bool cut_node = false) noexcept {
+        if (cfg.num_threads <= 1) {
+            return is_pv
+                ? pvs_impl<true, true>(P, O, depth, alpha, beta, ply, mpc_lvl, cfg, eval, ts,
+                                       prev_sq, pre_moves, mpc_probe_depth, mpc_t_override,
+                                       pre_key, pre_mo3, cut_node)
+                : pvs_impl<true, false>(P, O, depth, alpha, beta, ply, mpc_lvl, cfg, eval, ts,
+                                        prev_sq, pre_moves, mpc_probe_depth, mpc_t_override,
+                                        pre_key, pre_mo3, cut_node);
+        }
+        return is_pv
+            ? pvs_impl<false, true>(P, O, depth, alpha, beta, ply, mpc_lvl, cfg, eval, ts,
+                                    prev_sq, pre_moves, mpc_probe_depth, mpc_t_override,
+                                    pre_key, pre_mo3, cut_node)
+            : pvs_impl<false, false>(P, O, depth, alpha, beta, ply, mpc_lvl, cfg, eval, ts,
+                                     prev_sq, pre_moves, mpc_probe_depth, mpc_t_override,
+                                     pre_key, pre_mo3, cut_node);
     }
 
     TranspositionTable& tt_;

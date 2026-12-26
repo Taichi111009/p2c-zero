@@ -331,27 +331,24 @@ inline uint64_t get_moves_okuhara(uint64_t P, uint64_t O) noexcept {
     const uint64_t rP    = rbit64(P);
     const uint64_t west  = rbit64(rmO_h + (rmO_h & (rP << 1)));
 
-    auto ks_pos = [](uint64_t p, uint64_t mO, int s) constexpr noexcept -> uint64_t {
-        uint64_t fl = mO & (p << s);
-        fl |= mO & (fl << s);
-        const uint64_t adj = mO & (mO << s);
-        fl |= adj & (fl << (2 * s));
-        fl |= adj & (fl << (2 * s));
-        return fl << s;
-    };
-    auto ks_neg = [](uint64_t p, uint64_t mO, int s) constexpr noexcept -> uint64_t {
-        uint64_t fl = mO & (p >> s);
-        fl |= mO & (fl >> s);
-        const uint64_t adj = mO & (mO >> s);
-        fl |= adj & (fl >> (2 * s));
-        fl |= adj & (fl >> (2 * s));
-        return fl >> s;
+    auto ks_pair = [](uint64_t p, uint64_t mO, int s) constexpr noexcept -> uint64_t {
+        uint64_t fl_p = mO & (p << s);
+        fl_p |= mO & (fl_p << s);
+        uint64_t fl_n = mO & (p >> s);
+        fl_n |= mO & (fl_n >> s);
+        const uint64_t adj_p = mO & (mO << s);
+        const uint64_t adj_n = adj_p >> s;
+        fl_p |= adj_p & (fl_p << (2 * s));
+        fl_n |= adj_n & (fl_n >> (2 * s));
+        fl_p |= adj_p & (fl_p << (2 * s));
+        fl_n |= adj_n & (fl_n >> (2 * s));
+        return (fl_p << s) | (fl_n >> s);
     };
 
     const uint64_t raw = east | west
-                       | ks_pos(P, O,    8) | ks_neg(P, O,    8)
-                       | ks_pos(P, mO_h, 7) | ks_neg(P, mO_h, 7)
-                       | ks_pos(P, mO_h, 9) | ks_neg(P, mO_h, 9);
+                       | ks_pair(P, O,    8)
+                       | ks_pair(P, mO_h, 7)
+                       | ks_pair(P, mO_h, 9);
     return raw & ~(P | O);
 }
 
@@ -622,8 +619,9 @@ inline uint64_t calc_flip_unchecked(uint64_t P, uint64_t O, int sq) noexcept {
 
     const uint64_t notO = ~O;
     auto lo_step = [&](uint64_t m) noexcept -> uint64_t {
-        const uint64_t out = (0x8000000000000000ULL >> __builtin_clzll((notO & m) | 1ULL)) & m & P;
-        return m & (0ULL - (out << 1));
+        const int c = __builtin_clzll((notO & m) | 1ULL);
+        const uint64_t hit = static_cast<uint64_t>(static_cast<int64_t>((m & P) << c) >> 63);
+        return m & ~(~0ULL >> c) & hit;
     };
     const uint64_t f_lo = lo_step(rm.lo[0]) | lo_step(rm.lo[1]) | lo_step(rm.lo[2]) | lo_step(rm.lo[3]);
     const uint64_t hi_bits = vget_lane_u64(vorr_u64(vget_low_u64(f_hi), vget_high_u64(f_hi)), 0);
@@ -864,9 +862,9 @@ struct FlipContext {
         const uint64_t P = P_;
         const uint64_t notO = notO_;
         auto lo_step = [P, notO](uint64_t m) noexcept -> uint64_t {
-            const uint64_t mp  = m & P;
-            const uint64_t out = (0x8000000000000000ULL >> __builtin_clzll((notO & m) | 1ULL)) & mp;
-            return m & (0ULL - (out << 1));
+            const int c = __builtin_clzll((notO & m) | 1ULL);
+            const uint64_t hit = static_cast<uint64_t>(static_cast<int64_t>((m & P) << c) >> 63);
+            return m & ~(~0ULL >> c) & hit;
         };
         const uint64_t lo_bits = lo_step(rm.lo[0]) | lo_step(rm.lo[1]) | lo_step(rm.lo[2]) | lo_step(rm.lo[3]);
         return lo_bits | hi_bits;
@@ -918,9 +916,9 @@ struct FlipContextHybrid {
         const uint64_t P = P_;
         const uint64_t notO = notO_;
         auto lo_step = [P, notO](uint64_t m) noexcept -> uint64_t {
-            const uint64_t mp  = m & P;
-            const uint64_t out = (0x8000000000000000ULL >> __builtin_clzll((notO & m) | 1ULL)) & mp;
-            return m & (0ULL - (out << 1));
+            const int c = __builtin_clzll((notO & m) | 1ULL);
+            const uint64_t hit = static_cast<uint64_t>(static_cast<int64_t>((m & P) << c) >> 63);
+            return m & ~(~0ULL >> c) & hit;
         };
         const uint64_t lo_bits = lo_step(rm.lo[0]) | lo_step(rm.lo[1]) | lo_step(rm.lo[2]) | lo_step(rm.lo[3]);
         return lo_bits | hi_bits;

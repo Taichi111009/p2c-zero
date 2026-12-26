@@ -21,6 +21,34 @@
 
 namespace p2c::eval {
 
+namespace egmo_detail {
+
+struct alignas(64) Pow3ByteLuts {
+    uint16_t fwd[256]{};
+    uint16_t rev[256]{};
+};
+
+constexpr Pow3ByteLuts make_pow3_byte_luts() noexcept {
+    Pow3ByteLuts t{};
+    constexpr uint16_t p3[8] = {1u, 3u, 9u, 27u, 81u, 243u, 729u, 2187u};
+    for (int m = 0; m < 256; ++m) {
+        uint16_t vf = 0, vr = 0;
+        for (int i = 0; i < 8; ++i) {
+            if ((m >> i) & 1) {
+                vf = static_cast<uint16_t>(vf + p3[i]);
+                vr = static_cast<uint16_t>(vr + p3[7 - i]);
+            }
+        }
+        t.fwd[m] = vf;
+        t.rev[m] = vr;
+    }
+    return t;
+}
+
+inline constexpr Pow3ByteLuts kPow3ByteLuts = make_pow3_byte_luts();
+
+} // namespace egmo_detail
+
 // -----------------------------------------------------------------------------
 // EndgameMoEval (v1: P2CEGMO 358.8 KiB | v2: EGMO2 410.1 KiB w/ NEON 0-unmake delta)
 //   - v1 (backward compat): 4-type 14-pattern (91,854 states) x 2 parities, int16_t
@@ -103,20 +131,20 @@ public:
     };
 
     struct alignas(64) V3Tables {
-        std::array<PatSpec, kV3NumPatterns>                              pats{};
-        std::array<uint32_t, kV3NumStates>                               canon_map{};
         alignas(64) std::array<std::array<uint16_t, kV3PaddedLanes>, 64> delta_pow3{};
         alignas(64) std::array<std::array<uint16_t, kV3PaddedLanes>, 64> delta_pow3_x2{};
-        alignas(32) std::array<uint16_t, kV3PaddedLanes>                 max_idx_pad{};
-        alignas(32) std::array<uint32_t, kV3PaddedLanes>                 pat_offset{};
+        alignas(16) std::array<uint16_t, kV3PaddedLanes>                 max_idx_pad{};
+        alignas(16) std::array<uint32_t, kV3PaddedLanes>                 pat_offset{};
+        std::array<PatSpec, kV3NumPatterns>                              pats{};
+        std::array<uint32_t, kV3NumStates>                               canon_map{};
     };
 
-    struct alignas(32) MoState3 {
+    struct alignas(16) MoState3 {
 #if defined(__ARM_NEON) || defined(__aarch64__)
         uint16x8_t lo;
         uint16x8_t hi;
 #else
-        alignas(32) uint16_t idx[kV3PaddedLanes]{};
+        alignas(16) uint16_t idx[kV3PaddedLanes]{};
 #endif
     };
 
@@ -397,23 +425,93 @@ public:
         return v2_to_score_unit(s0 + s1 + s2 + s3);
     }
 
+    __attribute__((always_inline))
+    static inline void compute_v3_packs(uint64_t P, uint64_t O,
+                                        uint64_t& lo0, uint64_t& lo1,
+                                        uint64_t& hi0, uint64_t& hi1) noexcept {
+        constexpr uint64_t kCol0  = 0x0101010101010101ULL;
+        constexpr uint64_t kColM  = 0x0102040810204080ULL;
+        constexpr uint64_t kDiag0 = 0x8040201008040201ULL;
+        constexpr uint64_t kDiag1 = 0x0102040810204080ULL;
+        const auto* fwd = egmo_detail::kPow3ByteLuts.fwd;
+        const auto* rev = egmo_detail::kPow3ByteLuts.rev;
+
+        const uint8_t r0p = static_cast<uint8_t>(P);
+        const uint8_t r0o = static_cast<uint8_t>(O);
+        const uint8_t r1p = static_cast<uint8_t>(P >> 8);
+        const uint8_t r1o = static_cast<uint8_t>(O >> 8);
+        const uint8_t r6p = static_cast<uint8_t>(P >> 48);
+        const uint8_t r6o = static_cast<uint8_t>(O >> 48);
+        const uint8_t r7p = static_cast<uint8_t>(P >> 56);
+        const uint8_t r7o = static_cast<uint8_t>(O >> 56);
+
+        const uint8_t c0p = static_cast<uint8_t>(((P & kCol0) * kColM) >> 56);
+        const uint8_t c0o = static_cast<uint8_t>(((O & kCol0) * kColM) >> 56);
+        const uint8_t c1p = static_cast<uint8_t>((((P >> 1) & kCol0) * kColM) >> 56);
+        const uint8_t c1o = static_cast<uint8_t>((((O >> 1) & kCol0) * kColM) >> 56);
+        const uint8_t c6p = static_cast<uint8_t>((((P >> 6) & kCol0) * kColM) >> 56);
+        const uint8_t c6o = static_cast<uint8_t>((((O >> 6) & kCol0) * kColM) >> 56);
+        const uint8_t c7p = static_cast<uint8_t>((((P >> 7) & kCol0) * kColM) >> 56);
+        const uint8_t c7o = static_cast<uint8_t>((((O >> 7) & kCol0) * kColM) >> 56);
+
+        const int32_t x9  = static_cast<int32_t>((O >> 9) & 1ULL)  - static_cast<int32_t>((P >> 9) & 1ULL);
+        const int32_t x14 = static_cast<int32_t>((O >> 14) & 1ULL) - static_cast<int32_t>((P >> 14) & 1ULL);
+        const int32_t x49 = static_cast<int32_t>((O >> 49) & 1ULL) - static_cast<int32_t>((P >> 49) & 1ULL);
+        const int32_t x54 = static_cast<int32_t>((O >> 54) & 1ULL) - static_cast<int32_t>((P >> 54) & 1ULL);
+
+        const uint64_t p0 = static_cast<uint64_t>(29524 + static_cast<int32_t>(fwd[r0o]) - static_cast<int32_t>(fwd[r0p]) + x9 * 6561 + x14 * 19683);
+        const uint64_t p1 = static_cast<uint64_t>(29524 + static_cast<int32_t>(fwd[c7o]) - static_cast<int32_t>(fwd[c7p]) + x14 * 6561 + x54 * 19683);
+        const uint64_t p2 = static_cast<uint64_t>(29524 + static_cast<int32_t>(rev[r7o]) - static_cast<int32_t>(rev[r7p]) + x54 * 6561 + x49 * 19683);
+        const uint64_t p3 = static_cast<uint64_t>(29524 + static_cast<int32_t>(rev[c0o]) - static_cast<int32_t>(rev[c0p]) + x49 * 6561 + x9 * 19683);
+        lo0 = p0 | (p1 << 16) | (p2 << 32) | (p3 << 48);
+
+        const uint8_t r2_02p = static_cast<uint8_t>((P >> 16) & 7ULL);
+        const uint8_t r2_02o = static_cast<uint8_t>((O >> 16) & 7ULL);
+        const uint8_t c5_02p = static_cast<uint8_t>(((((P >> 5) & 0x010101ULL) * 0x010204ULL) >> 16) & 7ULL);
+        const uint8_t c5_02o = static_cast<uint8_t>(((((O >> 5) & 0x010101ULL) * 0x010204ULL) >> 16) & 7ULL);
+        const uint8_t r5_57p = static_cast<uint8_t>((P >> 45) & 7ULL);
+        const uint8_t r5_57o = static_cast<uint8_t>((O >> 45) & 7ULL);
+        const uint8_t c2_57p = static_cast<uint8_t>(((((P >> 42) & 0x010101ULL) * 0x040201ULL) >> 16) & 7ULL);
+        const uint8_t c2_57o = static_cast<uint8_t>(((((O >> 42) & 0x010101ULL) * 0x040201ULL) >> 16) & 7ULL);
+
+        const uint64_t p4 = static_cast<uint64_t>(9841 + (static_cast<int32_t>(fwd[r0o & 7u]) - static_cast<int32_t>(fwd[r0p & 7u]))
+                                                       + 27 * (static_cast<int32_t>(fwd[r1o & 7u]) - static_cast<int32_t>(fwd[r1p & 7u]))
+                                                       + 729 * (static_cast<int32_t>(fwd[r2_02o]) - static_cast<int32_t>(fwd[r2_02p])));
+        const uint64_t p5 = static_cast<uint64_t>(9841 + (static_cast<int32_t>(fwd[c7o & 7u]) - static_cast<int32_t>(fwd[c7p & 7u]))
+                                                       + 27 * (static_cast<int32_t>(fwd[c6o & 7u]) - static_cast<int32_t>(fwd[c6p & 7u]))
+                                                       + 729 * (static_cast<int32_t>(fwd[c5_02o]) - static_cast<int32_t>(fwd[c5_02p])));
+        const uint64_t p6 = static_cast<uint64_t>(9841 + (static_cast<int32_t>(rev[r7o & 0xE0u]) - static_cast<int32_t>(rev[r7p & 0xE0u]))
+                                                       + 27 * (static_cast<int32_t>(rev[r6o & 0xE0u]) - static_cast<int32_t>(rev[r6p & 0xE0u]))
+                                                       + 729 * (static_cast<int32_t>(rev[r5_57o << 5]) - static_cast<int32_t>(rev[r5_57p << 5])));
+        const uint64_t p7 = static_cast<uint64_t>(9841 + (static_cast<int32_t>(rev[c0o & 0xE0u]) - static_cast<int32_t>(rev[c0p & 0xE0u]))
+                                                       + 27 * (static_cast<int32_t>(rev[c1o & 0xE0u]) - static_cast<int32_t>(rev[c1p & 0xE0u]))
+                                                       + 729 * (static_cast<int32_t>(fwd[c2_57o]) - static_cast<int32_t>(fwd[c2_57p])));
+        lo1 = p4 | (p5 << 16) | (p6 << 32) | (p7 << 48);
+
+        const uint8_t d0p = static_cast<uint8_t>(((P & kDiag0) * kCol0) >> 56);
+        const uint8_t d0o = static_cast<uint8_t>(((O & kDiag0) * kCol0) >> 56);
+        const uint8_t d1p = static_cast<uint8_t>(((P & kDiag1) * kCol0) >> 56);
+        const uint8_t d1o = static_cast<uint8_t>(((O & kDiag1) * kCol0) >> 56);
+
+        const uint64_t p8  = static_cast<uint64_t>(3280 + static_cast<int32_t>(fwd[d0o]) - static_cast<int32_t>(fwd[d0p]));
+        const uint64_t p9  = static_cast<uint64_t>(3280 + static_cast<int32_t>(rev[d1o]) - static_cast<int32_t>(rev[d1p]));
+        const uint64_t p10 = static_cast<uint64_t>(3280 + static_cast<int32_t>(fwd[r1o]) - static_cast<int32_t>(fwd[r1p]));
+        const uint64_t p11 = static_cast<uint64_t>(3280 + static_cast<int32_t>(fwd[c6o]) - static_cast<int32_t>(fwd[c6p]));
+        hi0 = p8 | (p9 << 16) | (p10 << 32) | (p11 << 48);
+
+        const uint64_t p12 = static_cast<uint64_t>(3280 + static_cast<int32_t>(rev[r6o]) - static_cast<int32_t>(rev[r6p]));
+        const uint64_t p13 = static_cast<uint64_t>(3280 + static_cast<int32_t>(rev[c1o]) - static_cast<int32_t>(rev[c1p]));
+        hi1 = p12 | (p13 << 16);
+    }
+
     // --- v3 (EGMO3) 2-Q NEON tree-incremental operations (Representation B: S = idx(P, O)) ---
     static void compute_indices_v3(uint64_t P, uint64_t O, uint16_t out_idx[kV3PaddedLanes]) noexcept {
-        const auto& tbl = tables_v3();
-        alignas(16) uint8_t trit[64];
-        board_to_trits(P, O, trit);
-        for (int p = 0; p < kV3NumPatterns; ++p) {
-            const auto& ps = tbl.pats[static_cast<size_t>(p)];
-            uint32_t idx = 0;
-            uint32_t mul = 1;
-            for (int i = 0; i < ps.num_cells; ++i) {
-                idx += static_cast<uint32_t>(trit[ps.cells[i]]) * mul;
-                mul *= 3u;
-            }
-            out_idx[p] = static_cast<uint16_t>(idx);
-        }
-        out_idx[14] = 0u;
-        out_idx[15] = 0u;
+        uint64_t lo0, lo1, hi0, hi1;
+        compute_v3_packs(P, O, lo0, lo1, hi0, hi1);
+        std::memcpy(out_idx + 0,  &lo0, 8);
+        std::memcpy(out_idx + 4,  &lo1, 8);
+        std::memcpy(out_idx + 8,  &hi0, 8);
+        std::memcpy(out_idx + 12, &hi1, 8);
     }
 
     static void compute_offsets_v3(uint64_t P, uint64_t O, uint32_t out_off[kV3NumPatterns]) noexcept {
@@ -426,19 +524,25 @@ public:
     }
 
     static MoState3 init_state_v3(uint64_t P, uint64_t O) noexcept {
-        alignas(32) uint16_t buf[kV3PaddedLanes];
-        compute_indices_v3(P, O, buf);
+        uint64_t lo0, lo1, hi0, hi1;
+        compute_v3_packs(P, O, lo0, lo1, hi0, hi1);
 #if defined(__ARM_NEON) || defined(__aarch64__)
-        return MoState3{vld1q_u16(buf + 0), vld1q_u16(buf + 8)};
+        return MoState3{
+            vreinterpretq_u16_u64(vcombine_u64(vcreate_u64(lo0), vcreate_u64(lo1))),
+            vreinterpretq_u16_u64(vcombine_u64(vcreate_u64(hi0), vcreate_u64(hi1)))
+        };
 #else
         MoState3 st{};
-        std::memcpy(st.idx, buf, sizeof(buf));
+        std::memcpy(st.idx + 0,  &lo0, 8);
+        std::memcpy(st.idx + 4,  &lo1, 8);
+        std::memcpy(st.idx + 8,  &hi0, 8);
+        std::memcpy(st.idx + 12, &hi1, 8);
         return st;
 #endif
     }
 
     // Invert STM perspective: idx(O, P) = max_idx - idx(P, O) (used for parent inversion and PASS)
-    __attribute__((always_inline)) static inline MoState3 invert_v3(const MoState3& st) noexcept {
+    __attribute__((always_inline)) static inline MoState3 invert_v3(MoState3 st) noexcept {
         const auto& mp = tables_v3().max_idx_pad;
 #if defined(__ARM_NEON) || defined(__aarch64__)
         return MoState3{
@@ -455,50 +559,39 @@ public:
     }
 
     // Advance inverted parent state inv_st = idx(O, P) by move (sq, flipped) -> child STM state idx(cP, cO)
-    static inline MoState3 step_from_inv_v3(const MoState3& inv_st, int sq, uint64_t flipped) noexcept {
+    static inline MoState3 step_from_inv_v3(MoState3 inv_st, int sq, uint64_t flipped) noexcept {
         const auto& tbl = tables_v3();
 #if defined(__ARM_NEON) || defined(__aarch64__)
         const uint16_t* sp = tbl.delta_pow3[static_cast<size_t>(sq)].data();
+        uint16x8_t lo = vaddq_u16(inv_st.lo, vld1q_u16(sp + 0));
+        uint16x8_t hi = vaddq_u16(inv_st.hi, vld1q_u16(sp + 8));
         const uint64_t f_rest = flipped & (flipped - 1ULL);
         if (f_rest == 0ULL) {
-            if (flipped != 0ULL) {
+            if (__builtin_expect(flipped != 0ULL, 1)) {
                 const int f0 = bb::ctz(flipped);
                 const uint16_t* fp2 = tbl.delta_pow3_x2[static_cast<size_t>(f0)].data();
-                return MoState3{
-                    vaddq_u16(inv_st.lo, vaddq_u16(vld1q_u16(sp + 0), vld1q_u16(fp2 + 0))),
-                    vaddq_u16(inv_st.hi, vaddq_u16(vld1q_u16(sp + 8), vld1q_u16(fp2 + 8)))
-                };
+                lo = vaddq_u16(lo, vld1q_u16(fp2 + 0));
+                hi = vaddq_u16(hi, vld1q_u16(fp2 + 8));
             }
-            return MoState3{
-                vaddq_u16(inv_st.lo, vld1q_u16(sp + 0)),
-                vaddq_u16(inv_st.hi, vld1q_u16(sp + 8))
-            };
-        }
-        if ((f_rest & (f_rest - 1ULL)) == 0ULL) {
+        } else {
             const int f0 = bb::ctz(flipped);
-            const int f1 = 63 - __builtin_clzll(flipped);
+            const int f1 = bb::ctz(f_rest);
             const uint16_t* fp2_0 = tbl.delta_pow3_x2[static_cast<size_t>(f0)].data();
             const uint16_t* fp2_1 = tbl.delta_pow3_x2[static_cast<size_t>(f1)].data();
-            const uint16x8_t sum_f0 = vaddq_u16(vld1q_u16(fp2_0 + 0), vld1q_u16(fp2_1 + 0));
-            const uint16x8_t sum_f1 = vaddq_u16(vld1q_u16(fp2_0 + 8), vld1q_u16(fp2_1 + 8));
-            return MoState3{
-                vaddq_u16(inv_st.lo, vaddq_u16(vld1q_u16(sp + 0), sum_f0)),
-                vaddq_u16(inv_st.hi, vaddq_u16(vld1q_u16(sp + 8), sum_f1))
-            };
+            lo = vaddq_u16(lo, vaddq_u16(vld1q_u16(fp2_0 + 0), vld1q_u16(fp2_1 + 0)));
+            hi = vaddq_u16(hi, vaddq_u16(vld1q_u16(fp2_0 + 8), vld1q_u16(fp2_1 + 8)));
+            uint64_t f = f_rest & (f_rest - 1ULL);
+            if (f != 0ULL) {
+                do {
+                    const int fsq = bb::ctz(f);
+                    f &= (f - 1);
+                    const uint16_t* fp2 = tbl.delta_pow3_x2[static_cast<size_t>(fsq)].data();
+                    lo = vaddq_u16(lo, vld1q_u16(fp2 + 0));
+                    hi = vaddq_u16(hi, vld1q_u16(fp2 + 8));
+                } while (f);
+            }
         }
-        uint16x8_t f0 = vdupq_n_u16(0), f1 = vdupq_n_u16(0);
-        uint64_t f = flipped;
-        while (f) {
-            const int fsq = bb::ctz(f);
-            f &= (f - 1);
-            const uint16_t* fp2 = tbl.delta_pow3_x2[static_cast<size_t>(fsq)].data();
-            f0 = vaddq_u16(f0, vld1q_u16(fp2 + 0));
-            f1 = vaddq_u16(f1, vld1q_u16(fp2 + 8));
-        }
-        return MoState3{
-            vaddq_u16(inv_st.lo, vaddq_u16(vld1q_u16(sp + 0), f0)),
-            vaddq_u16(inv_st.hi, vaddq_u16(vld1q_u16(sp + 8), f1))
-        };
+        return MoState3{lo, hi};
 #else
         MoState3 out{};
         const auto& sd = tbl.delta_pow3[static_cast<size_t>(sq)];
@@ -528,39 +621,46 @@ public:
         return bias_v3[empties & 1];
     }
 
-    static inline int32_t evaluate_state_v3_with_ptr(const MoState3& st, const int8_t* w, int32_t b) noexcept {
+    static inline int32_t evaluate_state_v3_with_ptr(MoState3 st, const int8_t* w, int32_t b) noexcept {
         static_assert(kV3NumPatterns == 14, "Unrolled accumulator expects 14 patterns");
-        const int8_t* w0 = w + kV3PatOff[0];
-        const int8_t* w1 = w + kV3PatOff[4];
-        const int8_t* w2 = w + kV3PatOff[8];
-        const int8_t* w3 = w + kV3PatOff[10];
         int32_t s0 = b, s1 = 0, s2 = 0, s3 = 0;
 #if defined(__ARM_NEON) || defined(__aarch64__)
         const uint64x2_t q0 = vreinterpretq_u64_u16(st.lo);
         const uint64x2_t q1 = vreinterpretq_u64_u16(st.hi);
-        const uint64_t u00 = vgetq_lane_u64(q0, 0);
-        const uint64_t u01 = vgetq_lane_u64(q0, 1);
-        const uint64_t u10 = vgetq_lane_u64(q1, 0);
-        const uint64_t u11 = vgetq_lane_u64(q1, 1);
-
-        s0 += static_cast<int32_t>(w0[static_cast<uint16_t>(u00)]);
-        s1 += static_cast<int32_t>(w0[static_cast<uint16_t>(u00 >> 16)]);
-        s2 += static_cast<int32_t>(w0[static_cast<uint16_t>(u00 >> 32)]);
-        s3 += static_cast<int32_t>(w0[static_cast<uint16_t>(u00 >> 48)]);
-
-        s0 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01)]);
-        s1 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 16)]);
-        s2 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 32)]);
-        s3 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 48)]);
-
-        s0 += static_cast<int32_t>(w2[static_cast<uint16_t>(u10)]);
-        s1 += static_cast<int32_t>(w2[static_cast<uint16_t>(u10 >> 16)]);
-        s2 += static_cast<int32_t>(w3[static_cast<uint16_t>(u10 >> 32)]);
-        s3 += static_cast<int32_t>(w3[static_cast<uint16_t>(u10 >> 48)]);
-
-        s0 += static_cast<int32_t>(w3[static_cast<uint16_t>(u11)]);
-        s1 += static_cast<int32_t>(w3[static_cast<uint16_t>(u11 >> 16)]);
+        {
+            const uint64_t u00 = vgetq_lane_u64(q0, 0);
+            s0 += static_cast<int32_t>(w[static_cast<uint16_t>(u00)]);
+            s1 += static_cast<int32_t>(w[static_cast<uint16_t>(u00 >> 16)]);
+            s2 += static_cast<int32_t>(w[static_cast<uint16_t>(u00 >> 32)]);
+            s3 += static_cast<int32_t>(w[static_cast<uint16_t>(u00 >> 48)]);
+        }
+        const int8_t* w1 = w + kV3PatOff[4];
+        {
+            const uint64_t u01 = vgetq_lane_u64(q0, 1);
+            s0 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01)]);
+            s1 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 16)]);
+            s2 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 32)]);
+            s3 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 48)]);
+        }
+        const int8_t* w2 = w1 + (kV3PatOff[8] - kV3PatOff[4]);
+        const int8_t* w3 = w2 + (kV3PatOff[10] - kV3PatOff[8]);
+        {
+            const uint64_t u10 = vgetq_lane_u64(q1, 0);
+            s0 += static_cast<int32_t>(w2[static_cast<uint16_t>(u10)]);
+            s1 += static_cast<int32_t>(w2[static_cast<uint16_t>(u10 >> 16)]);
+            s2 += static_cast<int32_t>(w3[static_cast<uint16_t>(u10 >> 32)]);
+            s3 += static_cast<int32_t>(w3[static_cast<uint16_t>(u10 >> 48)]);
+        }
+        {
+            const uint64_t u11 = vgetq_lane_u64(q1, 1);
+            s0 += static_cast<int32_t>(w3[static_cast<uint16_t>(u11)]);
+            s1 += static_cast<int32_t>(w3[static_cast<uint16_t>(u11 >> 16)]);
+        }
 #else
+        const int8_t* w0 = w + kV3PatOff[0];
+        const int8_t* w1 = w + kV3PatOff[4];
+        const int8_t* w2 = w + kV3PatOff[8];
+        const int8_t* w3 = w + kV3PatOff[10];
         const uint16_t* idx = st.idx;
         s0 += static_cast<int32_t>(w0[idx[0]]);
         s1 += static_cast<int32_t>(w0[idx[1]]);
@@ -580,7 +680,7 @@ public:
         return std::clamp<int32_t>((s0 + s1 + s2 + s3) * 16, -SCORE_MAX, SCORE_MAX);
     }
 
-    int32_t evaluate_state_v3(const MoState3& st, int empties) const noexcept {
+    int32_t evaluate_state_v3(MoState3 st, int empties) const noexcept {
         if (!is_v3()) {
             return 0;
         }

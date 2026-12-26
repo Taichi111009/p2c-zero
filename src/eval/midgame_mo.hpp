@@ -91,7 +91,7 @@ public:
         return bias[stage_of_ply(ply)][ply & 1];
     }
 
-    static int32_t evaluate_state_with_ptr(const EndgameMoEval::MoState3& st,
+    static int32_t evaluate_state_with_ptr(EndgameMoEval::MoState3 st,
                                            const int8_t* w, int32_t b) noexcept {
         static_assert(kNumPatterns == 14, "Unrolled accumulator expects 14 patterns");
         const int8_t* w0 = w + EndgameMoEval::kV3PatOff[0];

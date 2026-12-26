@@ -107,7 +107,7 @@ public:
 
     __attribute__((always_inline))
     inline void prefetch(uint64_t key) const noexcept {
-        __builtin_prefetch(&buckets_[bucket_index(key)], 0, 1);
+        __builtin_prefetch(&buckets_[bucket_index(key)], 0, 3);
     }
 
     // Lock-free 4T SMP probe
@@ -139,15 +139,15 @@ public:
         const uint64x2_t eq23 = vandq_u64(vceqq_u64(veorq_u64(k23, d23), vkey),
                                           vcltzq_s64(vreinterpretq_s64_u64(d23)));
         const uint64x2_t hit_pair = vorrq_u64(eq01, eq23);
-        const uint64_t any_hit = vget_lane_u64(vorr_u64(vget_low_u64(hit_pair), vget_high_u64(hit_pair)), 0);
-        if (any_hit == 0ULL) {
+        const uint64x2_t sel_pair = vbslq_u64(eq01, d01, d23);
+        const uint64x2_t masked   = vandq_u64(sel_pair, hit_pair);
+        const uint64_t d0 = vgetq_lane_u64(masked, 0);
+        const uint64_t d1 = vgetq_lane_u64(masked, 1);
+        const uint64_t d  = d0 | d1;
+        if (d == 0ULL) {
             return false;
         }
-        const uint64x2_t sel_pair = vbslq_u64(eq01, d01, d23);
-        const uint64_t d = (vgetq_lane_u64(hit_pair, 0) != 0ULL)
-            ? vgetq_lane_u64(sel_pair, 0)
-            : vgetq_lane_u64(sel_pair, 1);
-        out = unpack(d);
+        out = unpack((d0 != 0ULL) ? d0 : d1);
         return true;
 #else
         for (int w = 0; w < 4; ++w) {
@@ -216,86 +216,31 @@ private:
         const uint8_t cost_clamped = static_cast<uint8_t>(std::min<uint8_t>(cost, 31u));
         const bool is_lower_proved = (lo > -SCORE_INF);
 
-        // 1. Check for existing slot with matching key (and record raw_ways / first empty slot)
-        uint64_t raw_ways[4]{};
-        int victim = 0;
-        bool has_empty = false;
-        for (int w = 0; w < 4; ++w) {
-            const uint64_t raw_d = load_u64<Atomic, __ATOMIC_ACQUIRE>(&b.data[w]);
-            raw_ways[w] = raw_d;
-            if ((raw_d >> 63) == 0ULL) {
-                if (!has_empty) {
-                    victim = w;
-                    has_empty = true;
+        // Helper for matching-slot update (shared between NEON ST fast path and atomic loop)
+        auto handle_match = [&](int w, uint64_t raw_d) noexcept {
+            constexpr uint64_t kCondMask = (0x3FULL << 30) | (1ULL << 36) | (0x7ULL << 37);
+            const uint64_t want_cond = (static_cast<uint64_t>(d_clamped) << 30) |
+                                       (static_cast<uint64_t>(is_exact ? 1ULL : 0ULL) << 36) |
+                                       (static_cast<uint64_t>(mpc_clamped) << 37);
+            const uint8_t old_gen = static_cast<uint8_t>((raw_d >> 54) & 0x0FULL);
+            const bool same_cond = ((raw_d & kCondMask) == want_cond) &&
+                                   (is_exact || mpc_clamped == 0 || old_gen == g);
+            if (!same_cond) {
+                const bool old_exact = ((raw_d >> 36) & 1ULL) != 0ULL;
+                const uint8_t old_depth = static_cast<uint8_t>((raw_d >> 30) & 0x3FULL);
+                const uint8_t old_mpc = static_cast<uint8_t>((raw_d >> 37) & 0x07ULL);
+                if (old_exact && (!is_exact || old_depth > d_clamped || (old_depth == d_clamped && old_mpc < mpc_clamped))) {
+                    return;
                 }
-                continue;
             }
-            const uint64_t raw_k = load_u64<Atomic>(&b.key_xor_data[w]);
-            if ((raw_k ^ raw_d) == key) {
-                const TTData old = unpack(raw_d);
-                const bool same_cond = (old.depth == d_clamped) &&
-                                       (old.is_exact == is_exact) &&
-                                       (old.mpc_level == mpc_clamped) &&
-                                       (is_exact || old.mpc_level == 0 || old.gen == g);
-                if (same_cond) {
-                    int16_t new_lo = std::max(old.score_lo, lo);
-                    int16_t new_hi = std::min(old.score_hi, hi);
-                    if (new_lo > new_hi) {
-                        new_lo = lo;
-                        new_hi = hi;
-                    }
-                    uint8_t new_best = old.best_move;
-                    uint8_t new_sec  = old.second_move;
-                    if (move < 64) {
-                        if (old.best_move >= 64) {
-                            new_best = move;
-                        } else if (is_lower_proved && move != old.best_move) {
-                            new_sec  = old.best_move;
-                            new_best = move;
-                        }
-                    }
-                    const uint8_t new_cost = std::max(old.cost, cost_clamped);
-                    const uint64_t packed = pack(new_lo, new_hi, d_clamped, is_exact,
-                                                 mpc_clamped, new_best, new_sec, g, new_cost);
-                    store_u64<Atomic, __ATOMIC_RELAXED>(&b.key_xor_data[w], key ^ packed);
-                    store_u64<Atomic, __ATOMIC_RELEASE>(&b.data[w], packed);
-                    return;
+            const TTData old = unpack(raw_d);
+            if (same_cond) {
+                int16_t new_lo = std::max(old.score_lo, lo);
+                int16_t new_hi = std::min(old.score_hi, hi);
+                if (new_lo > new_hi) {
+                    new_lo = lo;
+                    new_hi = hi;
                 }
-
-                // Cross-generation Exact protection: NEVER overwrite an exact entry with
-                // a non-exact or shallower exact entry, regardless of generation change.
-                if (old.is_exact && !is_exact) {
-                    return;
-                }
-                if (old.is_exact && is_exact && old.depth > d_clamped) {
-                    return;
-                }
-                if (old.is_exact && is_exact && old.depth == d_clamped && old.mpc_level < mpc_clamped) {
-                    return;
-                }
-
-                // Different condition: graduated age-weighted replacement (protect age==1 deep entries)
-                const int old_age   = static_cast<int>((g - old.gen) & 0x0Fu);
-                const int age_bonus = (old_age >= 2) ? 3 : 0;
-                const bool overwrite =
-                    (is_exact && !old.is_exact) ||
-                    (is_exact == old.is_exact &&
-                     (static_cast<int>(d_clamped) + age_bonus > static_cast<int>(old.depth) ||
-                      (d_clamped == old.depth && (old_age >= 2 || mpc_clamped <= old.mpc_level))));
-
-                if (!overwrite) {
-                    if (old.best_move >= 64 && move < 64 && is_lower_proved) {
-                        const uint64_t packed = pack(old.score_lo, old.score_hi, old.depth,
-                                                     old.is_exact, old.mpc_level, move,
-                                                     old.second_move, old.gen, old.cost);
-                        store_u64<Atomic, __ATOMIC_RELAXED>(&b.key_xor_data[w], key ^ packed);
-                        store_u64<Atomic, __ATOMIC_RELEASE>(&b.data[w], packed);
-                    }
-                    return;
-                }
-
-                // CRITICAL: reset stale opposite bound (never inherit old bounds!)
-                // Also protect valid old.best_move when storing a fail-low bound.
                 uint8_t new_best = old.best_move;
                 uint8_t new_sec  = old.second_move;
                 if (move < 64) {
@@ -307,44 +252,183 @@ private:
                     }
                 }
                 const uint8_t new_cost = std::max(old.cost, cost_clamped);
-                const uint64_t packed = pack(lo, hi, d_clamped, is_exact,
+                const uint64_t packed = pack(new_lo, new_hi, d_clamped, is_exact,
                                              mpc_clamped, new_best, new_sec, g, new_cost);
                 store_u64<Atomic, __ATOMIC_RELAXED>(&b.key_xor_data[w], key ^ packed);
                 store_u64<Atomic, __ATOMIC_RELEASE>(&b.data[w], packed);
                 return;
             }
+
+            // Cross-generation Exact protection: NEVER overwrite an exact entry with
+            // a non-exact or shallower exact entry, regardless of generation change.
+            if (old.is_exact && !is_exact) {
+                return;
+            }
+            if (old.is_exact && is_exact && old.depth > d_clamped) {
+                return;
+            }
+            if (old.is_exact && is_exact && old.depth == d_clamped && old.mpc_level < mpc_clamped) {
+                return;
+            }
+
+            // Different condition: graduated age-weighted replacement (protect age==1 deep entries)
+            const int old_age   = static_cast<int>((g - old.gen) & 0x0Fu);
+            const int age_bonus = (old_age >= 2) ? 3 : 0;
+            const bool overwrite =
+                (is_exact && !old.is_exact) ||
+                (is_exact == old.is_exact &&
+                 (static_cast<int>(d_clamped) + age_bonus > static_cast<int>(old.depth) ||
+                  (d_clamped == old.depth && (old_age >= 2 || mpc_clamped <= old.mpc_level))));
+
+            if (!overwrite) {
+                if (old.best_move >= 64 && move < 64 && is_lower_proved) {
+                    const uint64_t packed = pack(old.score_lo, old.score_hi, old.depth,
+                                                 old.is_exact, old.mpc_level, move,
+                                                 old.second_move, old.gen, old.cost);
+                    store_u64<Atomic, __ATOMIC_RELAXED>(&b.key_xor_data[w], key ^ packed);
+                    store_u64<Atomic, __ATOMIC_RELEASE>(&b.data[w], packed);
+                }
+                return;
+            }
+
+            // CRITICAL: reset stale opposite bound (never inherit old bounds!)
+            // Also protect valid old.best_move when storing a fail-low bound.
+            uint8_t new_best = old.best_move;
+            uint8_t new_sec  = old.second_move;
+            if (move < 64) {
+                if (old.best_move >= 64) {
+                    new_best = move;
+                } else if (is_lower_proved && move != old.best_move) {
+                    new_sec  = old.best_move;
+                    new_best = move;
+                }
+            }
+            const uint8_t new_cost = std::max(old.cost, cost_clamped);
+            const uint64_t packed = pack(lo, hi, d_clamped, is_exact,
+                                         mpc_clamped, new_best, new_sec, g, new_cost);
+            store_u64<Atomic, __ATOMIC_RELAXED>(&b.key_xor_data[w], key ^ packed);
+            store_u64<Atomic, __ATOMIC_RELEASE>(&b.data[w], packed);
+        };
+
+        // 1. Check for existing slot with matching key (scalar vars avoid stack-protector spill)
+        uint64_t rw0 = 0, rw1 = 0, rw2 = 0, rw3 = 0;
+        int victim = 0;
+        bool has_empty = false;
+
+        if constexpr (!Atomic) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            const uint64x2_t d01 = vld1q_u64(&b.data[0]);
+            const uint64x2_t d23 = vld1q_u64(&b.data[2]);
+            const uint64x2_t k01 = vld1q_u64(&b.key_xor_data[0]);
+            const uint64x2_t k23 = vld1q_u64(&b.key_xor_data[2]);
+            const uint64x2_t vkey = vdupq_n_u64(key);
+            const uint64x2_t valid01 = vcltzq_s64(vreinterpretq_s64_u64(d01));
+            const uint64x2_t valid23 = vcltzq_s64(vreinterpretq_s64_u64(d23));
+            const uint64x2_t eq01 = vandq_u64(vceqq_u64(veorq_u64(k01, d01), vkey), valid01);
+            const uint64x2_t eq23 = vandq_u64(vceqq_u64(veorq_u64(k23, d23), vkey), valid23);
+            const uint16x4_t eq16 = vmovn_u32(vuzp1q_u32(vreinterpretq_u32_u64(eq01), vreinterpretq_u32_u64(eq23)));
+            const uint64_t hit64 = vget_lane_u64(vreinterpret_u64_u16(eq16), 0);
+            if (hit64 != 0ULL) {
+                const int w = __builtin_ctzll(hit64) >> 4;
+                const uint64x2_t hit_pair = vorrq_u64(eq01, eq23);
+                const uint64x2_t masked = vandq_u64(vbslq_u64(eq01, d01, d23), hit_pair);
+                const uint64_t m0 = vgetq_lane_u64(masked, 0);
+                const uint64_t m1 = vgetq_lane_u64(masked, 1);
+                handle_match(w, (m0 != 0ULL) ? m0 : m1);
+                return;
+            }
+            const uint16x4_t occ16 = vmovn_u32(vuzp1q_u32(vreinterpretq_u32_u64(valid01), vreinterpretq_u32_u64(valid23)));
+            const uint64_t occ64 = vget_lane_u64(vreinterpret_u64_u16(occ16), 0);
+            const uint64_t empty64 = (~occ64) & 0x0001000100010001ULL;
+            if (empty64 != 0ULL) {
+                victim = __builtin_ctzll(empty64) >> 4;
+                has_empty = true;
+            } else {
+                rw0 = vgetq_lane_u64(d01, 0);
+                rw1 = vgetq_lane_u64(d01, 1);
+                rw2 = vgetq_lane_u64(d23, 0);
+                rw3 = vgetq_lane_u64(d23, 1);
+            }
+#else
+            auto set_rw = [&](int w, uint64_t v) noexcept {
+                if (w == 0) rw0 = v;
+                else if (w == 1) rw1 = v;
+                else if (w == 2) rw2 = v;
+                else rw3 = v;
+            };
+            for (int w = 0; w < 4; ++w) {
+                const uint64_t raw_d = b.data[w];
+                set_rw(w, raw_d);
+                if ((raw_d >> 63) == 0ULL) {
+                    if (!has_empty) {
+                        victim = w;
+                        has_empty = true;
+                    }
+                    continue;
+                }
+                if ((b.key_xor_data[w] ^ raw_d) == key) {
+                    handle_match(w, raw_d);
+                    return;
+                }
+            }
+#endif
+        } else {
+            auto set_rw = [&](int w, uint64_t v) noexcept {
+                if (w == 0) rw0 = v;
+                else if (w == 1) rw1 = v;
+                else if (w == 2) rw2 = v;
+                else rw3 = v;
+            };
+            for (int w = 0; w < 4; ++w) {
+                const uint64_t raw_d = load_u64<Atomic, __ATOMIC_ACQUIRE>(&b.data[w]);
+                set_rw(w, raw_d);
+                if ((raw_d >> 63) == 0ULL) {
+                    if (!has_empty) {
+                        victim = w;
+                        has_empty = true;
+                    }
+                    continue;
+                }
+                const uint64_t raw_k = load_u64<Atomic>(&b.key_xor_data[w]);
+                if ((raw_k ^ raw_d) == key) {
+                    handle_match(w, raw_d);
+                    return;
+                }
+            }
         }
 
         // 2. Use first empty slot (found in pass 1) or 3+1 depth-priority victim
         if (!has_empty) {
+            static constexpr int16_t kAgePrio[16] = {
+                128, 88, 32, -96, -96, -96, -96, -96,
+                -96, -96, -96, -96, -96, -96, -96, -96
+            };
             auto calc_prio = [g](uint64_t raw_d, int& out_age, bool& out_exact, int& out_depth) noexcept -> int {
                 const bool    v_exact = ((raw_d >> 36) & 1ULL) != 0ULL;
                 const uint8_t v_gen   = static_cast<uint8_t>((raw_d >> 54) & 0xFULL);
                 const int     v_depth = static_cast<int>((raw_d >> 30) & 0x3FULL);
-                const int     v_cost  = static_cast<int>((raw_d >> 58) & 0x1FULL);
-                const int     v_mpc   = static_cast<int>((raw_d >> 37) & 0x7ULL);
+                const int     v_depth16 = static_cast<int>((raw_d >> 26) & 0x3F0ULL);
+                const int     v_cost4   = static_cast<int>((raw_d >> 56) & 0x7CULL);
+                const int     v_mpc4    = static_cast<int>((raw_d >> 35) & 0x1CULL);
                 const int     v_age   = static_cast<int>((g - v_gen) & 0x0Fu);
-                const int     age_p   = (v_age == 0) ? 128 : ((v_age == 1) ? 88 : ((v_age == 2) ? 32 : -96));
+                const int     age_p   = kAgePrio[v_age];
                 const int     ex_p    = v_exact ? ((v_age >= 3) ? 512 : 2048) : 0;
                 out_age   = v_age;
                 out_exact = v_exact;
                 out_depth = v_depth;
-                return ex_p + age_p + v_depth * 16 + v_cost * 4 - v_mpc * 4;
+                return ex_p + age_p + v_depth16 + v_cost4 - v_mpc4;
             };
 
-            int min_prio02 = 0x7FFFFFFF;
+            int a0 = 0, a1 = 0, a2 = 0, d0 = 0, d1 = 0, d2 = 0;
+            bool e0 = false, e1 = false, e2 = false;
+            const int p0 = calc_prio(rw0, a0, e0, d0);
+            const int p1 = calc_prio(rw1, a1, e1, d1);
+            const int p2 = calc_prio(rw2, a2, e2, d2);
+            int min_prio02 = p0;
             int v02 = 0;
-            int v02_age = 0;
-            for (int w = 0; w < 3; ++w) {
-                int w_age = 0, w_depth = 0;
-                bool w_exact = false;
-                const int p = calc_prio(raw_ways[w], w_age, w_exact, w_depth);
-                if (p < min_prio02) {
-                    min_prio02 = p;
-                    v02 = w;
-                    v02_age = w_age;
-                }
-            }
+            int v02_age = a0;
+            if (p1 < min_prio02) { min_prio02 = p1; v02 = 1; v02_age = a1; }
+            if (p2 < min_prio02) { min_prio02 = p2; v02 = 2; v02_age = a2; }
 
             const int new_prio = (is_exact ? 2048 : 0) +
                                  128 +
@@ -359,7 +443,7 @@ private:
             } else {
                 int a3 = 0, d3 = 0;
                 bool e3 = false;
-                const int p3 = calc_prio(raw_ways[3], a3, e3, d3);
+                const int p3 = calc_prio(rw3, a3, e3, d3);
                 if (e3 && d3 >= 15 && a3 == 0 && new_prio < p3) {
                     return;
                 }

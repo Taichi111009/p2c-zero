@@ -74,12 +74,9 @@ inline bool validate_p2z_header(const P2zHeader& h, uint32_t expected_model_type
 template <int Shift>
 inline constexpr int32_t asr32(int32_t x) noexcept {
     static_assert(Shift >= 1 && Shift <= 30, "Shift out of range");
-    if (x >= 0) {
-        return static_cast<int32_t>(static_cast<uint32_t>(x) >> Shift);
-    }
-    const uint32_t neg = 0u - static_cast<uint32_t>(x);
-    const uint32_t q   = (neg + ((1u << Shift) - 1u)) >> Shift;
-    return -static_cast<int32_t>(q);
+    const uint32_t ux   = static_cast<uint32_t>(x);
+    const uint32_t sign = 0u - (ux >> 31);
+    return static_cast<int32_t>(((ux ^ sign) >> Shift) ^ sign);
 }
 
 template <int Shift>
