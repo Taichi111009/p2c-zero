@@ -4132,9 +4132,7 @@ private:
                            int& out_ret) const noexcept {
         MpcEntry me{};
         if (!mpc_->get_entry(ply, 2, me)) return false;
-        const float t_d2 = (empties >= 34)
-            ? std::max(cfg.mpc_t_base + cfg.static_mpc_d2_t_offset - 0.30f, 1.00f)
-            : std::max(cfg.mpc_t_base + cfg.static_mpc_d2_t_offset, 1.30f);
+        const float t_d2 = std::max(cfg.mpc_t_base + cfg.static_mpc_d2_t_offset, 1.30f);
         int static_sc;
         int s_margin;
         if constexpr (!detail::needs_leaf_moves_v<Eval> && detail::has_d2_to_d1_v<Eval> &&
@@ -4331,10 +4329,8 @@ private:
         }
 
         sync_fg_margins(cfg, ts);
-        if ((cfg.static_mpc || empties >= 34) && cfg.mpc_enabled && mpc_ != nullptr && mpc_lvl > 0 &&
+        if (__builtin_expect(cfg.static_mpc, 0) && cfg.mpc_enabled && mpc_ != nullptr && mpc_lvl > 0 &&
             mpc_probe_depth == 0 && empties > 2 &&
-            !(tt_m1 < 64 && ((moves >> tt_m1) & 1ULL)) &&
-            bb::popcount(moves) >= 3 &&
             std::abs(alpha) < SCORE_MAX && std::abs(beta) < SCORE_MAX) {
             int sm_ret = 0;
             if (d2_static_mpc_cut(P, O, moves, alpha, beta, ply, empties, prev_sq, cfg, eval, ts, d2_st, sm_ret)) {
@@ -5729,8 +5725,8 @@ private:
         auto check_stage1_ua = [&](int eval_sc1, int base_margin) noexcept -> bool {
             const int min_m = static_cast<int>(std::floor(static_cast<float>(base_margin) * mpc_->ua_min_scale(is_eg_mpc)));
             bool may_static_cut = false;
-            if (!is_eg_mpc && mpc_probe_depth == 0 && depth >= 6 && depth < empties) {
-                const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + cfg.static_mpc_d8_t_offset + ((depth < 8) ? 0.25f : 0.0f);
+            if (cfg.static_mpc && !is_eg_mpc && mpc_probe_depth == 0 && depth >= 8 && depth < empties) {
+                const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + cfg.static_mpc_d8_t_offset;
                 const int min_margin0 = static_cast<int>(std::ceil(t0 * std::hypot(me.sigma, s_0_to_ds)));
                 const int pred0 = MpcTable::predict_score(me, eval_sc1);
                 may_static_cut = (beta + min_margin0 <= SCORE_MAX && pred0 >= beta + min_margin0) ||
@@ -5763,8 +5759,8 @@ private:
                     min_margin = static_cast<int>(std::floor(static_cast<float>(min_margin) * mpc_->ua_min_scale(is_eg_mpc)));
                 }
                 bool may_static_cut = false;
-                if (!is_eg_mpc && mpc_probe_depth == 0 && depth >= 6 && depth < empties) {
-                    const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + cfg.static_mpc_d8_t_offset + ((depth < 8) ? 0.25f : 0.0f);
+                if (cfg.static_mpc && !is_eg_mpc && mpc_probe_depth == 0 && depth >= 8 && depth < empties) {
+                    const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + cfg.static_mpc_d8_t_offset;
                     const int min_margin0 = static_cast<int>(std::ceil(t0 * std::hypot(me.sigma, s_0_to_ds)));
                     const int pred0 = MpcTable::predict_score(me, eval_sc1);
                     may_static_cut = (beta + min_margin0 <= SCORE_MAX && pred0 >= beta + min_margin0) ||
@@ -5797,13 +5793,13 @@ private:
 
         if (!pass_stage1) return false;
 
-        if (!is_eg_mpc && mpc_probe_depth == 0 && depth >= 6 && depth < empties) {
+        if (cfg.static_mpc && !is_eg_mpc && mpc_probe_depth == 0 && depth >= 8 && depth < empties) {
             const float s_leaf = std::max(
                 s_0_to_ds,
                 (leaf_sig_used > 0) ? static_cast<float>(leaf_sig_used) : mpc_->mean_leaf_sigma(ply / 10)
             );
             const float sigma_0 = std::hypot(me.sigma, s_leaf);
-            const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + cfg.static_mpc_d8_t_offset + ((depth < 8) ? 0.25f : 0.0f);
+            const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + cfg.static_mpc_d8_t_offset;
             const int margin0 = static_cast<int>(std::ceil(t0 * sigma_0));
             const int pred0 = MpcTable::predict_score(me, static_eo.score);
             if (beta + margin0 <= SCORE_MAX && pred0 >= beta + margin0) {
