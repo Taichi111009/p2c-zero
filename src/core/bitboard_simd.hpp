@@ -337,11 +337,10 @@ inline uint64_t get_moves_okuhara(uint64_t P, uint64_t O) noexcept {
         uint64_t fl_n = mO & (p >> s);
         fl_n |= mO & (fl_n >> s);
         const uint64_t adj_p = mO & (mO << s);
-        const uint64_t adj_n = adj_p >> s;
         fl_p |= adj_p & (fl_p << (2 * s));
-        fl_n |= adj_n & (fl_n >> (2 * s));
+        fl_n |= (adj_p & (fl_n >> s)) >> s;
         fl_p |= adj_p & (fl_p << (2 * s));
-        fl_n |= adj_n & (fl_n >> (2 * s));
+        fl_n |= (adj_p & (fl_n >> s)) >> s;
         return (fl_p << s) | (fl_n >> s);
     };
 

@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -87,20 +88,36 @@ public:
                                            float out_f[kUaDim]) noexcept {
         const uint64_t occ = P | O;
         const uint64_t emp = ~occ;
-        const int emp_edge    = __builtin_popcountll(emp & 0xFF818181818181FFULL);
-        const int emp_corners = __builtin_popcountll(emp & 0x8100000000000081ULL);
+        const int emp_edge = __builtin_popcountll(emp & 0xFF818181818181FFULL);
 
-        int x_tens = 0;
-        int c_tens = 0;
-        if (emp & (1ULL << 0))  { x_tens += static_cast<int>((occ >> 9)  & 1ULL); c_tens += static_cast<int>(((occ >> 1)  & 1ULL) + ((occ >> 8)  & 1ULL)); }
-        if (emp & (1ULL << 7))  { x_tens += static_cast<int>((occ >> 14) & 1ULL); c_tens += static_cast<int>(((occ >> 6)  & 1ULL) + ((occ >> 15) & 1ULL)); }
-        if (emp & (1ULL << 56)) { x_tens += static_cast<int>((occ >> 49) & 1ULL); c_tens += static_cast<int>(((occ >> 48) & 1ULL) + ((occ >> 57) & 1ULL)); }
-        if (emp & (1ULL << 63)) { x_tens += static_cast<int>((occ >> 54) & 1ULL); c_tens += static_cast<int>(((occ >> 55) & 1ULL) + ((occ >> 62) & 1ULL)); }
+        const uint64_t ec   = emp & 0x8100000000000081ULL;
+        const uint64_t ec_t = (ec >> 56) + (ec & 0xFFULL);
+        const int emp_corners = static_cast<int>((ec_t & 3ULL) + (ec_t >> 7));
 
-        const int odd_q = (__builtin_popcountll(emp & 0x0F0F0F0FULL) & 1)
-                        + (__builtin_popcountll(emp & 0xF0F0F0F0ULL) & 1)
-                        + (__builtin_popcountll(emp & 0x0F0F0F0F00000000ULL) & 1)
-                        + (__builtin_popcountll(emp & 0xF0F0F0F000000000ULL) & 1);
+        const uint64_t x_mask = ((ec << 9) & (1ULL << 9))
+                              | ((ec << 7) & (1ULL << 14))
+                              | ((ec >> 7) & (1ULL << 49))
+                              | ((ec >> 9) & (1ULL << 54));
+        const uint64_t c_mask = ((ec & 0x0101010101010101ULL) << 1)
+                              | ((ec & 0x8080808080808080ULL) >> 1)
+                              | (ec << 8)
+                              | (ec >> 8);
+        const uint64_t xm = occ & x_mask;
+        const uint64_t xt = (xm >> 40) + (xm & 0xFFFFULL);
+        const int x_tens  = static_cast<int>(((xt >> 9) & 3ULL) + ((xt >> 14) & 3ULL));
+
+        const uint64_t cm = occ & c_mask;
+        const uint64_t c0 = (cm & 0xFFULL) + (cm >> 56);
+        const uint64_t c1 = ((cm >> 8) & 0xFFULL) + ((cm >> 48) & 0xFFULL);
+        const int c_tens  = static_cast<int>(((c0 >> 1) & 3ULL) + (c0 >> 6) + (c1 & 3ULL) + (c1 >> 7));
+
+        uint64_t q = emp ^ (emp >> 8);
+        q ^= (q >> 16);
+        q ^= (q >> 2);
+        q ^= (q >> 1);
+        const uint64_t q_bits = q & 0x0000001100000011ULL;
+        const int odd_q = static_cast<int>(((q_bits * 0x0000001100000011ULL) >> 36) & 7ULL);
+
         const float abs_ev = std::min(std::abs(static_cast<float>(static_sc128)) * (1.0f / 128.0f), 24.0f);
 
         out_f[0]  = 1.0f;
@@ -116,12 +133,28 @@ public:
         out_f[10] = static_cast<float>(std::min(std::max(empties, 0), 40)) * (1.0f / 40.0f);
     }
 
+    static inline float fast_exp_ua(float x) noexcept {
+        // x is clamped to [-1.5f, 1.5f]; k in [-2, 2], |r| <= ln(2)/2 ~= 0.346574
+        constexpr float kInvLn2 = 1.4426950408889634f;
+        constexpr float kLn2Hi  = 0.6931471824645996f;
+        constexpr float kLn2Lo  = -1.9046542121e-09f;
+        const int32_t k = static_cast<int32_t>(x * kInvLn2 + 2.5f) - 2;
+        const float kf  = static_cast<float>(k);
+        const float r   = (x - kf * kLn2Hi) - kf * kLn2Lo;
+        const float poly = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f
+                           + r * (0.041666668f + r * (0.008333334f + r * 0.0013888889f)))));
+        const uint32_t pow2k_bits = static_cast<uint32_t>(k + 127) << 23;
+        float pow2k;
+        std::memcpy(&pow2k, &pow2k_bits, sizeof(pow2k));
+        return poly * pow2k;
+    }
+
     static inline float eval_ua_scale(const UaMpcParams& p, const float f[kUaDim], float strength) noexcept {
         if (!p.valid || strength <= 0.0f) return 1.0f;
         float s = 0.0f;
         for (int k = 0; k < kUaDim; ++k) s += p.w[static_cast<size_t>(k)] * f[k];
         const float scaled = std::clamp(0.5f * strength * s, -1.5f, 1.5f);
-        return std::clamp(std::exp(scaled), p.scale_min, p.scale_max);
+        return std::clamp(fast_exp_ua(scaled), p.scale_min, p.scale_max);
     }
 
     static constexpr float selectivity_t(uint8_t lvl) noexcept {
@@ -332,6 +365,8 @@ public:
         has_param_eg_  = has_peg;
         ua_mid_ = ua_mid_tmp;
         ua_eg_  = ua_eg_tmp;
+        rebuild_ua_scaled(ua_mid_, ua_mid_scaled_);
+        rebuild_ua_scaled(ua_eg_, ua_eg_scaled_);
         extrapolate_high_depths();
         extrapolate_eg_entries();
         rebuild_luts();
@@ -637,9 +672,8 @@ public:
 
     float neural_scale(uint16_t leaf_sigma, int ply) const noexcept {
         if (leaf_sigma == 0) return 1.0f;
-        const int pb = std::clamp(ply / 10, 0, kNumBuckets - 1);
-        const float mean_s = (mean_leaf_sigma_[pb] > 1.0f) ? mean_leaf_sigma_[pb] : 640.0f;
-        return std::clamp(static_cast<float>(leaf_sigma) / mean_s, 0.85f, 1.60f);
+        const int p = std::clamp(ply, 0, 60);
+        return std::clamp(static_cast<float>(leaf_sigma) * inv_mean_leaf_sigma_ply_[p], 0.85f, 1.60f);
     }
 
     int calc_margin(const MpcEntry& e, float t_base, int ply, int empties,
@@ -654,9 +688,8 @@ public:
                        uint16_t leaf_sigma = 0, float sigma_mult = 1.0f) const noexcept {
         float scale = 1.0f;
         if (leaf_sigma > 0) {
-            const int pb = std::clamp(ply / 10, 0, kNumBuckets - 1);
-            const float mean_s = (mean_leaf_sigma_[pb] > 1.0f) ? mean_leaf_sigma_[pb] : 640.0f;
-            scale = std::clamp(static_cast<float>(leaf_sigma) / mean_s, 0.90f, 1.25f);
+            const int p = std::clamp(ply, 0, 60);
+            scale = std::clamp(static_cast<float>(leaf_sigma) * inv_mean_leaf_sigma_ply_[p], 0.90f, 1.25f);
         }
         return static_cast<int>(std::ceil(eg_t * scale * sigma_mult * e.sigma));
     }
@@ -673,17 +706,65 @@ public:
     }
     const UaMpcParams& ua_mid() const noexcept { return ua_mid_; }
     const UaMpcParams& ua_eg() const noexcept  { return ua_eg_; }
-    void set_ua_mid(const UaMpcParams& p) noexcept { ua_mid_ = p; }
-    void set_ua_eg(const UaMpcParams& p) noexcept  { ua_eg_ = p; }
+    void set_ua_mid(const UaMpcParams& p) noexcept {
+        ua_mid_ = p;
+        rebuild_ua_scaled(ua_mid_, ua_mid_scaled_);
+    }
+    void set_ua_eg(const UaMpcParams& p) noexcept {
+        ua_eg_ = p;
+        rebuild_ua_scaled(ua_eg_, ua_eg_scaled_);
+    }
 
     float calc_ua_scale(bool is_eg, uint64_t P, uint64_t O,
                         int mob_p, int mob_o, int empties,
                         int static_sc128, float strength) const noexcept {
         const auto& p = is_eg ? ua_eg_ : ua_mid_;
         if (!p.valid || strength <= 0.0f) return 1.0f;
-        float f[kUaDim];
-        extract_ua_features(P, O, mob_p, mob_o, empties, static_sc128, f);
-        return eval_ua_scale(p, f, strength);
+        const auto& ws = is_eg ? ua_eg_scaled_ : ua_mid_scaled_;
+
+        const uint64_t occ = P | O;
+        const uint64_t emp = ~occ;
+        const int emp_edge = __builtin_popcountll(emp & 0xFF818181818181FFULL);
+
+        const uint64_t ec   = emp & 0x8100000000000081ULL;
+        const uint64_t ec_t = (ec >> 56) + (ec & 0xFFULL);
+        const int emp_corners = static_cast<int>((ec_t & 3ULL) + (ec_t >> 7));
+
+        const uint64_t x_mask = ((ec << 9) & (1ULL << 9))
+                              | ((ec << 7) & (1ULL << 14))
+                              | ((ec >> 7) & (1ULL << 49))
+                              | ((ec >> 9) & (1ULL << 54));
+        const uint64_t c_mask = ((ec & 0x0101010101010101ULL) << 1)
+                              | ((ec & 0x8080808080808080ULL) >> 1)
+                              | (ec << 8)
+                              | (ec >> 8);
+        const int x_tens  = __builtin_popcountll(occ & x_mask);
+        const int c_tens  = __builtin_popcountll(occ & c_mask);
+
+        uint64_t q = emp ^ (emp >> 8);
+        q ^= (q >> 16);
+        q ^= (q >> 2);
+        q ^= (q >> 1);
+        const uint64_t q_bits = q & 0x0000001100000011ULL;
+        const int odd_q = static_cast<int>(((q_bits * 0x0000001100000011ULL) >> 36) & 7ULL);
+
+        const int mob_diff = std::abs(mob_p - mob_o);
+        const int abs_ev_i = std::min(std::abs(static_sc128), 3072);
+        const int emp_c    = std::clamp(empties, 0, 40);
+
+        const float a0 = ws[0] + ws[1] * static_cast<float>(emp_edge)
+                               + ws[2] * static_cast<float>(mob_p);
+        const float a1 = ws[3] * static_cast<float>(mob_o)
+                       + ws[4] * static_cast<float>(mob_diff)
+                       + ws[5] * static_cast<float>(emp_corners);
+        const float a2 = ws[6] * static_cast<float>(x_tens)
+                       + ws[7] * static_cast<float>(c_tens)
+                       + ws[8] * static_cast<float>(odd_q);
+        const float a3 = ws[9] * static_cast<float>(abs_ev_i)
+                       + ws[10] * static_cast<float>(emp_c);
+        const float s = (a0 + a1) + (a2 + a3);
+        const float scaled = std::clamp(strength * s, -1.5f, 1.5f);
+        return std::clamp(fast_exp_ua(scaled), p.scale_min, p.scale_max);
     }
 
     static int predict_score(const MpcEntry& e, int shallow_score) noexcept {
@@ -698,6 +779,8 @@ private:
     void rebuild_luts() noexcept {
         for (int p = 0; p <= 60; ++p) {
             const int pb = std::clamp(p / 10, 0, kNumBuckets - 1);
+            const float mean_s = (mean_leaf_sigma_[pb] > 1.0f) ? mean_leaf_sigma_[pb] : 640.0f;
+            inv_mean_leaf_sigma_ply_[p] = 1.0f / mean_s;
             for (int d = 0; d <= kMaxDepth; ++d) {
                 if (has_param_mid_) {
                     mid_sigma_lut_[p][d]     = eval_param_mid_units(param_mid_, p, d, eg_d2_shallow_depth(d));
@@ -716,9 +799,30 @@ private:
         }
     }
 
+    static void rebuild_ua_scaled(const UaMpcParams& p, std::array<float, 12>& out) noexcept {
+        static constexpr float kNorm[kUaDim] = {
+            1.0f,
+            1.0f / 28.0f,
+            1.0f / 16.0f,
+            1.0f / 16.0f,
+            1.0f / 16.0f,
+            1.0f / 4.0f,
+            1.0f / 4.0f,
+            1.0f / 8.0f,
+            1.0f / 4.0f,
+            1.0f / 3072.0f,
+            1.0f / 40.0f
+        };
+        for (int k = 0; k < kUaDim; ++k) {
+            out[static_cast<size_t>(k)] = 0.5f * p.w[static_cast<size_t>(k)] * kNorm[k];
+        }
+        out[11] = 0.0f;
+    }
+
     std::array<std::array<MpcEntry, kMaxDepth + 1>, kNumBuckets> entries_{};
     std::array<MpcEntry, kEgMpcMaxEmpties + 1> eg_entries_{};
     std::array<float, kNumBuckets> mean_leaf_sigma_{};
+    std::array<float, 61> inv_mean_leaf_sigma_ply_{};
     std::array<float, kNumBuckets> fast_gate_sigma_{};
     std::array<std::array<float, kMaxDepth + 1>, 61> mid_sigma_lut_{};
     std::array<std::array<float, kMaxDepth + 1>, 61> mid_sigma_ds0_lut_{};
@@ -730,6 +834,8 @@ private:
     bool     has_param_eg_  = false;
     UaMpcParams ua_mid_{{}, 0.80f, 1.50f, false};
     UaMpcParams ua_eg_{{}, 0.82f, 1.45f, false};
+    std::array<float, 12> ua_mid_scaled_{};
+    std::array<float, 12> ua_eg_scaled_{};
 };
 
 } // namespace p2c::search

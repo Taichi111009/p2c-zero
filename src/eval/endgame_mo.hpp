@@ -623,40 +623,33 @@ public:
 
     static inline int32_t evaluate_state_v3_with_ptr(MoState3 st, const int8_t* w, int32_t b) noexcept {
         static_assert(kV3NumPatterns == 14, "Unrolled accumulator expects 14 patterns");
-        int32_t s0 = b, s1 = 0, s2 = 0, s3 = 0;
 #if defined(__ARM_NEON) || defined(__aarch64__)
         const uint64x2_t q0 = vreinterpretq_u64_u16(st.lo);
         const uint64x2_t q1 = vreinterpretq_u64_u16(st.hi);
-        {
-            const uint64_t u00 = vgetq_lane_u64(q0, 0);
-            s0 += static_cast<int32_t>(w[static_cast<uint16_t>(u00)]);
-            s1 += static_cast<int32_t>(w[static_cast<uint16_t>(u00 >> 16)]);
-            s2 += static_cast<int32_t>(w[static_cast<uint16_t>(u00 >> 32)]);
-            s3 += static_cast<int32_t>(w[static_cast<uint16_t>(u00 >> 48)]);
-        }
+        const uint64_t u00 = vgetq_lane_u64(q0, 0);
+        const uint64_t u01 = vgetq_lane_u64(q0, 1);
         const int8_t* w1 = w + kV3PatOff[4];
-        {
-            const uint64_t u01 = vgetq_lane_u64(q0, 1);
-            s0 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01)]);
-            s1 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 16)]);
-            s2 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 32)]);
-            s3 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 48)]);
-        }
+        int32_t s0 = static_cast<int32_t>(w[static_cast<uint16_t>(u00)])
+                   + static_cast<int32_t>(w[static_cast<uint16_t>(u00 >> 16)]);
+        int32_t s1 = static_cast<int32_t>(w[static_cast<uint16_t>(u00 >> 32)])
+                   + static_cast<int32_t>(w[static_cast<uint16_t>(u00 >> 48)]);
+        const uint64_t u10 = vgetq_lane_u64(q1, 0);
+        const uint64_t u11 = vgetq_lane_u64(q1, 1);
+        s0 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01)])
+            + static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 16)]);
+        s1 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 32)])
+            + static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 48)]);
         const int8_t* w2 = w1 + (kV3PatOff[8] - kV3PatOff[4]);
         const int8_t* w3 = w2 + (kV3PatOff[10] - kV3PatOff[8]);
-        {
-            const uint64_t u10 = vgetq_lane_u64(q1, 0);
-            s0 += static_cast<int32_t>(w2[static_cast<uint16_t>(u10)]);
-            s1 += static_cast<int32_t>(w2[static_cast<uint16_t>(u10 >> 16)]);
-            s2 += static_cast<int32_t>(w3[static_cast<uint16_t>(u10 >> 32)]);
-            s3 += static_cast<int32_t>(w3[static_cast<uint16_t>(u10 >> 48)]);
-        }
-        {
-            const uint64_t u11 = vgetq_lane_u64(q1, 1);
-            s0 += static_cast<int32_t>(w3[static_cast<uint16_t>(u11)]);
-            s1 += static_cast<int32_t>(w3[static_cast<uint16_t>(u11 >> 16)]);
-        }
+        s0 += static_cast<int32_t>(w2[static_cast<uint16_t>(u10)])
+            + static_cast<int32_t>(w2[static_cast<uint16_t>(u10 >> 16)]);
+        s1 += static_cast<int32_t>(w3[static_cast<uint16_t>(u10 >> 32)])
+            + static_cast<int32_t>(w3[static_cast<uint16_t>(u10 >> 48)]);
+        s0 += static_cast<int32_t>(w3[static_cast<uint16_t>(u11)]);
+        s1 += static_cast<int32_t>(w3[static_cast<uint16_t>(u11 >> 16)]);
+        return std::clamp<int32_t>((b + s0 + s1) * 16, -SCORE_MAX, SCORE_MAX);
 #else
+        int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
         const int8_t* w0 = w + kV3PatOff[0];
         const int8_t* w1 = w + kV3PatOff[4];
         const int8_t* w2 = w + kV3PatOff[8];
@@ -676,8 +669,8 @@ public:
         s3 += static_cast<int32_t>(w3[idx[11]]);
         s0 += static_cast<int32_t>(w3[idx[12]]);
         s1 += static_cast<int32_t>(w3[idx[13]]);
+        return std::clamp<int32_t>((b + s0 + s1 + s2 + s3) * 16, -SCORE_MAX, SCORE_MAX);
 #endif
-        return std::clamp<int32_t>((s0 + s1 + s2 + s3) * 16, -SCORE_MAX, SCORE_MAX);
     }
 
     int32_t evaluate_state_v3(MoState3 st, int empties) const noexcept {
