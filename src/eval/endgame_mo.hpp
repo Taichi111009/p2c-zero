@@ -132,7 +132,7 @@ public:
 
     struct alignas(64) V3Tables {
         alignas(64) std::array<std::array<uint16_t, kV3PaddedLanes>, 64> delta_pow3{};
-        alignas(64) std::array<std::array<uint16_t, kV3PaddedLanes>, 64> delta_pow3_x2{};
+        alignas(64) std::array<std::array<uint16_t, kV3PaddedLanes>, 65> delta_pow3_x2{}; // row 64 is all-zero sentinel
         alignas(16) std::array<uint16_t, kV3PaddedLanes>                 max_idx_pad{};
         alignas(16) std::array<uint32_t, kV3PaddedLanes>                 pat_offset{};
         std::array<PatSpec, kV3NumPatterns>                              pats{};
@@ -559,37 +559,41 @@ public:
     }
 
     // Advance inverted parent state inv_st = idx(O, P) by move (sq, flipped) -> child STM state idx(cP, cO)
-    static inline MoState3 step_from_inv_v3(MoState3 inv_st, int sq, uint64_t flipped) noexcept {
+    [[gnu::noinline]]
+    static MoState3 step_from_inv_v3(MoState3 inv_st, int sq, uint64_t flipped) noexcept {
         const auto& tbl = tables_v3();
 #if defined(__ARM_NEON) || defined(__aarch64__)
-        const uint16_t* sp = tbl.delta_pow3[static_cast<size_t>(sq)].data();
-        uint16x8_t lo = vaddq_u16(inv_st.lo, vld1q_u16(sp + 0));
-        uint16x8_t hi = vaddq_u16(inv_st.hi, vld1q_u16(sp + 8));
-        const uint64_t f_rest = flipped & (flipped - 1ULL);
-        if (f_rest == 0ULL) {
-            if (__builtin_expect(flipped != 0ULL, 1)) {
-                const int f0 = bb::ctz(flipped);
-                const uint16_t* fp2 = tbl.delta_pow3_x2[static_cast<size_t>(f0)].data();
+        auto ctz_or_64 = [](uint64_t x) noexcept -> uint64_t {
+#if defined(__aarch64__)
+            uint64_t r;
+            __asm__("rbit %0, %1\n\tclz %0, %0" : "=&r"(r) : "r"(x));
+            return r;
+#else
+            return x ? static_cast<uint64_t>(__builtin_ctzll(x)) : 64ULL;
+#endif
+        };
+        const uintptr_t base = reinterpret_cast<uintptr_t>(tbl.delta_pow3.data());
+        constexpr uintptr_t kRowBytes = sizeof(tbl.delta_pow3[0]);
+        constexpr uintptr_t kX2Off    = sizeof(tbl.delta_pow3);
+        const uint16_t* sp = reinterpret_cast<const uint16_t*>(base + static_cast<uintptr_t>(sq) * kRowBytes);
+        const uint64_t f0 = ctz_or_64(flipped);
+        const uint64_t f1_mask = flipped & (flipped - 1ULL);
+        const uint64_t f1 = ctz_or_64(f1_mask);
+        uint64_t f2 = f1_mask & (f1_mask - 1ULL);
+        const uint16_t* fp2_0 = reinterpret_cast<const uint16_t*>(base + kX2Off + static_cast<uintptr_t>(f0) * kRowBytes);
+        const uint16_t* fp2_1 = reinterpret_cast<const uint16_t*>(base + kX2Off + static_cast<uintptr_t>(f1) * kRowBytes);
+        uint16x8_t lo = vaddq_u16(vaddq_u16(inv_st.lo, vld1q_u16(sp + 0)),
+                                  vaddq_u16(vld1q_u16(fp2_0 + 0), vld1q_u16(fp2_1 + 0)));
+        uint16x8_t hi = vaddq_u16(vaddq_u16(inv_st.hi, vld1q_u16(sp + 8)),
+                                  vaddq_u16(vld1q_u16(fp2_0 + 8), vld1q_u16(fp2_1 + 8)));
+        if (__builtin_expect(f2 != 0ULL, 0)) {
+            do {
+                const int fsq = bb::ctz(f2);
+                f2 &= (f2 - 1ULL);
+                const uint16_t* fp2 = reinterpret_cast<const uint16_t*>(base + kX2Off + static_cast<uintptr_t>(fsq) * kRowBytes);
                 lo = vaddq_u16(lo, vld1q_u16(fp2 + 0));
                 hi = vaddq_u16(hi, vld1q_u16(fp2 + 8));
-            }
-        } else {
-            const int f0 = bb::ctz(flipped);
-            const int f1 = bb::ctz(f_rest);
-            const uint16_t* fp2_0 = tbl.delta_pow3_x2[static_cast<size_t>(f0)].data();
-            const uint16_t* fp2_1 = tbl.delta_pow3_x2[static_cast<size_t>(f1)].data();
-            lo = vaddq_u16(lo, vaddq_u16(vld1q_u16(fp2_0 + 0), vld1q_u16(fp2_1 + 0)));
-            hi = vaddq_u16(hi, vaddq_u16(vld1q_u16(fp2_0 + 8), vld1q_u16(fp2_1 + 8)));
-            uint64_t f = f_rest & (f_rest - 1ULL);
-            if (f != 0ULL) {
-                do {
-                    const int fsq = bb::ctz(f);
-                    f &= (f - 1);
-                    const uint16_t* fp2 = tbl.delta_pow3_x2[static_cast<size_t>(fsq)].data();
-                    lo = vaddq_u16(lo, vld1q_u16(fp2 + 0));
-                    hi = vaddq_u16(hi, vld1q_u16(fp2 + 8));
-                } while (f);
-            }
+            } while (f2);
         }
         return MoState3{lo, hi};
 #else
@@ -621,33 +625,41 @@ public:
         return bias_v3[empties & 1];
     }
 
-    static inline int32_t evaluate_state_v3_with_ptr(MoState3 st, const int8_t* w, int32_t b) noexcept {
+    [[gnu::noinline]]
+    static int32_t evaluate_state_v3_with_ptr(MoState3 st, const int8_t* w, int32_t b) noexcept {
         static_assert(kV3NumPatterns == 14, "Unrolled accumulator expects 14 patterns");
 #if defined(__ARM_NEON) || defined(__aarch64__)
-        const uint64x2_t q0 = vreinterpretq_u64_u16(st.lo);
-        const uint64x2_t q1 = vreinterpretq_u64_u16(st.hi);
-        const uint64_t u00 = vgetq_lane_u64(q0, 0);
-        const uint64_t u01 = vgetq_lane_u64(q0, 1);
+        auto pin_pair = [](uint64_t& a, uint64_t& c) noexcept {
+#if defined(__aarch64__)
+            __asm__("" : "+r"(a), "+r"(c));
+#else
+            (void)a; (void)c;
+#endif
+        };
+        uint64_t u00 = vgetq_lane_u64(vreinterpretq_u64_u16(st.lo), 0);
+        uint64_t u01 = vgetq_lane_u64(vreinterpretq_u64_u16(st.lo), 1);
+        pin_pair(u00, u01);
+        uint64_t u10 = vgetq_lane_u64(vreinterpretq_u64_u16(st.hi), 0);
+        uint64_t u11 = vgetq_lane_u64(vreinterpretq_u64_u16(st.hi), 1);
+        pin_pair(u10, u11);
         const int8_t* w1 = w + kV3PatOff[4];
-        int32_t s0 = static_cast<int32_t>(w[static_cast<uint16_t>(u00)])
-                   + static_cast<int32_t>(w[static_cast<uint16_t>(u00 >> 16)]);
-        int32_t s1 = static_cast<int32_t>(w[static_cast<uint16_t>(u00 >> 32)])
-                   + static_cast<int32_t>(w[static_cast<uint16_t>(u00 >> 48)]);
-        const uint64_t u10 = vgetq_lane_u64(q1, 0);
-        const uint64_t u11 = vgetq_lane_u64(q1, 1);
-        s0 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01)])
-            + static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 16)]);
-        s1 += static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 32)])
-            + static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 48)]);
-        const int8_t* w2 = w1 + (kV3PatOff[8] - kV3PatOff[4]);
-        const int8_t* w3 = w2 + (kV3PatOff[10] - kV3PatOff[8]);
-        s0 += static_cast<int32_t>(w2[static_cast<uint16_t>(u10)])
-            + static_cast<int32_t>(w2[static_cast<uint16_t>(u10 >> 16)]);
-        s1 += static_cast<int32_t>(w3[static_cast<uint16_t>(u10 >> 32)])
-            + static_cast<int32_t>(w3[static_cast<uint16_t>(u10 >> 48)]);
-        s0 += static_cast<int32_t>(w3[static_cast<uint16_t>(u11)]);
-        s1 += static_cast<int32_t>(w3[static_cast<uint16_t>(u11 >> 16)]);
-        return std::clamp<int32_t>((b + s0 + s1) * 16, -SCORE_MAX, SCORE_MAX);
+        const int8_t* w2 = w + kV3PatOff[8];
+        const int8_t* w3 = w + kV3PatOff[10];
+        const int32_t s0 = static_cast<int32_t>(w[static_cast<uint16_t>(u00)])
+                         + static_cast<int32_t>(w[static_cast<uint16_t>(u00 >> 16)])
+                         + static_cast<int32_t>(w1[static_cast<uint16_t>(u01)])
+                         + static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 16)]);
+        const int32_t s1 = static_cast<int32_t>(w[static_cast<uint16_t>(u00 >> 32)])
+                         + static_cast<int32_t>(w[static_cast<uint16_t>(u00 >> 48)])
+                         + static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 32)])
+                         + static_cast<int32_t>(w1[static_cast<uint16_t>(u01 >> 48)]);
+        const int32_t s2 = static_cast<int32_t>(w2[static_cast<uint16_t>(u10)])
+                         + static_cast<int32_t>(w2[static_cast<uint16_t>(u10 >> 16)])
+                         + static_cast<int32_t>(w3[static_cast<uint16_t>(u11)]);
+        const int32_t s3 = static_cast<int32_t>(w3[static_cast<uint16_t>(u10 >> 32)])
+                         + static_cast<int32_t>(w3[static_cast<uint16_t>(u10 >> 48)])
+                         + static_cast<int32_t>(w3[static_cast<uint16_t>(u11 >> 16)]);
+        return std::clamp<int32_t>((b + (s0 + s1) + (s2 + s3)) * 16, -SCORE_MAX, SCORE_MAX);
 #else
         int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
         const int8_t* w0 = w + kV3PatOff[0];

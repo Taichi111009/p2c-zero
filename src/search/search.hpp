@@ -751,6 +751,7 @@ struct ThreadState {
         int16_t base_arr[MAX_MOVES];
         uint8_t idx_arr[MAX_MOVES];
         uint8_t ord[MAX_MOVES];
+        uint64_t sort_key[MAX_MOVES];
     };
     std::unique_ptr<PlyScratch[]> scratch_pool;
     std::vector<std::unique_ptr<PlyScratch>> extra_scratch;
@@ -4806,7 +4807,7 @@ private:
         const int b0 = beta;
         int best = -SCORE_INF;
         uint8_t best_sq = MOVE_NONE;
-        uint8_t failed_moves[32];
+        uint64_t failed_mask = 0ULL;
         int num_failed = 0;
 
         auto eval_d3_child = [&](int sq, uint64_t fl, uint64_t cP, uint64_t cO,
@@ -4992,14 +4993,14 @@ private:
                     if (alpha >= beta || best >= SCORE_MAX) {
                         ts.update_killer(ply, sq8);
                         ts.update_history(ply, sq8, 3, true);
-                        for (int fi = 0; fi < num_failed; ++fi) {
-                            ts.update_history(ply, failed_moves[fi], 3, false);
+                        for (uint64_t fm = failed_mask; fm; fm &= (fm - 1ULL)) {
+                            ts.update_history(ply, static_cast<uint8_t>(bb::ctz(fm)), 3, false);
                         }
                         ts.update_countermove(ply, prev_sq, sq8);
                         if (cfg.cmh_scale > 0.0f && prev_sq < 64) {
                             ts.update_cmh(ply, prev_sq, sq8, 3, true);
-                            for (int fi = 0; fi < num_failed; ++fi) {
-                                ts.update_cmh(ply, prev_sq, failed_moves[fi], 3, false);
+                            for (uint64_t fm = failed_mask; fm; fm &= (fm - 1ULL)) {
+                                ts.update_cmh(ply, prev_sq, static_cast<uint8_t>(bb::ctz(fm)), 3, false);
                             }
                         }
                         break;
@@ -5007,7 +5008,8 @@ private:
                 }
             }
             if (num_failed < 32) {
-                failed_moves[num_failed++] = sq8;
+                ++num_failed;
+                failed_mask |= (1ULL << sq8);
             }
             if (phase == 3 && !need_list) break;
         }
@@ -5261,24 +5263,47 @@ private:
         auto* const base_arr  = scratch.base_arr;
         auto* const idx_arr   = scratch.idx_arr;
 
+        [[maybe_unused]] auto calc_two_wmob_plus_wpot = [](uint64_t c_moves, uint64_t cP, uint64_t cO) noexcept -> int {
+            const uint64_t pot = bb::get_potential_mobility_bb(cP, cO);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            const uint64x2_t v = vcombine_u64(vcreate_u64(c_moves), vcreate_u64(pot));
+            const uint16x8_t p16 = vpaddlq_u8(vcntq_u8(vreinterpretq_u8_u64(v)));
+            const uint32x4_t p32 = vpaddlq_u16(p16);
+            const uint64x2_t p64 = vpaddlq_u32(p32);
+            const int m_cnt = static_cast<int>(vgetq_lane_u64(p64, 0));
+            const int p_cnt = static_cast<int>(vgetq_lane_u64(p64, 1));
+            return (m_cnt + bb::popcount_corners(c_moves)) * 2 + (p_cnt + bb::popcount_corners(pot));
+#else
+            return (bb::popcount(c_moves) + bb::popcount_corners(c_moves)) * 2
+                 + (bb::popcount(pot) + bb::popcount_corners(pot));
+#endif
+        };
+
         const bool mid_mo_ready = (mid_mo_eval_ != nullptr && mid_mo_eval_->is_valid());
-        if (!do_etc && depth < empties && depth < (IsPV ? 9 : 10) &&
-            (!use_eval_mo || mid_mo_ready)) {
+        const bool eg_mo_v3_ready = (mo_eval_ != nullptr && mo_eval_->loaded && mo_eval_->is_v3());
+        const bool use_eg_fast = (depth >= empties && eg_mo_v3_ready &&
+                                  !(mpc_probe_depth == 0 && (IsPV ? (empties >= 20) : (empties >= cfg.eg_1ply_min_empties && alpha > -SCORE_MAX + 512))));
+        const bool use_mid_fast = (depth < empties && depth < (IsPV ? 9 : 10) && (!use_eval_mo || mid_mo_ready));
+        if (!do_etc && (use_eg_fast || use_mid_fast)) {
             const uint8_t k0 = ts.killers[ply & 63][0];
             const uint8_t k1 = ts.killers[ply & 63][1];
             const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
-            const bool use_mid_mo = use_eval_mo;
-            out_has_child_mo3 = use_mid_mo;
-            const bool need_store_child_mo3 = use_mid_mo && child_needs_mo3;
-            if (use_mid_mo && !has_inv_mo3) {
+            const bool use_mo3 = use_eval_mo;
+            out_has_child_mo3 = use_mo3;
+            const bool need_store_child_mo3 = use_mo3 && child_needs_mo3;
+            if (use_mo3 && !has_inv_mo3) {
                 const auto cur_mo3 = (pre_mo3 != nullptr)
                     ? *pre_mo3
                     : eval::EndgameMoEval::init_state_v3(P, O);
                 inv_mo3 = eval::EndgameMoEval::invert_v3(cur_mo3);
                 has_inv_mo3 = true;
             }
-            const int8_t* mid_v3_w = use_mid_mo ? mid_mo_eval_->stage_weights(ply + 1) : nullptr;
-            const int32_t mid_v3_b = use_mid_mo ? mid_mo_eval_->stage_bias(ply + 1) : 0;
+            const int8_t* mo_w = use_mo3
+                ? (use_eg_fast ? mo_eval_->stage_weights_v3(empties - 1) : mid_mo_eval_->stage_weights(ply + 1))
+                : nullptr;
+            const int32_t mo_b = use_mo3
+                ? (use_eg_fast ? mo_eval_->stage_bias_v3(empties - 1) : mid_mo_eval_->stage_bias(ply + 1))
+                : 0;
             const int cmh_q4 = (cfg.cmh_scale > 0.0f && prev_sq < 64)
                 ? ((cfg.cmh_scale == 1.0f) ? 16 : static_cast<int>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)))
                 : 0;
@@ -5304,23 +5329,23 @@ private:
                 }
                 const uint64_t cO = P ^ fl ^ (1ULL << sq);
                 const uint64_t c_moves = bb::get_moves(cP, cO);
-                const int opp_wmob = bb::popcount(c_moves) + bb::popcount_corners(c_moves);
                 const int kc_bonus = (sq == k0) ? 48 : ((sq == k1) ? 32 : ((sq == cm) ? 24 : 0));
 #if P2C_MID_SKIP_POT_MOB
-                const int mob_pen = use_mid_mo ? (opp_wmob * 24) : (opp_wmob * 16);
+                const int opp_wmob = bb::popcount(c_moves) + bb::popcount_corners(c_moves);
+                const int mob_pen = use_mo3 ? (opp_wmob * 24) : (opp_wmob * 16);
 #else
                 const int mob_pen = (depth >= 5)
-                    ? (opp_wmob * 24 + bb::get_weighted_potential_mobility(cP, cO) * 12)
-                    : (opp_wmob * 16);
+                    ? (calc_two_wmob_plus_wpot(c_moves, cP, cO) * 12)
+                    : ((bb::popcount(c_moves) + bb::popcount_corners(c_moves)) * 16);
 #endif
                 const int base = hist_ply[sq] + detail::STATIC_SQ_BONUS[sq] - mob_pen + kc_bonus;
                 const int cmh_val = (cmh_row != nullptr)
                     ? ((static_cast<int>(cmh_row[sq]) * cmh_q4) >> 4) : 0;
                 int ord;
-                if (use_mid_mo) {
+                if (use_mo3) {
                     const auto c_st = eval::EndgameMoEval::step_from_inv_v3(inv_mo3, sq, fl);
                     if (need_store_child_mo3) child_mo3[n] = c_st;
-                    const int child_eval = mid_mo_eval_->evaluate_state_with_ptr(c_st, mid_v3_w, mid_v3_b);
+                    const int child_eval = eval::EndgameMoEval::evaluate_state_v3_with_ptr(c_st, mo_w, mo_b);
                     ord = -child_eval + (base >> 2) + (cmh_val >> 1);
                 } else {
                     ord = base + cmh_val;
@@ -5334,6 +5359,7 @@ private:
                 list[n].order_score = ord;
                 list[n].sq = static_cast<uint8_t>(sq);
                 scratch.ord[n] = static_cast<uint8_t>(n);
+                scratch.sort_key[n] = (static_cast<uint64_t>(static_cast<uint32_t>(ord) ^ 0x80000000u) << 32) | static_cast<uint64_t>(n);
                 if (ord > best_ord) {
                     best_ord = ord;
                     best_0 = n;
@@ -5344,7 +5370,10 @@ private:
                 out_has_child_mo3 = false;
                 return 0;
             }
-            if (best_0 != 0) std::swap(scratch.ord[0], scratch.ord[best_0]);
+            if (best_0 != 0) {
+                std::swap(scratch.ord[0], scratch.ord[best_0]);
+                std::swap(scratch.sort_key[0], scratch.sort_key[best_0]);
+            }
             if (depth >= 2 && (empties > 16 || depth < empties)) {
                 const uint64_t bfl = list[best_0].fl;
                 const uint64_t bcP = O ^ bfl;
@@ -5464,6 +5493,7 @@ private:
             list[0].c_moves = ~0ULL;
             list[0].order_score = 0;
             scratch.ord[0] = 0;
+            scratch.sort_key[0] = 0x80000000ULL << 32;
             out_has_child_mo3 = false;
             return 1;
         }
@@ -5503,6 +5533,8 @@ private:
             : 0;
         const bool fast_mo_path = !use_eval_mo || use_eg_mo_v3 || use_mid_mo;
 
+        const int8_t* mo3_w = use_eg_mo_v3 ? eg_v3_w : mid_v3_w;
+        const int32_t mo3_b = use_eg_mo_v3 ? eg_v3_b : mid_v3_b;
         for (int i = 0; i < n; ++i) {
             const uint8_t sq = list[i].sq;
             const uint64_t fl = list[i].fl;
@@ -5510,10 +5542,10 @@ private:
             const uint64_t cO = P ^ fl ^ (1ULL << sq);
             const uint64_t c_moves = bb::get_moves(cP, cO);
             list[i].c_moves = c_moves;
-            const int opp_wmob = bb::popcount(c_moves) + bb::popcount_corners(c_moves);
             const int kc_bonus = (sq == k0) ? 48 : ((sq == k1) ? 32 : ((sq == cm) ? 24 : 0));
             int mob_pen;
 #if P2C_MID_SKIP_POT_MOB
+            const int opp_wmob = bb::popcount(c_moves) + bb::popcount_corners(c_moves);
             if (use_eval_mo) {
                 mob_pen = use_1ply_mo ? (opp_wmob * 12) : (opp_wmob * 24);
             } else if (depth >= 5) {
@@ -5524,13 +5556,11 @@ private:
             }
 #else
             if (use_1ply_mo) {
-                const int opp_wpot = bb::get_weighted_potential_mobility(cP, cO);
-                mob_pen = opp_wmob * 12 + opp_wpot * 6;
+                mob_pen = calc_two_wmob_plus_wpot(c_moves, cP, cO) * 6;
             } else if (depth >= 5) {
-                const int opp_wpot = bb::get_weighted_potential_mobility(cP, cO);
-                mob_pen = opp_wmob * 24 + opp_wpot * 12;
+                mob_pen = calc_two_wmob_plus_wpot(c_moves, cP, cO) * 12;
             } else {
-                mob_pen = opp_wmob * 16;
+                mob_pen = (bb::popcount(c_moves) + bb::popcount_corners(c_moves)) * 16;
             }
 #endif
             const int etc_b = do_etc ? static_cast<int>(etc_bonus[i]) : 0;
@@ -5542,17 +5572,10 @@ private:
                 ? ((static_cast<int>(ts.cmh[ply & 1][prev_sq][sq]) * cmh_q4) >> 4) : 0;
             int ord;
             if (use_eval_mo) {
-                if (use_eg_mo_v3) {
-                    const auto c_st = eval::EndgameMoEval::step_from_inv_v3(inv_mo3, sq, fl);
-                    if (need_store_child_mo3) child_mo3[i] = c_st;
-                    const int child_eval = mo_eval_->evaluate_state_v3_with_ptr(c_st, eg_v3_w, eg_v3_b);
-                    ord = -child_eval + (base >> 2) + (cmh_val >> 1);
-                } else {
-                    const auto c_st = eval::EndgameMoEval::step_from_inv_v3(inv_mo3, sq, fl);
-                    if (need_store_child_mo3) child_mo3[i] = c_st;
-                    const int child_eval = mid_mo_eval_->evaluate_state_with_ptr(c_st, mid_v3_w, mid_v3_b);
-                    ord = -child_eval + (base >> 2) + (cmh_val >> 1);
-                }
+                const auto c_st = eval::EndgameMoEval::step_from_inv_v3(inv_mo3, sq, fl);
+                if (need_store_child_mo3) child_mo3[i] = c_st;
+                const int child_eval = eval::EndgameMoEval::evaluate_state_v3_with_ptr(c_st, mo3_w, mo3_b);
+                ord = -child_eval + (base >> 2) + (cmh_val >> 1);
             } else {
                 ord = base + cmh_val;
             }
@@ -5579,9 +5602,13 @@ private:
         int best_0 = 0;
         for (int i = 0; i < n; ++i) {
             scratch.ord[i] = static_cast<uint8_t>(i);
+            scratch.sort_key[i] = (static_cast<uint64_t>(static_cast<uint32_t>(list[i].order_score) ^ 0x80000000u) << 32) | static_cast<uint64_t>(i);
             if (list[i].order_score > list[best_0].order_score) best_0 = i;
         }
-        if (best_0 != 0) std::swap(scratch.ord[0], scratch.ord[best_0]);
+        if (best_0 != 0) {
+            std::swap(scratch.ord[0], scratch.ord[best_0]);
+            std::swap(scratch.sort_key[0], scratch.sort_key[best_0]);
+        }
         if (!do_etc && depth >= 2 && (empties > 16 || depth < empties) && list[best_0].key == 0ULL) {
             const uint64_t bfl = list[best_0].fl;
             const uint64_t bcP = O ^ bfl;
@@ -6566,11 +6593,12 @@ private:
         const bool eg_mo3_avail  = (mo_eval_ != nullptr && mo_eval_->loaded && mo_eval_->is_v3());
         const bool mid_mo3_avail = (mid_mo_eval_ != nullptr && mid_mo_eval_->is_valid());
         const bool need_mo3_here = (depth >= empties) ? eg_mo3_avail : mid_mo3_avail;
-        const bool child_needs_mo3 = need_mo3_here && (depth >= 5);
+        const bool child_terminal_1_2 = (empties - 1 <= 2 && depth - 1 >= empties - 1 && ts.ts_collector == nullptr);
+        const bool child_needs_mo3 = !child_terminal_1_2 && need_mo3_here && (depth >= 5);
         eval::EndgameMoEval::MoState3 inv_mo3{};
         bool has_inv_mo3 = false;
 
-        uint8_t failed_moves[32];
+        uint64_t failed_mask = 0ULL;
         int num_failed = 0;
 
         // E13-B: PV-only lightweight IID (parity-preserving d_iid = max(4, depth - 4))
@@ -6604,7 +6632,8 @@ private:
             ~ScratchDepthGuard() noexcept { if (pushed) --sd; }
         } sd_guard(ts.scratch_depth);
 
-        const bool skip_eval_update = (depth >= empties && cfg.endgame_mpc_empties == 0 &&
+        const bool skip_eval_update = child_terminal_1_2 ||
+                                      (depth >= empties && cfg.endgame_mpc_empties == 0 &&
                                        ts.corr_hist == nullptr &&
                                        mo_eval_ != nullptr && mo_eval_->loaded);
         for (;;) {
@@ -6665,17 +6694,20 @@ private:
             } else {
                 if (scratch_ptr == nullptr || prep_i >= prep_n) break;
                 auto* const list = scratch_ptr->list;
-                auto* const ord_idx = scratch_ptr->ord;
+                auto* const sort_key = scratch_ptr->sort_key;
                 if (prep_i > 0) {
                     int best_idx = prep_i;
+                    uint32_t best_k = static_cast<uint32_t>(sort_key[prep_i] >> 32);
                     for (int j = prep_i + 1; j < prep_n; ++j) {
-                        if (list[ord_idx[j]].order_score > list[ord_idx[best_idx]].order_score) {
+                        const uint32_t cur_k = static_cast<uint32_t>(sort_key[j] >> 32);
+                        if (cur_k > best_k) {
+                            best_k = cur_k;
                             best_idx = j;
                         }
                     }
-                    if (best_idx != prep_i) std::swap(ord_idx[prep_i], ord_idx[best_idx]);
+                    if (best_idx != prep_i) std::swap(sort_key[prep_i], sort_key[best_idx]);
                 }
-                const int idx = ord_idx[prep_i++];
+                const int idx = static_cast<int>(sort_key[prep_i++] & 0xFFFFFFFFULL);
                 sq = list[idx].sq;
                 fl = list[idx].fl;
                 cP = O ^ fl;
@@ -6688,7 +6720,7 @@ private:
                 }
             }
 
-            const bool need_child_tt = (depth > 1 && (empties - 1 > eg_handoff || depth - 1 < empties - 1));
+            const bool need_child_tt = !child_terminal_1_2 && (depth > 1 && (empties - 1 > eg_handoff || depth - 1 < empties - 1));
             if (need_child_tt && child_key == 0ULL) {
                 child_key = hash_board(cP, cO);
                 tt_.prefetch(child_key);
@@ -6821,14 +6853,14 @@ private:
                     if (alpha >= beta || best >= SCORE_MAX) {
                         ts.update_killer(ply, sq8);
                         ts.update_history(ply, sq8, depth, true);
-                        for (int fi = 0; fi < num_failed; ++fi) {
-                            ts.update_history(ply, failed_moves[fi], depth, false);
+                        for (uint64_t fm = failed_mask; fm; fm &= (fm - 1ULL)) {
+                            ts.update_history(ply, static_cast<uint8_t>(bb::ctz(fm)), depth, false);
                         }
                         ts.update_countermove(ply, prev_sq, sq8);
                         if (cfg.cmh_scale > 0.0f && prev_sq < 64) {
                             ts.update_cmh(ply, prev_sq, sq8, depth, true);
-                            for (int fi = 0; fi < num_failed; ++fi) {
-                                ts.update_cmh(ply, prev_sq, failed_moves[fi], depth, false);
+                            for (uint64_t fm = failed_mask; fm; fm &= (fm - 1ULL)) {
+                                ts.update_cmh(ply, prev_sq, static_cast<uint8_t>(bb::ctz(fm)), depth, false);
                             }
                         }
                         break;
@@ -6836,7 +6868,8 @@ private:
                 }
             }
             if (num_failed < 32) {
-                failed_moves[num_failed++] = sq8;
+                ++num_failed;
+                failed_mask |= (1ULL << sq8);
             }
         }
 
