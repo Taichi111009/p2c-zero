@@ -848,6 +848,31 @@ public:
         }
     }
 
+    static constexpr int orbit_heat(int sq) noexcept {
+        const int r0 = sq >> 3, c0 = sq & 7;
+        const int r = (r0 < 4) ? r0 : (7 - r0);
+        const int c = (c0 < 4) ? c0 : (7 - c0);
+        const int a = (r < c) ? r : c;
+        const int b = (r < c) ? c : r;
+        if (a == 3 && b == 3) return 0; // (3,3)
+        if (a == 2 && b == 3) return 1; // (2,3)
+        if (a == 2 && b == 2) return 2; // (2,2)
+        if (a == 1 && b == 3) return 3; // (1,3)
+        if (a == 1 && b == 2) return 4; // (1,2)
+        if (a == 0 && b == 3) return 5; // (0,3)
+        if (a == 1 && b == 1) return 6; // (1,1)
+        if (a == 0 && b == 2) return 7; // (0,2)
+        if (a == 0 && b == 1) return 8; // (0,1)
+        return 9;                       // (0,0)
+    }
+
+    struct RuntimeV3Data {
+        PatternTables                 tbl{};
+        HugePageBuffer<StageTable>    stages;
+        HugePageBuffer<VarStageTable> var_stages;
+        HugePageBuffer<DualScreluTable32> ds32;
+    };
+
     struct WeightsDef {
         HugePageBuffer<StageTable> stages;
         HugePageBuffer<VarStageTable> var_stages;
@@ -877,6 +902,162 @@ public:
         };
         mutable HugePageBuffer<CanonStageTableV3> canon_stages;
         mutable CopyableAtomicU8 canon_pending_{};
+        mutable std::shared_ptr<const RuntimeV3Data> rt_v3_cache_;
+
+        std::shared_ptr<const RuntimeV3Data> ensure_runtime_v3() const {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            if constexpr (PatternVer != 3) {
+                return nullptr;
+            } else {
+                static std::mutex rt_mu;
+                std::lock_guard<std::mutex> lk(rt_mu);
+                if (rt_v3_cache_) return rt_v3_cache_;
+                if (!has_dual_screlu32() || ds_pat_ext_ptr() != nullptr ||
+                    ds_l2_ptr() != nullptr || ds_table32[0].use_exact_mob != 0u) {
+                    return nullptr;
+                }
+                const PatternTables& orig_tbl = kTables;
+                auto rt = std::make_shared<RuntimeV3Data>();
+                rt->tbl = orig_tbl;
+                rt->tbl.sq_count.fill(0u);
+                rt->tbl.sq_updates = {};
+                rt->tbl.delta_pow3 = {};
+                rt->tbl.delta_pow3_x2 = {};
+
+                // Build per-type D4-symmetric center-first digit permutation: perm[tid][new_d] = orig_i
+                uint8_t perm[kNumTypes][10]{};
+                uint8_t pi8[5][8]{};
+                for (int tid = 0; tid < kNumTypes; ++tid) {
+                    const auto& ps = orig_tbl.pats[static_cast<size_t>([&]() {
+                        for (int p = 0; p < kNumPatterns; ++p)
+                            if (orig_tbl.pats[static_cast<size_t>(p)].type_id == tid) return p;
+                        return 0;
+                    }())];
+                    const int k = ps.num_cells;
+                    auto sort_range = [&](uint8_t* dst, int start, int len) {
+                        for (int i = 0; i < len; ++i) dst[i] = static_cast<uint8_t>(start + i);
+                        std::stable_sort(dst, dst + len, [&](uint8_t a, uint8_t b) {
+                            const int ha = orbit_heat(ps.cells[a]);
+                            const int hb = orbit_heat(ps.cells[b]);
+                            return ha < hb;
+                        });
+                    };
+                    if (tid == 0 || tid == 3) {
+                        // Extra 2 cells at low digits {0,1}; 8 ds32 cells at high digits {2..9} -> exact /9 via *58255>>19
+                        sort_range(perm[tid], 8, 2);
+                        sort_range(perm[tid] + 2, 0, 8);
+                        const int ft = (tid == 0) ? 0 : 1;
+                        for (int j = 0; j < 8; ++j) pi8[ft][j] = perm[tid][2 + j];
+                    } else if (tid == 7 || tid == 10 || tid == 11) {
+                        // 8 ds32 cells at low digits {0..7}; extra 2 cells (if any) at high digits {8,9} -> %6561
+                        sort_range(perm[tid], 0, 8);
+                        if (k == 10) sort_range(perm[tid] + 8, 8, 2);
+                        const int ft = (tid == 7) ? 2 : ((tid == 10) ? 3 : 4);
+                        for (int j = 0; j < 8; ++j) pi8[ft][j] = perm[tid][j];
+                    } else {
+                        sort_range(perm[tid], 0, k);
+                    }
+                }
+
+                uint32_t pow3_arr[11];
+                pow3_arr[0] = 1u;
+                for (int i = 1; i <= 10; ++i) pow3_arr[i] = pow3_arr[i - 1] * 3u;
+
+                // Rebuild rt->tbl delta/update tables with permuted cell weights
+                for (int p = 0; p < kNumPatterns; ++p) {
+                    const auto& ps = orig_tbl.pats[static_cast<size_t>(p)];
+                    const int tid = ps.type_id;
+                    const int k = ps.num_cells;
+                    uint16_t cell_w[10]{};
+                    for (int new_d = 0; new_d < k; ++new_d) {
+                        cell_w[perm[tid][new_d]] = static_cast<uint16_t>(pow3_arr[new_d]);
+                    }
+                    for (int i = 0; i < k; ++i) {
+                        const uint8_t sq = ps.cells[i];
+                        const uint8_t cidx = rt->tbl.sq_count[sq]++;
+                        rt->tbl.sq_updates[sq][cidx] = SqPatUpdate{cell_w[i], static_cast<uint8_t>(p)};
+                        rt->tbl.delta_pow3[sq][static_cast<size_t>(p)] = cell_w[i];
+                        rt->tbl.delta_pow3_x2[sq][static_cast<size_t>(p)] = static_cast<uint16_t>(cell_w[i] << 1);
+                    }
+                }
+
+                // Precompute s_orig -> s_rt map per type
+                std::vector<uint16_t> map_rt[kNumTypes];
+                for (int tid = 0; tid < kNumTypes; ++tid) {
+                    const auto& ti = orig_tbl.types[static_cast<size_t>(tid)];
+                    const int k = ti.num_cells;
+                    const uint32_t sc = ti.state_count;
+                    map_rt[tid].resize(sc);
+                    uint8_t d[10]{};
+                    for (uint32_t s = 0; s < sc; ++s) {
+                        uint32_t tmp = s;
+                        for (int i = 0; i < k; ++i) { d[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
+                        uint32_t ns = 0u;
+                        for (int new_d = 0; new_d < k; ++new_d) ns += static_cast<uint32_t>(d[perm[tid][new_d]]) * pow3_arr[new_d];
+                        map_rt[tid][s] = static_cast<uint16_t>(ns);
+                    }
+                }
+
+                // Permute StageTableV3 & VarStageTable
+                const int n_st = num_stages();
+                rt->stages.assign(static_cast<size_t>(n_st), StageTable{});
+                rt->var_stages.assign(static_cast<size_t>(n_st), VarStageTable{});
+                for (int st = 0; st < n_st; ++st) {
+                    const auto& src = stages[static_cast<size_t>(st)];
+                    auto& dst = rt->stages[static_cast<size_t>(st)];
+                    dst.linear_bias   = src.linear_bias;
+                    dst.stage_shift_a = src.stage_shift_a;
+                    dst.stage_shift_b = src.stage_shift_b;
+                    dst.stage_shift_c = src.stage_shift_c;
+                    dst.qb_enabled    = src.qb_enabled;
+                    std::memcpy(dst.surplus, src.surplus, sizeof(dst.surplus));
+                    std::memcpy(dst.parity_lut, src.parity_lut, sizeof(dst.parity_lut));
+                    std::memcpy(dst.potmob_diff, src.potmob_diff, sizeof(dst.potmob_diff));
+                    std::memcpy(dst.edge_stab_diff, src.edge_stab_diff, sizeof(dst.edge_stab_diff));
+                    std::memcpy(dst.qb_w, src.qb_w, sizeof(dst.qb_w));
+                    const uint8_t* sv = var_stages[static_cast<size_t>(st)].var;
+                    uint8_t* dv = rt->var_stages[static_cast<size_t>(st)].var;
+                    for (int tid = 0; tid < kNumTypes; ++tid) {
+                        const auto& ti = orig_tbl.types[static_cast<size_t>(tid)];
+                        const uint32_t sc = ti.state_count;
+                        const auto& mp = map_rt[tid];
+                        if (v3_is_i16_type(tid)) {
+                            const int16_t* sw = src.w_i16 + kV3I16Off[static_cast<size_t>(tid)];
+                            int16_t* dw = dst.w_i16 + kV3I16Off[static_cast<size_t>(tid)];
+                            for (uint32_t s = 0; s < sc; ++s) dw[mp[s]] = sw[s];
+                        } else {
+                            const int8_t* sw = src.w_i8 + kV3I8Off[static_cast<size_t>(tid)];
+                            int8_t* dw = dst.w_i8 + kV3I8Off[static_cast<size_t>(tid)];
+                            for (uint32_t s = 0; s < sc; ++s) dw[mp[s]] = sw[s];
+                        }
+                        if (ti.has_var) {
+                            const uint8_t* svt = sv + ti.var_offset;
+                            uint8_t* dvt = dv + ti.var_offset;
+                            for (uint32_t s = 0; s < sc; ++s) dvt[mp[s]] = svt[s];
+                        }
+                    }
+                }
+
+                // Permute DualScreluTable32 v_pat[0..4]
+                rt->ds32.assign(1u, DualScreluTable32{});
+                std::memcpy(&rt->ds32[0], &ds_table32[0], sizeof(DualScreluTable32));
+                for (int ft = 0; ft < kFmNumTypes; ++ft) {
+                    uint8_t d[8]{};
+                    for (uint32_t s = 0; s < static_cast<uint32_t>(kFmStatesPerType); ++s) {
+                        uint32_t tmp = s;
+                        for (int i = 0; i < 8; ++i) { d[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
+                        uint32_t ns = 0u;
+                        for (int j = 0; j < 8; ++j) ns += static_cast<uint32_t>(d[pi8[ft][j]]) * pow3_arr[j];
+                        std::memcpy(rt->ds32[0].v_pat[ft][ns], ds_table32[0].v_pat[ft][s], 32u);
+                    }
+                }
+                rt_v3_cache_ = rt;
+                return rt_v3_cache_;
+            }
+#else
+            return nullptr;
+#endif
+        }
 
         explicit WeightsDef(int n_stages = kDefaultStages) {
             const int ns = (n_stages == kMaxStages) ? kMaxStages : kDefaultStages;
@@ -1354,6 +1535,7 @@ public:
                 if constexpr (PatternVer == 3) {
                     canon_stages.clear();
                     canon_pending_.val.store(1u, std::memory_order_release);
+                    rt_v3_cache_.reset();
                 }
             }
         }
@@ -1771,6 +1953,7 @@ public:
             if constexpr (PatternVer == 3) {
                 canon_stages.clear();
                 canon_pending_.val.store(1u, std::memory_order_release);
+                rt_v3_cache_.reset();
             }
             return true;
         }
@@ -1910,17 +2093,54 @@ public:
         reset(0ULL, 0ULL);
     }
 
+    __attribute__((always_inline)) inline const PatternTables& active_tables() const noexcept {
+        if constexpr (PatternVer == 3 && !CanonD4) {
+            return *active_tbl_ptr_;
+        } else {
+            return kTables;
+        }
+    }
+
+    __attribute__((always_inline)) inline const auto& active_stage(int st_id) const noexcept {
+        if constexpr (PatternVer == 3 && !CanonD4) {
+            return active_stages_ptr_[static_cast<size_t>(st_id)];
+        } else if constexpr (CanonD4) {
+            return weights_->canon_stages[static_cast<size_t>(st_id)];
+        } else {
+            return weights_->stages[static_cast<size_t>(st_id)];
+        }
+    }
+
+    __attribute__((always_inline)) inline const uint8_t* active_var_ptr(int st_id) const noexcept {
+        if constexpr (PatternVer == 3 && !CanonD4) {
+            return active_var_stages_ptr_[static_cast<size_t>(st_id)].var;
+        } else {
+            return weights_->var_ptr(st_id);
+        }
+    }
+
     void refresh_ds_cache() noexcept {
         ds32_pure_ptr_ = nullptr;
         ds32_stage_mask_ = 0ULL;
         if constexpr (PatternVer == 3 && !CanonD4) {
-            if (use_nl_head_ && weights_ && weights_->has_dual_screlu32() &&
+            active_tbl_ptr_        = &kTables;
+            active_stages_ptr_     = weights_ ? weights_->stages.data() : nullptr;
+            active_var_stages_ptr_ = weights_ ? weights_->var_stages.data() : nullptr;
+            if (weights_ && weights_->has_dual_screlu32() &&
                 !weights_->ds_pat_ext_ptr() && !weights_->ds_l2_ptr() &&
                 weights_->ds_table32[0].use_exact_mob == 0u) {
-                ds32_pure_ptr_ = &weights_->ds_table32[0];
-                for (int st = 0; st < kMaxStages; ++st) {
-                    if (ds32_pure_ptr_->stage_enabled[st] != 0u) {
-                        ds32_stage_mask_ |= (1ULL << st);
+                if (!rt_v3_) rt_v3_ = weights_->ensure_runtime_v3();
+                if (rt_v3_) {
+                    active_tbl_ptr_        = &rt_v3_->tbl;
+                    active_stages_ptr_     = rt_v3_->stages.data();
+                    active_var_stages_ptr_ = rt_v3_->var_stages.data();
+                }
+                if (use_nl_head_) {
+                    ds32_pure_ptr_ = rt_v3_ ? &rt_v3_->ds32[0] : &weights_->ds_table32[0];
+                    for (int st = 0; st < kMaxStages; ++st) {
+                        if (ds32_pure_ptr_->stage_enabled[st] != 0u) {
+                            ds32_stage_mask_ |= (1ULL << st);
+                        }
                     }
                 }
             }
@@ -2444,7 +2664,7 @@ public:
             cur.cur_O  = O;
             cur.parity = quad_parity_mask(P, O);
         }
-        const auto& tbl = tables();
+        const auto& tbl = active_tables();
         for (int p = 0; p < kNumPatterns; ++p) {
             cur.idx[p] = static_cast<uint16_t>(tbl.pats[static_cast<size_t>(p)].empty_idx);
         }
@@ -2479,7 +2699,7 @@ public:
         const EvalFrame& src = stack_[sp_];
         EvalFrame& dst = stack_[sp_ + 1];
         uint8_t nf = 0u;
-        apply_move_delta_copy(src.idx, dst.idx, sq, flipped, src.stm != 0u, nf);
+        apply_move_delta_copy(src.idx, dst.idx, sq, flipped, src.stm != 0u, nf, active_tables());
         dst.stm = src.stm ^ 1u;
         if constexpr (kHasSurplus) {
             dst.p_cnt = static_cast<uint8_t>(src.o_cnt - nf);
@@ -2601,7 +2821,7 @@ public:
             vst1q_u16(d1_out.base + k * 8, v[k]);
         }
 #else
-        const auto& tbl = tables();
+        const auto& tbl = active_tables();
         const uint16_t* dp_sq = tbl.delta_pow3[static_cast<size_t>(sq)].data();
         for (int p = 0; p < kNumPatterns; ++p) {
             d1_out.base[p] = static_cast<uint16_t>(e2.base[p] - dp_sq[p]);
@@ -2649,7 +2869,7 @@ public:
                                     int alpha, int beta, int fg_margin) const noexcept {
         uint8_t nf = 0u;
         uint16x8_t v0, v1, v2, v3, v4, v5, v6, v7;
-        const auto& tbl = tables();
+        const auto& tbl = active_tables();
         const uintptr_t tbl_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3.data());
         constexpr uintptr_t kRowBytes = sizeof(tbl.delta_pow3[0]);
         constexpr uintptr_t kX2Off = sizeof(tbl.delta_pow3);
@@ -2687,7 +2907,7 @@ public:
         }
         const uint8_t child_disc_p = static_cast<uint8_t>(st.opp_discs - nf);
         const int st_id = stage_idx(child_ply);
-        const auto& tab = weights_->stages[static_cast<size_t>(st_id)];
+        const auto& tab = active_stage(st_id);
         const StageMetaV3& meta = stage_meta_v3_[static_cast<size_t>(st_id)];
         int32_t total_q3 = v3_linear_q3_from_regs_8(tab, v0, v1, v2, v3, v4, v5, v6, v7, child_disc_p, &meta);
         if constexpr (UseFg) {
@@ -2712,7 +2932,7 @@ public:
                 return static_cast<int16_t>(lin_sc);
             }
             if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
-                total_q3 += eval_ds32_pure_q3_from_regs(
+                total_q3 += eval_ds32_pure_q3_from_regs<true>(
                     *ds32_pure_ptr_, st_id,
                     vreinterpretq_u64_u16(v0), vreinterpretq_u64_u16(v1),
                     vreinterpretq_u64_u16(v4), vreinterpretq_u64_u16(v5),
@@ -2728,7 +2948,7 @@ public:
                       + static_cast<int32_t>(meta.potmob_diff[pot_idx])
                       + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
             if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
-                total_q3 += eval_ds32_pure_q3_from_regs(
+                total_q3 += eval_ds32_pure_q3_from_regs<true>(
                     *ds32_pure_ptr_, st_id,
                     vreinterpretq_u64_u16(v0), vreinterpretq_u64_u16(v1),
                     vreinterpretq_u64_u16(v4), vreinterpretq_u64_u16(v5),
@@ -2747,12 +2967,12 @@ public:
                                   const uint64_t* tiers, int n_tiers,
                                   uint64_t& nodes, int& best, uint8_t& best_sq) const noexcept {
         if constexpr (PatternVer == 3 && !CanonD4) {
-        const auto& tbl = tables();
+        const auto& tbl = active_tables();
         const uintptr_t tbl_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3.data());
         constexpr uintptr_t kRowBytes = sizeof(tbl.delta_pow3[0]);
         constexpr uintptr_t kX2Off = sizeof(tbl.delta_pow3);
         const int st_id = stage_idx(child_ply);
-        const auto& tab = weights_->stages[static_cast<size_t>(st_id)];
+        const auto& tab = active_stage(st_id);
         const StageMetaV3& meta = stage_meta_v3_[static_cast<size_t>(st_id)];
         const bool ds_on = (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL);
         const DualScreluTable32* ds_ptr = ds32_pure_ptr_;
@@ -2834,7 +3054,7 @@ public:
                             child_sc = lin_sc;
                         } else {
                             if (ds_on) {
-                                total_q3 += eval_ds32_pure_q3_from_regs(
+                                total_q3 += eval_ds32_pure_q3_from_regs<true>(
                                     *ds_ptr, st_id,
                                     vreinterpretq_u64_u16(v0), vreinterpretq_u64_u16(v1),
                                     vreinterpretq_u64_u16(v4), vreinterpretq_u64_u16(v5),
@@ -2851,7 +3071,7 @@ public:
                               + static_cast<int32_t>(meta.potmob_diff[pot_idx])
                               + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
                     if (ds_on) {
-                        total_q3 += eval_ds32_pure_q3_from_regs(
+                        total_q3 += eval_ds32_pure_q3_from_regs<true>(
                             *ds_ptr, st_id,
                             vreinterpretq_u64_u16(v0), vreinterpretq_u64_u16(v1),
                             vreinterpretq_u64_u16(v4), vreinterpretq_u64_u16(v5),
@@ -3045,7 +3265,7 @@ public:
         if constexpr (PatternVer == 3 && !CanonD4) {
             if (ds32_pure_ptr_ != nullptr) {
                 const int st_id = stage_idx(ply);
-                const auto& tab = weights_->stages[static_cast<size_t>(st_id)];
+                const auto& tab = active_stage(st_id);
                 const StageMetaV3& meta = stage_meta_v3_[static_cast<size_t>(st_id)];
 #if defined(__ARM_NEON) || defined(__aarch64__)
                 const uint16x8_t v0 = vld1q_u16(d2_st.base + 0);
@@ -3083,7 +3303,7 @@ public:
                 }
                 if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
 #if defined(__ARM_NEON) || defined(__aarch64__)
-                    total_q3 += eval_ds32_pure_q3_from_regs(
+                    total_q3 += eval_ds32_pure_q3_from_regs<true>(
                         *ds32_pure_ptr_, st_id,
                         vreinterpretq_u64_u16(v0), vreinterpretq_u64_u16(v1),
                         vreinterpretq_u64_u16(v4), vreinterpretq_u64_u16(v5),
@@ -3244,7 +3464,7 @@ public:
 
     EvalOutput evaluate_stateless(uint64_t P, uint64_t O, int ply) const noexcept {
         alignas(16) uint16_t eff[kNumPatterns];
-        extract_indices(P, O, eff);
+        extract_indices_with_tables(P, O, eff, active_tables());
         const uint8_t p_cnt = kHasSurplus ? static_cast<uint8_t>(bb::popcount(P)) : 0u;
         const uint8_t o_cnt = kHasGlobalFeats ? static_cast<uint8_t>(bb::popcount(O)) : 0u;
         const uint8_t pmask = kHasGlobalFeats ? quad_parity_mask(P, O) : 0u;
@@ -3467,8 +3687,8 @@ public:
     }
 
     // Helper for training / diagnostics: extract exact 64 effective indices from (P, O)
-    static void extract_indices(uint64_t P, uint64_t O, uint16_t out_eff[kNumPatterns]) noexcept {
-        const auto& tbl = tables();
+    static void extract_indices_with_tables(uint64_t P, uint64_t O, uint16_t out_eff[kNumPatterns],
+                                            const PatternTables& tbl) noexcept {
         for (int p = 0; p < kNumPatterns; ++p) {
             out_eff[p] = static_cast<uint16_t>(tbl.pats[static_cast<size_t>(p)].empty_idx);
         }
@@ -3494,11 +3714,15 @@ public:
         }
     }
 
+    static void extract_indices(uint64_t P, uint64_t O, uint16_t out_eff[kNumPatterns]) noexcept {
+        extract_indices_with_tables(P, O, out_eff, tables());
+    }
+
 private:
     static void apply_move_delta_copy(const uint16_t* src, uint16_t* dst,
                                       int sq, uint64_t flipped, bool add_dir,
-                                      uint8_t& out_nf) noexcept {
-        const auto& tbl = tables();
+                                      uint8_t& out_nf,
+                                      const PatternTables& tbl = kTables) noexcept {
 #if defined(__ARM_NEON) || defined(__aarch64__)
         const uintptr_t tbl_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3.data());
         constexpr uintptr_t kRowBytes = sizeof(tbl.delta_pow3[0]);
@@ -3608,7 +3832,7 @@ private:
 #if defined(__ARM_NEON) || defined(__aarch64__)
     inline void compute_d1_regs(const PreInvertedState& st, int sq, uint64_t flipped,
                                 uint16x8_t v[kNumNeonRegs], uint8_t& out_nf) const noexcept {
-        const auto& tbl = tables();
+        const auto& tbl = active_tables();
         const uintptr_t tbl_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3.data());
         constexpr uintptr_t kRowBytes = sizeof(tbl.delta_pow3[0]);
         constexpr uintptr_t kX2Off = sizeof(tbl.delta_pow3);
@@ -3640,7 +3864,7 @@ private:
 
     inline void compute_d2_to_d1_regs(const PreInvertedState& e2, int sq, uint64_t flipped,
                                       uint16x8_t v[kNumNeonRegs], uint8_t& out_nf) const noexcept {
-        const auto& tbl = tables();
+        const auto& tbl = active_tables();
         const uintptr_t tbl_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3.data());
         constexpr uintptr_t kRowBytes = sizeof(tbl.delta_pow3[0]);
         constexpr uintptr_t kX2Off = sizeof(tbl.delta_pow3);
@@ -4318,6 +4542,7 @@ private:
         return q3;
     }
 
+    template <bool CenterFirst = false>
     __attribute__((noinline))
     static int32_t eval_ds32_pure_q3_from_regs(const DualScreluTable32& ds,
                                                int st,
@@ -4336,12 +4561,21 @@ private:
                                            vget_high_u16(vreinterpretq_u16_u64(q5)));
         const uint16x8_t c20457 = vdupq_n_u16(20457u);
         const uint16x8_t c6561  = vdupq_n_u16(6561u);
-        const uint32x4_t p0_lo = vmull_u16(vget_low_u16(x0), vget_low_u16(c20457));
-        const uint32x4_t p0_hi = vmull_high_u16(x0, c20457);
+        uint16x8_t m0;
+        if constexpr (CenterFirst) {
+            const uint16x8_t c58255 = vdupq_n_u16(58255u);
+            const uint32x4_t d0_lo = vmull_u16(vget_low_u16(x0), vget_low_u16(c58255));
+            const uint32x4_t d0_hi = vmull_high_u16(x0, c58255);
+            m0 = vcombine_u16(vmovn_u32(vshrq_n_u32(d0_lo, 19)),
+                              vmovn_u32(vshrq_n_u32(d0_hi, 19)));
+        } else {
+            const uint32x4_t p0_lo = vmull_u16(vget_low_u16(x0), vget_low_u16(c20457));
+            const uint32x4_t p0_hi = vmull_high_u16(x0, c20457);
+            m0 = vmlsq_u16(x0, vcombine_u16(vmovn_u32(vshrq_n_u32(p0_lo, 27)),
+                                            vmovn_u32(vshrq_n_u32(p0_hi, 27))), c6561);
+        }
         const uint32x4_t p1_lo = vmull_u16(vget_low_u16(x1), vget_low_u16(c20457));
         const uint32x4_t p1_hi = vmull_high_u16(x1, c20457);
-        const uint16x8_t m0 = vmlsq_u16(x0, vcombine_u16(vmovn_u32(vshrq_n_u32(p0_lo, 27)),
-                                                         vmovn_u32(vshrq_n_u32(p0_hi, 27))), c6561);
         const uint16x8_t m1 = vmlsq_u16(x1, vcombine_u16(vmovn_u32(vshrq_n_u32(p1_lo, 27)),
                                                          vmovn_u32(vshrq_n_u32(p1_hi, 27))), c6561);
         const uint64_t i0 = vgetq_lane_u64(vreinterpretq_u64_u16(m0), 0);
@@ -4716,10 +4950,7 @@ private:
 
     inline int16_t eval_linear_from_regs(int ply, const uint16x8_t v[kNumNeonRegs], uint8_t disc_p) const noexcept {
         const int st_id = stage_idx(ply);
-        const auto& tab = [&]() -> const auto& {
-            if constexpr (CanonD4) return weights_->canon_stages[static_cast<size_t>(st_id)];
-            else return weights_->stages[static_cast<size_t>(st_id)];
-        }();
+        const auto& tab = active_stage(st_id);
         if constexpr (PatternVer >= 3) {
             const StageMetaV3* mp = (PatternVer == 3 && !CanonD4)
                 ? &stage_meta_v3_[static_cast<size_t>(st_id)]
@@ -4765,10 +4996,7 @@ private:
                                       uint8_t pmask,
                                       uint64_t pre_my_moves) const noexcept {
         const int st_id = stage_idx(ply);
-        const auto& tab = [&]() -> const auto& {
-            if constexpr (CanonD4) return weights_->canon_stages[static_cast<size_t>(st_id)];
-            else return weights_->stages[static_cast<size_t>(st_id)];
-        }();
+        const auto& tab = active_stage(st_id);
         if constexpr (PatternVer >= 3) {
             const bool use_ds   = use_nl_head_ && weights_->has_dual_screlu();
             const bool use_fm8  = use_nl_head_ && !use_ds && weights_->has_folded_fm8();
@@ -4884,7 +5112,7 @@ private:
         if constexpr (PatternVer == 3 && !CanonD4) {
             if (ds32_pure_ptr_ != nullptr) {
                 const int st_id = stage_idx(ply);
-                const auto& tab = weights_->stages[static_cast<size_t>(st_id)];
+                const auto& tab = active_stage(st_id);
                 const StageMetaV3& meta = stage_meta_v3_[static_cast<size_t>(st_id)];
                 int32_t total_q3 = v3_linear_q3_from_regs(tab, v, disc_p, &meta);
                 uint8_t pot_idx = 32u, stab_idx = 16u;
@@ -4893,7 +5121,7 @@ private:
                           + static_cast<int32_t>(meta.potmob_diff[pot_idx])
                           + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
                 if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
-                    total_q3 += eval_ds32_pure_q3_from_regs(
+                    total_q3 += eval_ds32_pure_q3_from_regs<true>(
                         *ds32_pure_ptr_, st_id,
                         vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
                         vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
@@ -4985,7 +5213,7 @@ private:
         if constexpr (PatternVer == 3 && !CanonD4) {
             if (ds32_pure_ptr_ != nullptr) {
                 const int st_id = stage_idx(ply);
-                const auto& tab = weights_->stages[static_cast<size_t>(st_id)];
+                const auto& tab = active_stage(st_id);
                 const StageMetaV3& meta = stage_meta_v3_[static_cast<size_t>(st_id)];
                 int32_t total_q3 = v3_linear_q3_from_regs(tab, v, disc_p, &meta);
                 const int32_t safe_margin = std::max(0, fg_margin);
@@ -5007,7 +5235,7 @@ private:
                 }
                 out_lazy_hit = false;
                 if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
-                    total_q3 += eval_ds32_pure_q3_from_regs(
+                    total_q3 += eval_ds32_pure_q3_from_regs<true>(
                         *ds32_pure_ptr_, st_id,
                         vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
                         vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
@@ -5422,7 +5650,7 @@ private:
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
     inline uint16_t compute_sigma_from_regs(int ply, const uint16x8_t v[kNumNeonRegs]) const noexcept {
-        const uint8_t* vp = weights_->var_ptr(stage_idx(ply));
+        const uint8_t* vp = active_var_ptr(stage_idx(ply));
         uint32_t var_sum = 0u;
         if constexpr (PatternVer == 4) {
             const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
@@ -5763,6 +5991,10 @@ private:
                   "EvalFrame must be 128 bytes (v4) or 192 bytes (v1..v3)");
 
     std::shared_ptr<const Weights> weights_;
+    std::shared_ptr<const RuntimeV3Data> rt_v3_;
+    const PatternTables* active_tbl_ptr_ = &kTables;
+    const StageTable* active_stages_ptr_ = nullptr;
+    const VarStageTable* active_var_stages_ptr_ = nullptr;
     const DualScreluTable32* ds32_pure_ptr_ = nullptr;
     uint64_t ds32_stage_mask_ = 0ULL;
     int  num_stages_  = kDefaultStages;
