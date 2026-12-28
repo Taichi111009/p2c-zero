@@ -904,6 +904,15 @@ struct has_eval_score_from_d2_state_lazy<T, std::void_t<
 template <typename T>
 inline constexpr bool has_eval_score_from_d2_state_lazy_v = has_eval_score_from_d2_state_lazy<T>::value;
 
+// SFINAE trait: whether evaluator supports fused parent-level d=1 NWS batch evaluation
+template <typename T, typename = void>
+struct has_d1_batch_v3_pure : std::false_type {};
+template <typename T>
+struct has_d1_batch_v3_pure<T, std::void_t<decltype(std::declval<const T&>().has_v3_pure_ds32())>>
+    : std::true_type {};
+template <typename T>
+inline constexpr bool has_d1_batch_v3_pure_v = has_d1_batch_v3_pure<T>::value;
+
 template <typename T, bool = has_reg_diff_v<T>>
 struct pre_inv_state_helper { using type = int; };
 template <typename T>
@@ -3926,6 +3935,50 @@ private:
 
         int best = -SCORE_INF;
         uint8_t best_sq = MOVE_NONE;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        if constexpr (!detail::needs_leaf_moves_v<E> && detail::has_reg_diff_v<E> &&
+                      !detail::has_cascade_fg_v<E> && detail::has_d1_batch_v3_pure_v<E>) {
+            if (moves != 0ULL && empties - 1 >= cfg.d1_skip_moves_empties &&
+                ts.corr_hist == nullptr && eval.has_v3_pure_ds32()) {
+                uint64_t tiers[4];
+                int n_tiers = 0;
+                if ((moves & (moves - 1ULL)) == 0ULL) {
+                    tiers[0] = moves;
+                    n_tiers = 1;
+                } else {
+                    constexpr uint64_t kCorners = 0x8100000000000081ULL;
+                    const uint64_t empty_c = (~(P | O)) & kCorners;
+                    const uint64_t bad_x = ((empty_c & 0x0000000000000001ULL) << 9)
+                                         | ((empty_c & 0x0000000000000080ULL) << 7)
+                                         | ((empty_c & 0x0100000000000000ULL) >> 7)
+                                         | ((empty_c & 0x8000000000000000ULL) >> 9);
+                    const uint64_t m_corners = moves & kCorners;
+                    uint64_t kc_bits = 0ULL;
+                    const uint8_t k0 = ts.killers[ply & 63][0];
+                    const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
+                    if (k0 < 64) kc_bits |= (1ULL << k0);
+                    if (cm < 64) kc_bits |= (1ULL << cm);
+                    const uint64_t m_kc   = (moves & ~kCorners) & kc_bits;
+                    const uint64_t m_norm = moves & ~(kCorners | m_kc | bad_x);
+                    const uint64_t m_badx = (moves & bad_x) & ~m_kc;
+                    if (m_corners) tiers[n_tiers++] = m_corners;
+                    if (m_kc)      tiers[n_tiers++] = m_kc;
+                    if (m_norm)    tiers[n_tiers++] = m_norm;
+                    if (m_badx)    tiers[n_tiers++] = m_badx;
+                }
+                const int rc = use_fg
+                    ? eval.template eval_d1_nws_batch_v3_pure<true>(
+                          P, O, d1_st, ply + 1, alpha, fg_margin, tiers, n_tiers, ts.nodes, best, best_sq)
+                    : eval.template eval_d1_nws_batch_v3_pure<false>(
+                          P, O, d1_st, ply + 1, alpha, fg_margin, tiers, n_tiers, ts.nodes, best, best_sq);
+                if (rc == 1) {
+                    ts.update_killer(ply, best_sq);
+                    ts.update_countermove(ply, prev_sq, best_sq);
+                }
+                return best;
+            }
+        }
+#endif
         const bb::FlipContextHybrid fctx(P, O);
 
         auto eval_one_move = [&](int sq) -> bool {
