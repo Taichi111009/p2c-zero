@@ -44,7 +44,13 @@ EVAL_HDRS := \
 	src/eval/eval_common.hpp \
 	src/eval/endgame_mo.hpp \
 	src/eval/midgame_mo.hpp \
-	src/eval/eval_p2core.hpp
+	src/eval/eval_p2core.hpp \
+	src/eval/p2core/types.hpp \
+	src/eval/p2core/weights_io.hpp \
+	src/eval/p2core/eval_d1_batch.hpp \
+	src/eval/p2core/eval_linear_neon.hpp \
+	src/eval/p2core/eval_ds32_neon.hpp \
+	src/eval/p2core/eval_scalar_ref.hpp
 
 SEARCH_HDRS := \
 	src/eval/eval_common.hpp \
