@@ -1,14 +1,12 @@
+// Responsibility: WeightsDef container, .p2z save/load, symmetrization, and validation.
+// Included inside class P2CoreEvalBase; complete struct WeightsDef only.
+
     struct WeightsDef {
         HugePageBuffer<StageTable> stages;
         HugePageBuffer<VarStageTable> var_stages;
         HugePageBuffer<FoldedFmTable> fm_table;
-        HugePageBuffer<FoldedFmTable8> fm_table8;
-        HugePageBuffer<FoldedFmV2Head> fm_v2_head;
-        HugePageBuffer<FoldedFmV2Head8> fm_v2_head8;
         HugePageBuffer<DualScreluTable> ds_table;
         HugePageBuffer<DualScreluTable32> ds_table32;
-        HugePageBuffer<DualScreluL2Head> ds_l2_head;
-        HugePageBuffer<DualScreluPatExt32> ds_pat_ext32;
         struct CopyableAtomicU8 {
             std::atomic<uint8_t> val{0u};
             CopyableAtomicU8() noexcept = default;
@@ -25,7 +23,6 @@
                 return *this;
             }
         };
-        mutable HugePageBuffer<CanonStageTableV3> canon_stages;
         mutable CopyableAtomicU8 canon_pending_{};
         mutable std::shared_ptr<const RuntimeV3Data> rt_v3_cache_;
 
@@ -212,247 +209,18 @@
             return has_dual_screlu16() || has_dual_screlu32();
         }
 
-        bool has_dual_screlu_l2() const noexcept {
-            return has_dual_screlu32() && !ds_l2_head.empty() && ds_l2_head[0].enabled != 0u;
-        }
+        bool has_dual_screlu_l2() const noexcept { return false; }
 
-        bool has_dual_screlu_pat8() const noexcept {
-            return PatternVer == 3 && has_dual_screlu32() && !ds_pat_ext32.empty() && ds_pat_ext32[0].enabled != 0u;
-        }
+        bool has_dual_screlu_pat8() const noexcept { return false; }
 
-        const DualScreluL2Head* ds_l2_ptr() const noexcept {
-            return has_dual_screlu_l2() ? ds_l2_head.data() : nullptr;
-        }
+        const void* ds_l2_ptr() const noexcept { return nullptr; }
 
-        const DualScreluPatExt32* ds_pat_ext_ptr() const noexcept {
-            return has_dual_screlu_pat8() ? ds_pat_ext32.data() : nullptr;
-        }
+        const void* ds_pat_ext_ptr() const noexcept { return nullptr; }
 
-        bool has_canon_v3() const noexcept {
-            if constexpr (PatternVer != 3) return false;
-            if (canon_pending_.val.load(std::memory_order_acquire) != 0u) {
-                static std::mutex canon_mu;
-                std::lock_guard<std::mutex> lk(canon_mu);
-                if (canon_pending_.val.load(std::memory_order_relaxed) != 0u) {
-                    try {
-                        (void)build_canon_v3_impl();
-                    } catch (...) {
-                        canon_stages.clear();
-                    }
-                    canon_pending_.val.store(0u, std::memory_order_release);
-                }
-            }
-            return canon_stages.size() == stages.size() && !canon_stages.empty();
-        }
+        bool has_canon_v3() const noexcept { return false; }
+        bool build_canon_v3() { return false; }
 
-        bool build_canon_v3() {
-            canon_pending_.val.store(0u, std::memory_order_release);
-            return build_canon_v3_impl();
-        }
-
-        bool build_canon_v3_impl() const {
-            if constexpr (PatternVer != 3) {
-                canon_stages.clear();
-                return false;
-            } else {
-                const int n_stages = num_stages();
-                if (n_stages <= 0) {
-                    canon_stages.clear();
-                    return false;
-                }
-                // Reflection swap pairs & canonical class per 10-cell int8 type
-                // cls: 1=LR5, 2=F4LR3, 3=F2LR4, 0=RAW(T4)
-                static constexpr int kTypeCls[16] = {
-                    1, 1, 2, 2, 0, 3, 2, 1, 1, 1, 1, -1, -1, -1, 1, 1
-                };
-                struct CanonPair {
-                    uint16_t s;
-                    uint16_t r;
-                    uint16_t cidx;
-                };
-                struct CanonSelf {
-                    uint16_t s;
-                    uint16_t cidx;
-                };
-                struct CanonMapPairs {
-                    std::vector<CanonPair> pairs;
-                    std::vector<CanonSelf> selfs;
-                };
-                struct CanonV3Tables {
-                    CanonMapPairs m_lr5;
-                    CanonMapPairs m_t15;
-                    CanonMapPairs m_t2;
-                    CanonMapPairs m_t3;
-                    CanonMapPairs m_t6;
-                    CanonMapPairs m_t5;
-                };
-                static const CanonV3Tables ct = []() {
-                    static constexpr uint32_t kPow3[11] = {
-                        1u, 3u, 9u, 27u, 81u, 243u, 729u, 2187u, 6561u, 19683u, 59049u
-                    };
-                    static constexpr int kLr5L[5]    = {0, 1, 2, 3, 8};
-                    static constexpr int kLr5R[5]    = {7, 6, 5, 4, 9};
-                    static constexpr int kT15L[5]    = {0, 1, 4, 5, 6};
-                    static constexpr int kT15R[5]    = {3, 2, 9, 8, 7};
-                    static constexpr int kT2F[4]     = {0, 1, 2, 3};
-                    static constexpr int kT2L[3]     = {4, 6, 8};
-                    static constexpr int kT2R[3]     = {5, 7, 9};
-                    static constexpr int kT3F[4]     = {0, 4, 8, 9};
-                    static constexpr int kT3L[3]     = {1, 2, 5};
-                    static constexpr int kT3R[3]     = {3, 6, 7};
-                    static constexpr int kT6F[4]     = {0, 1, 5, 9};
-                    static constexpr int kT6L[3]     = {2, 3, 6};
-                    static constexpr int kT6R[3]     = {4, 7, 8};
-                    static constexpr int kT5F[2]     = {0, 5};
-                    static constexpr int kT5L[4]     = {1, 2, 3, 6};
-                    static constexpr int kT5R[4]     = {4, 7, 9, 8};
-                    auto build_lr5_map = [](const int Lp[5], const int Rp[5]) -> CanonMapPairs {
-                        CanonMapPairs mc;
-                        mc.pairs.reserve(29450u);
-                        mc.selfs.reserve(256u);
-                        uint8_t d[10];
-                        for (uint32_t s = 0; s < 59049u; ++s) {
-                            uint32_t tmp = s;
-                            for (int i = 0; i < 10; ++i) { d[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
-                            uint8_t rd[10];
-                            for (int j = 0; j < 5; ++j) {
-                                rd[Lp[j]] = d[Rp[j]];
-                                rd[Rp[j]] = d[Lp[j]];
-                            }
-                            uint32_t rs = 0u;
-                            for (int i = 0; i < 10; ++i) rs += static_cast<uint32_t>(rd[i]) * kPow3[i];
-                            if (s > rs) continue;
-                            uint32_t L = 0u, R = 0u;
-                            for (int j = 0; j < 5; ++j) {
-                                L += static_cast<uint32_t>(d[Lp[j]]) * kPow3[j];
-                                R += static_cast<uint32_t>(d[Rp[j]]) * kPow3[j];
-                            }
-                            const uint16_t cidx = static_cast<uint16_t>(canon_lr5(static_cast<uint16_t>((R << 8) | L)));
-                            if (s == rs) mc.selfs.push_back({static_cast<uint16_t>(s), cidx});
-                            else         mc.pairs.push_back({static_cast<uint16_t>(s), static_cast<uint16_t>(rs), cidx});
-                        }
-                        return mc;
-                    };
-                    auto build_f4lr3_map = [](const int Fp[4], const int Lp[3], const int Rp[3]) -> CanonMapPairs {
-                        CanonMapPairs mc;
-                        mc.pairs.reserve(28600u);
-                        mc.selfs.reserve(2200u);
-                        uint8_t d[10];
-                        for (uint32_t s = 0; s < 59049u; ++s) {
-                            uint32_t tmp = s;
-                            for (int i = 0; i < 10; ++i) { d[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
-                            uint8_t rd[10];
-                            for (int j = 0; j < 4; ++j) rd[Fp[j]] = d[Fp[j]];
-                            for (int j = 0; j < 3; ++j) {
-                                rd[Lp[j]] = d[Rp[j]];
-                                rd[Rp[j]] = d[Lp[j]];
-                            }
-                            uint32_t rs = 0u;
-                            for (int i = 0; i < 10; ++i) rs += static_cast<uint32_t>(rd[i]) * kPow3[i];
-                            if (s > rs) continue;
-                            uint32_t F = 0u, L = 0u, R = 0u;
-                            for (int j = 0; j < 4; ++j) F += static_cast<uint32_t>(d[Fp[j]]) * kPow3[j];
-                            for (int j = 0; j < 3; ++j) {
-                                L += static_cast<uint32_t>(d[Lp[j]]) * kPow3[j];
-                                R += static_cast<uint32_t>(d[Rp[j]]) * kPow3[j];
-                            }
-                            const uint16_t cidx = static_cast<uint16_t>(canon_f4lr3(static_cast<uint16_t>(F + L * 81u + R * 2187u)));
-                            if (s == rs) mc.selfs.push_back({static_cast<uint16_t>(s), cidx});
-                            else         mc.pairs.push_back({static_cast<uint16_t>(s), static_cast<uint16_t>(rs), cidx});
-                        }
-                        return mc;
-                    };
-                    auto build_f2lr4_map = [](const int Fp[2], const int Lp[4], const int Rp[4]) -> CanonMapPairs {
-                        CanonMapPairs mc;
-                        mc.pairs.reserve(29200u);
-                        mc.selfs.reserve(800u);
-                        uint8_t d[10];
-                        for (uint32_t s = 0; s < 59049u; ++s) {
-                            uint32_t tmp = s;
-                            for (int i = 0; i < 10; ++i) { d[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
-                            uint8_t rd[10];
-                            for (int j = 0; j < 2; ++j) rd[Fp[j]] = d[Fp[j]];
-                            for (int j = 0; j < 4; ++j) {
-                                rd[Lp[j]] = d[Rp[j]];
-                                rd[Rp[j]] = d[Lp[j]];
-                            }
-                            uint32_t rs = 0u;
-                            for (int i = 0; i < 10; ++i) rs += static_cast<uint32_t>(rd[i]) * kPow3[i];
-                            if (s > rs) continue;
-                            uint32_t F = 0u, L = 0u, R = 0u;
-                            for (int j = 0; j < 2; ++j) F += static_cast<uint32_t>(d[Fp[j]]) * kPow3[j];
-                            for (int j = 0; j < 4; ++j) {
-                                L += static_cast<uint32_t>(d[Lp[j]]) * kPow3[j];
-                                R += static_cast<uint32_t>(d[Rp[j]]) * kPow3[j];
-                            }
-                            const uint16_t cidx = static_cast<uint16_t>(canon_f2lr4(static_cast<uint16_t>(F + L * 9u + R * 729u)));
-                            if (s == rs) mc.selfs.push_back({static_cast<uint16_t>(s), cidx});
-                            else         mc.pairs.push_back({static_cast<uint16_t>(s), static_cast<uint16_t>(rs), cidx});
-                        }
-                        return mc;
-                    };
-                    return CanonV3Tables{
-                        build_lr5_map(kLr5L, kLr5R),
-                        build_lr5_map(kT15L, kT15R),
-                        build_f4lr3_map(kT2F, kT2L, kT2R),
-                        build_f4lr3_map(kT3F, kT3L, kT3R),
-                        build_f4lr3_map(kT6F, kT6L, kT6R),
-                        build_f2lr4_map(kT5F, kT5L, kT5R)
-                    };
-                }();
-
-                HugePageBuffer<CanonStageTableV3> tmp;
-                tmp.assign(static_cast<size_t>(n_stages), CanonStageTableV3{});
-                for (int st = 0; st < n_stages; ++st) {
-                    const auto& src_t = stages[static_cast<size_t>(st)];
-                    auto& dst_t       = tmp[static_cast<size_t>(st)];
-                    std::memcpy(dst_t.w_i16, src_t.w_i16, sizeof(dst_t.w_i16));
-                    std::memcpy(dst_t.surplus, src_t.surplus, sizeof(dst_t.surplus));
-                    std::memcpy(dst_t.parity_lut, src_t.parity_lut, sizeof(dst_t.parity_lut));
-                    std::memcpy(dst_t.potmob_diff, src_t.potmob_diff, sizeof(dst_t.potmob_diff));
-                    std::memcpy(dst_t.edge_stab_diff, src_t.edge_stab_diff, sizeof(dst_t.edge_stab_diff));
-                    dst_t.linear_bias   = src_t.linear_bias;
-                    dst_t.stage_shift_a = src_t.stage_shift_a;
-                    dst_t.stage_shift_b = src_t.stage_shift_b;
-                    dst_t.stage_shift_c = src_t.stage_shift_c;
-
-                    for (int tid = 0; tid < 16; ++tid) {
-                        const int cls = kTypeCls[tid];
-                        if (cls < 0) continue;
-                        const int8_t* sw = src_t.w_i8 + kV3I8Off[static_cast<size_t>(tid)];
-                        int8_t* dw       = dst_t.w_i8 + kV3CanonI8Off[static_cast<size_t>(tid)];
-                        if (cls == 0) {
-                            std::memcpy(dw, sw, 59049u);
-                            continue;
-                        }
-                        const CanonMapPairs* mc = nullptr;
-                        if (tid == 15)     mc = &ct.m_t15;
-                        else if (cls == 1) mc = &ct.m_lr5;
-                        else if (tid == 2) mc = &ct.m_t2;
-                        else if (tid == 3) mc = &ct.m_t3;
-                        else if (tid == 6) mc = &ct.m_t6;
-                        else               mc = &ct.m_t5;
-                        for (const auto& pr : mc->pairs) {
-                            const int8_t v = sw[pr.s];
-                            if (__builtin_expect(v != sw[pr.r], 0)) {
-                                canon_stages.clear();
-                                return false;
-                            }
-                            dw[pr.cidx] = v;
-                        }
-                        for (const auto& sf : mc->selfs) {
-                            dw[sf.cidx] = sw[sf.s];
-                        }
-                    }
-                }
-                canon_stages = std::move(tmp);
-                return true;
-            }
-        }
-
-        bool has_folded_fm8() const noexcept {
-            return PatternVer >= 3 && !fm_table8.empty() && fm_table8[0].enabled != 0u;
-        }
+        bool has_folded_fm8() const noexcept { return false; }
 
         bool has_folded_fm() const noexcept {
             return has_folded_fm16() || has_folded_fm8();
@@ -462,38 +230,25 @@
             return has_folded_fm8() ? 8 : (has_folded_fm16() ? 16 : 0);
         }
 
-        bool has_folded_fm16_v2() const noexcept {
-            return has_folded_fm16() && !fm_v2_head.empty() && fm_v2_head[0].enabled != 0u;
-        }
+        bool has_folded_fm16_v2() const noexcept { return false; }
 
-        bool has_folded_fm8_v2() const noexcept {
-            return has_folded_fm8() && !fm_v2_head8.empty() && fm_v2_head8[0].enabled != 0u;
-        }
+        bool has_folded_fm8_v2() const noexcept { return false; }
 
         bool has_folded_fm_v2() const noexcept {
             return has_folded_fm16_v2() || has_folded_fm8_v2();
         }
 
-        const FoldedFmV2Head* fm_v2_ptr16() const noexcept {
-            return has_folded_fm16_v2() ? fm_v2_head.data() : nullptr;
-        }
+        const void* fm_v2_ptr16() const noexcept { return nullptr; }
 
-        const FoldedFmV2Head8* fm_v2_ptr8() const noexcept {
-            return has_folded_fm8_v2() ? fm_v2_head8.data() : nullptr;
-        }
+        const void* fm_v2_ptr8() const noexcept { return nullptr; }
 
         size_t memory_bytes() const noexcept {
             if constexpr (PatternVer >= 2) {
                 return stages.size() * sizeof(StageTable)
                      + var_stages.size() * sizeof(VarStageTable)
                      + fm_table.size() * sizeof(FoldedFmTable)
-                     + fm_table8.size() * sizeof(FoldedFmTable8)
-                     + fm_v2_head.size() * sizeof(FoldedFmV2Head)
-                     + fm_v2_head8.size() * sizeof(FoldedFmV2Head8)
                      + ds_table.size() * sizeof(DualScreluTable)
-                     + ds_table32.size() * sizeof(DualScreluTable32)
-                     + ds_l2_head.size() * sizeof(DualScreluL2Head)
-                     + ds_pat_ext32.size() * sizeof(DualScreluPatExt32);
+                     + ds_table32.size() * sizeof(DualScreluTable32);
             } else {
                 return stages.size() * sizeof(StageTable);
             }
@@ -645,20 +400,13 @@
                 if (!fm_table.empty()) {
                     symmetrize_folded_fm(fm_table[0]);
                 }
-                if (!fm_table8.empty()) {
-                    symmetrize_folded_fm(fm_table8[0]);
-                }
                 if (!ds_table.empty()) {
                     symmetrize_dual_screlu(ds_table[0]);
                 }
                 if (!ds_table32.empty()) {
                     symmetrize_dual_screlu(ds_table32[0]);
                 }
-                if (!ds_pat_ext32.empty()) {
-                    symmetrize_dual_screlu_pat_ext(ds_pat_ext32[0]);
-                }
                 if constexpr (PatternVer == 3) {
-                    canon_stages.clear();
                     canon_pending_.val.store(1u, std::memory_order_release);
                     rt_v3_cache_.reset();
                 }
@@ -691,31 +439,12 @@
                 if (save_ds32) {
                     payload += sizeof(DualScreluTable32);
                     csum = p2core_fnv1a64_update(csum, ds_table32.data(), sizeof(DualScreluTable32));
-                    if (save_ds_pat8) {
-                        payload += sizeof(DualScreluPatExt32);
-                        csum = p2core_fnv1a64_update(csum, ds_pat_ext32.data(), sizeof(DualScreluPatExt32));
-                    }
-                    if (save_ds_l2) {
-                        payload += sizeof(DualScreluL2Head);
-                        csum = p2core_fnv1a64_update(csum, ds_l2_head.data(), sizeof(DualScreluL2Head));
-                    }
                 } else if (save_ds16) {
                     payload += sizeof(DualScreluTable);
                     csum = p2core_fnv1a64_update(csum, ds_table.data(), sizeof(DualScreluTable));
                 } else if (save_fm16) {
                     payload += sizeof(FoldedFmTable);
                     csum = p2core_fnv1a64_update(csum, fm_table.data(), sizeof(FoldedFmTable));
-                    if (save_fm16_v2) {
-                        payload += sizeof(FoldedFmV2Head);
-                        csum = p2core_fnv1a64_update(csum, fm_v2_head.data(), sizeof(FoldedFmV2Head));
-                    }
-                } else if (save_fm8) {
-                    payload += sizeof(FoldedFmTable8);
-                    csum = p2core_fnv1a64_update(csum, fm_table8.data(), sizeof(FoldedFmTable8));
-                    if (save_fm8_v2) {
-                        payload += sizeof(FoldedFmV2Head8);
-                        csum = p2core_fnv1a64_update(csum, fm_v2_head8.data(), sizeof(FoldedFmV2Head8));
-                    }
                 }
             }
 
@@ -754,23 +483,12 @@
             if constexpr (PatternVer >= 3) {
                 if (save_ds32) {
                     ok = ok && (std::fwrite(ds_table32.data(), sizeof(DualScreluTable32), 1, fp.get()) == 1);
-                    if (save_ds_pat8) {
-                        ok = ok && (std::fwrite(ds_pat_ext32.data(), sizeof(DualScreluPatExt32), 1, fp.get()) == 1);
-                    }
-                    if (save_ds_l2) {
-                        ok = ok && (std::fwrite(ds_l2_head.data(), sizeof(DualScreluL2Head), 1, fp.get()) == 1);
-                    }
                 } else if (save_ds16) {
                     ok = ok && (std::fwrite(ds_table.data(), sizeof(DualScreluTable), 1, fp.get()) == 1);
                 } else if (save_fm16) {
                     ok = ok && (std::fwrite(fm_table.data(), sizeof(FoldedFmTable), 1, fp.get()) == 1);
-                    if (save_fm16_v2) {
-                        ok = ok && (std::fwrite(fm_v2_head.data(), sizeof(FoldedFmV2Head), 1, fp.get()) == 1);
-                    }
                 } else if (save_fm8) {
-                    ok = ok && (std::fwrite(fm_table8.data(), sizeof(FoldedFmTable8), 1, fp.get()) == 1);
                     if (save_fm8_v2) {
-                        ok = ok && (std::fwrite(fm_v2_head8.data(), sizeof(FoldedFmV2Head8), 1, fp.get()) == 1);
                     }
                 }
             }
@@ -818,16 +536,12 @@
             if constexpr (PatternVer >= 3) {
                 if (has_ds32) {
                     expected_payload += sizeof(DualScreluTable32);
-                    if (has_ds_pat8) expected_payload += sizeof(DualScreluPatExt32);
-                    if (has_ds_l2)   expected_payload += sizeof(DualScreluL2Head);
                 } else if (has_ds) {
                     expected_payload += sizeof(DualScreluTable);
                 } else if (has_fm16) {
                     expected_payload += sizeof(FoldedFmTable);
-                    if (has_fm_v2) expected_payload += sizeof(FoldedFmV2Head);
                 } else if (has_fm8) {
                     expected_payload += sizeof(FoldedFmTable8);
-                    if (has_fm_v2) expected_payload += sizeof(FoldedFmV2Head8);
                 }
             }
             if (hdr.payload_bytes != expected_payload) {
@@ -859,12 +573,8 @@
 
                 HugePageBuffer<FoldedFmTable> tmp_fm16;
                 HugePageBuffer<FoldedFmTable8> tmp_fm8;
-                HugePageBuffer<FoldedFmV2Head> tmp_v2_16;
-                HugePageBuffer<FoldedFmV2Head8> tmp_v2_8;
                 HugePageBuffer<DualScreluTable> tmp_ds;
                 HugePageBuffer<DualScreluTable32> tmp_ds32;
-                HugePageBuffer<DualScreluPatExt32> tmp_ds_pat_ext;
-                HugePageBuffer<DualScreluL2Head> tmp_ds_l2;
                 if constexpr (PatternVer >= 3) {
                     if (has_ds32) {
                         tmp_ds32.resize(1);
@@ -872,20 +582,6 @@
                             return false;
                         }
                         csum = p2core_fnv1a64_update(csum, tmp_ds32.data(), sizeof(DualScreluTable32));
-                        if (has_ds_pat8) {
-                            tmp_ds_pat_ext.resize(1);
-                            if (std::fread(tmp_ds_pat_ext.data(), sizeof(DualScreluPatExt32), 1, fp.get()) != 1) {
-                                return false;
-                            }
-                            csum = p2core_fnv1a64_update(csum, tmp_ds_pat_ext.data(), sizeof(DualScreluPatExt32));
-                        }
-                        if (has_ds_l2) {
-                            tmp_ds_l2.resize(1);
-                            if (std::fread(tmp_ds_l2.data(), sizeof(DualScreluL2Head), 1, fp.get()) != 1) {
-                                return false;
-                            }
-                            csum = p2core_fnv1a64_update(csum, tmp_ds_l2.data(), sizeof(DualScreluL2Head));
-                        }
                     } else if (has_ds) {
                         tmp_ds.resize(1);
                         if (std::fread(tmp_ds.data(), sizeof(DualScreluTable), 1, fp.get()) != 1) {
@@ -898,26 +594,6 @@
                             return false;
                         }
                         csum = p2core_fnv1a64_update(csum, tmp_fm16.data(), sizeof(FoldedFmTable));
-                        if (has_fm_v2) {
-                            tmp_v2_16.resize(1);
-                            if (std::fread(tmp_v2_16.data(), sizeof(FoldedFmV2Head), 1, fp.get()) != 1) {
-                                return false;
-                            }
-                            csum = p2core_fnv1a64_update(csum, tmp_v2_16.data(), sizeof(FoldedFmV2Head));
-                        }
-                    } else if (has_fm8) {
-                        tmp_fm8.resize(1);
-                        if (std::fread(tmp_fm8.data(), sizeof(FoldedFmTable8), 1, fp.get()) != 1) {
-                            return false;
-                        }
-                        csum = p2core_fnv1a64_update(csum, tmp_fm8.data(), sizeof(FoldedFmTable8));
-                        if (has_fm_v2) {
-                            tmp_v2_8.resize(1);
-                            if (std::fread(tmp_v2_8.data(), sizeof(FoldedFmV2Head8), 1, fp.get()) != 1) {
-                                return false;
-                            }
-                            csum = p2core_fnv1a64_update(csum, tmp_v2_8.data(), sizeof(FoldedFmV2Head8));
-                        }
                     }
                 }
                 fp.reset();
@@ -984,83 +660,29 @@
                         }
                         return true;
                     };
-                    auto validate_ds_l2 = [](const DualScreluL2Head& l2) noexcept -> bool {
-                        for (int st = 0; st < kMaxStages; ++st) {
-                            const auto& sd2 = l2.stages[st];
-                            for (int j = 0; j < kDsL2Dim; ++j) {
-                                if (sd2.b1[j] < -1024 || sd2.b1[j] > 1024) return false;
-                                if (sd2.w2[j] < -4096 || sd2.w2[j] > 4096) return false;
-                            }
-                        }
-                        return true;
-                    };
                     if (has_ds32 && !validate_ds(tmp_ds32[0])) return false;
-                    if (has_ds_l2 && !validate_ds_l2(tmp_ds_l2[0])) return false;
                     if (has_ds   && !validate_ds(tmp_ds[0]))   return false;
                     if (has_fm16 && !validate_fm(tmp_fm16[0])) return false;
                     if (has_fm8  && !validate_fm(tmp_fm8[0]))  return false;
-                    if (has_fm_v2 && has_fm16 && !validate_fm_v2(tmp_v2_16[0])) return false;
-                    if (has_fm_v2 && has_fm8  && !validate_fm_v2(tmp_v2_8[0]))  return false;
                 }
                 stages     = std::move(tmp);
                 var_stages = std::move(tmp_v);
                 if (has_ds32) {
                     ds_table32 = std::move(tmp_ds32);
-                    if (has_ds_pat8) ds_pat_ext32 = std::move(tmp_ds_pat_ext);
-                    else             ds_pat_ext32.clear();
-                    if (has_ds_l2)   ds_l2_head = std::move(tmp_ds_l2);
-                    else             ds_l2_head.clear();
                     ds_table.clear();
                     fm_table.clear();
-                    fm_table8.clear();
-                    fm_v2_head.clear();
-                    fm_v2_head8.clear();
                 } else if (has_ds) {
                     ds_table = std::move(tmp_ds);
                     ds_table32.clear();
-                    ds_l2_head.clear();
-                    ds_pat_ext32.clear();
                     fm_table.clear();
-                    fm_table8.clear();
-                    fm_v2_head.clear();
-                    fm_v2_head8.clear();
                 } else if (has_fm16) {
                     ds_table.clear();
                     ds_table32.clear();
-                    ds_l2_head.clear();
-                    ds_pat_ext32.clear();
                     fm_table = std::move(tmp_fm16);
-                    fm_table8.clear();
-                    if (has_fm_v2) {
-                        fm_v2_head = std::move(tmp_v2_16);
-                        fm_v2_head8.clear();
-                    } else {
-                        fm_v2_head.clear();
-                        fm_v2_head8.clear();
-                    }
-                } else if (has_fm8) {
-                    ds_table.clear();
-                    ds_table32.clear();
-                    ds_l2_head.clear();
-                    ds_pat_ext32.clear();
-                    fm_table8 = std::move(tmp_fm8);
-                    fm_table.clear();
-                    if (has_fm_v2) {
-                        fm_v2_head8 = std::move(tmp_v2_8);
-                        fm_v2_head.clear();
-                    } else {
-                        fm_v2_head.clear();
-                        fm_v2_head8.clear();
-                    }
                 } else {
                     ds_table.clear();
                     ds_table32.clear();
-                    ds_l2_head.clear();
-                    ds_pat_ext32.clear();
                     fm_table.clear();
-                    fm_table8.clear();
-                    fm_v2_head.clear();
-                    fm_v2_head8.clear();
                 }
             } else {
                 fp.reset();
@@ -1068,15 +690,9 @@
                 stages = std::move(tmp);
                 ds_table.clear();
                 ds_table32.clear();
-                ds_l2_head.clear();
-                ds_pat_ext32.clear();
                 fm_table.clear();
-                fm_table8.clear();
-                fm_v2_head.clear();
-                fm_v2_head8.clear();
             }
             if constexpr (PatternVer == 3) {
-                canon_stages.clear();
                 canon_pending_.val.store(1u, std::memory_order_release);
                 rt_v3_cache_.reset();
             }
@@ -1087,3 +703,6 @@
     template <bool IsCanon, typename Self>
     struct WeightsSelector { using type = typename Self::WeightsDef; };
     template <typename Self>
+    struct WeightsSelector<true, Self> { using type = typename P2CoreEvalBase<PatternVer, false>::WeightsDef; };
+    using Weights = typename WeightsSelector<CanonD4, P2CoreEvalBase>::type;
+

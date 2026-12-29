@@ -1,92 +1,5 @@
-    EvalOutput evaluate_d1_child(const PreInvertedState& st, int sq, uint64_t flipped,
-                                 uint64_t cP, uint64_t cO, int child_ply,
-                                 int alpha, int beta, int fg_margin,
-                                 bool use_fg, uint64_t c_moves = ~0ULL) const noexcept {
-#if defined(__ARM_NEON) || defined(__aarch64__)
-        if constexpr (PatternVer == 3 && !CanonD4) {
-            if (ds32_pure_ptr_ != nullptr) {
-                const int16_t sc = use_fg
-                    ? eval_d1_child_v3_pure<true>(st, sq, flipped, cP, cO, child_ply, alpha, beta, fg_margin)
-                    : eval_d1_child_v3_pure<false>(st, sq, flipped, cP, cO, child_ply, alpha, beta, fg_margin);
-                return EvalOutput{sc, 0u};
-            }
-        }
-        uint8_t nf = 0u;
-        uint16x8_t v[kNumNeonRegs];
-        compute_d1_regs(st, sq, flipped, v, nf);
-        const uint8_t child_disc_p = kHasSurplus
-            ? static_cast<uint8_t>(st.opp_discs - nf)
-            : 0u;
-        const uint8_t child_disc_o = kHasGlobalFeats
-            ? static_cast<uint8_t>(st.my_discs + 1u + nf)
-            : 0u;
-        const uint8_t child_pmask = kHasGlobalFeats
-            ? static_cast<uint8_t>(st.parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)])
-            : 0u;
-        int16_t sc;
-        if constexpr (PatternVer >= 3) {
-            if (use_fg) {
-                bool lazy_hit = false;
-                sc = eval_score_from_regs_lazy(child_ply, v, child_disc_p, child_disc_o, cP, cO, child_pmask,
-                                               alpha, beta, fg_margin, lazy_hit, c_moves);
-            } else {
-                sc = eval_score_from_regs(child_ply, v, child_disc_p, child_disc_o, cP, cO, child_pmask, c_moves);
-            }
-        } else {
-            (void)alpha; (void)beta; (void)fg_margin; (void)use_fg;
-            sc = eval_score_from_regs(child_ply, v, child_disc_p, child_disc_o, cP, cO, child_pmask, c_moves);
-        }
-        return EvalOutput{sc, 0u};
-#else
-        uint8_t nf = 0u;
-        alignas(16) uint16_t eff[kNumPatterns];
-        compute_d1_eff(st, sq, flipped, eff, nf);
-        const uint8_t child_disc_p = kHasSurplus
-            ? static_cast<uint8_t>(st.opp_discs - nf)
-            : 0u;
-        const uint8_t child_disc_o = kHasGlobalFeats
-            ? static_cast<uint8_t>(st.my_discs + 1u + nf)
-            : 0u;
-        const uint8_t child_pmask = kHasGlobalFeats
-            ? static_cast<uint8_t>(st.parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)])
-            : 0u;
-        int16_t sc;
-        if constexpr (PatternVer >= 3) {
-            if (use_fg) {
-                bool lazy_hit = false;
-                sc = eval_score_from_eff_lazy(child_ply, eff, child_disc_p, child_disc_o, cP, cO, child_pmask,
-                                              alpha, beta, fg_margin, lazy_hit, c_moves);
-            } else {
-                sc = eval_score_from_eff(child_ply, eff, child_disc_p, child_disc_o, cP, cO, child_pmask, c_moves);
-            }
-        } else {
-            (void)alpha; (void)beta; (void)fg_margin; (void)use_fg;
-            sc = eval_score_from_eff(child_ply, eff, child_disc_p, child_disc_o, cP, cO, child_pmask, c_moves);
-        }
-        return EvalOutput{sc, 0u};
-#endif
-    }
-
-    // Fast 1-ply move ordering delta score (linear 64-pattern + surplus sum only, zero NL/QB, zero var)
-    int16_t eval_mo_delta_neon(const PreInvertedState& st, int sq, uint64_t flipped,
-                               int child_ply) const noexcept {
-        uint8_t nf = 0u;
-#if defined(__ARM_NEON) || defined(__aarch64__)
-        uint16x8_t v[kNumNeonRegs];
-        compute_d1_regs(st, sq, flipped, v, nf);
-        const uint8_t child_disc_p = kHasSurplus
-            ? static_cast<uint8_t>(st.opp_discs - nf)
-            : 0u;
-        return eval_linear_from_regs(child_ply, v, child_disc_p);
-#else
-        alignas(16) uint16_t eff[kNumPatterns];
-        compute_d1_eff(st, sq, flipped, eff, nf);
-        const uint8_t child_disc_p = kHasSurplus
-            ? static_cast<uint8_t>(st.opp_discs - nf)
-            : 0u;
-        return eval_linear_from_eff(child_ply, eff, child_disc_p);
-#endif
-    }
+// Responsibility: evaluate_score_only, evaluate, evaluate_stateless, Lazy-NL FastGate, extract_indices.
+// Included inside class P2CoreEvalBase; complete member functions only.
 
     // Score-only evaluation directly from current stack frame (zero STLF, zero VarStageTable)
     int16_t evaluate_score_only(int ply) const noexcept {
@@ -273,7 +186,7 @@
                         : run_ds(weights_->ds_table[0]);
                 } else if (use_fm8) {
                     total_q3 += eval_folded_fm_q3_from_regs(
-                        weights_->fm_table8[0], st_id, v, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx,
+                        weights_->fm_table[0], st_id, v, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx,
                         weights_->fm_v2_ptr8());
                 } else {
                     total_q3 += eval_folded_fm_q3_from_regs(
@@ -297,7 +210,7 @@
                         : run_ds(weights_->ds_table[0]);
                 } else if (use_fm8) {
                     total_q3 += eval_folded_fm_q3_from_eff(
-                        weights_->fm_table8[0], st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx,
+                        weights_->fm_table[0], st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx,
                         weights_->fm_v2_ptr8());
                 } else {
                     total_q3 += eval_folded_fm_q3_from_eff(
@@ -451,7 +364,7 @@
                         : run_ds(weights_->ds_table[0]);
                 } else if (weights_->has_folded_fm8()) {
                     total_q3 += eval_folded_fm_q3_from_eff(
-                        weights_->fm_table8[0], stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx,
+                        weights_->fm_table[0], stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx,
                         weights_->fm_v2_ptr8());
                 } else if (weights_->has_folded_fm16()) {
                     total_q3 += eval_folded_fm_q3_from_eff(
@@ -727,3 +640,4 @@ private:
             }
         }
 #endif
+    }

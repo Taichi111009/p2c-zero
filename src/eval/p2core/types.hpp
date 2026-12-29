@@ -1,31 +1,6 @@
-    return lut;
-}
+// Responsibility: P2CoreV3 constants, StageTableV3, VarStageTable, FM16/DS16/DS32 types, PreInvertedState, PatternTables.
+// Included inside class P2CoreEvalBase; complete types and constexpr helpers only.
 
-
-inline uint64_t p2core_fnv1a64_update(uint64_t h, const void* data, size_t len) noexcept {
-    const auto* p = static_cast<const uint8_t*>(data);
-    constexpr uint64_t kPrime = 0x100000001B3ULL;
-    while (len >= 8u) {
-        h = (h ^ static_cast<uint64_t>(p[0])) * kPrime;
-        h = (h ^ static_cast<uint64_t>(p[1])) * kPrime;
-        h = (h ^ static_cast<uint64_t>(p[2])) * kPrime;
-        h = (h ^ static_cast<uint64_t>(p[3])) * kPrime;
-        h = (h ^ static_cast<uint64_t>(p[4])) * kPrime;
-        h = (h ^ static_cast<uint64_t>(p[5])) * kPrime;
-        h = (h ^ static_cast<uint64_t>(p[6])) * kPrime;
-        h = (h ^ static_cast<uint64_t>(p[7])) * kPrime;
-        p += 8;
-        len -= 8u;
-    }
-    for (size_t i = 0; i < len; ++i) {
-        h ^= static_cast<uint64_t>(p[i]);
-        h *= kPrime;
-    }
-    return h;
-}
-
-template <int PatternVer = 1, bool CanonD4 = false>
-class P2CoreEvalBase {
 public:
     static_assert(PatternVer >= 1 && PatternVer <= 4,
                   "P2CoreEvalBase supports PatternVer 1, 2, 3, or 4");
@@ -157,22 +132,6 @@ public:
         0u, 29646u, 59292u, 89910u, 120528u, 179577u, 209466u, 240084u,
         269730u, 299376u, 329022u, 0u, 0u, 0u, 358668u, 388314u
     };
-
-    struct alignas(64) CanonStageTableV3 {
-        int8_t  w_i8[kV3CanonI8States]{};         // 417,960 B
-        int16_t w_i16[kV3CanonI16States]{};       //  65,610 B -> 483,570
-        int16_t surplus[kSurplusStates]{};        //     130 B -> 483,700
-        int16_t parity_lut[kParityStates]{};      //      32 B -> 483,732
-        int16_t potmob_diff[kPotMobStates]{};     //     130 B -> 483,862
-        int16_t edge_stab_diff[kEdgeStabStates]{};//      66 B -> 483,928
-        int32_t linear_bias = 0;                  //       4 B -> 483,932
-        uint8_t stage_shift_a = 7u;               //       1 B
-        uint8_t stage_shift_b = 6u;               //       1 B
-        uint8_t stage_shift_c = 6u;               //       1 B -> 483,935
-        uint8_t tail_pad[33]{};                   //      33 B -> 483,968 B (472.625 KiB)
-    };
-    static_assert(sizeof(CanonStageTableV3) == 483968 && sizeof(CanonStageTableV3) % 64 == 0,
-                  "CanonStageTableV3 must be 483,968 bytes (64B-aligned)");
 
     __attribute__((always_inline)) static inline uint32_t canon_lr5(uint16_t x) noexcept {
         const uint32_t L = x & 0xFFu;
@@ -356,31 +315,6 @@ public:
         uint64_t O         = 0ULL;
     };
 
-    // v1: Hot linear + L1 nonlinear head placed first; cold split var[] placed last
-    struct alignas(64) StageTableV1 {
-        int16_t  w[kTotalStates]{};                    // 741,312 B (723.9 KiB)
-        int32_t  linear_bias = 0;                      //       4 B
-        int16_t  nl_w1[kNlHidden][kNumGroups]{};       //      64 B (Q8: 256 = 1.0)
-        int32_t  nl_b1[kNlHidden]{};                   //      16 B (Q8)
-        int16_t  nl_w2[kNlHidden]{};                   //       8 B (Q3 per SCReLU unit)
-        uint8_t  nl_enabled = 0;                       //       1 B (0 = bypass head)
-        uint8_t  hot_pad[35]{};                        // pad hot block to 64B boundary
-        uint8_t  var[kVarStates]{};                    // 183,708 B (179.4 KiB, cold at d=1)
-        uint8_t  tail_pad[36]{};                       // exact 64-byte multiple
-    };
-    // v2: Hot linear + surplus[65] + L1 nonlinear head only (916.25 KiB < 1 MiB L2);
-    //     cold var[] is separated into VarStageTable.
-    struct alignas(64) StageTableV2 {
-        int16_t  w[kTotalStates]{};                    // 937,980 B (916.00 KiB)
-        int16_t  surplus[kSurplusStates]{};            //     130 B (disc_p = 0..64, Q3)
-        int16_t  surplus_pad = 0;                      //       2 B
-        int32_t  linear_bias = 0;                      //       4 B
-        int16_t  nl_w1[kNlHidden][kNumGroups]{};       //      64 B
-        int32_t  nl_b1[kNlHidden]{};                   //      16 B
-        int16_t  nl_w2[kNlHidden]{};                   //       8 B
-        uint8_t  nl_enabled = 0;                       //       1 B
-        uint8_t  tail_pad[35]{};                       // exact 64B multiple -> 938,240 B (916.25 KiB)
-    };
     // v3: Mixed int8 (13 x 10-cell = 767,637 B) + int16 (3 x 8-9-cell = 65,610 B)
     //     + surplus[65] + 3 global LUTs + 8-param D4-equivariant 4-quadrant bilinear head
     //     Total: exact 833,664 B (814.125 KiB < 1 MiB L2).
@@ -401,25 +335,6 @@ public:
         uint8_t  tail_pad[16]{};                       //      16 B -> 833,664 (814.125 KiB)
     };
     static_assert(sizeof(StageTableV3) == 833664, "StageTableV3 must be exactly 833,664 bytes (814.125 KiB)");
-    // v4: Lightweight L2/L3-resident 40-pattern model (5 x 10-cell int8 = 295,245 B; 5 x int16 = 91,854 B)
-    //     Total: exact 387,520 B (378.44 KiB; 60 stages = 22.17 MiB).
-    struct alignas(64) StageTableV4 {
-        int8_t   w_i8[5 * 59049]{};                    // 295,245 B
-        uint8_t  pad_i8[3]{};                          //       3 B -> 295,248
-        int16_t  w_i16[4 * 6561 + 19683]{};            //  91,854 B -> 387,102
-        int16_t  surplus[kSurplusStates]{};            //     130 B -> 387,232
-        int16_t  parity_lut[kParityStates]{};          //      32 B -> 387,264
-        int16_t  potmob_diff[kPotMobStates]{};         //     130 B -> 387,394
-        int16_t  edge_stab_diff[kEdgeStabStates]{};    //      66 B -> 387,460
-        int32_t  linear_bias = 0;                      //       4 B -> 387,464
-        float    qb_w[kQuadBilinearDim]{};             //      32 B -> 387,496
-        uint8_t  qb_enabled = 0;                       //       1 B -> 387,497
-        uint8_t  stage_shift_a = 7u;                   //       1 B -> 387,498 (Group A: types 0,1,2)
-        uint8_t  stage_shift_b = 6u;                   //       1 B -> 387,499 (Group B: type 3)
-        uint8_t  stage_shift_c = 6u;                   //       1 B -> 387,500 (Group C: type 4)
-        uint8_t  tail_pad[20]{};                       //      20 B -> 387,520 (378.4375 KiB)
-    };
-    static_assert(sizeof(StageTableV4) == 387520, "StageTableV4 must be exactly 387,520 bytes (378.4375 KiB)");
     template <typename TabT>
     static constexpr uint8_t v3_stage_shift_for_type(const TabT& tab, int tid) noexcept {
         const int g = v3_group_of_type(tid);
@@ -428,9 +343,7 @@ public:
         if (g == 2) return tab.stage_shift_c;
         return 0u;
     }
-    using StageTable = std::conditional_t<PatternVer == 1, StageTableV1,
-                       std::conditional_t<PatternVer == 2, StageTableV2,
-                       std::conditional_t<PatternVer == 3, StageTableV3, StageTableV4>>>;
+    using StageTable = StageTableV3;
     static_assert(sizeof(StageTable) % 64 == 0, "P2CoreEvalBase::StageTable must be 64-byte aligned");
     static_assert(sizeof(StageTable) < 960 * 1024, "P2CoreEvalBase::StageTable must fit in 960 KiB (< 1 MiB L2)");
 
@@ -460,27 +373,6 @@ public:
                   "FoldedFmTable(k=16) must be 531,648 bytes (64-byte aligned)");
     static_assert(sizeof(FoldedFmTable8) == 265856 && sizeof(FoldedFmTable8) % 64 == 0,
                   "FoldedFmTable8(k=8) must be 265,856 bytes (64-byte aligned)");
-
-    template <int Rank>
-    struct alignas(64) FoldedFmV2HeadT {
-        static constexpr int kRank = Rank;
-        static constexpr int kHalf = Rank / 2;
-        struct alignas(64) StageV2 {
-            int16_t gamma[kHalf]{};
-            int16_t beta[Rank]{};
-            uint8_t pad[64 - 2 * (kHalf + Rank)]{};
-        };
-        static_assert(sizeof(StageV2) == 64, "StageV2 must be exactly 64 bytes (1 L1D cache line)");
-        StageV2 stages[kMaxStages]{};
-        uint8_t enabled = 0u;
-        uint8_t pad[63]{};
-    };
-    using FoldedFmV2Head  = FoldedFmV2HeadT<16>;
-    using FoldedFmV2Head8 = FoldedFmV2HeadT<8>;
-    static_assert(sizeof(FoldedFmV2Head) == 3904 && sizeof(FoldedFmV2Head) % 64 == 0,
-                  "FoldedFmV2Head(k=16) must be 3,904 bytes");
-    static_assert(sizeof(FoldedFmV2Head8) == 3904 && sizeof(FoldedFmV2Head8) % 64 == 0,
-                  "FoldedFmV2Head8(k=8) must be 3,904 bytes");
 
     template <int Rank>
     struct alignas(64) DualScreluTableT {
@@ -522,34 +414,6 @@ public:
     static constexpr int kDsExtNumTypes = 3; // V3 only: T8 (Line3+2B), T9 (Line4+2B), T13 (Diag6+2C)
     static constexpr std::array<int, kDsExtNumTypes> kDsExtSrcType = {8, 9, 13};
     static constexpr int kDsL2Dim = 16;
-
-    struct alignas(64) DualScreluL2Head {
-        static constexpr int kInDim  = 64; // 32 pos + 32 neg
-        static constexpr int kOutDim = 16;
-        struct alignas(64) StageL2 {
-            int8_t  w1[kOutDim][kInDim]{}; // 1,024 B (Q6 scale 64, [-127, 127])
-            int16_t b1[kOutDim]{};         //    32 B (Q6 scale 64, [-1024, 1024])
-            int16_t w2[kOutDim]{};         //    32 B (Q10 scale 1024, [-4096, 4096])
-        }; // exact 1,088 B = 17 x 64 B cache lines
-        StageL2 stages[kMaxStages]{};      // 65,280 B
-        uint8_t stage_enabled[kMaxStages]{};//    60 B
-        uint8_t enabled = 0u;              //      1 B
-        uint8_t pad[3]{};                  //      3 B
-    };
-    static_assert(sizeof(typename DualScreluL2Head::StageL2) == 1088 && sizeof(typename DualScreluL2Head::StageL2) % 64 == 0,
-                  "StageL2 must be 1,088 bytes");
-    static_assert(sizeof(DualScreluL2Head) == 65344 && sizeof(DualScreluL2Head) % 64 == 0,
-                  "DualScreluL2Head must be 65,344 bytes");
-
-    struct alignas(64) DualScreluPatExt32 {
-        static constexpr int kRank     = 32;
-        static constexpr int kNumTypes = kDsExtNumTypes; // 3 (T8, T9, T13)
-        int8_t  v_pat_ext[kNumTypes][kFmStatesPerType][kRank]{}; // 629,856 B
-        uint8_t enabled = 0u;                                    //       1 B
-        uint8_t pad[31]{};                                       //      31 B
-    };
-    static_assert(sizeof(DualScreluPatExt32) == 629888 && sizeof(DualScreluPatExt32) % 64 == 0,
-                  "DualScreluPatExt32 must be 629,888 bytes");
 
     struct alignas(8) P2CoreHeader {
         char     magic[8];        // "P2CORE64"
@@ -771,35 +635,6 @@ public:
             return out;
         }();
         return tbls;
-    }
-
-    static inline void symmetrize_dual_screlu_pat_ext(DualScreluPatExt32& ext) noexcept {
-        if constexpr (PatternVer == 3) {
-            static constexpr int kRank = DualScreluPatExt32::kRank;
-            const auto& canon8 = ds_ext_canon8_tables();
-            uint32_t cnt[kFmStatesPerType]{};
-            int32_t  sum[kFmStatesPerType]{};
-            for (int et = 0; et < kDsExtNumTypes; ++et) {
-                std::fill(cnt, cnt + kFmStatesPerType, 0u);
-                for (int s = 0; s < kFmStatesPerType; ++s) {
-                    ++cnt[canon8[static_cast<size_t>(et)][static_cast<size_t>(s)]];
-                }
-                for (int f = 0; f < kRank; ++f) {
-                    std::fill(sum, sum + kFmStatesPerType, 0);
-                    for (int s = 0; s < kFmStatesPerType; ++s) {
-                        const uint16_t c = canon8[static_cast<size_t>(et)][static_cast<size_t>(s)];
-                        sum[c] += ext.v_pat_ext[et][s][f];
-                    }
-                    for (int s = 0; s < kFmStatesPerType; ++s) {
-                        const uint16_t c = canon8[static_cast<size_t>(et)][static_cast<size_t>(s)];
-                        const long avg = std::lround(static_cast<double>(sum[c]) / static_cast<double>(cnt[c]));
-                        ext.v_pat_ext[et][s][f] = static_cast<int8_t>(std::clamp<long>(avg, -127L, 127L));
-                    }
-                }
-            }
-        } else {
-            (void)ext;
-        }
     }
 
     static constexpr int orbit_heat(int sq) noexcept {

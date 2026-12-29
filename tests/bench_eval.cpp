@@ -429,65 +429,6 @@ int main(int argc, char** argv) {
 
     MobilityEval mob_eval;
 
-    auto w_p2core = std::make_shared<P2CoreEval::Weights>();
-    if (!p2core_weights_path.empty()) {
-        if (!w_p2core->load(p2core_weights_path)) {
-            std::fprintf(stderr, "Failed to load --p2core-weights '%s'\n", p2core_weights_path.c_str());
-            return 1;
-        }
-    } else {
-        Rng64 p2rng(0xC02E0001ULL);
-        for (int st = 0; st < P2CoreEval::kNumStages; ++st) {
-            auto& tab = w_p2core->stages[static_cast<size_t>(st)];
-            for (int i = 0; i < P2CoreEval::kTotalStates; ++i) {
-                tab.w[i] = static_cast<int16_t>(static_cast<int64_t>(p2rng.next() % 1025ULL) - 512);
-            }
-            tab.nl_enabled = 1u;
-            for (int j = 0; j < P2CoreEval::kNlHidden; ++j) {
-                tab.nl_w2[j] = static_cast<int16_t>((j & 1) ? 64 : -64);
-                for (int k = 0; k < P2CoreEval::kNumGroups; ++k) {
-                    tab.nl_w1[j][k] = static_cast<int16_t>(static_cast<int64_t>(p2rng.next() % 129ULL) - 64);
-                }
-            }
-        }
-        w_p2core->symmetrize();
-    }
-    P2CoreEval p2core_lin_eval(w_p2core, false, false);
-    P2CoreEval p2core_full_eval(w_p2core, true, true);
-    auto w_p2core60 = std::make_shared<P2CoreEval::Weights>(P2CoreEval::kMaxStages);
-    {
-        Rng64 p2rng60(0xC02E0060ULL);
-        for (int st = 0; st < P2CoreEval::kMaxStages; ++st) {
-            auto& tab = w_p2core60->stages[static_cast<size_t>(st)];
-            for (int i = 0; i < P2CoreEval::kTotalStates; ++i) {
-                tab.w[i] = static_cast<int16_t>(static_cast<int64_t>(p2rng60.next() % 1025ULL) - 512);
-            }
-        }
-        w_p2core60->symmetrize();
-    }
-    P2CoreEval p2core60_lin_eval(w_p2core60, false, false);
-
-    auto w_p2core_v2_60 = std::make_shared<P2CoreV2Eval::Weights>(P2CoreV2Eval::kMaxStages);
-    if (!p2core_v2_weights_path.empty()) {
-        if (!w_p2core_v2_60->load(p2core_v2_weights_path)) {
-            std::fprintf(stderr, "Failed to load --p2core-v2-weights '%s'\n", p2core_v2_weights_path.c_str());
-            return 1;
-        }
-    } else {
-        Rng64 p2rng_v2(0xC02E0260ULL);
-        for (int st = 0; st < P2CoreV2Eval::kMaxStages; ++st) {
-            auto& tab = w_p2core_v2_60->stages[static_cast<size_t>(st)];
-            for (int i = 0; i < P2CoreV2Eval::kTotalStates; ++i) {
-                tab.w[i] = static_cast<int16_t>(static_cast<int64_t>(p2rng_v2.next() % 1025ULL) - 512);
-            }
-            for (int i = 0; i < P2CoreV2Eval::kSurplusStates; ++i) {
-                tab.surplus[i] = static_cast<int16_t>(static_cast<int64_t>(p2rng_v2.next() % 513ULL) - 256);
-            }
-        }
-        w_p2core_v2_60->symmetrize();
-    }
-    P2CoreV2Eval p2core_v2_60_lin_eval(w_p2core_v2_60, false, false);
-
     auto w_p2core_v3_60 = std::make_shared<P2CoreV3Eval::Weights>(P2CoreV3Eval::kMaxStages);
     if (!p2core_v3_weights_path.empty()) {
         if (!w_p2core_v3_60->load(p2core_v3_weights_path)) {
@@ -527,18 +468,10 @@ int main(int argc, char** argv) {
     P2CoreV3Eval p2core_v3_60_lin_eval(w_p2core_v3_60, false, false);
     P2CoreV3Eval p2core_v3_60_full_eval(w_p2core_v3_60, true, false);
 
-    const double p2core_kib   = static_cast<double>(w_p2core->memory_bytes()) / 1024.0;
-    const double p2core60_kib    = static_cast<double>(w_p2core60->memory_bytes()) / 1024.0;
-    const double p2core_v2_60_kib = static_cast<double>(w_p2core_v2_60->memory_bytes()) / 1024.0;
     const double p2core_v3_60_kib = static_cast<double>(w_p2core_v3_60->memory_bytes()) / 1024.0;
 
     std::vector<BenchRow> rows;
     rows.push_back(benchmark_evaluator("MobilityEval",     0.0,          mob_eval,          leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("P2Core-Lin",       p2core_kib,   p2core_lin_eval,   leaf_ops, actual_evals, pos_d6, pos_d8, false));
-    rows.push_back(benchmark_evaluator("P2Core-Lin (60st)",p2core60_kib, p2core60_lin_eval, leaf_ops, actual_evals, pos_d6, pos_d8, false));
-    rows.push_back(benchmark_evaluator("P2Core-Lin (d1)",  p2core_kib,   p2core_lin_eval,   leaf_ops, actual_evals, pos_d6, pos_d8, false, true));
-    rows.push_back(benchmark_evaluator("P2Core-Full",      p2core_kib,       p2core_full_eval,      leaf_ops, actual_evals, pos_d6, pos_d8, false));
-    rows.push_back(benchmark_evaluator("P2CoreV2-Lin (60st)", p2core_v2_60_kib, p2core_v2_60_lin_eval, leaf_ops, actual_evals, pos_d6, pos_d8, false));
     rows.push_back(benchmark_evaluator("P2CoreV3-Lin (60st)", p2core_v3_60_kib, p2core_v3_60_lin_eval, leaf_ops, actual_evals, pos_d6, pos_d8, false, false));
     rows.push_back(benchmark_evaluator("P2CoreV3-Lin (d1)",   p2core_v3_60_kib, p2core_v3_60_lin_eval, leaf_ops, actual_evals, pos_d6, pos_d8, false, true));
     rows.push_back(benchmark_evaluator("P2CoreV3-Full (60st)",p2core_v3_60_kib, p2core_v3_60_full_eval,leaf_ops, actual_evals, pos_d6, pos_d8, false, false));

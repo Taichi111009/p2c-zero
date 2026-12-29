@@ -58,9 +58,46 @@ inline const std::array<uint16_t, 256>& p2core_sqrt_lut() noexcept {
         }
         return t;
     }();
+    return lut;
+}
+
+
+inline uint64_t p2core_fnv1a64_update(uint64_t h, const void* data, size_t len) noexcept {
+    const auto* p = static_cast<const uint8_t*>(data);
+    constexpr uint64_t kPrime = 0x100000001B3ULL;
+    while (len >= 8u) {
+        h = (h ^ static_cast<uint64_t>(p[0])) * kPrime;
+        h = (h ^ static_cast<uint64_t>(p[1])) * kPrime;
+        h = (h ^ static_cast<uint64_t>(p[2])) * kPrime;
+        h = (h ^ static_cast<uint64_t>(p[3])) * kPrime;
+        h = (h ^ static_cast<uint64_t>(p[4])) * kPrime;
+        h = (h ^ static_cast<uint64_t>(p[5])) * kPrime;
+        h = (h ^ static_cast<uint64_t>(p[6])) * kPrime;
+        h = (h ^ static_cast<uint64_t>(p[7])) * kPrime;
+        p += 8;
+        len -= 8u;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= kPrime;
+    }
+    return h;
+}
+
+template <int PatternVer = 1, bool CanonD4 = false>
+class P2CoreEvalBase {
 #include "eval/p2core/types.hpp"
 #include "eval/p2core/weights_io.hpp"
 #include "eval/p2core/eval_d1_batch.hpp"
 #include "eval/p2core/eval_linear_neon.hpp"
 #include "eval/p2core/eval_ds32_neon.hpp"
 #include "eval/p2core/eval_scalar_ref.hpp"
+};
+
+using P2CoreEval   = P2CoreEvalBase<1>;
+using P2CoreV2Eval = P2CoreEvalBase<2>;
+using P2CoreV3Eval      = P2CoreEvalBase<3>;
+using P2CoreV3CanonEval = P2CoreEvalBase<3, true>;
+using P2CoreV4Eval      = P2CoreEvalBase<4>;
+
+} // namespace p2c::eval

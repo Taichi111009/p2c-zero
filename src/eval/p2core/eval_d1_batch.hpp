@@ -1,5 +1,5 @@
-    struct WeightsSelector<true, Self> { using type = typename P2CoreEvalBase<PatternVer, false>::WeightsDef; };
-    using Weights = typename WeightsSelector<CanonD4, P2CoreEvalBase>::type;
+// Responsibility: StageMetaV3, stack incremental state, eval_d1_nws_batch_v3_pure, evaluate_d1_child.
+// Included inside class P2CoreEvalBase; complete member functions only.
 
     struct alignas(64) StageMetaV3 {
         int32_t linear_bias = 0;                   //  4 B
@@ -446,7 +446,7 @@
         return static_cast<int32_t>(std::lround(res * 1024.0));
     }
 
-    template <typename FmTable, typename V2Head>
+    template <typename FmTable, typename V2Head = void>
     static inline int32_t eval_folded_fm_q3_from_eff(const FmTable& fm,
                                                       int st,
                                                       const uint16_t eff[kNumPatterns],
@@ -488,23 +488,7 @@
             dot += static_cast<int32_t>(fm.alpha[st][f]) * static_cast<int32_t>(sq_q);
         }
         int32_t q3 = asr32<8>(dot + 128);
-        if (v2 != nullptr && v2->enabled != 0u) {
-            const auto& sv2 = v2->stages[st];
-            constexpr int kHalf = Rank / 2;
-            int32_t dot_v2 = 0;
-            for (int j = 0; j < kHalf; ++j) {
-                const int32_t s_lo_j = std::clamp<int32_t>(S[j], -1024, 1024);
-                const int32_t s_hi_j = std::clamp<int32_t>(S[j + kHalf], -1024, 1024);
-                const int32_t prod   = s_lo_j * s_hi_j;
-                const int16_t pw_q   = static_cast<int16_t>(std::clamp<int32_t>(asr32<5>(prod + 16), -32768, 32767));
-                dot_v2 += static_cast<int32_t>(sv2.gamma[j]) * static_cast<int32_t>(pw_q);
-            }
-            for (int f = 0; f < Rank; ++f) {
-                const int32_t sc_f = std::clamp<int32_t>(S[f], -1024, 1024);
-                dot_v2 += static_cast<int32_t>(sv2.beta[f]) * (sc_f * 4);
-            }
-            q3 += asr32<8>(dot_v2 + 128);
-        }
+        if constexpr (false) { (void)v2; }
         return q3;
     }
 
@@ -515,7 +499,7 @@
         return -static_cast<int32_t>(q);
     }
 
-    template <typename DsTable, typename PatExtT = DualScreluPatExt32, typename L2HeadT = DualScreluL2Head>
+    template <typename DsTable, typename PatExtT = void, typename L2HeadT = void>
     static inline int32_t eval_dual_screlu_q3_from_eff(const DsTable& ds,
                                                        int st,
                                                        const uint16_t eff[kNumPatterns],
@@ -549,11 +533,7 @@
             for (int p = 44; p < 46; ++p) add_vec(ds.v_pat[3][fm_idx_lr5(eff[p])]);
             for (int p = 46; p < 48; ++p) add_vec(ds.v_pat[4][eff[p]]);
             if constexpr (PatternVer == 3 && kRank == 32) {
-                if (pat_ext != nullptr && pat_ext->enabled != 0u) {
-                    for (int p = 36; p < 40; ++p) add_vec(pat_ext->v_pat_ext[0][fm_idx_lr5(eff[p])]);
-                    for (int p = 40; p < 44; ++p) add_vec(pat_ext->v_pat_ext[1][fm_idx_lr5(eff[p])]);
-                    for (int p = 52; p < 56; ++p) add_vec(pat_ext->v_pat_ext[2][eff[p]]);
-                }
+                if constexpr (false) { (void)pat_ext; }
             }
         }
         if constexpr (!(PatternVer == 3 && kRank == 32)) {
@@ -568,8 +548,7 @@
             add_vec(ds.v_oppmob[opp_mob]);
         }
 
-        const bool use_l2 = (kRank == 32) && (l2_head != nullptr) &&
-                            (l2_head->enabled != 0u) && (l2_head->stage_enabled[st] != 0u);
+        const bool use_l2 = false; (void)l2_head; (void)use_l2;
         int8_t u_q[64];
         int64_t dot = 0;
         for (int f = 0; f < kRank; ++f) {
@@ -578,30 +557,12 @@
             const int32_t w_ef = (sc >= 0) ? static_cast<int32_t>(sd.w_pos[f]) : static_cast<int32_t>(sd.w_neg[f]);
             dot += static_cast<int64_t>(w_ef) * static_cast<int64_t>(sq_q);
             if constexpr (kRank == 32) {
-                if (use_l2) {
-                    const int8_t u_mag = static_cast<int8_t>(std::min<int32_t>((static_cast<int32_t>(sq_q) + 128) >> 8, 127));
-                    u_q[f]      = (sc > 0) ? u_mag : 0;
-                    u_q[32 + f] = (sc < 0) ? u_mag : 0;
-                }
+                if constexpr (false) { }
             }
         }
         int32_t out = asr64_8(dot + 128);
         if constexpr (kRank == 32) {
-            if (use_l2) {
-                const auto& sd2 = l2_head->stages[st];
-                int32_t dot2 = 0;
-                for (int j = 0; j < kDsL2Dim; ++j) {
-                    int32_t acc_j = 0;
-                    for (int i = 0; i < 64; ++i) {
-                        acc_j += static_cast<int32_t>(sd2.w1[j][i]) * static_cast<int32_t>(u_q[i]);
-                    }
-                    const int32_t z2_q6 = asr32<7>(acc_j + 64) + static_cast<int32_t>(sd2.b1[j]);
-                    const int32_t c2_q6 = std::clamp<int32_t>(z2_q6, 0, 256);
-                    const int32_t a2_q8 = (c2_q6 * c2_q6 + 8) >> 4;
-                    dot2 += static_cast<int32_t>(sd2.w2[j]) * a2_q8;
-                }
-                out += asr32<8>(dot2 + 128);
-            }
+            if constexpr (false) { }
         } else {
             (void)u_q;
             (void)l2_head;
@@ -1065,4 +1026,94 @@
         }
     }
 #endif
+
+    EvalOutput evaluate_d1_child(const PreInvertedState& st, int sq, uint64_t flipped,
+                                 uint64_t cP, uint64_t cO, int child_ply,
+                                 int alpha, int beta, int fg_margin,
+                                 bool use_fg, uint64_t c_moves = ~0ULL) const noexcept {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        if constexpr (PatternVer == 3 && !CanonD4) {
+            if (ds32_pure_ptr_ != nullptr) {
+                const int16_t sc = use_fg
+                    ? eval_d1_child_v3_pure<true>(st, sq, flipped, cP, cO, child_ply, alpha, beta, fg_margin)
+                    : eval_d1_child_v3_pure<false>(st, sq, flipped, cP, cO, child_ply, alpha, beta, fg_margin);
+                return EvalOutput{sc, 0u};
+            }
+        }
+        uint8_t nf = 0u;
+        uint16x8_t v[kNumNeonRegs];
+        compute_d1_regs(st, sq, flipped, v, nf);
+        const uint8_t child_disc_p = kHasSurplus
+            ? static_cast<uint8_t>(st.opp_discs - nf)
+            : 0u;
+        const uint8_t child_disc_o = kHasGlobalFeats
+            ? static_cast<uint8_t>(st.my_discs + 1u + nf)
+            : 0u;
+        const uint8_t child_pmask = kHasGlobalFeats
+            ? static_cast<uint8_t>(st.parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)])
+            : 0u;
+        int16_t sc;
+        if constexpr (PatternVer >= 3) {
+            if (use_fg) {
+                bool lazy_hit = false;
+                sc = eval_score_from_regs_lazy(child_ply, v, child_disc_p, child_disc_o, cP, cO, child_pmask,
+                                               alpha, beta, fg_margin, lazy_hit, c_moves);
+            } else {
+                sc = eval_score_from_regs(child_ply, v, child_disc_p, child_disc_o, cP, cO, child_pmask, c_moves);
+            }
+        } else {
+            (void)alpha; (void)beta; (void)fg_margin; (void)use_fg;
+            sc = eval_score_from_regs(child_ply, v, child_disc_p, child_disc_o, cP, cO, child_pmask, c_moves);
+        }
+        return EvalOutput{sc, 0u};
+#else
+        uint8_t nf = 0u;
+        alignas(16) uint16_t eff[kNumPatterns];
+        compute_d1_eff(st, sq, flipped, eff, nf);
+        const uint8_t child_disc_p = kHasSurplus
+            ? static_cast<uint8_t>(st.opp_discs - nf)
+            : 0u;
+        const uint8_t child_disc_o = kHasGlobalFeats
+            ? static_cast<uint8_t>(st.my_discs + 1u + nf)
+            : 0u;
+        const uint8_t child_pmask = kHasGlobalFeats
+            ? static_cast<uint8_t>(st.parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)])
+            : 0u;
+        int16_t sc;
+        if constexpr (PatternVer >= 3) {
+            if (use_fg) {
+                bool lazy_hit = false;
+                sc = eval_score_from_eff_lazy(child_ply, eff, child_disc_p, child_disc_o, cP, cO, child_pmask,
+                                              alpha, beta, fg_margin, lazy_hit, c_moves);
+            } else {
+                sc = eval_score_from_eff(child_ply, eff, child_disc_p, child_disc_o, cP, cO, child_pmask, c_moves);
+            }
+        } else {
+            (void)alpha; (void)beta; (void)fg_margin; (void)use_fg;
+            sc = eval_score_from_eff(child_ply, eff, child_disc_p, child_disc_o, cP, cO, child_pmask, c_moves);
+        }
+        return EvalOutput{sc, 0u};
+#endif
+    }
+
+    // Fast 1-ply move ordering delta score (linear 64-pattern + surplus sum only, zero NL/QB, zero var)
+    int16_t eval_mo_delta_neon(const PreInvertedState& st, int sq, uint64_t flipped,
+                               int child_ply) const noexcept {
+        uint8_t nf = 0u;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        uint16x8_t v[kNumNeonRegs];
+        compute_d1_regs(st, sq, flipped, v, nf);
+        const uint8_t child_disc_p = kHasSurplus
+            ? static_cast<uint8_t>(st.opp_discs - nf)
+            : 0u;
+        return eval_linear_from_regs(child_ply, v, child_disc_p);
+#else
+        alignas(16) uint16_t eff[kNumPatterns];
+        compute_d1_eff(st, sq, flipped, eff, nf);
+        const uint8_t child_disc_p = kHasSurplus
+            ? static_cast<uint8_t>(st.opp_discs - nf)
+            : 0u;
+        return eval_linear_from_eff(child_ply, eff, child_disc_p);
+#endif
+    }
 

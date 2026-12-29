@@ -1,3 +1,11 @@
+// Responsibility: Scalar reference kernels, compute_sigma_from_regs, build_tables, and member state.
+// Included inside class P2CoreEvalBase; complete member functions and data members only.
+
+
+    inline void compute_d1_eff(const PreInvertedState& st, int sq, uint64_t flipped,
+                               uint16_t eff[kNumPatterns], uint8_t& out_nf) const noexcept {
+        const auto& tbl = tables();
+        uint8_t nf = 0u;
 #if defined(__ARM_NEON) || defined(__aarch64__)
         const uint16_t* dp_sq = tbl.delta_pow3[static_cast<size_t>(sq)].data();
         uint16x8_t v[kNumNeonRegs];
@@ -204,7 +212,7 @@
                         : run_ds(weights_->ds_table[0]);
                 } else if (weights_->has_folded_fm8()) {
                     total_q3 += eval_folded_fm_q3_from_eff(
-                        weights_->fm_table8[0], stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx,
+                        weights_->fm_table[0], stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx,
                         weights_->fm_v2_ptr8());
                 } else if (weights_->has_folded_fm16()) {
                     total_q3 += eval_folded_fm_q3_from_eff(
@@ -356,7 +364,7 @@
                         : run_ds(weights_->ds_table[0]);
                 } else if (use_fm8) {
                     total_q3 += eval_folded_fm_q3_from_eff(
-                        weights_->fm_table8[0], st_id, eff, disc_p, pmask, pot_idx, stab_idx,
+                        weights_->fm_table[0], st_id, eff, disc_p, pmask, pot_idx, stab_idx,
                         weights_->fm_v2_ptr8());
                 } else {
                     total_q3 += eval_folded_fm_q3_from_eff(
@@ -751,12 +759,3 @@
     int overflow_depth_ = 0;
     std::array<int32_t, kMaxStages> stage_max_glob_units_{};
     std::array<StageMetaV3, kMaxStages> stage_meta_v3_{};
-};
-
-using P2CoreEval   = P2CoreEvalBase<1>;
-using P2CoreV2Eval = P2CoreEvalBase<2>;
-using P2CoreV3Eval      = P2CoreEvalBase<3>;
-using P2CoreV3CanonEval = P2CoreEvalBase<3, true>;
-using P2CoreV4Eval      = P2CoreEvalBase<4>;
-
-} // namespace p2c::eval

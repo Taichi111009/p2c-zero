@@ -1165,14 +1165,9 @@
         //   with explicit diagonal subtraction, HL-Gauss 33-bin aux head,
         //   and exact diagonal folding into FP32 stages BEFORE Phase 1.5 QAT.
         // ---------------------------------------------------------------------
-        std::unique_ptr<typename EvalT::FoldedFmTable>    built_fm16;
-        std::unique_ptr<typename EvalT::FoldedFmTable8>   built_fm8;
-        std::unique_ptr<typename EvalT::FoldedFmV2Head>   built_fm_v2_16;
-        std::unique_ptr<typename EvalT::FoldedFmV2Head8>  built_fm_v2_8;
+        std::unique_ptr<typename EvalT::FoldedFmTable>      built_fm16;
         std::unique_ptr<typename EvalT::DualScreluTable>    built_ds;
         std::unique_ptr<typename EvalT::DualScreluTable32>  built_ds32;
-        std::unique_ptr<typename EvalT::DualScreluL2Head>   built_ds_l2;
-        std::unique_ptr<typename EvalT::DualScreluPatExt32> built_ds_pat_ext;
         bool has_built_fm = false;
         bool has_built_ds = false;
         bool has_built_nl = false;
@@ -1184,11 +1179,9 @@
                                     uint8_t dp, uint8_t par_i, uint8_t pot_i, uint8_t est_i,
                                     uint8_t my_mob = 0u, uint8_t opp_mob = 0u) noexcept -> int32_t {
             if constexpr (EvalT::kPatternVer >= 3) {
-                if (built_ds32) return EvalT::eval_dual_screlu_q3_from_eff(*built_ds32, st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob,
-                                                                           built_ds_pat_ext.get(), built_ds_l2.get());
+                if (built_ds32) return EvalT::eval_dual_screlu_q3_from_eff(*built_ds32, st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
                 if (built_ds)   return EvalT::eval_dual_screlu_q3_from_eff(*built_ds,   st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
-                if (built_fm8)  return EvalT::eval_folded_fm_q3_from_eff(*built_fm8,  st_id, eff, dp, par_i, pot_i, est_i, built_fm_v2_8.get());
-                if (built_fm16) return EvalT::eval_folded_fm_q3_from_eff(*built_fm16, st_id, eff, dp, par_i, pot_i, est_i, built_fm_v2_16.get());
+                if (built_fm16) return EvalT::eval_folded_fm_q3_from_eff(*built_fm16, st_id, eff, dp, par_i, pot_i, est_i);
             } else {
                 (void)st_id; (void)eff; (void)dp; (void)par_i; (void)pot_i; (void)est_i; (void)my_mob; (void)opp_mob;
             }

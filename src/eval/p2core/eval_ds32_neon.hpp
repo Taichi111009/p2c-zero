@@ -1,4 +1,5 @@
-    }
+// Responsibility: ARM64 NEON linear, global-feature, FM16, DS16, and DS32 evaluation kernels.
+// Included inside class P2CoreEvalBase; complete #if/#endif-balanced member functions only.
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
     inline void compute_d1_regs(const PreInvertedState& st, int sq, uint64_t flipped,
@@ -588,24 +589,7 @@
         acc = vmlal_high_s16(acc, a_hi_w, sq_hi);
         const int32_t dot = vaddvq_s32(acc);
         int32_t q3 = asr32<8>(dot + 128);
-        if (v2 != nullptr && v2->enabled != 0u) {
-            const auto& sv2 = v2->stages[st];
-            const int16x8_t pw = vcombine_s16(
-                vqrshrn_n_s32(vmull_s16(vget_low_s16(s_lo), vget_low_s16(s_hi)), 5),
-                vqrshrn_n_s32(vmull_high_s16(s_lo, s_hi), 5));
-            const int16x8_t gw     = vld1q_s16(sv2.gamma);
-            const int16x8_t b_lo_w = vld1q_s16(sv2.beta);
-            const int16x8_t b_hi_w = vld1q_s16(sv2.beta + 8);
-            const int16x8_t s_lo4  = vshlq_n_s16(s_lo, 2);
-            const int16x8_t s_hi4  = vshlq_n_s16(s_hi, 2);
-            int32x4_t acc_v2 = vmull_s16(vget_low_s16(gw), vget_low_s16(pw));
-            acc_v2 = vmlal_high_s16(acc_v2, gw, pw);
-            acc_v2 = vmlal_s16(acc_v2, vget_low_s16(b_lo_w), vget_low_s16(s_lo4));
-            acc_v2 = vmlal_high_s16(acc_v2, b_lo_w, s_lo4);
-            acc_v2 = vmlal_s16(acc_v2, vget_low_s16(b_hi_w), vget_low_s16(s_hi4));
-            acc_v2 = vmlal_high_s16(acc_v2, b_hi_w, s_hi4);
-            q3 += asr32<8>(vaddvq_s32(acc_v2) + 128);
-        }
+        if constexpr (false) { (void)v2; }
         return q3;
     }
 
@@ -699,17 +683,7 @@
         int32x4_t acc = vmull_s16(vget_low_s16(a), vget_low_s16(sq));
         acc = vmlal_high_s16(acc, a, sq);
         int32_t q3 = asr32<8>(vaddvq_s32(acc) + 128);
-        if (v2 != nullptr && v2->enabled != 0u) {
-            const auto& sv2 = v2->stages[st];
-            const int16x4_t pw = vqrshrn_n_s32(vmull_s16(vget_low_s16(s), vget_high_s16(s)), 5);
-            const int16x4_t gw = vld1_s16(sv2.gamma);
-            const int16x8_t bw = vld1q_s16(sv2.beta);
-            const int16x8_t s4 = vshlq_n_s16(s, 2);
-            int32x4_t acc_v2 = vmull_s16(gw, pw);
-            acc_v2 = vmlal_s16(acc_v2, vget_low_s16(bw), vget_low_s16(s4));
-            acc_v2 = vmlal_high_s16(acc_v2, bw, s4);
-            q3 += asr32<8>(vaddvq_s32(acc_v2) + 128);
-        }
+        if constexpr (false) { (void)v2; }
         return q3;
     }
 
@@ -838,7 +812,7 @@
         return asr64_8(dot + 128);
     }
 
-    template <typename DsTable, typename PatExtT = DualScreluPatExt32, typename L2HeadT = DualScreluL2Head>
+    template <typename DsTable, typename PatExtT = void, typename L2HeadT = void>
     static inline int32_t eval_dual_screlu_q3_from_regs(const DsTable& ds,
                                                         int st,
                                                         const uint16x8_t v[kNumNeonRegs],
@@ -984,34 +958,6 @@
             add_pair32(p12, p13, a0_lo, a0_hi, a1_lo, a1_hi);
             add_pair32(p14, p15, b0_lo, b0_hi, b1_lo, b1_hi);
             if constexpr (PatternVer == 3) {
-                if (pat_ext != nullptr && pat_ext->enabled != 0u) {
-                    const uint64_t q4_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[4]), 1);
-                    const uint64_t q5_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[5]), 0);
-                    const uint64_t q6_hi = vgetq_lane_u64(vreinterpretq_u64_u16(v[6]), 1);
-                    const int8_t* e0  = pat_ext->v_pat_ext[0][fm_idx_lr5(static_cast<uint16_t>(q4_hi))];
-                    const int8_t* e1  = pat_ext->v_pat_ext[0][fm_idx_lr5(static_cast<uint16_t>(q4_hi >> 16))];
-                    const int8_t* e2  = pat_ext->v_pat_ext[0][fm_idx_lr5(static_cast<uint16_t>(q4_hi >> 32))];
-                    const int8_t* e3  = pat_ext->v_pat_ext[0][fm_idx_lr5(static_cast<uint16_t>(q4_hi >> 48))];
-                    const int8_t* e4  = pat_ext->v_pat_ext[1][fm_idx_lr5(static_cast<uint16_t>(q5_lo))];
-                    const int8_t* e5  = pat_ext->v_pat_ext[1][fm_idx_lr5(static_cast<uint16_t>(q5_lo >> 16))];
-                    const int8_t* e6  = pat_ext->v_pat_ext[1][fm_idx_lr5(static_cast<uint16_t>(q5_lo >> 32))];
-                    const int8_t* e7  = pat_ext->v_pat_ext[1][fm_idx_lr5(static_cast<uint16_t>(q5_lo >> 48))];
-                    const int8_t* e8  = pat_ext->v_pat_ext[2][static_cast<uint16_t>(q6_hi)];
-                    const int8_t* e9  = pat_ext->v_pat_ext[2][static_cast<uint16_t>(q6_hi >> 16)];
-                    const int8_t* e10 = pat_ext->v_pat_ext[2][static_cast<uint16_t>(q6_hi >> 32)];
-                    const int8_t* e11 = pat_ext->v_pat_ext[2][static_cast<uint16_t>(q6_hi >> 48)];
-                    __builtin_prefetch(e4,  0, 1); __builtin_prefetch(e5,  0, 1);
-                    __builtin_prefetch(e6,  0, 1); __builtin_prefetch(e7,  0, 1);
-                    __builtin_prefetch(e8,  0, 1); __builtin_prefetch(e9,  0, 1);
-                    __builtin_prefetch(e10, 0, 1); __builtin_prefetch(e11, 0, 1);
-                    add_pair32(e0,  e1,  a0_lo, a0_hi, a1_lo, a1_hi);
-                    add_pair32(e2,  e3,  b0_lo, b0_hi, b1_lo, b1_hi);
-                    add_pair32(e4,  e5,  a0_lo, a0_hi, a1_lo, a1_hi);
-                    add_pair32(e6,  e7,  b0_lo, b0_hi, b1_lo, b1_hi);
-                    add_pair32(e8,  e9,  a0_lo, a0_hi, a1_lo, a1_hi);
-                    add_pair32(e10, e11, b0_lo, b0_hi, b1_lo, b1_hi);
-                }
-            } else {
                 (void)pat_ext;
             }
             add_pair32(ds.v_surplus[disc_p], ds.v_parity[pmask],   a0_lo, a0_hi, a1_lo, a1_hi);
@@ -1025,11 +971,12 @@
             const int16x8_t vzero = vdupq_n_s16(0);
 
             int8x16_t u0 = vdupq_n_s8(0), u1 = vdupq_n_s8(0), u2 = vdupq_n_s8(0), u3 = vdupq_n_s8(0);
-            const bool use_l2 = (l2_head != nullptr) && (l2_head->enabled != 0u) && (l2_head->stage_enabled[st] != 0u);
+            const bool use_l2 = false; (void)l2_head; (void)use_l2;
 
             auto half_dot = [&](int16x8_t a_lo, int16x8_t b_lo,
                                 int16x8_t a_hi, int16x8_t b_hi, int off,
                                 int8x16_t& out_pos, int8x16_t& out_neg) noexcept -> int32_t {
+            (void)out_pos; (void)out_neg;
                 int16x8_t s_lo = vaddq_s16(vaddq_s16(a_lo, b_lo), vld1q_s16(sd.bias + off));
                 int16x8_t s_hi = vaddq_s16(vaddq_s16(a_hi, b_hi), vld1q_s16(sd.bias + off + 8));
                 s_lo = vminq_s16(vmaxq_s16(s_lo, vmin), vmax);
@@ -1040,17 +987,7 @@
                 const int16x8_t sq_hi = vcombine_s16(
                     vqrshrn_n_s32(vmull_s16(vget_low_s16(s_hi), vget_low_s16(s_hi)), 5),
                     vqrshrn_n_s32(vmull_high_s16(s_hi, s_hi), 5));
-                if (use_l2) {
-                    const int8x8_t u_lo = vqrshrn_n_s16(sq_lo, 8);
-                    const int8x8_t u_hi = vqrshrn_n_s16(sq_hi, 8);
-                    const int8x16_t u_all = vcombine_s8(u_lo, u_hi);
-                    const int8x16_t m_pos = vreinterpretq_s8_u8(vcombine_u8(
-                        vmovn_u16(vcgtq_s16(s_lo, vzero)), vmovn_u16(vcgtq_s16(s_hi, vzero))));
-                    const int8x16_t m_neg = vreinterpretq_s8_u8(vcombine_u8(
-                        vmovn_u16(vcltq_s16(s_lo, vzero)), vmovn_u16(vcltq_s16(s_hi, vzero))));
-                    out_pos = vandq_s8(u_all, m_pos);
-                    out_neg = vandq_s8(u_all, m_neg);
-                }
+                if constexpr (false) { }
                 const int16x8_t w_lo_e = vbslq_s16(vcgeq_s16(s_lo, vzero),
                                                    vld1q_s16(sd.w_pos + off), vld1q_s16(sd.w_neg + off));
                 const int16x8_t w_hi_e = vbslq_s16(vcgeq_s16(s_hi, vzero),
@@ -1064,51 +1001,7 @@
             const int64_t dot = static_cast<int64_t>(half_dot(a0_lo, b0_lo, a0_hi, b0_hi, 0,  u0, u2))
                               + static_cast<int64_t>(half_dot(a1_lo, b1_lo, a1_hi, b1_hi, 16, u1, u3));
             out = asr64_8(dot + 128);
-            if (use_l2) {
-                const auto& sd2 = l2_head->stages[st];
-                int32_t dot2 = 0;
-                for (int j = 0; j < kDsL2Dim; j += 4) {
-#if defined(__ARM_FEATURE_DOTPROD)
-                    auto row_dot = [&](int r) noexcept -> int32x4_t {
-                        const int8_t* wr = sd2.w1[r];
-                        int32x4_t acc = vdotq_s32(vdupq_n_s32(0), vld1q_s8(wr),      u0);
-                        acc           = vdotq_s32(acc,            vld1q_s8(wr + 16), u1);
-                        acc           = vdotq_s32(acc,            vld1q_s8(wr + 32), u2);
-                        acc           = vdotq_s32(acc,            vld1q_s8(wr + 48), u3);
-                        return acc;
-                    };
-#else
-                    auto row_dot = [&](int r) noexcept -> int32x4_t {
-                        const int8_t* wr = sd2.w1[r];
-                        auto dot16 = [](int8x16_t wv, int8x16_t uv) noexcept -> int32x4_t {
-                            const int16x8_t p_lo = vmull_s8(vget_low_s8(wv), vget_low_s8(uv));
-                            const int16x8_t p_hi = vmull_high_s8(wv, uv);
-                            return vpadalq_s16(vpaddlq_s16(p_lo), p_hi);
-                        };
-                        int32x4_t acc = dot16(vld1q_s8(wr),      u0);
-                        acc = vaddq_s32(acc, dot16(vld1q_s8(wr + 16), u1));
-                        acc = vaddq_s32(acc, dot16(vld1q_s8(wr + 32), u2));
-                        acc = vaddq_s32(acc, dot16(vld1q_s8(wr + 48), u3));
-                        return acc;
-                    };
-#endif
-                    const int32x4_t r0 = row_dot(j + 0);
-                    const int32x4_t r1 = row_dot(j + 1);
-                    const int32x4_t r2 = row_dot(j + 2);
-                    const int32x4_t r3 = row_dot(j + 3);
-                    const int32x4_t acc4 = vpaddq_s32(vpaddq_s32(r0, r1), vpaddq_s32(r2, r3));
-                    int32_t acc_arr[4];
-                    vst1q_s32(acc_arr, acc4);
-                    for (int k = 0; k < 4; ++k) {
-                        const int jj = j + k;
-                        const int32_t z2_q6 = asr32<7>(acc_arr[k] + 64) + static_cast<int32_t>(sd2.b1[jj]);
-                        const int32_t c2_q6 = std::clamp<int32_t>(z2_q6, 0, 256);
-                        const int32_t a2_q8 = (c2_q6 * c2_q6 + 8) >> 4;
-                        dot2 += static_cast<int32_t>(sd2.w2[jj]) * a2_q8;
-                    }
-                }
-                out += asr32<8>(dot2 + 128);
-            }
+            if constexpr (false) { }
         }
         if (ds.use_exact_mob != 0u) {
             const int mdiff = 32 + static_cast<int>(my_mob) - static_cast<int>(opp_mob);
@@ -1194,7 +1087,7 @@
                     if (weights_->has_dual_screlu32()) pref_ds(weights_->ds_table32[0]);
                     else                               pref_ds(weights_->ds_table[0]);
                 } else if (use_fm8) {
-                    const auto& fm8 = weights_->fm_table8[0];
+                    const auto& fm8 = weights_->fm_table[0];
                     __builtin_prefetch(fm8.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo))], 0, 1);
                     __builtin_prefetch(fm8.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 16))], 0, 1);
                     __builtin_prefetch(fm8.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 32))], 0, 1);
@@ -1229,7 +1122,7 @@
                     : run_ds(weights_->ds_table[0]);
             } else if (use_fm8) {
                 total_q3 += eval_folded_fm_q3_from_regs(
-                    weights_->fm_table8[0], st_id, v, disc_p, pmask, pot_idx, stab_idx,
+                    weights_->fm_table[0], st_id, v, disc_p, pmask, pot_idx, stab_idx,
                     weights_->fm_v2_ptr8());
             } else if (use_fm16) {
                 total_q3 += eval_folded_fm_q3_from_regs(
@@ -1358,7 +1251,7 @@
                         : run_ds(weights_->ds_table[0]);
                 } else if (use_fm8) {
                     total_q3 += eval_folded_fm_q3_from_regs(
-                        weights_->fm_table8[0], st_id, v, disc_p, pmask, pot_idx, stab_idx,
+                        weights_->fm_table[0], st_id, v, disc_p, pmask, pot_idx, stab_idx,
                         weights_->fm_v2_ptr8());
                 } else {
                     total_q3 += eval_folded_fm_q3_from_regs(
@@ -1418,8 +1311,3 @@
         return eval_score_from_regs_lazy_slow(ply, v, disc_p, disc_o, P, O, pmask, alpha, beta, fg_margin, out_lazy_hit, pre_my_moves);
     }
 #endif
-
-    inline void compute_d1_eff(const PreInvertedState& st, int sq, uint64_t flipped,
-                               uint16_t eff[kNumPatterns], uint8_t& out_nf) const noexcept {
-        const auto& tbl = tables();
-        uint8_t nf = 0u;

@@ -329,43 +329,6 @@
                     EvalT::symmetrize_dual_screlu(ds);
                     if constexpr (kRank == 32) {
                         built_ds32 = std::move(ds_ptr);
-                        if constexpr (EvalT::kPatternVer == 3) {
-                            if (use_pat8) {
-                                auto ext_ptr = std::make_unique<typename EvalT::DualScreluPatExt32>();
-                                ext_ptr->enabled = 1u;
-                                for (int et = 0; et < kExtTypes; ++et) {
-                                    for (int s = 0; s < EvalT::kFmStatesPerType; ++s) {
-                                        const uint32_t r = ext_off[static_cast<size_t>(et)] + ext_compact[static_cast<size_t>(et)][static_cast<size_t>(s)];
-                                        for (int f = 0; f < 32; ++f) {
-                                            ext_ptr->v_pat_ext[et][s][f] = q_v(ds_rows[r].w[f]);
-                                        }
-                                    }
-                                }
-                                EvalT::symmetrize_dual_screlu_pat_ext(*ext_ptr);
-                                built_ds_pat_ext = std::move(ext_ptr);
-                            }
-                        }
-                        if (use_l2) {
-                            auto l2_ptr = std::make_unique<typename EvalT::DualScreluL2Head>();
-                            l2_ptr->enabled = 1u;
-                            for (int st = 0; st < n_stages; ++st) {
-                                l2_ptr->stage_enabled[st] = st_en[static_cast<size_t>(st)];
-                                if (st_en[static_cast<size_t>(st)] == 0u) continue;
-                                const auto& src = ds_l2[static_cast<size_t>(st)];
-                                auto& dst = l2_ptr->stages[st];
-                                for (int j = 0; j < 16; ++j) {
-                                    for (int i = 0; i < 64; ++i) {
-                                        dst.w1[j][i] = static_cast<int8_t>(std::clamp<long>(
-                                            std::lround(static_cast<double>(src.w1[j][i]) * EvalT::kFmScaleV), -127L, 127L));
-                                    }
-                                    dst.b1[j] = static_cast<int16_t>(std::clamp<long>(
-                                        std::lround(static_cast<double>(src.b1[j]) * EvalT::kFmScaleV), -1024L, 1024L));
-                                    dst.w2[j] = static_cast<int16_t>(std::clamp<long>(
-                                        std::lround(static_cast<double>(src.w2[j]) * EvalT::kFmScaleAlpha), -4096L, 4096L));
-                                }
-                            }
-                            built_ds_l2 = std::move(l2_ptr);
-                        }
                     } else {
                         built_ds = std::move(ds_ptr);
                     }

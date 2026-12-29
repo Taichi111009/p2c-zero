@@ -202,16 +202,10 @@
             }
             if (built_ds32) {
                 qw->ds_table32.assign(1u, *built_ds32);
-                if (built_ds_pat_ext) qw->ds_pat_ext32.assign(1u, *built_ds_pat_ext);
-                if (built_ds_l2)      qw->ds_l2_head.assign(1u, *built_ds_l2);
             } else if (built_ds) {
                 qw->ds_table.assign(1u, *built_ds);
-            } else if (built_fm8) {
-                qw->fm_table8.assign(1u, *built_fm8);
-                if (built_fm_v2_8) qw->fm_v2_head8.assign(1u, *built_fm_v2_8);
             } else if (built_fm16) {
                 qw->fm_table.assign(1u, *built_fm16);
-                if (built_fm_v2_16) qw->fm_v2_head.assign(1u, *built_fm_v2_16);
             }
             qw->symmetrize();
 
