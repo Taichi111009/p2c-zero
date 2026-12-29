@@ -27,14 +27,14 @@
   - `mpc.hpp` — パラメトリック MPC LUT & UA-MPC
   - `endgame.hpp` — 18e 完全読みソルバ（LocalTT・パリティ順）
   - `search.hpp` — ファサード（本体は `src/search/detail/`）
-  - `detail/{config_params,root_clock_wld,move_order,leaf_d1_d3,mpc_probe,pvs_core}.hpp`
+  - `detail/{config_params,root_clock_wld,root_workers,move_order,leaf_d1_d3,mpc_probe,pvs_core}.hpp`
 - `src/train/`
   - `ring_buffer.hpp` — `MmapRingBufferV2` + `.own` サイドカー
   - `open_dag.hpp`, `selfplay.hpp`, `reanalyze.hpp`, `mpc_calibrator.hpp`
   - `trainer_p2core.hpp` — ファサード（本体は `src/train/p2core/`）
-  - `p2core/{config,dataset_distill,phase1_adamw,phase2_ds32_a,phase2_ds32_b,phase3_qat_export}.hpp`
+  - `p2core/{config,hier_map,dataset_distill,phase1_adamw,phase2_ds32_a,phase2_ds32_b,phase3_qat_export}.hpp`
 - `src/arena/` — `xot.hpp`, `sprt.hpp`, `arena.hpp`, `edax_driver.hpp`, `spsa.hpp`
-- `src/cli/` — `common.hpp`, `cmd_train_data.hpp`, `cmd_eval_bench.hpp`（`src/main.cpp` は薄いディスパッチャ）
+- `src/cli/` — `common.hpp`, `cmd_train_mo.hpp`, `cmd_train_data.hpp`, `cmd_eval_bench.hpp`（`src/main.cpp` は薄いディスパッチャ）
 
 ## 現役 CLI サブコマンド（11 本）
 `selfplay-dcr`, `gen-open-dag`, `train-p2core`, `calibrate-mpc`, `train-eg-mo`, `train-mid-mo`, `arena`, `bench-edax`, `bench-ffo`, `spsa-tune`, `reanalyze-ring`
