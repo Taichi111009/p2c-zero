@@ -489,21 +489,24 @@ static void test_shallow_endgame_and_local_tt_1000() {
 static void test_e13b_midgame_exact_p2core() {
     // Verify Phase E13-B (pv_tt_, 1-ply shallow MO at d>=9, PV-IID at d>=8, do_etc at d>=6,
     // adaptive Root Aspiration at d>=7) preserves exact non-MPC fixed-depth search score.
-    auto w = std::make_shared<eval::P2CoreEval::Weights>();
+    auto w = std::make_shared<eval::P2CoreV3Eval::Weights>();
     SplitMix64 wrng(0xE13B5EED12345678ULL);
-    for (int st = 0; st < eval::P2CoreEval::kNumStages; ++st) {
+    for (int st = 0; st < eval::P2CoreV3Eval::kNumStages; ++st) {
         auto& tab = w->stages[static_cast<size_t>(st)];
         tab.linear_bias = static_cast<int32_t>(static_cast<int64_t>(wrng.next() % 129ULL) - 64);
-        for (int k = 0; k < eval::P2CoreEval::kTotalStates; k += 17) {
-            tab.w[k] = static_cast<int16_t>(static_cast<int64_t>(wrng.next() % 257ULL) - 128);
+        for (int k = 0; k < 13 * 59049; k += 17) {
+            tab.w_i8[k] = static_cast<int8_t>(static_cast<int64_t>(wrng.next() % 17ULL) - 8);
+        }
+        for (int k = 0; k < 6561 + 19683 + 6561; k += 17) {
+            tab.w_i16[k] = static_cast<int16_t>(static_cast<int64_t>(wrng.next() % 257ULL) - 128);
         }
     }
-    eval::P2CoreEval ev(w);
+    eval::P2CoreV3Eval ev(w);
 
     // Generate 2 midgame boards around ply 20..24
     SplitMix64 brng(0xE13B0001CAFEBABEULL);
     TranspositionTable tt = TranspositionTable::with_buckets(16384);
-    SearchEngine<eval::P2CoreEval> eng(tt, nullptr, ev);
+    SearchEngine<eval::P2CoreV3Eval> eng(tt, nullptr, ev);
 
     for (int g = 0; g < 2; ++g) {
         Board b = Board::initial();

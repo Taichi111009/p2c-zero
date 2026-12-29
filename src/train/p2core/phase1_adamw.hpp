@@ -1,409 +1,89 @@
-                const size_t K = std::min<size_t>(cfg.distill_teachers.size(), 8u);
-                std::vector<std::shared_ptr<typename EvalT::Weights>> t_weights;
-                std::vector<EvalT> teachers;
-                t_weights.reserve(K);
-                teachers.reserve(K);
-                for (size_t m = 0; m < K; ++m) {
-                    auto w = std::make_shared<typename EvalT::Weights>();
-                    if (!w->load(cfg.distill_teachers[m])) {
-                        std::fprintf(stderr, "Error: failed to load distill teacher [%zu] '%s'\n",
-                                     m, cfg.distill_teachers[m].c_str());
-                        rep.saved = false;
-                        return rep;
-                    }
-                    t_weights.push_back(w);
-                    teachers.emplace_back(w, true, false);
-                }
+// Responsibility: Phase 1 P2-HPF hierarchical residual sparse mini-batch AdamW
+// trainer with bounded PairRank / RCR ListCE and optional OLS unit-slope recalibration.
 
-                // 1) Fit 6-band GLS weights on val_cache (pure hard targets)
-                struct GlsAcc {
-                    double   E[6][8][8]{};
-                    uint64_t N_b[6]{};
-                    double   t_mae[8]{};
-                    uint64_t mid_n = 0ULL;
-                };
-                std::vector<GlsAcc> t_gls(static_cast<size_t>(n_threads));
-                trainer_pool->run([&](int tid) {
-                    auto& acc = t_gls[static_cast<size_t>(tid)];
-                    const size_t i0 = (val_cache.size() * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
-                    const size_t i1 = (val_cache.size() * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
-                    double err[8]{};
-                    for (size_t k = i0; k < i1; ++k) {
-                        const auto& vc = val_cache[k];
-                        const Sample32& s = at_merged(val_idx[k]);
-                        const int ply = static_cast<int>(vc.ply);
-                        const int band = std::clamp<int>(ply / 10, 0, 5);
-                        const bool is_mid = (ply < cfg.distill_max_ply);
-                        for (size_t m = 0; m < K; ++m) {
-                            const double pred = static_cast<double>(teachers[m].evaluate_stateless(s.P, s.O, ply).score) / 128.0;
-                            err[m] = pred - vc.target;
-                            if (is_mid) acc.t_mae[m] += std::abs(err[m]);
-                        }
-                        if (is_mid) ++acc.mid_n;
-                        ++acc.N_b[band];
-                        for (size_t a = 0; a < K; ++a) {
-                            for (size_t c = 0; c < K; ++c) {
-                                acc.E[band][a][c] += err[a] * err[c];
-                            }
-                        }
-                    }
-                });
-                GlsAcc gls_tot{};
-                for (int t = 0; t < n_threads; ++t) {
-                    const auto& acc = t_gls[static_cast<size_t>(t)];
-                    gls_tot.mid_n += acc.mid_n;
-                    for (size_t m = 0; m < K; ++m) gls_tot.t_mae[m] += acc.t_mae[m];
-                    for (int b = 0; b < 6; ++b) {
-                        gls_tot.N_b[b] += acc.N_b[b];
-                        for (size_t a = 0; a < K; ++a)
-                            for (size_t c = 0; c < K; ++c)
-                                gls_tot.E[b][a][c] += acc.E[b][a][c];
-                    }
-                }
-                double w_gls[6][8]{};
-                for (int b = 0; b < 6; ++b) {
-                    if (gls_tot.N_b[b] < 64ULL) {
-                        for (size_t m = 0; m < K; ++m) w_gls[b][m] = 1.0 / static_cast<double>(K);
-                        continue;
-                    }
-                    double A[8][8]{}, rhs[8]{};
-                    const double inv_nb = 1.0 / static_cast<double>(gls_tot.N_b[b]);
-                    for (size_t a = 0; a < K; ++a) {
-                        rhs[a] = 1.0;
-                        for (size_t c = 0; c < K; ++c) {
-                            A[a][c] = gls_tot.E[b][a][c] * inv_nb + ((a == c) ? 0.05 : 0.0);
-                        }
-                    }
-                    bool singular = false;
-                    for (size_t col = 0; col < K; ++col) {
-                        size_t piv = col;
-                        double max_v = std::abs(A[col][col]);
-                        for (size_t r = col + 1; r < K; ++r) {
-                            if (std::abs(A[r][col]) > max_v) { max_v = std::abs(A[r][col]); piv = r; }
-                        }
-                        if (max_v < 1e-12) { singular = true; break; }
-                        if (piv != col) {
-                            for (size_t c = col; c < K; ++c) std::swap(A[col][c], A[piv][c]);
-                            std::swap(rhs[col], rhs[piv]);
-                        }
-                        const double diag = A[col][col];
-                        for (size_t r = col + 1; r < K; ++r) {
-                            const double f = A[r][col] / diag;
-                            for (size_t c = col; c < K; ++c) A[r][c] -= f * A[col][c];
-                            rhs[r] -= f * rhs[col];
-                        }
-                    }
-                    double x[8]{};
-                    if (!singular) {
-                        for (int r = static_cast<int>(K) - 1; r >= 0; --r) {
-                            double s_v = rhs[r];
-                            for (size_t c = static_cast<size_t>(r) + 1; c < K; ++c) s_v -= A[r][c] * x[c];
-                            x[r] = s_v / A[r][r];
-                        }
-                    }
-                    double sum_w = 0.0;
-                    for (size_t m = 0; m < K; ++m) {
-                        w_gls[b][m] = (!singular && std::isfinite(x[m])) ? std::max(0.0, x[m]) : 0.0;
-                        sum_w += w_gls[b][m];
-                    }
-                    if (sum_w <= 1e-12) {
-                        for (size_t m = 0; m < K; ++m) w_gls[b][m] = 1.0 / static_cast<double>(K);
-                    } else {
-                        for (size_t m = 0; m < K; ++m) w_gls[b][m] /= sum_w;
-                    }
-                }
-                std::vector<double> t_ens_mae(static_cast<size_t>(n_threads), 0.0);
-                trainer_pool->run([&](int tid) {
-                    double s_abs = 0.0;
-                    const size_t i0 = (val_cache.size() * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
-                    const size_t i1 = (val_cache.size() * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
-                    for (size_t k = i0; k < i1; ++k) {
-                        const auto& vc = val_cache[k];
-                        const int ply = static_cast<int>(vc.ply);
-                        if (ply >= cfg.distill_max_ply) continue;
-                        const Sample32& s = at_merged(val_idx[k]);
-                        const int band = std::clamp<int>(ply / 10, 0, 5);
-                        double mu = 0.0;
-                        for (size_t m = 0; m < K; ++m) {
-                            mu += w_gls[band][m] * (static_cast<double>(teachers[m].evaluate_stateless(s.P, s.O, ply).score) / 128.0);
-                        }
-                        s_abs += std::abs(mu - vc.target);
-                    }
-                    t_ens_mae[static_cast<size_t>(tid)] = s_abs;
-                });
-                double ens_mae_sum = 0.0;
-                for (double v : t_ens_mae) ens_mae_sum += v;
-                const double ens_mae = (gls_tot.mid_n > 0ULL) ? (ens_mae_sum / static_cast<double>(gls_tot.mid_n)) : 0.0;
-                std::printf("DistillGLS: K=%zu val_mid_n=%llu | TeacherMAE=[",
-                            K, static_cast<unsigned long long>(gls_tot.mid_n));
-                for (size_t m = 0; m < K; ++m) {
-                    const double tm = (gls_tot.mid_n > 0ULL) ? (gls_tot.t_mae[m] / static_cast<double>(gls_tot.mid_n)) : 0.0;
-                    std::printf("%s%.4f", (m > 0 ? "," : ""), tm);
-                }
-                std::printf("] -> EnsMAE=%.4f | band_w(bk=2)=[", ens_mae);
-                for (size_t m = 0; m < K; ++m) {
-                    std::printf("%s%.3f", (m > 0 ? "," : ""), w_gls[2][m]);
-                }
-                std::printf("]\n");
-
-                // 2) Populate 4B/pos ensemble cache for ply < distill_max_ply (4T parallel)
-                ens_cache.assign(static_cast<size_t>(total_n), EnsTarget4{});
-                trainer_pool->run([&](int tid) {
-                    const uint64_t g0 = (total_n * static_cast<uint64_t>(tid)) / static_cast<uint64_t>(n_threads);
-                    const uint64_t g1 = (total_n * static_cast<uint64_t>(tid + 1)) / static_cast<uint64_t>(n_threads);
-                    double preds[8]{};
-                    for (uint64_t gidx = g0; gidx < g1; ++gidx) {
-                        const Sample32& s = at_merged(gidx);
-                        if (s.weight_q8 == 0u || (s.P | s.O) == 0ULL ||
-                            static_cast<int>(s.ply) >= cfg.distill_max_ply) {
-                            continue;
-                        }
-                        const int ply = std::clamp<int>(static_cast<int>(s.ply), 0, EvalT::kNumPlies - 1);
-                        const int band = std::clamp<int>(ply / 10, 0, 5);
-                        double mu = 0.0;
-                        for (size_t m = 0; m < K; ++m) {
-                            preds[m] = static_cast<double>(teachers[m].evaluate_stateless(s.P, s.O, ply).score) / 128.0;
-                            mu += w_gls[band][m] * preds[m];
-                        }
-                        double var = 0.0;
-                        for (size_t m = 0; m < K; ++m) {
-                            const double d = preds[m] - mu;
-                            var += w_gls[band][m] * d * d;
-                        }
-                        const double sd = std::sqrt(std::max(0.0, var));
-                        EnsTarget4 et{};
-                        et.mean_q8 = static_cast<int16_t>(std::clamp<long>(std::lround(mu * 256.0), -16384L, 16384L));
-                        et.std_q8  = static_cast<uint16_t>(std::clamp<long>(std::lround(sd * 256.0), 0L, 16384L));
-                        ens_cache[static_cast<size_t>(gidx)] = et;
-                    }
-                });
-                // Teacher Weights & EvalT vectors released immediately here at block exit
-            }
-        }
-
-        auto evaluate_val = [&](bool use_nl, std::vector<double>* per_stage_mae = nullptr) -> P2CoreValReport {
-            P2CoreValReport vr{};
-            struct EvalAcc {
-                double sum_abs = 0.0;
-                double sum_sq  = 0.0;
-                double mid_abs = 0.0;
-                uint64_t mid_n = 0;
-                uint64_t p_ok  = 0;
-                uint64_t p_tot = 0;
-                std::vector<double> st_abs;
-                std::vector<uint64_t> st_n;
-            };
-            std::vector<EvalAcc> t_acc(static_cast<size_t>(n_threads));
-            for (auto& a : t_acc) {
-                a.st_abs.assign(static_cast<size_t>(n_stages), 0.0);
-                a.st_n.assign(static_cast<size_t>(n_stages), 0u);
-            }
-            const size_t vc_n = val_cache.size();
-            const size_t vp_n = val_pair_cache.size();
-            trainer_pool->run([&](int tid) {
-                auto& acc = t_acc[static_cast<size_t>(tid)];
-                const size_t i0 = (vc_n * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
-                const size_t i1 = (vc_n * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
-                for (size_t i = i0; i < i1; ++i) {
-                    const auto& vc = val_cache[i];
-                    const int st_id = static_cast<int>(vc.stage);
-                    float g[kNumGroups];
-                    float pred = forward_hpf_linear(st_id, vc.eff, g, vc.dp, vc.pmask, vc.pot_i, vc.stab_i);
-                    if constexpr (EvalT::kPatternVer >= 3) {
-                        if constexpr (kHasQuadBilinear) {
-                            if (use_nl && stages[static_cast<size_t>(st_id)].qb_enabled) {
-                                pred += forward_qb_fp32(stages[static_cast<size_t>(st_id)], vc.eff,
-                                                        vc.pmask, vc.dp, vc.do_c);
-                            }
-                        }
-                    } else if (use_nl && stages[static_cast<size_t>(st_id)].nl_enabled) {
-                        float a[kNlHidden], sv[kNlHidden];
-                        pred += forward_nl(stages[static_cast<size_t>(st_id)], g, a, sv);
-                    }
-                    const double err = std::abs(static_cast<double>(pred) - vc.target);
-                    acc.sum_abs += err;
-                    acc.sum_sq  += err * err;
-                    acc.st_abs[static_cast<size_t>(st_id)] += err;
-                    acc.st_n[static_cast<size_t>(st_id)]   += 1ULL;
-                    if (vc.ply >= 30u && vc.ply <= 39u) { acc.mid_abs += err; ++acc.mid_n; }
-                }
-                const size_t p0 = (vp_n * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
-                const size_t p1 = (vp_n * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
-                for (size_t i = p0; i < p1; ++i) {
-                    const auto& vp = val_pair_cache[i];
-                    const int st_id = static_cast<int>(vp.stage);
-                    float g1[kNumGroups], g2[kNumGroups];
-                    float p1v = forward_hpf_linear(st_id, vp.e1, g1, vp.dp1, vp.pm1, vp.po1, vp.es1);
-                    float p2v = forward_hpf_linear(st_id, vp.e2, g2, vp.dp2, vp.pm2, vp.po2, vp.es2);
-                    if constexpr (EvalT::kPatternVer >= 3) {
-                        if constexpr (kHasQuadBilinear) {
-                            if (use_nl && stages[static_cast<size_t>(st_id)].qb_enabled) {
-                                p1v += forward_qb_fp32(stages[static_cast<size_t>(st_id)], vp.e1, vp.pm1, vp.dp1, vp.do1);
-                                p2v += forward_qb_fp32(stages[static_cast<size_t>(st_id)], vp.e2, vp.pm2, vp.dp2, vp.do2);
-                            }
-                        }
-                    } else if (use_nl && stages[static_cast<size_t>(st_id)].nl_enabled) {
-                        float a[kNlHidden], sv[kNlHidden];
-                        p1v += forward_nl(stages[static_cast<size_t>(st_id)], g1, a, sv);
-                        p2v += forward_nl(stages[static_cast<size_t>(st_id)], g2, a, sv);
-                    }
-                    const double dv = static_cast<double>(vp.sg1) * p1v - static_cast<double>(vp.sg2) * p2v;
-                    if ((vp.cmp > 0 && dv > 0.0) || (vp.cmp < 0 && dv < 0.0)) ++acc.p_ok;
-                    ++acc.p_tot;
-                }
-            });
-
-            double sum_abs = 0.0, sum_sq = 0.0, mid_abs = 0.0;
-            uint64_t mid_n = 0, p_ok = 0, p_tot = 0;
-            std::vector<double> st_abs(static_cast<size_t>(n_stages), 0.0);
-            std::vector<uint64_t> st_n(static_cast<size_t>(n_stages), 0u);
-            for (int t = 0; t < n_threads; ++t) {
-                const auto& acc = t_acc[static_cast<size_t>(t)];
-                sum_abs += acc.sum_abs;
-                sum_sq  += acc.sum_sq;
-                mid_abs += acc.mid_abs;
-                mid_n   += acc.mid_n;
-                p_ok    += acc.p_ok;
-                p_tot   += acc.p_tot;
-                for (int st = 0; st < n_stages; ++st) {
-                    st_abs[static_cast<size_t>(st)] += acc.st_abs[static_cast<size_t>(st)];
-                    st_n[static_cast<size_t>(st)]   += acc.st_n[static_cast<size_t>(st)];
-                }
-            }
-            vr.count             = val_idx.size();
-            vr.overall_mae_discs = sum_abs / static_cast<double>(vr.count);
-            vr.overall_rmse      = std::sqrt(sum_sq / static_cast<double>(vr.count));
-            vr.mid20_30_mae      = (mid_n > 0) ? (mid_abs / static_cast<double>(mid_n)) : 0.0;
-            vr.pair_acc          = (p_tot > 0) ? (static_cast<double>(p_ok) / static_cast<double>(p_tot)) : 0.0;
-            if (per_stage_mae) {
-                per_stage_mae->assign(static_cast<size_t>(n_stages), 0.0);
-                for (int st = 0; st < n_stages; ++st) {
-                    (*per_stage_mae)[static_cast<size_t>(st)] =
-                        (st_n[static_cast<size_t>(st)] > 0)
-                        ? (st_abs[static_cast<size_t>(st)] / static_cast<double>(st_n[static_cast<size_t>(st)]))
-                        : 0.0;
-                }
-            }
-            return vr;
+    void run_phase1_adamw(TrainCtx& ctx) {
+        auto& cfg = ctx.cfg;
+        auto& rep = ctx.rep;
+        auto& pmap = ctx.pmap;
+        auto& train_idx = ctx.train_idx;
+        auto& recent_idx = ctx.recent_idx;
+        auto& old_idx = ctx.old_idx;
+        auto& val_idx = ctx.val_idx;
+        auto& train_pairs = ctx.train_pairs;
+        auto& val_pairs = ctx.val_pairs;
+        auto& stages = ctx.stages;
+        auto& glob_lvl = ctx.glob_lvl;
+        auto& c6_lvls = ctx.c6_lvls;
+        auto& mid22_lvls = ctx.mid22_lvls;
+        auto& hier_folded = ctx.hier_folded;
+        auto& trainer_pool = ctx.trainer_pool;
+        auto& lifted_hmap = ctx.lifted_hmap;
+        auto& val_cache = ctx.val_cache;
+        auto& val_pair_cache = ctx.val_pair_cache;
+        auto& ens_cache = ctx.ens_cache;
+        auto& built_fm16 = ctx.built_fm16;
+        auto& built_ds = ctx.built_ds;
+        auto& built_ds32 = ctx.built_ds32;
+        (void)rep; (void)val_cache; (void)val_pair_cache; (void)ens_cache;
+        auto& has_built_fm = ctx.has_built_fm;
+        auto& has_built_ds = ctx.has_built_ds;
+        auto& has_built_nl = ctx.has_built_nl;
+        const int n_stages = ctx.n_stages;
+        const bool is_60 = ctx.is_60;
+        const uint32_t P_STATES = ctx.P_STATES;
+        const int n_threads = ctx.n_threads;
+        const uint64_t N1 = ctx.N1;
+        const uint64_t N12 = ctx.N12;
+        const uint64_t N123 = ctx.N123;
+        const uint64_t N1234 = ctx.N1234;
+        const uint64_t N12345 = ctx.N12345;
+        const uint64_t total_n = ctx.total_n;
+        (void)built_fm16; (void)built_ds; (void)built_ds32;
+        (void)has_built_fm; (void)has_built_ds; (void)has_built_nl;
+        (void)recent_idx; (void)old_idx; (void)val_pairs; (void)lifted_hmap;
+        (void)N1; (void)N12; (void)N123; (void)N1234; (void)N12345; (void)total_n;
+        (void)P_STATES; (void)n_stages; (void)is_60; (void)n_threads;
+        auto at_merged = [&](uint64_t gidx) -> const Sample32& { return ctx.at_merged(gidx); };
+        auto ownership_at_merged = [&](uint64_t gidx) noexcept -> Ownership16 { return ctx.ownership_at_merged(gidx); };
+        auto is_extra_idx  = [&](uint64_t gidx) noexcept -> bool { return ctx.is_extra_idx(gidx); };
+        auto is_extra2_idx = [&](uint64_t gidx) noexcept -> bool { return ctx.is_extra2_idx(gidx); };
+        auto is_extra3_idx = [&](uint64_t gidx) noexcept -> bool { return ctx.is_extra3_idx(gidx); };
+        auto is_extra4_idx = [&](uint64_t gidx) noexcept -> bool { return ctx.is_extra4_idx(gidx); };
+        auto is_dag_idx    = [&](uint64_t gidx) noexcept -> bool { return ctx.is_dag_idx(gidx); };
+        auto stage_of      = [&](int ply) noexcept -> int { return ctx.stage_of(ply); };
+        auto mid22_of      = [&](int st_id) noexcept -> int { return ctx.mid22_of(st_id); };
+        auto coarse_of_st  = [&](int st_id) noexcept -> int { return ctx.coarse_of_st(st_id); };
+        auto loss_grad_scalar = [&](int st_id, float pred, float target) noexcept -> float { return ctx.loss_grad_scalar(st_id, pred, target); };
+        auto ds_uses_exact_mob = [&]() noexcept -> bool { return ctx.ds_uses_exact_mob(); };
+        auto eval_built_fm_q3 = [&](int st_id, const uint16_t eff[kNumPatterns], uint8_t dp, uint8_t par_i, uint8_t pot_i, uint8_t est_i, uint8_t my_mob = 0u, uint8_t opp_mob = 0u) noexcept -> int32_t {
+            return ctx.eval_built_fm_q3(st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
         };
-
-        // ---------------------------------------------------------------------
-        // Phase 1: P2-HPF Hierarchical Residual + Sparse Mini-Batch AdamW + PairRank
-        // ---------------------------------------------------------------------
-        constexpr float kBeta1 = 0.90f;
-        constexpr float kBeta2 = 0.999f;
-        constexpr float kEps   = 1.0e-6f;
-
-        static const std::array<float, 256> inv_bc1_lut = []() {
-            std::array<float, 256> a{};
-            a[0] = 1.0f;
-            for (int i = 1; i < 256; ++i) a[static_cast<size_t>(i)] = 1.0f / (1.0f - std::pow(kBeta1, static_cast<float>(i)));
-            return a;
-        }();
-        static const std::array<float, 4096> inv_bc2_lut = []() {
-            std::array<float, 4096> a{};
-            a[0] = 1.0f;
-            for (int i = 1; i < 4096; ++i) a[static_cast<size_t>(i)] = 1.0f / (1.0f - std::pow(kBeta2, static_cast<float>(i)));
-            return a;
-        }();
-
-        auto adamw_update = [&](float& param, float& m, float& v, uint32_t& step_cnt,
-                                float grad, float lr, float wd, float clamp_abs) noexcept {
-            ++step_cnt;
-            m = kBeta1 * m + (1.0f - kBeta1) * grad;
-            v = kBeta2 * v + (1.0f - kBeta2) * grad * grad;
-            const float inv_bc1 = (step_cnt < 256u)  ? inv_bc1_lut[step_cnt]  : 1.0f;
-            const float inv_bc2 = (step_cnt < 4096u) ? inv_bc2_lut[step_cnt] : 1.0f;
-            const float mhat = m * inv_bc1;
-            const float vhat = v * inv_bc2;
-            param = std::clamp(param * (1.0f - lr * wd) - lr * mhat / (std::sqrt(vhat) + kEps), -clamp_abs, clamp_abs);
+        auto forward_hpf_linear = [&](int st_id, const uint16_t eff[kNumPatterns], float g_out[kNumGroups], int disc_p = 0, uint8_t par_idx = 0u, uint8_t pot_idx = 32u, uint8_t stab_idx = 16u) noexcept -> float {
+            return ctx.forward_hpf_linear(st_id, eff, g_out, disc_p, par_idx, pot_idx, stab_idx);
+        };
+        (void)at_merged; (void)ownership_at_merged;
+        (void)is_extra_idx; (void)is_extra2_idx; (void)is_extra3_idx; (void)is_extra4_idx; (void)is_dag_idx;
+        (void)stage_of; (void)mid22_of; (void)coarse_of_st; (void)loss_grad_scalar;
+        (void)ds_uses_exact_mob; (void)eval_built_fm_q3; (void)forward_hpf_linear;
+        const auto& tbl = EvalT::tables();
+        (void)tbl;
+        auto adamw_update = [](float& param, float& m, float& v, uint32_t& step_cnt,
+                               float grad, float lr, float wd, float clamp_abs) noexcept {
+            adamw_update_lut(param, m, v, step_cnt, grad, lr, wd, clamp_abs);
         };
 
         auto build_epoch_order = [&](std::vector<uint64_t>& out_order) {
-            if (cfg.recent_ratio > 0.0f && !recent_idx.empty() && !old_idx.empty()) {
-                std::shuffle(recent_idx.begin(), recent_idx.end(), rng_);
-                std::shuffle(old_idx.begin(), old_idx.end(), rng_);
-                const size_t tot = train_idx.size();
-                const size_t n_rec = std::clamp<size_t>(
-                    static_cast<size_t>(std::llround(static_cast<double>(cfg.recent_ratio) * static_cast<double>(tot))),
-                    1u, tot - 1u);
-                const size_t n_old = tot - n_rec;
-                out_order.resize(tot);
-                for (size_t k = 0; k < n_rec; ++k) out_order[k] = recent_idx[k % recent_idx.size()];
-                for (size_t k = 0; k < n_old; ++k) out_order[n_rec + k] = old_idx[k % old_idx.size()];
-                std::shuffle(out_order.begin(), out_order.end(), rng_);
-            } else {
-                out_order = train_idx;
-                std::shuffle(out_order.begin(), out_order.end(), rng_);
-            }
+            ctx.build_epoch_order(out_order, rng_);
         };
         std::vector<uint64_t> order;
         const size_t step_sz = static_cast<size_t>(std::max(256, cfg.batch_size));
         const size_t batches_per_ep = (train_idx.size() + step_sz - 1u) / step_sz;
-
-        // Shared across Phase 1 (PCG), Phase 1.5 (QAT), Phase 2a (QB/NL), and Export bias correction
-        // E15-A: tail_window applies ONLY to primary ring [0..N1), never extra_ring / extra_ring2
         const uint64_t tail_start = (cfg.tail_window > 0ULL && N1 > cfg.tail_window)
             ? (N1 - cfg.tail_window) : 0ULL;
-
+        (void)tail_start;
         auto filter_and_weight_sample = [&](uint64_t idx, const Sample32& s, double& target_d, double& wt,
                                             double* out_hard_target = nullptr) noexcept -> bool {
-            const bool is_old = (cfg.tail_window > 0ULL && idx < N1 && idx < tail_start);
-            if (is_old && cfg.old_weight <= 0.0f) return false;
-            const bool is_d4_leaf = ((s.flags & S32_IS_LEAF_RESEARCH) != 0u);
-            if (is_d4_leaf && (cfg.skip_d4_leaves || (cfg.use_pcg && cfg.d4_leaf_weight <= 0.0f))) return false;
-
-            wt = compute_p2core_sample_weight_and_target(s, target_d, cfg.continuous_w_fin);
-            const double hard_target = target_d;
-            if (out_hard_target != nullptr) *out_hard_target = hard_target;
-            if (cfg.adamw_close_weight && !cfg.use_pcg &&
-                static_cast<int>(s.ply) < cfg.close_weight_max_ply) {
-                const double ys = hard_target / 15.0;
-                const double fl = std::clamp(static_cast<double>(cfg.close_weight_floor), 0.05, 1.0);
-                wt *= std::max(fl, 1.0 / (1.0 + ys * ys));
-            }
-            if (!ens_cache.empty() && cfg.distill_alpha > 0.0f &&
-                static_cast<int>(s.ply) < cfg.distill_max_ply &&
-                !(cfg.extra4_skip_distill && is_extra4_idx(idx))) {
-                const auto et = ens_cache[static_cast<size_t>(idx)];
-                if (et.std_q8 != 0xFFFFu) {
-                    const double ens_mu = static_cast<double>(et.mean_q8) / 256.0;
-                    const double ens_sd = static_cast<double>(et.std_q8) / 256.0;
-                    double gate = 1.0;
-                    if (cfg.distill_tau_u > 0.0f) {
-                        const double r = ens_sd / static_cast<double>(cfg.distill_tau_u);
-                        gate = std::exp(-0.5 * r * r);
-                    }
-                    const double akd = std::clamp(static_cast<double>(cfg.distill_alpha) * gate, 0.0, 0.95);
-                    target_d = (1.0 - akd) * hard_target + akd * ens_mu;
-                }
-            }
-            if (is_d4_leaf && cfg.use_pcg) {
-                wt *= static_cast<double>(cfg.d4_leaf_weight);
-            }
-            if (is_extra_idx(idx)) {
-                wt *= static_cast<double>(cfg.extra_weight);
-            } else if (is_extra2_idx(idx)) {
-                wt *= static_cast<double>(cfg.extra2_weight);
-            } else if (is_extra3_idx(idx)) {
-                wt *= static_cast<double>(cfg.extra3_weight);
-            } else if (is_extra4_idx(idx)) {
-                wt *= static_cast<double>(cfg.extra4_weight);
-            } else if (is_dag_idx(idx)) {
-                wt *= static_cast<double>(cfg.dag_weight);
-            }
-            if (is_old) {
-                wt *= static_cast<double>(cfg.old_weight);
-            }
-            const int bk = sample_ts_bound_kind(s);
-            if (cfg.use_pcg && (bk == 1 || bk == -1)) return false;
-            if (s.ply >= 42) {
-                wt *= static_cast<double>(cfg.eg_weight_scale);
-            }
-            if (bk != 0) {
-                wt *= static_cast<double>(cfg.treestrap_weight);
-            }
-            return wt > 0.0;
+            return ctx.filter_and_weight_sample(idx, s, target_d, wt, out_hard_target);
         };
 
         struct CompactSample {
@@ -430,7 +110,7 @@
             uint8_t  est[2];
             uint8_t  pad;
         };
-        std::unique_ptr<HierParentMap> lifted_hmap;
+        // Lifted D4-canonical map reused across Phase 1.5 QAT / Phase 2.5 Joint / Export
         std::vector<CompactSample>     lifted_samples;
         std::vector<size_t>            lifted_stage_off;
         std::vector<CompactPair>       lifted_pairs;
@@ -1155,39 +835,7 @@
                 st.bias = static_cast<float>(st.bias * slope + shift);
             }
         }
-        } // end if (cfg.use_pcg) / else (AdamW)
+        }
 
-        std::vector<double> p1_st_mae(static_cast<size_t>(n_stages), 0.0);
-        rep.phase1_val = evaluate_val(false, &p1_st_mae);
-
-        // ---------------------------------------------------------------------
-        // Phase 2-FM (E28, v3 only): 5-type 8-cell + 4-global Folded-FM (k=16 or 8)
-        //   with explicit diagonal subtraction, HL-Gauss 33-bin aux head,
-        //   and exact diagonal folding into FP32 stages BEFORE Phase 1.5 QAT.
-        // ---------------------------------------------------------------------
-        std::unique_ptr<typename EvalT::FoldedFmTable>      built_fm16;
-        std::unique_ptr<typename EvalT::DualScreluTable>    built_ds;
-        std::unique_ptr<typename EvalT::DualScreluTable32>  built_ds32;
-        bool has_built_fm = false;
-        bool has_built_ds = false;
-        bool has_built_nl = false;
-        auto ds_uses_exact_mob = [&]() noexcept -> bool {
-            return (built_ds && built_ds->use_exact_mob != 0u) ||
-                   (built_ds32 && built_ds32->use_exact_mob != 0u);
-        };
-        auto eval_built_fm_q3 = [&](int st_id, const uint16_t eff[kNumPatterns],
-                                    uint8_t dp, uint8_t par_i, uint8_t pot_i, uint8_t est_i,
-                                    uint8_t my_mob = 0u, uint8_t opp_mob = 0u) noexcept -> int32_t {
-            if constexpr (EvalT::kPatternVer >= 3) {
-                if (built_ds32) return EvalT::eval_dual_screlu_q3_from_eff(*built_ds32, st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
-                if (built_ds)   return EvalT::eval_dual_screlu_q3_from_eff(*built_ds,   st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
-                if (built_fm16) return EvalT::eval_folded_fm_q3_from_eff(*built_fm16, st_id, eff, dp, par_i, pot_i, est_i);
-            } else {
-                (void)st_id; (void)eff; (void)dp; (void)par_i; (void)pot_i; (void)est_i; (void)my_mob; (void)opp_mob;
-            }
-            return 0;
-        };
-        if constexpr (EvalT::kPatternVer >= 3) {
-            if (cfg.train_folded_fm && cfg.fm_epochs > 0 && !train_idx.empty()) {
-                std::fprintf(stderr, "Warning: Folded-FM training removed in E53-Prep (inference preserved); skipping Phase 2-FM.\n");
-            } else if (cfg.train_dual_screlu && cfg.fm_epochs > 0 && !train_idx.empty()) {
+        ctx.rep.phase1_val = evaluate_val_ctx(ctx, false, &ctx.p1_st_mae);
+    }

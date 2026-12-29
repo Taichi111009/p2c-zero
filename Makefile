@@ -81,6 +81,7 @@ TRAIN_HDRS := \
 	src/train/selfplay.hpp \
 	src/train/trainer_p2core.hpp \
 	src/train/p2core/config.hpp \
+	src/train/p2core/hier_map.hpp \
 	src/train/p2core/dataset_distill.hpp \
 	src/train/p2core/phase1_adamw.hpp \
 	src/train/p2core/phase2_ds32_a.hpp \
