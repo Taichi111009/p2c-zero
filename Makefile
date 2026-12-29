@@ -63,6 +63,7 @@ SEARCH_HDRS := \
 	src/search/search.hpp \
 	src/search/detail/config_params.hpp \
 	src/search/detail/root_clock_wld.hpp \
+	src/search/detail/root_workers.hpp \
 	src/search/detail/move_order.hpp \
 	src/search/detail/leaf_d1_d3.hpp \
 	src/search/detail/mpc_probe.hpp \
