@@ -70,6 +70,7 @@ SEARCH_HDRS := \
 
 CLI_HDRS := \
 	src/cli/common.hpp \
+	src/cli/cmd_train_mo.hpp \
 	src/cli/cmd_train_data.hpp \
 	src/cli/cmd_eval_bench.hpp
 

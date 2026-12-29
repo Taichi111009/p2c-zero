@@ -1,3 +1,83 @@
+// Responsibility: Evaluation, benchmark, and tuning CLI commands.
+// Contains cmd_arena, cmd_bench_edax, cmd_bench_ffo, cmd_spsa_tune.
+
+inline int cmd_arena(const ArgParser& ap) {
+    ModelKind mk_cand = ModelKind::P2CoreV3;
+    ModelKind mk_base = ModelKind::Null;
+    if (!parse_model_kind(ap.get_str("--cand-model", "cand_b8"), mk_cand)) return 1;
+    if (!parse_model_kind(ap.get_str("--base-model", "null"), mk_base)) return 1;
+
+    const std::string cand_w     = ap.get_str("--cand-weights", "");
+    const std::string base_w     = ap.get_str("--base-weights", "");
+    const std::string xot_p      = ap.get_str("--xot", "data/xot_openings.txt");
+    const std::string mpc_shared = ap.get_str("--mpc-csv", "");
+    const std::string cand_mpc_p = ap.get_str("--cand-mpc-csv", mpc_shared);
+    const std::string base_mpc_p = ap.get_str("--base-mpc-csv", mpc_shared);
+    const std::string pwl_shared = ap.get_str("--pwl-csv", "");
+    const std::string cand_pwl_p = ap.get_str("--cand-pwl-csv", pwl_shared);
+    const std::string base_pwl_p = ap.get_str("--base-pwl-csv", pwl_shared);
+    const std::string fg_shared  = ap.get_str("--fg-csv", "");
+    const std::string cand_fg_p  = ap.get_str("--cand-fg-csv", fg_shared);
+    const std::string base_fg_p  = ap.get_str("--base-fg-csv", fg_shared);
+    const std::string mo_shared      = ap.get_str("--eg-mo", "");
+    const std::string cand_mo_p      = ap.get_str("--cand-eg-mo", mo_shared);
+    const std::string base_mo_p      = ap.get_str("--base-eg-mo", mo_shared);
+    const std::string mid_mo_shared  = ap.get_str("--mid-mo", "");
+    const std::string cand_mid_mo_p  = ap.get_str("--cand-mid-mo", mid_mo_shared);
+    const std::string base_mid_mo_p  = ap.get_str("--base-mid-mo", mid_mo_shared);
+
+    bool mo_ok1 = true, mo_ok2 = true, mid_ok1 = true, mid_ok2 = true;
+    auto cand_mo     = load_eg_mo_file(cand_mo_p, mo_ok1);
+    auto base_mo     = load_eg_mo_file(base_mo_p, mo_ok2);
+    auto cand_mid_mo = load_mid_mo_file(cand_mid_mo_p, mid_ok1);
+    auto base_mid_mo = load_mid_mo_file(base_mid_mo_p, mid_ok2);
+    if (!mo_ok1 || !mo_ok2 || !mid_ok1 || !mid_ok2) return 1;
+
+    auto openings = p2c::arena::load_xot_openings(xot_p);
+    if (openings.empty()) {
+        openings = p2c::arena::generate_xot_openings(300);
+    }
+
+    p2c::search::MpcTable cand_mpc, base_mpc;
+    const p2c::search::MpcTable* cand_mpc_ptr = nullptr;
+    const p2c::search::MpcTable* base_mpc_ptr = nullptr;
+    const double shared_eg_c0 = ap.get_double("--eg-mpc-c0", 0.0);
+    const double cand_eg_c0   = ap.get_double("--cand-eg-mpc-c0", shared_eg_c0);
+    const double base_eg_c0   = ap.get_double("--base-eg-mpc-c0", shared_eg_c0);
+    if (!cand_mpc_p.empty()) {
+        if (!p2c::train::load_calibrated_mpc(cand_mpc_p, cand_mpc)) {
+            std::fprintf(stderr, "Error: failed to load candidate MPC CSV '%s'\n", cand_mpc_p.c_str());
+            return 1;
+        }
+        if (cand_eg_c0 > 0.0) {
+            cand_mpc.override_param_eg_c0(static_cast<float>(cand_eg_c0), 1.0f);
+        }
+        cand_mpc_ptr = &cand_mpc;
+    }
+    if (!base_mpc_p.empty()) {
+        if (!p2c::train::load_calibrated_mpc(base_mpc_p, base_mpc)) {
+            std::fprintf(stderr, "Error: failed to load baseline MPC CSV '%s'\n", base_mpc_p.c_str());
+            return 1;
+        }
+        if (base_eg_c0 > 0.0) {
+            base_mpc.override_param_eg_c0(static_cast<float>(base_eg_c0), 1.0f);
+        }
+        base_mpc_ptr = &base_mpc;
+    }
+
+    const auto scli = parse_common_search_cli(ap, false);
+
+    p2c::arena::ArenaConfig cfg{};
+    cfg.depth               = ap.get_int("--depth", 4);
+    cfg.time_limit_ms       = ap.get_int("--time-ms", 0);
+    cfg.game_time_ms        = ap.get_int("--game-time-ms", 0);
+    cfg.endgame_empties          = scli.endgame_empties;
+    cfg.endgame_mpc_empties      = scli.endgame_mpc_empties;
+    cfg.cand_endgame_mpc_empties = ap.get_int("--cand-endgame-mpc", -1);
+    cfg.base_endgame_mpc_empties = ap.get_int("--base-endgame-mpc", -1);
+    cfg.endgame_mpc_t            = scli.endgame_mpc_t;
+    cfg.endgame_mpc_leaf_exact   = scli.endgame_mpc_leaf_exact;
+    cfg.cand_endgame_wld_empties = ap.get_int("--cand-endgame-wld", scli.endgame_wld_empties);
     cfg.base_endgame_wld_empties = ap.get_int("--base-endgame-wld", scli.endgame_wld_empties);
     cfg.cand_multi_stage_mpc     = scli.multi_stage_mpc || ap.has_flag("--cand-multi-mpc");
     cfg.base_multi_stage_mpc     = scli.multi_stage_mpc || ap.has_flag("--base-multi-mpc");
@@ -670,185 +750,3 @@ inline int cmd_spsa_tune(const ArgParser& ap) {
 }
 
 
-inline int cmd_reanalyze_ring(const ArgParser& ap) {
-    auto parse_csv_paths = [](const std::string& raw, std::vector<std::string>& out, size_t max_items) {
-        size_t pos = 0;
-        while (pos <= raw.size() && out.size() < max_items) {
-            const size_t comma = raw.find(',', pos);
-            const size_t end = (comma == std::string::npos) ? raw.size() : comma;
-            size_t b = pos;
-            while (b < end && (raw[b] == ' ' || raw[b] == '\t' || raw[b] == '\r' || raw[b] == '\n')) ++b;
-            size_t e = end;
-            while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t' || raw[e - 1] == '\r' || raw[e - 1] == '\n')) --e;
-            if (e > b) out.emplace_back(raw.substr(b, e - b));
-            if (comma == std::string::npos) break;
-            pos = comma + 1;
-        }
-    };
-
-    p2c::train::ReanalyzeConfig cfg{};
-    parse_csv_paths(ap.get_str("--src-rings", ""), cfg.src_rings, 16u);
-    cfg.out_ring    = ap.get_str("--out-ring", "");
-    cfg.ref_weights = ap.get_str("--weights", "");
-    parse_csv_paths(ap.get_str("--committee", ""), cfg.committee_weights, 8u);
-
-    if (cfg.src_rings.empty() || cfg.out_ring.empty() || cfg.ref_weights.empty()) {
-        std::fprintf(stderr, "Error: reanalyze-ring requires --src-rings <csv>, --out-ring <path>, and --weights <p2z>\n");
-        return 1;
-    }
-    if (!safe_create_parent_dir(cfg.out_ring)) return 1;
-
-    cfg.ply_min           = std::clamp(ap.get_int("--ply-min", 12), 0, 59);
-    cfg.ply_max           = std::clamp(ap.get_int("--ply-max", 41), cfg.ply_min, 59);
-    cfg.scan_stride       = std::max(1, ap.get_int("--scan-stride", 1));
-    cfg.max_positions     = ap.get_u64("--max-positions", 100000ULL);
-    cfg.search_depth      = std::max(1, ap.get_int("--depth", 12));
-    cfg.num_threads       = std::max(1, ap.get_int("--threads", 4));
-    cfg.tt_mb_per_thread  = static_cast<size_t>(std::max(1, ap.get_int("--tt-mb", 64)));
-    cfg.drift_weight      = static_cast<float>(std::clamp(ap.get_double("--drift-weight", 0.50), 0.0, 5.0));
-    cfg.close_floor       = static_cast<float>(std::clamp(ap.get_double("--close-floor", 0.25), 0.05, 1.0));
-    cfg.gen_id            = static_cast<uint32_t>(std::max(0, ap.get_int("--gen-id", 999)));
-    cfg.weight_q8         = static_cast<uint16_t>(std::clamp(ap.get_int("--weight-q8", 256), 1, 65535));
-    cfg.exclude_val_mod20 = !ap.has_flag("--include-val");
-    cfg.truncate_out      = !ap.has_flag("--append");
-
-    const std::string mpc_p    = ap.get_str("--mpc-csv", "");
-    const std::string mo_p     = ap.get_str("--eg-mo", "");
-    const std::string mid_mo_p = ap.get_str("--mid-mo", "");
-    const std::string params_p = ap.get_str("--params-file", "");
-    const double eg_mpc_c0     = ap.get_double("--eg-mpc-c0", 0.0);
-    const bool use_local_tt    = !ap.has_flag("--no-local-tt");
-
-    bool mo_ok = true, mid_mo_ok = true;
-    cfg.mo_eval     = load_eg_mo_file(mo_p, mo_ok);
-    cfg.mid_mo_eval = load_mid_mo_file(mid_mo_p, mid_mo_ok);
-    if (!mo_ok || !mid_mo_ok) return 1;
-
-    p2c::search::MpcTable mpc;
-    if (!mpc_p.empty()) {
-        if (!p2c::train::load_calibrated_mpc(mpc_p, mpc)) {
-            std::fprintf(stderr, "Error: failed to load --mpc-csv '%s'\n", mpc_p.c_str());
-            return 1;
-        }
-        if (eg_mpc_c0 > 0.0) {
-            mpc.override_param_eg_c0(static_cast<float>(eg_mpc_c0), 1.0f);
-        }
-        cfg.mpc = &mpc;
-    }
-
-    const auto scli = parse_common_search_cli(ap, false, 12);
-    auto& sc = cfg.base_search_cfg;
-    sc.max_depth              = cfg.search_depth;
-    sc.endgame_exact_empties  = scli.endgame_empties;
-    sc.endgame_wld_empties    = scli.endgame_wld_empties;
-    sc.endgame_mpc_empties    = scli.endgame_mpc_empties;
-    sc.endgame_mpc_t          = scli.endgame_mpc_t;
-    sc.endgame_mpc_leaf_exact = scli.endgame_mpc_leaf_exact;
-    sc.num_threads            = 1;
-    sc.mpc_enabled            = (cfg.mpc != nullptr);
-    sc.mpc_t_base             = scli.mpc_t_base;
-    sc.multi_stage_mpc        = scli.multi_stage_mpc;
-    sc.static_mpc             = scli.static_mpc;
-    sc.fast_gate              = scli.fast_gate;
-    sc.fast_gate_mult         = scli.fast_gate_mult;
-    sc.fast_move_order        = scli.fast_move_order;
-    sc.midgame_lmr_v2         = scli.midgame_lmr_v2;
-    sc.endgame_ladder         = scli.endgame_ladder;
-    sc.eg_wld_first           = scli.eg_wld_first;
-    sc.cut_asym_mpc           = scli.cut_asym_mpc;
-    sc.cut_mpc_t_delta        = scli.cut_mpc_t_delta;
-    sc.mid_iir                = scli.mid_iir;
-    sc.iir_min_depth          = scli.iir_min_depth;
-    sc.mid_multicut           = scli.mid_multicut;
-    sc.multicut_m             = scli.multicut_m;
-    sc.multicut_c             = scli.multicut_c;
-    sc.disable_lmr            = scli.disable_lmr;
-    sc.mpc_no_recursive       = scli.mpc_no_recursive;
-    sc.mid_mpc_recursive      = scli.mid_mpc_recursive;
-    sc.d1_skip_moves_empties  = scli.d1_skip_moves_empties;
-    sc.d2_tt_probe            = scli.d2_tt_probe;
-    sc.static_mpc_d2_t_offset = scli.static_mpc_d2_t_offset;
-    sc.mid_mpc_d3             = scli.mid_mpc_d3;
-    sc.mo_1ply_top_k          = scli.mo_1ply_top_k;
-    sc.etc_min_depth          = scli.etc_min_depth;
-    sc.use_local_tt           = use_local_tt;
-    sc.use_corr_hist          = scli.use_corr_hist;
-    sc.corr_hist_scale        = scli.corr_hist_scale;
-    sc.mpc_tt_store           = scli.mpc_tt_store;
-    sc.use_ua_mpc             = scli.use_ua_mpc;
-    sc.ua_mpc_strength        = scli.ua_mpc_strength;
-    if (!params_p.empty()) {
-        if (!p2c::search::load_search_params_file(params_p, sc)) {
-            std::fprintf(stderr, "Error: failed to load --params-file '%s'\n", params_p.c_str());
-            return 1;
-        }
-    }
-
-    const auto rep = p2c::train::run_reanalyze_ring(cfg);
-    if (!rep.ok) return 1;
-    std::printf("ReanalyzeRing: scanned=%llu cands=%llu selected=%llu relabeled=%llu depth=%d T=%d | mean_comm_std=%.3f mean_shift=%.3f | nodes=%llu time=%.2fs (%.1f pos/s)\n",
-                static_cast<unsigned long long>(rep.scanned),
-                static_cast<unsigned long long>(rep.candidates),
-                static_cast<unsigned long long>(rep.selected),
-                static_cast<unsigned long long>(rep.relabeled),
-                cfg.search_depth,
-                cfg.num_threads,
-                rep.mean_comm_std,
-                rep.mean_abs_shift,
-                static_cast<unsigned long long>(rep.total_nodes),
-                rep.elapsed_sec,
-                (rep.elapsed_sec > 1e-6) ? (static_cast<double>(rep.relabeled) / rep.elapsed_sec) : 0.0);
-    return 0;
-}
-
-inline void print_usage() {
-    std::printf(
-        "P2C-Zero (C++17 x ARM64 NEON/SDOT Othello Engine)\n"
-        "Usage: p2c_zero <subcommand> [options]\n\n"
-        "Subcommands:\n"
-        "  selfplay-dcr       Run DCR deep self-play & pair generation into MmapRingBufferV2 (--model eofm_50, --ring-v2, --fast-gate)\n"
-        "  gen-open-dag       Build deduplicated opening DAG ring from self-play/XOT (--ring-v2 / --out, --max-ply)\n"
-        "  train-p2core       3-stage trainer for L2-resident p2core (64-pat linear + L1 NL head + split uint8 sigma) (--ring-v2, --out, --no-nl-head, --no-sigma)\n"
-        "  calibrate-mpc      Calibrate eg_d2 MPC (d=2..16) & endgame MPC (15..30) to CSV (--ring-v2, --pwl-csv, --high-depth-samples, --eg-max, --eg-samples)\n"
-        "  train-eg-mo    Train L2-resident 4-pattern EndgameMoEval (.egmo) from v2 ring buffer (--ring-v2, --out, --steps)\n"
-        "  train-mid-mo   Train 6-stage 2-Q NEON MidMoEval (.midmo) in parallel from v2 ring buffers (--ring-v2, --ring-v2-dag, --out, --epochs)\n"
-        "  arena          Play paired XOT Pentanomial SPRT match (--cand-mpc-csv / --base-mpc-csv, --game-time-ms, --pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc, --fast-gate, --fast-mo, --mid-lmr)\n"
-        "  bench-edax     Play XOT benchmark against Edax 4.6/4.7 (--equal-game-time-ms, --equal-move-time-ms, --game-time-ms, --edax-game-time-ms, --edax-move-time-ms, --pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc, --fast-gate, --fast-mo, --mid-lmr)\n"
-        "  bench-ffo      Evaluate trained model (and optional --exact solve) on FFO #40-59 (--pwl-csv, --endgame-mpc, --endgame-wld, --eg-mo, --multi-mpc, --static-mpc, --fast-gate, --fast-mo, --mid-lmr)\n"
-        "  spsa-tune      Run 4-core in-process SPSA search/TM tuner (--group group1|group2|all, --iters, --pairs, --game-time-ms, --out-final, --out-polyak, --trace-csv)\n"
-        "  reanalyze-ring Offline high-disagreement selection & parallel deep-search relabel (--src-rings, --out-ring, --weights, --committee, --depth, --max-positions)\n"
-    );
-}
-
-} // namespace
-
-int main(int argc, char** argv) {
-    if (argc < 2 || std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0) {
-        print_usage();
-        return (argc < 2) ? 1 : 0;
-    }
-
-    const ArgParser ap{argc, argv};
-    const std::string sub = argv[1];
-    int rc = -1;
-    if      (sub == "selfplay-dcr")          rc = cmd_selfplay_dcr(ap);
-    else if (sub == "gen-open-dag")          rc = cmd_gen_open_dag(ap);
-    else if (sub == "train-p2core")          rc = cmd_train_p2core(ap);
-    else if (sub == "calibrate-mpc")         rc = cmd_calibrate_mpc(ap);
-    else if (sub == "train-eg-mo")           rc = cmd_train_eg_mo(ap);
-    else if (sub == "train-mid-mo")          rc = cmd_train_mid_mo(ap);
-    else if (sub == "arena")                 rc = cmd_arena(ap);
-    else if (sub == "bench-edax")            rc = cmd_bench_edax(ap);
-    else if (sub == "bench-ffo")             rc = cmd_bench_ffo(ap);
-    else if (sub == "spsa-tune")             rc = cmd_spsa_tune(ap);
-    else if (sub == "reanalyze-ring")        rc = cmd_reanalyze_ring(ap);
-
-    if (rc >= 0) {
-        (void)ap.check_unknown_flags();
-        return rc;
-    }
-
-    std::fprintf(stderr, "Unknown subcommand '%s'\n", sub.c_str());
-    print_usage();
-    return 1;
-}
