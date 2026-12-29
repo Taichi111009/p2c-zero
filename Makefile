@@ -138,22 +138,32 @@ $(BUILD_DIR)/bench_eval: tests/bench_eval.cpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 PGO_DIR := $(BUILD_DIR)/pgo_prof
+PGO_FLAGS := -fno-peel-loops -fno-tracer
+PGO_EDAX ?= /home/ubuntu/edax-reversi/bin/lEdax-armv8.2-a
+PGO_W ?= runs/p2core_e50_v31_d18re/p2core_v31a_h32_gen8_d18re_ds.p2z
+PGO_M ?= runs/p2core_e50_v31_d18re/p2core_v31a_h32_gen8_d18re_ds_g6_uampc.csv
+PGO_P ?= runs/p2core_e46_clean_sc15_1200g/v27a_e46_clean_sc15.txt
+PGO_EGMO ?= runs/p2core_e16b/eg_mo_v3_1st.egmo
+PGO_MIDMO ?= runs/p2core_e24b_midmo/mid_mo_v2_gen2.midmo
+PGO_OPEN20 ?= runs/p2core_e46_teamwork/wt_harvest/open20_52e.pos
 
-pgo: src/main.cpp tests/bench_eval.cpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH_HDRS) $(TRAIN_HDRS) $(ARENA_HDRS) | $(BUILD_DIR)
+pgo: src/main.cpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH_HDRS) $(TRAIN_HDRS) $(ARENA_HDRS) $(CLI_HDRS) | $(BUILD_DIR)
 	@rm -rf $(PGO_DIR) && mkdir -p $(PGO_DIR)
-	$(CXX) $(CXXFLAGS) -fprofile-generate=$(PGO_DIR) src/main.cpp -o $(CLI_BIN) $(LDFLAGS) -fprofile-generate=$(PGO_DIR)
-	$(CXX) $(CXXFLAGS) -fprofile-generate=$(PGO_DIR) tests/bench_eval.cpp -o $(BUILD_DIR)/bench_eval $(LDFLAGS) -fprofile-generate=$(PGO_DIR)
-	./$(BUILD_DIR)/bench_eval
-	@if [ -f runs/p2core_e9d/p2core_v3_r70.p2z ] && [ -f runs/p2core_e10b/p2core_v3_r70_mpc_e10b.csv ]; then \
-		./$(CLI_BIN) bench-ffo --model p2core_lin --weights runs/p2core_e9d/p2core_v3_r70.p2z --mpc-csv runs/p2core_e10b/p2core_v3_r70_mpc_e10b.csv --limit 10 --eval-depth 14 --endgame 0 --multi-mpc --mid-mpc-rec --threads 1; \
-		if [ -x /usr/local/bin/edax ] || command -v edax >/dev/null 2>&1; then \
-			./$(CLI_BIN) bench-edax --model p2core_lin --weights runs/p2core_e9d/p2core_v3_r70.p2z --mpc-csv runs/p2core_e10b/p2core_v3_r70_mpc_e10b.csv --eg-mo runs/eofm_phase_e7/eg_mo_v2.egmo --xot data/xot_openings.txt --pairs 2 --equal-game-time-ms 1500 --endgame 18 --endgame-wld 0 --endgame-mpc 26 --multi-mpc --eg-ladder --mid-mpc-rec --edax-restart-per-game --threads 1 || true; \
+	$(CXX) $(CXXFLAGS) -fprofile-generate=$(PGO_DIR) -fprofile-update=atomic src/main.cpp -o $(CLI_BIN) $(LDFLAGS) -fprofile-generate=$(PGO_DIR) -fprofile-update=atomic
+	@if [ -f "$(PGO_W)" ] && [ -f "$(PGO_M)" ] && [ -f "$(PGO_P)" ]; then \
+		COMMON="--model p2core_v3 --weights $(PGO_W) --mpc-csv $(PGO_M) --params-file $(PGO_P) --eg-mo $(PGO_EGMO) --mid-mo $(PGO_MIDMO) --fast-gate --fast-gate-mult 1.52 --mpc-t-base 0.95 --mid-mpc-rec --multi-mpc --cut-asym-mpc --cut-mpc-delta 0.12 --mid-iir --iir-min-depth 6 --ua-mpc --ua-mpc-strength 1.0 --eg-wld-first"; \
+		if [ -x "$(PGO_EDAX)" ]; then \
+			./$(CLI_BIN) bench-edax $$COMMON --xot data/xot_openings.txt --edax-bin "$(PGO_EDAX)" --equal-game-time-ms 3000 --pairs 40 --endgame 18 --endgame-wld 0 --endgame-mpc 28 --eg-ladder --edax-restart-per-game --threads 4 > $(PGO_DIR)/pgo_train_edax40.log 2>&1; \
 		fi; \
+		./$(CLI_BIN) bench-ffo $$COMMON --ffo data/ffo40_59.pos --limit 20 --eval-depth 20 --endgame 0 --tt-mb 64 --threads 1 > /dev/null; \
+		if [ -f "$(PGO_OPEN20)" ]; then \
+			./$(CLI_BIN) bench-ffo $$COMMON --ffo "$(PGO_OPEN20)" --limit 20 --eval-depth 18 --endgame 0 --tt-mb 64 --threads 1 > /dev/null; \
+		fi; \
+		./$(CLI_BIN) bench-ffo $$COMMON --ffo data/ffo40_59.pos --limit 5 --eval-depth 16 --exact --tt-mb 128 --threads 1 > /dev/null; \
 	else \
-		./$(CLI_BIN) bench-ffo --limit 10 --eval-depth 12 --threads 1; \
+		./$(CLI_BIN) bench-ffo --limit 10 --eval-depth 12 --threads 1 > /dev/null; \
 	fi
-	$(CXX) $(CXXFLAGS) -fprofile-use=$(PGO_DIR) -fprofile-correction -Werror=missing-profile src/main.cpp -o $(CLI_BIN) $(LDFLAGS) -fprofile-use=$(PGO_DIR) -fprofile-correction
-	$(CXX) $(CXXFLAGS) -fprofile-use=$(PGO_DIR) -fprofile-correction -Werror=missing-profile tests/bench_eval.cpp -o $(BUILD_DIR)/bench_eval $(LDFLAGS) -fprofile-use=$(PGO_DIR) -fprofile-correction
+	$(CXX) $(CXXFLAGS) -fprofile-use=$(PGO_DIR) -fprofile-correction -Werror=missing-profile $(PGO_FLAGS) src/main.cpp -o $(CLI_BIN) $(LDFLAGS) -fprofile-use=$(PGO_DIR) -fprofile-correction $(PGO_FLAGS)
 
 test: $(TEST_BINS) $(CLI_BIN)
 	./$(BUILD_DIR)/test_core
