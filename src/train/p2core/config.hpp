@@ -173,6 +173,7 @@ struct P2CoreTrainConfig {
     bool     train_dual_screlu     = false;   // Mutually exclusive with train_folded_fm
     bool     ds_exact_mob          = true;    // false (--no-exact-mob): pure Dual-SCReLU (+0.7 ns, 0 get_moves)
     float    ds_lin_mob_max        = 31.5f;   // E53-B: Clamp for DS linear mobility head (0.0 = hidden-only, FastGate-safe)
+    bool     ds_pairwise           = false;   // E53-C: Signed Pairwise[kRank/2] bilinear interaction (0 L2 cost)
     int      ds_rank               = 16;      // Phase E41: Dual-SCReLU hidden rank (16 or 32; default 16 = 0-bit compat)
     bool     ds_l2                 = false;   // Phase E42: Enable L2(16, SCReLU) + Skip head (requires ds_rank == 32)
     bool     ds_pat8               = false;   // Phase E42: Enable 8-type Dual-SCReLU (+T8,T9,T13; requires V3 & ds_rank == 32)

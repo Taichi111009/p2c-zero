@@ -1947,7 +1947,7 @@ int main() {
                         Eval3::PreInvertedState st_d1{};
                         ev.prepare_d1_state(st_d1);
                         int ref_best = -SCORE_INF;
-                        uint8_t ref_sq = MOVE_NONE;
+                        [[maybe_unused]] uint8_t ref_sq = MOVE_NONE;
                         uint64_t m_iter = mv;
                         while (m_iter) {
                             const int s = bb::ctz(m_iter);
@@ -2004,6 +2004,127 @@ int main() {
             std::remove(p_ds32.c_str());
         }
         std::printf("[PASS] Phase E41 Dual-SCReLU H=32 (1,088,320 B, int64_t no-overflow, NEON==Scalar, CanonD4, D4, Lazy-NL, .p2z roundtrip & flag reject)\n");
+    }
+
+    // Phase E53-C: Signed Pairwise[16] + ds32_has_lin_mob (0 & !=0) + d2_lazy(pre_my_moves) bit-exact & .p2z roundtrip
+    {
+        using Eval3 = p2c::eval::P2CoreV3Eval;
+        uint64_t rng = 0xE53C2026CAFEBABEULL;
+        auto nxt = [&]() -> uint64_t {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            return rng;
+        };
+        for (int lin_mob_mode = 0; lin_mob_mode <= 1; ++lin_mob_mode) {
+            auto w = std::make_shared<Eval3::Weights>(60);
+            w->ds_table32.resize(1);
+            auto& ds = w->ds_table32[0];
+            ds.enabled       = 1u;
+            ds.use_exact_mob = 1u;
+            ds.use_pairwise  = 1u;
+            for (int st = 0; st < 60; ++st) {
+                ds.stage_enabled[st] = 1u;
+                auto& sd = ds.stages[st];
+                for (int f = 0; f < 32; ++f) {
+                    // Mix negative/positive and boundary values to stress signed pairwise rounding
+                    sd.bias[f]  = static_cast<int16_t>((f % 4 == 0) ? -1024 : ((f % 4 == 1) ? 1024 : static_cast<int>(nxt() % 1025u) - 512));
+                    sd.w_pos[f] = static_cast<int16_t>(static_cast<int>(nxt() % 4097u) - 2048);
+                    sd.w_neg[f] = static_cast<int16_t>(static_cast<int>(nxt() % 4097u) - 2048);
+                }
+                for (int j = 0; j < 16; ++j) {
+                    sd.w_pair[j] = static_cast<int16_t>((j == 0) ? -4096 : ((j == 1) ? 4096 : static_cast<int>(nxt() % 8193u) - 4096));
+                }
+                if (lin_mob_mode == 1) {
+                    for (int m = 0; m < 32; ++m) {
+                        sd.lin_mymob[m]  = static_cast<int16_t>(static_cast<int>(nxt() % 1025u) - 512);
+                        sd.lin_oppmob[m] = static_cast<int16_t>(static_cast<int>(nxt() % 1025u) - 512);
+                    }
+                    for (int d = 0; d < 65; ++d) {
+                        sd.lin_mob_diff[d] = static_cast<int16_t>(static_cast<int>(nxt() % 1025u) - 512);
+                    }
+                }
+            }
+            for (int ft = 0; ft < Eval3::kFmNumTypes; ++ft) {
+                for (int s = 0; s < Eval3::kFmStatesPerType; ++s) {
+                    for (int f = 0; f < 32; ++f) {
+                        ds.v_pat[ft][s][f] = static_cast<int8_t>(static_cast<int>(nxt() % 129u) - 64);
+                    }
+                }
+            }
+            for (int i = 0; i < 32; ++i) {
+                for (int f = 0; f < 32; ++f) {
+                    ds.v_mymob[i][f]  = static_cast<int8_t>(static_cast<int>(nxt() % 129u) - 64);
+                    ds.v_oppmob[i][f] = static_cast<int8_t>(static_cast<int>(nxt() % 129u) - 64);
+                }
+            }
+            w->symmetrize();
+            const std::string p_pw = "/tmp/p2c_test_e53c_pw.p2z";
+            std::remove(p_pw.c_str());
+            P2C_CHECK(w->save(p_pw));
+            auto w_ld = std::make_shared<Eval3::Weights>();
+            P2C_CHECK(w_ld->load(p_pw));
+            P2C_CHECK(w_ld->ds_table32[0].use_pairwise == 1u);
+            P2C_CHECK(std::memcmp(w->ds_table32.data(), w_ld->ds_table32.data(), sizeof(Eval3::DualScreluTable32)) == 0);
+
+            Eval3 ev(w_ld, true, false);
+            for (int g = 0; g < 6; ++g) {
+                Board b = Board::initial();
+                ev.reset(b.P, b.O);
+                int ply = 0;
+                for (int step = 0; step < 26; ++step) {
+                    const uint64_t mv = bb::get_moves(b.P, b.O);
+                    if (!mv) {
+                        if (!bb::get_moves(b.O, b.P)) break;
+                        b = Board{b.O, b.P};
+                        ev.make_pass();
+                        continue;
+                    }
+                    const int16_t sc_inc  = ev.evaluate(b.P, b.O, ply).score;
+                    const int16_t sc_stat = ev.evaluate_stateless(b.P, b.O, ply).score;
+                    const int16_t sc_ref  = ev.evaluate_scalar_ref(b.P, b.O, ply).score;
+                    P2C_CHECK(sc_inc == sc_ref && sc_stat == sc_ref);
+                    if (step % 4 == 0 && ply + 1 < 60) {
+                        Eval3::PreInvertedState st_d2{};
+                        ev.prepare_d2_state(st_d2);
+                        P2C_CHECK(ev.eval_score_from_d2_state(ply, st_d2, mv) == sc_ref);
+                        P2C_CHECK(ev.eval_score_from_d2_state_lazy(ply, st_d2, sc_ref - 1, sc_ref + 1, 16000, mv) == sc_ref);
+                        Eval3::PreInvertedState st_d1{};
+                        ev.prepare_d1_state(st_d1);
+                        int ref_best = -SCORE_INF;
+                        [[maybe_unused]] uint8_t ref_sq = MOVE_NONE;
+                        uint64_t mi = mv;
+                        while (mi) {
+                            const int s = bb::ctz(mi);
+                            mi &= (mi - 1ULL);
+                            const uint64_t fl = bb::calc_flip(b.P, b.O, s);
+                            const uint64_t cP = b.O ^ fl;
+                            const uint64_t cO = b.P ^ fl ^ (1ULL << s);
+                            if (cP == 0ULL) continue;
+                            const int16_t cr = ev.evaluate_scalar_ref(cP, cO, ply + 1).score;
+                            P2C_CHECK(ev.evaluate_d1_child(st_d1, s, fl, cP, cO, ply + 1, -SCORE_INF, SCORE_INF, 0, false).score == cr);
+                            if (-cr > ref_best) { ref_best = -cr; ref_sq = static_cast<uint8_t>(s); }
+                        }
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                        if (ref_sq != MOVE_NONE) {
+                            uint64_t tiers[1] = {mv};
+                            uint64_t bn = 0; int bb_sc = -SCORE_INF; uint8_t bb_sq = MOVE_NONE;
+                            const int br = ev.eval_d1_nws_batch_v3_pure<false>(
+                                b.P, b.O, st_d1, ply + 1, SCORE_MAX, 0, tiers, 1, bn, bb_sc, bb_sq);
+                            P2C_CHECK(br == 0 && bb_sc == ref_best && bb_sq == ref_sq);
+                        }
+#endif
+                    }
+                    int pick = static_cast<int>(nxt() % static_cast<uint64_t>(bb::popcount(mv)));
+                    uint64_t m2 = mv; int sq = 0;
+                    while (m2) { const int s = bb::ctz(m2); m2 &= (m2 - 1ULL); if (pick-- == 0) { sq = s; break; } }
+                    const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+                    ev.make_move(b.P, b.O, sq, fl);
+                    b = apply_move(b, sq, fl);
+                    ++ply;
+                }
+            }
+            std::remove(p_pw.c_str());
+        }
+        std::printf("[PASS] Phase E53-C Signed Pairwise[16] (mob=1, lin_mob=0/1, neg/boundary NEON==Scalar==d1_batch==d2_lazy, .p2z roundtrip)\n");
     }
 
 

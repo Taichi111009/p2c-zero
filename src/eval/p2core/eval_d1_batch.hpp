@@ -90,6 +90,7 @@
     void refresh_ds_cache() noexcept {
         ds32_pure_ptr_ = nullptr;
         ds32_stage_mask_ = 0ULL;
+        ds32_has_lin_mob_ = false;
         if constexpr (PatternVer == 3 && !CanonD4) {
             active_tbl_ptr_        = &kTables;
             active_stages_ptr_     = weights_ ? weights_->stages.data() : nullptr;
@@ -107,6 +108,17 @@
                     for (int st = 0; st < kMaxStages; ++st) {
                         if (ds32_pure_ptr_->stage_enabled[st] != 0u) {
                             ds32_stage_mask_ |= (1ULL << st);
+                            if (ds32_pure_ptr_->use_exact_mob != 0u && !ds32_has_lin_mob_) {
+                                const auto& sd = ds32_pure_ptr_->stages[st];
+                                bool nz = false;
+                                for (int m = 0; m < kMobStates && !nz; ++m) {
+                                    if (sd.lin_mymob[m] != 0 || sd.lin_oppmob[m] != 0) nz = true;
+                                }
+                                for (int d = 0; d < kMobDiffStates && !nz; ++d) {
+                                    if (sd.lin_mob_diff[d] != 0) nz = true;
+                                }
+                                if (nz) ds32_has_lin_mob_ = true;
+                            }
                         }
                     }
                 }
@@ -548,24 +560,28 @@
         }
 
         const bool use_l2 = false; (void)l2_head; (void)use_l2;
-        int8_t u_q[64];
+        int32_t sc_arr[kRank];
         int64_t dot = 0;
         for (int f = 0; f < kRank; ++f) {
             const int32_t sc   = std::clamp<int32_t>(S[f], -1024, 1024);
+            sc_arr[f] = sc;
             const int16_t sq_q = static_cast<int16_t>(std::min<int32_t>((sc * sc + 16) >> 5, 32767));
             const int32_t w_ef = (sc >= 0) ? static_cast<int32_t>(sd.w_pos[f]) : static_cast<int32_t>(sd.w_neg[f]);
             dot += static_cast<int64_t>(w_ef) * static_cast<int64_t>(sq_q);
-            if constexpr (kRank == 32) {
-                if constexpr (false) { }
+        }
+        if (ds.use_pairwise != 0u) {
+            for (int off = 0; off < kRank; off += 16) {
+                for (int k = 0; k < 8; ++k) {
+                    const int32_t prod = sc_arr[off + k] * sc_arr[off + 8 + k];
+                    const int32_t p16  = prod + 16;
+                    const int32_t q    = (p16 >= 0) ? (p16 >> 5) : -(((-p16) + 31) >> 5);
+                    const int16_t pq   = static_cast<int16_t>(std::clamp<int32_t>(q, -32768, 32767));
+                    dot += static_cast<int64_t>(sd.w_pair[(off >> 1) + k]) * static_cast<int64_t>(pq);
+                }
             }
         }
         int32_t out = asr64_8(dot + 128);
-        if constexpr (kRank == 32) {
-            if constexpr (false) { }
-        } else {
-            (void)u_q;
-            (void)l2_head;
-        }
+        (void)l2_head;
         if (ds.use_exact_mob != 0u) {
             const int mdiff = 32 + static_cast<int>(my_mob) - static_cast<int>(opp_mob);
             out += static_cast<int32_t>(sd.lin_mymob[my_mob])
@@ -862,7 +878,7 @@
             }
             if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
                 uint8_t my_mob = 0u, opp_mob = 0u;
-                if (__builtin_expect(ds32_pure_ptr_->use_exact_mob != 0u, 0)) {
+                if (ds32_pure_ptr_->use_exact_mob != 0u) {
                     const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(cP, cO);
                     my_mob  = mob_idx(my_mv);
                     opp_mob = mob_idx(bb::get_moves(cO, cP));
@@ -871,7 +887,7 @@
                     *ds32_pure_ptr_, st_id,
                     vreinterpretq_u64_u16(v0), vreinterpretq_u64_u16(v1),
                     vreinterpretq_u64_u16(v4), vreinterpretq_u64_u16(v5),
-                    child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                    child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_);
             }
             return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
         } else {
@@ -884,7 +900,7 @@
                       + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
             if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
                 uint8_t my_mob = 0u, opp_mob = 0u;
-                if (__builtin_expect(ds32_pure_ptr_->use_exact_mob != 0u, 0)) {
+                if (ds32_pure_ptr_->use_exact_mob != 0u) {
                     const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(cP, cO);
                     my_mob  = mob_idx(my_mv);
                     opp_mob = mob_idx(bb::get_moves(cO, cP));
@@ -893,7 +909,7 @@
                     *ds32_pure_ptr_, st_id,
                     vreinterpretq_u64_u16(v0), vreinterpretq_u64_u16(v1),
                     vreinterpretq_u64_u16(v4), vreinterpretq_u64_u16(v5),
-                    child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                    child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_);
             }
             return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
         }
@@ -918,6 +934,7 @@
         const bool ds_on = (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL);
         const DualScreluTable32* ds_ptr = ds32_pure_ptr_;
         const bool ds_mob = ds_on && (ds_ptr->use_exact_mob != 0u);
+        const bool ds_lin_mob = ds32_has_lin_mob_;
         const uint8_t st_opp_discs = st.opp_discs;
         const uint8_t st_parity = st.parity;
 
@@ -997,7 +1014,7 @@
                         } else {
                             if (ds_on) {
                                 uint8_t my_mob = 0u, opp_mob = 0u;
-                                if (__builtin_expect(ds_mob, 0)) {
+                                if (ds_mob) {
                                     my_mob  = mob_idx(bb::get_moves(cP, cO));
                                     opp_mob = mob_idx(bb::get_moves(cO, cP));
                                 }
@@ -1005,7 +1022,7 @@
                                     *ds_ptr, st_id,
                                     vreinterpretq_u64_u16(v0), vreinterpretq_u64_u16(v1),
                                     vreinterpretq_u64_u16(v4), vreinterpretq_u64_u16(v5),
-                                    child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                                    child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob, ds_lin_mob);
                             }
                             child_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
                         }
@@ -1019,7 +1036,7 @@
                               + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
                     if (ds_on) {
                         uint8_t my_mob = 0u, opp_mob = 0u;
-                        if (__builtin_expect(ds_mob, 0)) {
+                        if (ds_mob) {
                             my_mob  = mob_idx(bb::get_moves(cP, cO));
                             opp_mob = mob_idx(bb::get_moves(cO, cP));
                         }
@@ -1027,7 +1044,7 @@
                             *ds_ptr, st_id,
                             vreinterpretq_u64_u16(v0), vreinterpretq_u64_u16(v1),
                             vreinterpretq_u64_u16(v4), vreinterpretq_u64_u16(v5),
-                            child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                            child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob, ds_lin_mob);
                     }
                     child_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
                 }

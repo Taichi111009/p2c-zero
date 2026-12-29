@@ -3291,11 +3291,42 @@ int main() {
             }
         }
 
+        // Mode C: Phase E53-C ds_lin_mob_max = 0.0f + ds_pairwise = true -> 1T==4T exact & w_pair active
+        const std::string mpa = "/tmp/p2c_test_e53c_pw_1t.p2z";
+        const std::string mpb = "/tmp/p2c_test_e53c_pw_4t.p2z";
+        std::remove(mpa.c_str()); std::remove(mpb.c_str());
+        tcfg.ds_lin_mob_max = 0.0f;
+        tcfg.ds_pairwise    = true;
+        tcfg.num_threads    = 1;
+        const auto rp_1 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, mpa, tcfg);
+        tcfg.num_threads    = 4;
+        const auto rp_4 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, mpb, tcfg);
+        P2C_CHECK(rp_1.saved && rp_4.saved);
+        P2C_CHECK(read_bytes(mpa) == read_bytes(mpb));
+        P2C_CHECK(rp_1.quant_rms_discs < 0.35);
+        {
+            auto wp = std::make_shared<p2c::eval::P2CoreV3Eval::Weights>();
+            P2C_CHECK(wp->load(mpa));
+            P2C_CHECK(wp->has_dual_screlu32() && wp->ds_table32[0].use_exact_mob == 1u && wp->ds_table32[0].use_pairwise == 1u);
+            const auto& ds = wp->ds_table32[0];
+            bool any_pw_nz = false;
+            for (int st = 0; st < 60; ++st) {
+                for (int m = 0; m < 32; ++m) {
+                    P2C_CHECK(ds.stages[st].lin_mymob[m] == 0 && ds.stages[st].lin_oppmob[m] == 0);
+                }
+                for (int j = 0; j < 16; ++j) {
+                    if (ds.stages[st].w_pair[j] != 0) any_pw_nz = true;
+                }
+            }
+            P2C_CHECK(any_pw_nz);
+        }
+        std::remove(mpa.c_str()); std::remove(mpb.c_str());
+
         ring.close();
         std::remove(rp.c_str()); std::remove(op.c_str());
         std::remove(m0a.c_str()); std::remove(m0b.c_str());
         std::remove(m4a.c_str()); std::remove(m4b.c_str());
-        std::printf("[PASS] Phase E53-B DS32 Exact Mobility (ds_lin_mob_max=0.0 & 0.40, 1T==4T byte-exact)\n");
+        std::printf("[PASS] Phase E53-B/C DS32 Exact Mobility (ds_lin_mob_max=0.0/0.40 & ds_pairwise=1, 1T==4T byte-exact)\n");
     }
 
     std::printf("All test_train CI checks PASSED!\n");

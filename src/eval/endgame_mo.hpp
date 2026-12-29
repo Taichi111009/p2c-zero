@@ -268,7 +268,7 @@ public:
     }
 
     static void compute_indices_v2(uint64_t P, uint64_t O, uint16_t out_idx[kV2PaddedLanes]) noexcept {
-        const auto& tbl = tables_v2();
+        [[maybe_unused]] const auto& tbl = tables_v2();
         alignas(16) uint8_t trit[64];
         board_to_trits(P, O, trit);
         for (int p = 0; p < kV2NumPatterns; ++p) {
@@ -286,7 +286,7 @@ public:
     }
 
     static void compute_offsets_v2(uint64_t P, uint64_t O, uint32_t out_off[kV2NumPatterns]) noexcept {
-        const auto& tbl = tables_v2();
+        [[maybe_unused]] const auto& tbl = tables_v2();
         alignas(16) uint16_t idx[kV2PaddedLanes];
         compute_indices_v2(P, O, idx);
         for (int p = 0; p < kV2NumPatterns; ++p) {
@@ -302,7 +302,7 @@ public:
     // Advance D1State by 1 move (sq, flipped) for 2-ply MO alpha-beta
     static void step_d1_state(const D1State& parent_st, int sq, uint64_t flipped,
                               D1State& child_st) noexcept {
-        const auto& tbl = tables_v2();
+        [[maybe_unused]] const auto& tbl = tables_v2();
 #if defined(__ARM_NEON) || defined(__aarch64__)
         uint16x8_t f0 = vdupq_n_u16(0), f1 = vdupq_n_u16(0), f2 = vdupq_n_u16(0);
         uint64_t f = flipped;
@@ -342,7 +342,7 @@ public:
         if (!is_v2()) {
             return 0;
         }
-        const auto& tbl = tables_v2();
+        [[maybe_unused]] const auto& tbl = tables_v2();
         const int stage = v2_stage(child_empties);
         const int8_t* w = weights_v2.data() + static_cast<size_t>(stage) * static_cast<size_t>(kV2NumStates);
 
@@ -698,7 +698,7 @@ public:
             return evaluate_state_v3(init_state_v3(P, O), empties);
         }
         if (is_v2()) {
-            const auto& tbl = tables_v2();
+            [[maybe_unused]] const auto& tbl = tables_v2();
             const int stage = v2_stage(empties);
             const int8_t* w = weights_v2.data() + static_cast<size_t>(stage) * static_cast<size_t>(kV2NumStates);
 
@@ -761,7 +761,7 @@ public:
             return std::clamp<int32_t>(sum * 16, -SCORE_MAX, SCORE_MAX);
         }
         if (is_v2()) {
-            const auto& tbl = tables_v2();
+            [[maybe_unused]] const auto& tbl = tables_v2();
             const int stage = v2_stage(empties);
             const int8_t* w = weights_v2.data() + static_cast<size_t>(stage) * static_cast<size_t>(kV2NumStates);
             int32_t sum = bias_v2[stage];
@@ -1054,7 +1054,7 @@ public:
 private:
     static void compute_d1_eff_scalar(const D1State& st, int sq, uint64_t flipped,
                                       uint16_t eff_buf[kV2PaddedLanes]) noexcept {
-        const auto& tbl = tables_v2();
+        [[maybe_unused]] const auto& tbl = tables_v2();
         std::memcpy(eff_buf, st.base, sizeof(uint16_t) * kV2PaddedLanes);
         for (int p = 0; p < kV2NumPatterns; ++p) {
             eff_buf[p] = static_cast<uint16_t>(eff_buf[p] + tbl.delta_pow3[static_cast<size_t>(sq)][static_cast<size_t>(p)]);

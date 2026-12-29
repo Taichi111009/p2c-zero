@@ -989,11 +989,6 @@
         lifted_hmap.reset();
 
         // ---------------------------------------------------------------------
-        // Phase 2b: Split uint8_t Heteroscedastic Uncertainty (var) on Val/OOF
-        //           (G x Z2 canonical orbit unified + 80/20 OOF eval split)
-        // ---------------------------------------------------------------------
-        std::vector<std::vector<uint32_t>> var_cnt(static_cast<size_t>(n_stages), std::vector<uint32_t>(kVarStates, 0u));
-        // ---------------------------------------------------------------------
         // Finalize quantized weights (for V3, linear + bias correction + QB are already in qw; write var[] only)
         // ---------------------------------------------------------------------
         uint64_t var_unseen_cnt = 0;

@@ -646,12 +646,16 @@
                     auto validate_ds = [](const auto& ds) noexcept -> bool {
                         using DsT = std::decay_t<decltype(ds)>;
                         if (ds.use_exact_mob > 1u) return false;
+                        if (ds.use_pairwise > 1u) return false;
                         for (int st = 0; st < kMaxStages; ++st) {
                             const auto& sd = ds.stages[st];
                             for (int f = 0; f < DsT::kRank; ++f) {
                                 if (sd.w_pos[f] < -4096 || sd.w_pos[f] > 4096) return false;
                                 if (sd.w_neg[f] < -4096 || sd.w_neg[f] > 4096) return false;
                                 if (sd.bias[f]  < -1024 || sd.bias[f]  > 1024) return false;
+                            }
+                            for (int j = 0; j < DsT::kRank / 2; ++j) {
+                                if (sd.w_pair[j] < -4096 || sd.w_pair[j] > 4096) return false;
                             }
                             for (int m = 0; m < kMobStates; ++m) {
                                 if (sd.lin_mymob[m]  < -32767 || sd.lin_mymob[m]  > 32767) return false;

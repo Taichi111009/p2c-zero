@@ -60,21 +60,23 @@
     }
 
     // Score-only evaluation directly from a prepared d=2 state (zero re-inversion, zero STLF)
-    int16_t eval_score_from_d2_state(int ply, const PreInvertedState& d2_st) const noexcept {
+    int16_t eval_score_from_d2_state(int ply, const PreInvertedState& d2_st,
+                                     uint64_t pre_my_moves = ~0ULL) const noexcept {
 #if defined(__ARM_NEON) || defined(__aarch64__)
         uint16x8_t v[kNumNeonRegs];
         for (int k = 0; k < kNumNeonRegs; ++k) {
             v[k] = vld1q_u16(d2_st.base + k * 8);
         }
-        return eval_score_from_regs(ply, v, d2_st.my_discs, d2_st.opp_discs, d2_st.P, d2_st.O, d2_st.parity);
+        return eval_score_from_regs(ply, v, d2_st.my_discs, d2_st.opp_discs, d2_st.P, d2_st.O, d2_st.parity, pre_my_moves);
 #else
-        return eval_score_from_eff(ply, d2_st.base, d2_st.my_discs, d2_st.opp_discs, d2_st.P, d2_st.O, d2_st.parity);
+        return eval_score_from_eff(ply, d2_st.base, d2_st.my_discs, d2_st.opp_discs, d2_st.P, d2_st.O, d2_st.parity, pre_my_moves);
 #endif
     }
 
     // Phase E35-A: Two-stage Lazy-NL Static-MPC evaluation from prepared d=2 state (NEON == Scalar bit-exact)
     int16_t eval_score_from_d2_state_lazy(int ply, const PreInvertedState& d2_st,
-                                          int cut_lo, int cut_hi, int fg_margin) const noexcept {
+                                          int cut_lo, int cut_hi, int fg_margin,
+                                          uint64_t pre_my_moves = ~0ULL) const noexcept {
         if constexpr (PatternVer == 3 && !CanonD4) {
             if (ds32_pure_ptr_ != nullptr) {
                 const int st_id = stage_idx(ply);
@@ -116,8 +118,9 @@
                 }
                 if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
                     uint8_t my_mob = 0u, opp_mob = 0u;
-                    if (__builtin_expect(ds32_pure_ptr_->use_exact_mob != 0u, 0)) {
-                        my_mob  = mob_idx(bb::get_moves(d2_st.P, d2_st.O));
+                    if (ds32_pure_ptr_->use_exact_mob != 0u) {
+                        const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(d2_st.P, d2_st.O);
+                        my_mob  = mob_idx(my_mv);
                         opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
                     }
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -125,7 +128,7 @@
                         *ds32_pure_ptr_, st_id,
                         vreinterpretq_u64_u16(v0), vreinterpretq_u64_u16(v1),
                         vreinterpretq_u64_u16(v4), vreinterpretq_u64_u16(v5),
-                        d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob);
+                        d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_);
 #else
                     total_q3 += eval_dual_screlu_q3_from_eff(
                         *ds32_pure_ptr_, st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob);
@@ -176,16 +179,36 @@
                     auto run_ds = [&](const auto& ds) noexcept -> int32_t {
                         uint8_t my_mob = 0u, opp_mob = 0u;
                         if (ds.use_exact_mob != 0u) {
-                            my_mob  = mob_idx(bb::get_moves(d2_st.P, d2_st.O));
+                            const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(d2_st.P, d2_st.O);
+                            my_mob  = mob_idx(my_mv);
                             opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
                         }
                         return eval_dual_screlu_q3_from_regs(
                             ds, st_id, v, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob,
                             weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
                     };
-                    total_q3 += weights_->has_dual_screlu32()
-                        ? run_ds((rt_v3_ && !rt_v3_->ds32.empty()) ? rt_v3_->ds32[0] : weights_->ds_table32[0])
-                        : run_ds(weights_->ds_table[0]);
+                    if (weights_->has_dual_screlu32()) {
+                        if (rt_v3_ && !rt_v3_->ds32.empty()) {
+                            const auto& ds = rt_v3_->ds32[0];
+                            if (ds.stage_enabled[st_id] != 0u) {
+                                uint8_t my_mob = 0u, opp_mob = 0u;
+                                if (ds.use_exact_mob != 0u) {
+                                    const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(d2_st.P, d2_st.O);
+                                    my_mob  = mob_idx(my_mv);
+                                    opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
+                                }
+                                total_q3 += eval_ds32_pure_q3_from_regs<true>(
+                                    ds, st_id,
+                                    vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
+                                    vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
+                                    d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_);
+                            }
+                        } else {
+                            total_q3 += run_ds(weights_->ds_table32[0]);
+                        }
+                    } else {
+                        total_q3 += run_ds(weights_->ds_table[0]);
+                    }
                 } else if (use_fm8) {
                     total_q3 += eval_folded_fm_q3_from_regs(
                         weights_->fm_table[0], st_id, v, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx,
@@ -200,7 +223,8 @@
                     auto run_ds = [&](const auto& ds) noexcept -> int32_t {
                         uint8_t my_mob = 0u, opp_mob = 0u;
                         if (ds.use_exact_mob != 0u) {
-                            my_mob  = mob_idx(bb::get_moves(d2_st.P, d2_st.O));
+                            const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(d2_st.P, d2_st.O);
+                            my_mob  = mob_idx(my_mv);
                             opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
                         }
                         return eval_dual_screlu_q3_from_eff(
@@ -208,7 +232,7 @@
                             weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
                     };
                     total_q3 += weights_->has_dual_screlu32()
-                        ? run_ds((rt_v3_ && !rt_v3_->ds32.empty()) ? rt_v3_->ds32[0] : weights_->ds_table32[0])
+                        ? run_ds(weights_->ds_table32[0])
                         : run_ds(weights_->ds_table[0]);
                 } else if (use_fm8) {
                     total_q3 += eval_folded_fm_q3_from_eff(
@@ -224,7 +248,7 @@
             }
         }
         (void)cut_lo; (void)cut_hi; (void)fg_margin;
-        return eval_score_from_d2_state(ply, d2_st);
+        return eval_score_from_d2_state(ply, d2_st, pre_my_moves);
     }
 
     EvalOutput evaluate_with_moves(uint64_t /*P*/, uint64_t /*O*/, int ply,

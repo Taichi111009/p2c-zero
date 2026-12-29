@@ -384,9 +384,9 @@ public:
             int16_t lin_mymob[kMobStates]{};       //  64 B (Q3 scale 1024, [-32767, 32767])
             int16_t lin_oppmob[kMobStates]{};      //  64 B (Q3 scale 1024, [-32767, 32767])
             int16_t lin_mob_diff[kMobDiffStates]{};// 130 B (Q3 scale 1024, [-32767, 32767])
-            static constexpr size_t kRawBytes =
-                6u * static_cast<size_t>(kRank) + 2u * static_cast<size_t>(kMobStates + kMobStates + kMobDiffStates);
-            uint8_t pad[(64u - (kRawBytes % 64u)) % 64u]{};
+            uint8_t pair_align_pad[14]{};          // 14 B -> 16B-aligned offset (368 for H=16, 464 for H=32)
+            int16_t w_pair[kRank / 2]{};           // scale kFmScaleAlpha=1024, [-4096, 4096] (16 B / 32 B)
+            // H=16: 384 B exact (0 B tail); H=32: 496 B -> alignas(64) pads 16 B to 512 B
         };
 
         int8_t  v_pat[kFmNumTypes][kFmStatesPerType][kRank]{};
@@ -400,12 +400,15 @@ public:
         uint8_t stage_enabled[kMaxStages]{};
         uint8_t enabled       = 0u;
         uint8_t use_exact_mob = 1u;                            // 0 = Dual-SCReLU only, skip bb::get_moves!
-        uint8_t pad[2]{};
+        uint8_t use_pairwise  = 0u;                            // E53-C: 1 = Signed Pairwise[kRank/2] enabled (0 = legacy compat)
+        uint8_t pad[1]{};
     };
     using DualScreluTable   = DualScreluTableT<16>;
     using DualScreluTable32 = DualScreluTableT<32>;
     static_assert(sizeof(typename DualScreluTable::StageDs) == 384, "StageDs(H=16) must be 384 bytes");
     static_assert(sizeof(typename DualScreluTable32::StageDs) == 512, "StageDs(H=32) must be 512 bytes");
+    static_assert(offsetof(typename DualScreluTable::StageDs, w_pair) == 368, "StageDs(H=16)::w_pair must be 16B-aligned at 368");
+    static_assert(offsetof(typename DualScreluTable32::StageDs, w_pair) == 464, "StageDs(H=32)::w_pair must be 16B-aligned at 464");
     static_assert(sizeof(DualScreluTable) == 551872 && sizeof(DualScreluTable) % 64 == 0,
                   "DualScreluTable(H=16) must be 551,872 bytes");
     static_assert(sizeof(DualScreluTable32) == 1088320 && sizeof(DualScreluTable32) % 64 == 0,

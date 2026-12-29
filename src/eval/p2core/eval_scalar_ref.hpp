@@ -751,6 +751,7 @@
     const VarStageTable* active_var_stages_ptr_ = nullptr;
     const DualScreluTable32* ds32_pure_ptr_ = nullptr;
     uint64_t ds32_stage_mask_ = 0ULL;
+    bool ds32_has_lin_mob_ = false;
     int  num_stages_  = kDefaultStages;
     bool use_nl_head_ = true;
     bool use_sigma_   = true;

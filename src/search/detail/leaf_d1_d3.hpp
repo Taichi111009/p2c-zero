@@ -496,12 +496,12 @@
                     std::abs(me.a - 1.0f) < 1e-4f && std::abs(me.b) < 1e-4f) {
                     const int fg_margin = ts.fg_margins[static_cast<size_t>(std::min(ply / 10, 5))];
                     static_sc = static_cast<int>(eval.eval_score_from_d2_state_lazy(
-                        ply, d2_st, alpha - s_margin, beta + s_margin, fg_margin));
+                        ply, d2_st, alpha - s_margin, beta + s_margin, fg_margin, moves));
                 } else {
-                    static_sc = static_cast<int>(eval.eval_score_from_d2_state(ply, d2_st));
+                    static_sc = static_cast<int>(eval.eval_score_from_d2_state(ply, d2_st, moves));
                 }
             } else {
-                static_sc = static_cast<int>(eval.eval_score_from_d2_state(ply, d2_st));
+                static_sc = static_cast<int>(eval.eval_score_from_d2_state(ply, d2_st, moves));
             }
             static_sc = apply_corr(static_sc, P, O, ply, empties, prev_sq, cfg, ts);
         } else {

@@ -700,7 +700,8 @@
                                                uint8_t pot_idx,
                                                uint8_t stab_idx,
                                                uint8_t my_mob = 0u,
-                                               uint8_t opp_mob = 0u) noexcept {
+                                               uint8_t opp_mob = 0u,
+                                               bool has_lin_mob = true) noexcept {
         const auto& sd = ds.stages[st];
         const uint16x8_t x0 = vcombine_u16(vget_low_u16(vreinterpretq_u16_u64(q0)),
                                            vget_high_u16(vreinterpretq_u16_u64(q1)));
@@ -776,7 +777,7 @@
                    ds.v_pat[4][static_cast<uint16_t>(i3 >> 48)], d0_lo, d0_hi, d1_lo, d1_hi);
         add_pair32(ds.v_surplus[disc_p], ds.v_parity[pmask],   a0_lo, a0_hi, a1_lo, a1_hi);
         add_pair32(ds.v_potmob[pot_idx], ds.v_estab[stab_idx], b0_lo, b0_hi, b1_lo, b1_hi);
-        if (__builtin_expect(ds.use_exact_mob != 0u, 0)) {
+        if (ds.use_exact_mob != 0u) {
             add_pair32(ds.v_mymob[my_mob], ds.v_oppmob[opp_mob], a0_lo, a0_hi, a1_lo, a1_hi);
         }
         a0_lo = vaddq_s16(a0_lo, c0_lo); a0_hi = vaddq_s16(a0_hi, c0_hi);
@@ -808,6 +809,14 @@
                                       vget_low_s16(w_hi_e), vget_low_s16(sq_hi));
             acc = vmlal_high_s16(acc, w_lo_e, sq_lo);
             acc = vmlal_high_s16(acc, w_hi_e, sq_hi);
+            if (ds.use_pairwise != 0u) {
+                const int16x8_t pq = vqrshrn_high_n_s32(
+                    vqrshrn_n_s32(vmull_s16(vget_low_s16(s_lo), vget_low_s16(s_hi)), 5),
+                    vmull_high_s16(s_lo, s_hi), 5);
+                const int16x8_t w_pr = vld1q_s16(sd.w_pair + (off >> 1));
+                acc = vmlal_s16(acc, vget_low_s16(w_pr), vget_low_s16(pq));
+                acc = vmlal_high_s16(acc, w_pr, pq);
+            }
             return acc;
         };
         const int32x4_t acc0 = half_dot(a0_lo, b0_lo, a0_hi, b0_hi, 0);
@@ -815,7 +824,7 @@
         const int64x2_t sum64 = vpadalq_s32(vpaddlq_s32(acc0), acc1);
         const int64_t dot = vaddvq_s64(sum64);
         int32_t out = asr64_8(dot + 128);
-        if (__builtin_expect(ds.use_exact_mob != 0u, 0)) {
+        if (has_lin_mob && ds.use_exact_mob != 0u) {
             const int mdiff_i = static_cast<int>(my_mob) - static_cast<int>(opp_mob) + 32;
             out += static_cast<int32_t>(sd.lin_mymob[my_mob])
                  + static_cast<int32_t>(sd.lin_oppmob[opp_mob])
@@ -940,9 +949,17 @@
                                       vget_low_s16(w_hi_e), vget_low_s16(sq_hi));
             acc = vmlal_high_s16(acc, w_lo_e, sq_lo);
             acc = vmlal_high_s16(acc, w_hi_e, sq_hi);
+            if (ds.use_pairwise != 0u) {
+                const int16x8_t pq = vqrshrn_high_n_s32(
+                    vqrshrn_n_s32(vmull_s16(vget_low_s16(s_lo), vget_low_s16(s_hi)), 5),
+                    vmull_high_s16(s_lo, s_hi), 5);
+                const int16x8_t w_pr = vld1q_s16(sd.w_pair);
+                acc = vmlal_s16(acc, vget_low_s16(w_pr), vget_low_s16(pq));
+                acc = vmlal_high_s16(acc, w_pr, pq);
+            }
             (void)pat_ext;
             (void)l2_head;
-            out = asr32<8>(vaddvq_s32(acc) + 128);
+            out = asr64_8(vaddvq_s64(vpaddlq_s32(acc)) + 128);
         } else {
             static_assert(kRank == 32, "eval_dual_screlu_q3_from_regs supports Rank 16 or 32");
             int16x8_t a0_lo = vdupq_n_s16(0), a0_hi = vdupq_n_s16(0);
@@ -1008,10 +1025,18 @@
                                           vget_low_s16(w_hi_e), vget_low_s16(sq_hi));
                 acc = vmlal_high_s16(acc, w_lo_e, sq_lo);
                 acc = vmlal_high_s16(acc, w_hi_e, sq_hi);
-                return vaddvq_s32(acc);
+                if (ds.use_pairwise != 0u) {
+                    const int16x8_t pq = vqrshrn_high_n_s32(
+                        vqrshrn_n_s32(vmull_s16(vget_low_s16(s_lo), vget_low_s16(s_hi)), 5),
+                        vmull_high_s16(s_lo, s_hi), 5);
+                    const int16x8_t w_pr = vld1q_s16(sd.w_pair + (off >> 1));
+                    acc = vmlal_s16(acc, vget_low_s16(w_pr), vget_low_s16(pq));
+                    acc = vmlal_high_s16(acc, w_pr, pq);
+                }
+                return vaddvq_s64(vpaddlq_s32(acc));
             };
-            const int64_t dot = static_cast<int64_t>(half_dot(a0_lo, b0_lo, a0_hi, b0_hi, 0,  u0, u2))
-                              + static_cast<int64_t>(half_dot(a1_lo, b1_lo, a1_hi, b1_hi, 16, u1, u3));
+            const int64_t dot = half_dot(a0_lo, b0_lo, a0_hi, b0_hi, 0,  u0, u2)
+                              + half_dot(a1_lo, b1_lo, a1_hi, b1_hi, 16, u1, u3);
             out = asr64_8(dot + 128);
             if constexpr (false) { }
         }
@@ -1097,8 +1122,9 @@
                         __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 48))], 0, 1);
                     };
                     if (weights_->has_dual_screlu32()) {
-                        const auto& ds32 = (rt_v3_ && !rt_v3_->ds32.empty()) ? rt_v3_->ds32[0] : weights_->ds_table32[0];
-                        pref_ds(ds32);
+                        if (!(rt_v3_ && !rt_v3_->ds32.empty())) {
+                            pref_ds(weights_->ds_table32[0]);
+                        }
                     } else {
                         pref_ds(weights_->ds_table[0]);
                     }
@@ -1133,9 +1159,28 @@
                         ds, st_id, v, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob,
                         weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
                 };
-                total_q3 += weights_->has_dual_screlu32()
-                    ? run_ds((rt_v3_ && !rt_v3_->ds32.empty()) ? rt_v3_->ds32[0] : weights_->ds_table32[0])
-                    : run_ds(weights_->ds_table[0]);
+                if (weights_->has_dual_screlu32()) {
+                    if (rt_v3_ && !rt_v3_->ds32.empty()) {
+                        const auto& ds = rt_v3_->ds32[0];
+                        if (ds.stage_enabled[st_id] != 0u) {
+                            uint8_t my_mob = 0u, opp_mob = 0u;
+                            if (ds.use_exact_mob != 0u) {
+                                const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                                my_mob  = mob_idx(my_mv);
+                                opp_mob = mob_idx(bb::get_moves(O, P));
+                            }
+                            total_q3 += eval_ds32_pure_q3_from_regs<true>(
+                                ds, st_id,
+                                vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
+                                vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
+                                disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_);
+                        }
+                    } else {
+                        total_q3 += run_ds(weights_->ds_table32[0]);
+                    }
+                } else {
+                    total_q3 += run_ds(weights_->ds_table[0]);
+                }
             } else if (use_fm8) {
                 total_q3 += eval_folded_fm_q3_from_regs(
                     weights_->fm_table[0], st_id, v, disc_p, pmask, pot_idx, stab_idx,
@@ -1202,7 +1247,7 @@
                           + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
                 if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
                     uint8_t my_mob = 0u, opp_mob = 0u;
-                    if (__builtin_expect(ds32_pure_ptr_->use_exact_mob != 0u, 0)) {
+                    if (ds32_pure_ptr_->use_exact_mob != 0u) {
                         const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
                         my_mob  = mob_idx(my_mv);
                         opp_mob = mob_idx(bb::get_moves(O, P));
@@ -1211,7 +1256,7 @@
                         *ds32_pure_ptr_, st_id,
                         vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
                         vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
-                        disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                        disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_);
                 }
                 return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
             }
@@ -1319,7 +1364,7 @@
                 out_lazy_hit = false;
                 if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
                     uint8_t my_mob = 0u, opp_mob = 0u;
-                    if (__builtin_expect(ds32_pure_ptr_->use_exact_mob != 0u, 0)) {
+                    if (ds32_pure_ptr_->use_exact_mob != 0u) {
                         const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
                         my_mob  = mob_idx(my_mv);
                         opp_mob = mob_idx(bb::get_moves(O, P));
@@ -1328,7 +1373,7 @@
                         *ds32_pure_ptr_, st_id,
                         vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
                         vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
-                        disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                        disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_);
                 }
                 return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
             }

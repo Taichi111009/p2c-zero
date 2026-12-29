@@ -8,11 +8,12 @@
               typename ExtractFn, typename ApplyFn, typename FwdFn, typename BwdFn>
     void run_phase2_ds_joint_impl(
         TrainCtx& ctx,
-        bool use_mob, bool use_l2, bool use_hl, bool use_own,
+        bool use_mob, bool use_lin_mob, bool use_pw, bool use_l2, bool use_hl, bool use_own,
         const std::array<std::vector<uint16_t>, EvalT::kFmNumTypes>& canon8_compact,
         const std::array<uint32_t, EvalT::kFmNumTypes>& c8_off,
         uint32_t row_surplus, uint32_t row_parity, uint32_t row_potmob, uint32_t row_estab,
         uint32_t row_mymob, uint32_t row_oppmob, uint32_t row_wpos, uint32_t row_wneg, uint32_t row_bias,
+        uint32_t row_wpair,
         DsRowsVec& ds_rows, DsMobVec& ds_lin_mob, DsL2Vec& ds_l2,
         float hl_w[33][2 * kRank], float hl_b[33],
         const detail::OwnLocalTable& own_ltbl,
@@ -220,7 +221,7 @@
                             static_cast<size_t>(n_threads),
                             std::vector<std::vector<JointLinGradRec>>(static_cast<size_t>(n_stages)));
                         t_ds_pair_grads.resize(static_cast<size_t>(n_threads));
-                        if (use_mob) t_mob_pair_grads.resize(static_cast<size_t>(n_threads));
+                        if (use_lin_mob) t_mob_pair_grads.resize(static_cast<size_t>(n_threads));
                     }
 
                     struct JLinScratch {
@@ -268,14 +269,14 @@
                                 auto& hg_out = t_hl_grads[static_cast<size_t>(tid)];
                                 dg_out.clear();
                                 hg_out.clear();
-                                if (use_mob) t_mob_grads[static_cast<size_t>(tid)].clear();
+                                if (use_lin_mob) t_mob_grads[static_cast<size_t>(tid)].clear();
                                 if (use_own) t_own_acc[static_cast<size_t>(tid)].clear();
                                 if (use_l2)  t_l2_acc[static_cast<size_t>(tid)].clear();
                                 auto& jg_st = t_jlin_grads[static_cast<size_t>(tid)];
                                 for (int st = 0; st < n_stages; ++st) jg_st[static_cast<size_t>(st)].clear();
                                 if (do_jpair) {
                                     t_ds_pair_grads[static_cast<size_t>(tid)].clear();
-                                    if (use_mob) t_mob_pair_grads[static_cast<size_t>(tid)].clear();
+                                    if (use_lin_mob) t_mob_pair_grads[static_cast<size_t>(tid)].clear();
                                     auto& jpg_st = t_jlin_pair_grads[static_cast<size_t>(tid)];
                                     for (int st = 0; st < n_stages; ++st) jpg_st[static_cast<size_t>(st)].clear();
                                 }
@@ -368,7 +369,7 @@
                                                      has_aux_s ? aux_S : nullptr,
                                                      s_clamped, own_gv_ptr,
                                                      use_l2 ? &t_l2_acc[static_cast<size_t>(tid)] : nullptr);
-                                    if (use_mob) {
+                                    if (use_lin_mob) {
                                         auto& mg_out = t_mob_grads[static_cast<size_t>(tid)];
                                         const uint8_t st8 = static_cast<uint8_t>(st_id);
                                         const uint8_t md_u = static_cast<uint8_t>(64 + 32 + static_cast<int>(mm) - static_cast<int>(om));
@@ -515,7 +516,7 @@
                                             }
                                         }
 
-                                        if (use_mob) {
+                                        if (use_lin_mob) {
                                             auto& mpg_out = t_mob_pair_grads[static_cast<size_t>(tid)];
                                             const uint8_t st8 = static_cast<uint8_t>(st_id);
                                             const uint8_t md1 = static_cast<uint8_t>(64 + 32 + static_cast<int>(mm1) - static_cast<int>(om1));
@@ -549,7 +550,7 @@
 
                             apply_ds_updates(lr_fm, bn,
                                              (n_pr > 0u) ? &t_ds_pair_grads : nullptr,
-                                             (n_pr > 0u && use_mob) ? &t_mob_pair_grads : nullptr);
+                                             (n_pr > 0u && use_lin_mob) ? &t_mob_pair_grads : nullptr);
 
                             trainer_pool->run([&](int tid) {
                                 auto& sc = j_scratch[static_cast<size_t>(tid)];
@@ -741,7 +742,12 @@
                             ds_rows[row_wneg + static_cast<uint32_t>(st)].w[f] = 0.0f;
                             ds_rows[row_bias + static_cast<uint32_t>(st)].w[f] = 0.0f;
                         }
-                        if (use_mob) {
+                        if (use_pw) {
+                            for (int j = 0; j < kRank / 2; ++j) {
+                                ds_rows[row_wpair + static_cast<uint32_t>(st)].w[j] = 0.0f;
+                            }
+                        }
+                        if (use_lin_mob) {
                             std::fill(std::begin(ds_lin_mob[static_cast<size_t>(st)].w),
                                       std::end(ds_lin_mob[static_cast<size_t>(st)].w), 0.0f);
                         }
@@ -824,9 +830,9 @@
 
 
             export_dual_screlu_table<kRank>(
-                ctx, use_mob, canon8_compact, c8_off,
+                ctx, use_mob, use_lin_mob, use_pw, canon8_compact, c8_off,
                 row_surplus, row_parity, row_potmob, row_estab,
-                row_mymob, row_oppmob, row_wpos, row_wneg, row_bias,
+                row_mymob, row_oppmob, row_wpos, row_wneg, row_bias, row_wpair,
                 st_en, en_cnt, ds_rows, ds_lin_mob);
         }
     }

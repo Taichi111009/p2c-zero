@@ -4,11 +4,12 @@
     template <int kRank, typename DsRowsVec, typename DsMobVec>
     void export_dual_screlu_table(
         TrainCtx& ctx,
-        bool use_mob,
+        bool use_mob, bool use_lin_mob, bool use_pw,
         const std::array<std::vector<uint16_t>, EvalT::kFmNumTypes>& canon8_compact,
         const std::array<uint32_t, EvalT::kFmNumTypes>& c8_off,
         uint32_t row_surplus, uint32_t row_parity, uint32_t row_potmob, uint32_t row_estab,
         uint32_t row_mymob, uint32_t row_oppmob, uint32_t row_wpos, uint32_t row_wneg, uint32_t row_bias,
+        uint32_t row_wpair,
         const std::vector<uint8_t>& st_en,
         int en_cnt,
         DsRowsVec& ds_rows,
@@ -23,6 +24,7 @@
         auto& ds = *ds_ptr;
         ds.enabled       = 1u;
         ds.use_exact_mob = use_mob ? 1u : 0u;
+        ds.use_pairwise  = use_pw ? 1u : 0u;
         for (int st = 0; st < n_stages; ++st) ds.stage_enabled[st] = st_en[static_cast<size_t>(st)];
 
         auto q_v = [](float x) noexcept -> int8_t {
@@ -68,7 +70,14 @@
                     std::lround(static_cast<double>(ds_rows[row_bias + static_cast<uint32_t>(st)].w[f]) * EvalT::kFmScaleV),
                     -1024L, 1024L));
             }
-            if (use_mob) {
+            if (use_pw) {
+                for (int j = 0; j < kRank / 2; ++j) {
+                    sd.w_pair[j] = static_cast<int16_t>(std::clamp<long>(
+                        std::lround(static_cast<double>(ds_rows[row_wpair + static_cast<uint32_t>(st)].w[j]) * EvalT::kFmScaleAlpha),
+                        -4096L, 4096L));
+                }
+            }
+            if (use_lin_mob) {
                 const auto& ms = ds_lin_mob[static_cast<size_t>(st)];
                 auto q_mob = [](float x) noexcept -> int16_t {
                     return static_cast<int16_t>(std::clamp<long>(
@@ -151,6 +160,9 @@
         (void)stage_of; (void)coarse_of_st; (void)loss_grad_scalar;
         (void)ds_uses_exact_mob; (void)eval_built_fm_q3; (void)forward_hpf_linear;
                 const bool use_mob     = cfg.ds_exact_mob;
+                const float mob_lim    = std::clamp(cfg.ds_lin_mob_max, 0.0f, 31.5f);
+                const bool use_lin_mob = use_mob && (mob_lim > 0.0f);
+                const bool use_pw      = cfg.ds_pairwise;
                 const bool use_pat8    = (EvalT::kPatternVer == 3 && kRank == 32 && cfg.ds_pat8);
                 const bool use_l2      = (kRank == 32 && cfg.ds_l2);
                 const int  n_pat_rows  = use_pat8 ? 28 : 16;
@@ -203,7 +215,8 @@
                 const uint32_t row_wpos    = row_oppmob  + (use_mob ? static_cast<uint32_t>(EvalT::kMobStates) : 0u);
                 const uint32_t row_wneg    = row_wpos    + static_cast<uint32_t>(n_stages);
                 const uint32_t row_bias    = row_wneg    + static_cast<uint32_t>(n_stages);
-                const uint32_t total_rows  = row_bias    + static_cast<uint32_t>(n_stages);
+                const uint32_t row_wpair   = row_bias    + static_cast<uint32_t>(n_stages);
+                const uint32_t total_rows  = row_wpair   + (use_pw ? static_cast<uint32_t>(n_stages) : 0u);
 
                 struct alignas(64) DsRow {
                     float    w[kRank]{};
@@ -239,7 +252,7 @@
                     uint32_t step[129]{};
                 };
                 std::vector<DsLinMobStage> ds_lin_mob;
-                if (use_mob) ds_lin_mob.resize(static_cast<size_t>(n_stages));
+                if (use_lin_mob) ds_lin_mob.resize(static_cast<size_t>(n_stages));
 
                 struct DsL2Stage {
                     float    w1[16][64]{};
@@ -400,7 +413,7 @@
                 std::vector<std::vector<DsRowGrad>>    t_ds_grads(static_cast<size_t>(n_threads));
                 std::vector<std::vector<DsHlGrad>>     t_hl_grads(static_cast<size_t>(n_threads));
                 std::vector<std::vector<DsMobGradRec>> t_mob_grads;
-                if (use_mob) t_mob_grads.resize(static_cast<size_t>(n_threads));
+                if (use_lin_mob) t_mob_grads.resize(static_cast<size_t>(n_threads));
 
                 std::vector<uint32_t> ds_stamps(total_rows, 0u);
                 std::vector<double>   ds_acc(static_cast<size_t>(total_rows) * kRank, 0.0);
@@ -408,10 +421,10 @@
                 ds_touched.reserve(8192u);
                 uint32_t ds_gen = 0u;
 
-                std::vector<uint32_t> mob_stamps(use_mob ? static_cast<size_t>(n_stages) * 129u : 0u, 0u);
-                std::vector<double>   mob_acc(use_mob ? static_cast<size_t>(n_stages) * 129u : 0u, 0.0);
+                std::vector<uint32_t> mob_stamps(use_lin_mob ? static_cast<size_t>(n_stages) * 129u : 0u, 0u);
+                std::vector<double>   mob_acc(use_lin_mob ? static_cast<size_t>(n_stages) * 129u : 0u, 0.0);
                 std::vector<uint32_t> mob_touched;
-                if (use_mob) mob_touched.reserve(1024u);
+                if (use_lin_mob) mob_touched.reserve(1024u);
                 uint32_t mob_gen = 0u;
 
                 const size_t step_sz = static_cast<size_t>(std::max(256, cfg.batch_size));
@@ -484,12 +497,13 @@
                         const float bc2_f = (rw.step < 4096u)
                             ? ds_bc2_lut[rw.step]
                             : static_cast<float>(1.0 / (1.0 - std::pow(0.999, static_cast<double>(rw.step))));
-                        const bool is_bias = (r >= row_bias);
-                        const bool is_wout = (r >= row_wpos && r < row_bias);
+                        const bool is_bias = (r >= row_bias && r < row_wpair);
+                        const bool is_wout = (r >= row_wpos && r < row_bias) || (r >= row_wpair);
                         const float wd     = is_bias ? 0.0f : cfg.fm_l2_reg;
                         const float lim    = is_bias ? 16.0f : (is_wout ? 4.0f : 1.984f);
                         const double* gsrc = ds_acc.data() + static_cast<size_t>(r) * kRank;
-                        for (int f = 0; f < kRank; ++f) {
+                        const int f_lim    = (r >= row_wpair) ? (kRank / 2) : kRank;
+                        for (int f = 0; f < f_lim; ++f) {
                             const float g = static_cast<float>(gsrc[f]) * inv_bn;
                             rw.m[f] = 0.9f * rw.m[f] + 0.1f * g;
                             rw.v[f] = 0.999f * rw.v[f] + 0.001f * g * g;
@@ -500,8 +514,7 @@
                         }
                     }
 
-                    const float mob_lim = std::clamp(cfg.ds_lin_mob_max, 0.0f, 31.5f);
-                    if (use_mob && mob_lim > 0.0f) {
+                    if (use_lin_mob) {
                         if (++mob_gen == 0u) {
                             std::fill(mob_stamps.begin(), mob_stamps.end(), 0u);
                             mob_gen = 1u;
@@ -708,6 +721,16 @@
                         acc += ds_rows[r_wp].w[f] * (p * p) + ds_rows[r_wn].w[f] * (n * n);
                     }
                     float out = 0.5f * acc;
+                    if (use_pw) {
+                        const float* wp_row = ds_rows[row_wpair + static_cast<uint32_t>(st_id)].w;
+                        float pw_acc = 0.0f;
+                        for (int off = 0; off < kRank; off += 16) {
+                            for (int k = 0; k < 8; ++k) {
+                                pw_acc += wp_row[(off >> 1) + k] * (s_clamped[off + k] * s_clamped[off + 8 + k]);
+                            }
+                        }
+                        out += 0.5f * pw_acc;
+                    }
                     if constexpr (kRank == 32) {
                         if (use_l2) {
                             const auto& l2s = ds_l2[static_cast<size_t>(st_id)];
@@ -729,7 +752,7 @@
                             out += out_l2;
                         }
                     }
-                    if (use_mob) {
+                    if (use_lin_mob) {
                         const auto& ms = ds_lin_mob[static_cast<size_t>(st_id)];
                         const int mdiff = 32 + static_cast<int>(my_mob) - static_cast<int>(opp_mob);
                         out += ms.w[my_mob] + ms.w[32 + opp_mob] + ms.w[64 + mdiff];
@@ -750,6 +773,28 @@
                     detail::eval_dual_screlu_loss_and_grads<kRank>(
                         S, ds_rows[r_wp].w, ds_rows[r_wn].w, g_val, aux_S_ptr,
                         ds_tmp, s_clamped, g_wp, g_wn, g_S);
+                    if (use_pw) {
+                        const uint32_t r_wpr = row_wpair + static_cast<uint32_t>(st_id);
+                        const float* wp_row = ds_rows[r_wpr].w;
+                        DsRowGrad gwpr{};
+                        gwpr.row = r_wpr;
+                        for (int f = 0; f < kRank; ++f) gwpr.g[f] = 0.0f;
+                        const float half_gv = 0.5f * g_val;
+                        for (int off = 0; off < kRank; off += 16) {
+                            for (int k = 0; k < 8; ++k) {
+                                const int ia = off + k;
+                                const int ib = off + 8 + k;
+                                const int j  = (off >> 1) + k;
+                                const float sa = s_clamped[ia];
+                                const float sb = s_clamped[ib];
+                                gwpr.g[j] = half_gv * (sa * sb);
+                                const float wj = wp_row[j];
+                                if (S[ia] > -16.0f && S[ia] < 16.0f) g_S[ia] += half_gv * wj * sb;
+                                if (S[ib] > -16.0f && S[ib] < 16.0f) g_S[ib] += half_gv * wj * sa;
+                            }
+                        }
+                        dg_out.push_back(gwpr);
+                    }
                     if constexpr (kRank == 32) {
                         if (use_l2 && l2_acc != nullptr) {
                             const auto& l2s = ds_l2[static_cast<size_t>(st_id)];
@@ -810,7 +855,7 @@
                             auto& hg_out = t_hl_grads[static_cast<size_t>(tid)];
                             dg_out.clear();
                             hg_out.clear();
-                            if (use_mob) t_mob_grads[static_cast<size_t>(tid)].clear();
+                            if (use_lin_mob) t_mob_grads[static_cast<size_t>(tid)].clear();
                             if (use_own) t_own_acc[static_cast<size_t>(tid)].clear();
                             if (use_l2)  t_l2_acc[static_cast<size_t>(tid)].clear();
                             const size_t s0 = b0 + (bn * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
@@ -902,7 +947,7 @@
                                                  has_aux_s ? aux_S : nullptr,
                                                  s_clamped, own_gv_ptr,
                                                  use_l2 ? &t_l2_acc[static_cast<size_t>(tid)] : nullptr);
-                                if (use_mob) {
+                                if (use_lin_mob) {
                                     auto& mg_out = t_mob_grads[static_cast<size_t>(tid)];
                                     const uint8_t st8 = static_cast<uint8_t>(st_id);
                                     const uint8_t md_u = static_cast<uint8_t>(64 + 32 + static_cast<int>(mm) - static_cast<int>(om));
@@ -918,10 +963,10 @@
                 }
 
             run_phase2_ds_joint_impl<kRank>(
-                ctx, use_mob, use_l2, use_hl, use_own,
+                ctx, use_mob, use_lin_mob, use_pw, use_l2, use_hl, use_own,
                 canon8_compact, c8_off,
                 row_surplus, row_parity, row_potmob, row_estab,
-                row_mymob, row_oppmob, row_wpos, row_wneg, row_bias,
+                row_mymob, row_oppmob, row_wpos, row_wneg, row_bias, row_wpair,
                 ds_rows, ds_lin_mob, ds_l2,
                 hl_w, hl_b, own_ltbl, own_gw, own_gb, own_lw, own_lb, t_own_acc,
                 t_ds_grads, t_hl_grads, t_mob_grads, t_l2_acc,
