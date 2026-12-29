@@ -67,6 +67,12 @@ TRAIN_HDRS := \
 	src/train/open_dag.hpp \
 	src/train/selfplay.hpp \
 	src/train/trainer_p2core.hpp \
+	src/train/p2core/config.hpp \
+	src/train/p2core/dataset_distill.hpp \
+	src/train/p2core/phase1_adamw.hpp \
+	src/train/p2core/phase2_ds32_a.hpp \
+	src/train/p2core/phase2_ds32_b.hpp \
+	src/train/p2core/phase3_qat_export.hpp \
 	src/train/reanalyze.hpp \
 	src/train/mpc_calibrator.hpp
 
