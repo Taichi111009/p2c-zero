@@ -60,7 +60,18 @@ SEARCH_HDRS := \
 	src/search/stability.hpp \
 	src/search/mpc.hpp \
 	src/search/endgame.hpp \
-	src/search/search.hpp
+	src/search/search.hpp \
+	src/search/detail/config_params.hpp \
+	src/search/detail/root_clock_wld.hpp \
+	src/search/detail/move_order.hpp \
+	src/search/detail/leaf_d1_d3.hpp \
+	src/search/detail/mpc_probe.hpp \
+	src/search/detail/pvs_core.hpp
+
+CLI_HDRS := \
+	src/cli/common.hpp \
+	src/cli/cmd_train_data.hpp \
+	src/cli/cmd_eval_bench.hpp
 
 TRAIN_HDRS := \
 	src/train/ring_buffer.hpp \
@@ -117,7 +128,7 @@ $(BUILD_DIR)/test_train: tests/test_train.cpp tests/test_common.hpp $(CORE_HDRS)
 $(BUILD_DIR)/test_arena: tests/test_arena.cpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH_HDRS) $(TRAIN_HDRS) $(ARENA_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
-$(CLI_BIN): src/main.cpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH_HDRS) $(TRAIN_HDRS) $(ARENA_HDRS) | $(BUILD_DIR)
+$(CLI_BIN): src/main.cpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH_HDRS) $(TRAIN_HDRS) $(ARENA_HDRS) $(CLI_HDRS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 $(BUILD_DIR)/bench_bitboard: tests/bench_bitboard.cpp $(CORE_HDRS) | $(BUILD_DIR)
