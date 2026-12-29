@@ -698,7 +698,9 @@
                                                uint8_t disc_p,
                                                uint8_t pmask,
                                                uint8_t pot_idx,
-                                               uint8_t stab_idx) noexcept {
+                                               uint8_t stab_idx,
+                                               uint8_t my_mob = 0u,
+                                               uint8_t opp_mob = 0u) noexcept {
         const auto& sd = ds.stages[st];
         const uint16x8_t x0 = vcombine_u16(vget_low_u16(vreinterpretq_u16_u64(q0)),
                                            vget_high_u16(vreinterpretq_u16_u64(q1)));
@@ -774,6 +776,9 @@
                    ds.v_pat[4][static_cast<uint16_t>(i3 >> 48)], d0_lo, d0_hi, d1_lo, d1_hi);
         add_pair32(ds.v_surplus[disc_p], ds.v_parity[pmask],   a0_lo, a0_hi, a1_lo, a1_hi);
         add_pair32(ds.v_potmob[pot_idx], ds.v_estab[stab_idx], b0_lo, b0_hi, b1_lo, b1_hi);
+        if (__builtin_expect(ds.use_exact_mob != 0u, 0)) {
+            add_pair32(ds.v_mymob[my_mob], ds.v_oppmob[opp_mob], a0_lo, a0_hi, a1_lo, a1_hi);
+        }
         a0_lo = vaddq_s16(a0_lo, c0_lo); a0_hi = vaddq_s16(a0_hi, c0_hi);
         a1_lo = vaddq_s16(a1_lo, c1_lo); a1_hi = vaddq_s16(a1_hi, c1_hi);
         b0_lo = vaddq_s16(b0_lo, d0_lo); b0_hi = vaddq_s16(b0_hi, d0_hi);
@@ -809,7 +814,14 @@
         const int32x4_t acc1 = half_dot(a1_lo, b1_lo, a1_hi, b1_hi, 16);
         const int64x2_t sum64 = vpadalq_s32(vpaddlq_s32(acc0), acc1);
         const int64_t dot = vaddvq_s64(sum64);
-        return asr64_8(dot + 128);
+        int32_t out = asr64_8(dot + 128);
+        if (__builtin_expect(ds.use_exact_mob != 0u, 0)) {
+            const int mdiff_i = static_cast<int>(my_mob) - static_cast<int>(opp_mob) + 32;
+            out += static_cast<int32_t>(sd.lin_mymob[my_mob])
+                 + static_cast<int32_t>(sd.lin_oppmob[opp_mob])
+                 + static_cast<int32_t>(sd.lin_mob_diff[mdiff_i]);
+        }
+        return out;
     }
 
     template <typename DsTable, typename PatExtT = void, typename L2HeadT = void>
@@ -1189,11 +1201,17 @@
                           + static_cast<int32_t>(meta.potmob_diff[pot_idx])
                           + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
                 if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
+                    uint8_t my_mob = 0u, opp_mob = 0u;
+                    if (__builtin_expect(ds32_pure_ptr_->use_exact_mob != 0u, 0)) {
+                        const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                        my_mob  = mob_idx(my_mv);
+                        opp_mob = mob_idx(bb::get_moves(O, P));
+                    }
                     total_q3 += eval_ds32_pure_q3_from_regs<true>(
                         *ds32_pure_ptr_, st_id,
                         vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
                         vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
-                        disc_p, pmask, pot_idx, stab_idx);
+                        disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
                 }
                 return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
             }
@@ -1300,11 +1318,17 @@
                 }
                 out_lazy_hit = false;
                 if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
+                    uint8_t my_mob = 0u, opp_mob = 0u;
+                    if (__builtin_expect(ds32_pure_ptr_->use_exact_mob != 0u, 0)) {
+                        const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                        my_mob  = mob_idx(my_mv);
+                        opp_mob = mob_idx(bb::get_moves(O, P));
+                    }
                     total_q3 += eval_ds32_pure_q3_from_regs<true>(
                         *ds32_pure_ptr_, st_id,
                         vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
                         vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
-                        disc_p, pmask, pot_idx, stab_idx);
+                        disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
                 }
                 return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
             }

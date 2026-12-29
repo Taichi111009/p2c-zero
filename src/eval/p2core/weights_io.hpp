@@ -44,7 +44,7 @@
                 std::lock_guard<std::mutex> lk(rt_v3_mutex());
                 if (rt_v3_cache_) return rt_v3_cache_;
                 if (!has_dual_screlu32() || ds_pat_ext_ptr() != nullptr ||
-                    ds_l2_ptr() != nullptr || ds_table32[0].use_exact_mob != 0u) {
+                    ds_l2_ptr() != nullptr) {
                     return nullptr;
                 }
                 const PatternTables& orig_tbl = kTables;

@@ -1938,6 +1938,53 @@ int main() {
                     const int16_t sc_far = ev.evaluate_lazy(b.P, b.O, ply, sc_lin + 4000, sc_lin + 4001, 200, far_hit).score;
                     P2C_CHECK(far_hit && std::abs(sc_far) <= SCORE_MAX);
 
+                    // Phase E53-B: verify 1-Bank DS32 fastpath (both mob=0 and mob=1)
+                    // on d1_child, d1_nws_batch, and d2_state_lazy vs evaluate_scalar_ref
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                    P2C_CHECK(ev.has_v3_pure_ds32());
+#endif
+                    if (step % 5 == 0 && ply + 1 < 60) {
+                        Eval3::PreInvertedState st_d1{};
+                        ev.prepare_d1_state(st_d1);
+                        int ref_best = -SCORE_INF;
+                        uint8_t ref_sq = MOVE_NONE;
+                        uint64_t m_iter = mv;
+                        while (m_iter) {
+                            const int s = bb::ctz(m_iter);
+                            m_iter &= (m_iter - 1ULL);
+                            const uint64_t fl_c = bb::calc_flip(b.P, b.O, s);
+                            const uint64_t cP = b.O ^ fl_c;
+                            const uint64_t cO = b.P ^ fl_c ^ (1ULL << s);
+                            if (cP == 0ULL) continue;
+                            const int16_t c_ref = ev.evaluate_scalar_ref(cP, cO, ply + 1).score;
+                            const int16_t c_d1  = ev.evaluate_d1_child(st_d1, s, fl_c, cP, cO, ply + 1, -SCORE_INF, SCORE_INF, 0, false).score;
+                            P2C_CHECK(c_d1 == c_ref);
+                            const int16_t c_d1_fg = ev.evaluate_d1_child(st_d1, s, fl_c, cP, cO, ply + 1, c_ref - 1, c_ref + 1, 16000, true).score;
+                            P2C_CHECK(c_d1_fg == c_ref);
+                            if (-c_ref > ref_best) {
+                                ref_best = -c_ref;
+                                ref_sq = static_cast<uint8_t>(s);
+                            }
+                        }
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                        if (ref_sq != MOVE_NONE) {
+                            uint64_t tiers[1] = {mv};
+                            uint64_t bnodes = 0;
+                            int bbest = -SCORE_INF;
+                            uint8_t bsq = MOVE_NONE;
+                            const int bret = ev.eval_d1_nws_batch_v3_pure<false>(
+                                b.P, b.O, st_d1, ply + 1, SCORE_MAX, 0, tiers, 1, bnodes, bbest, bsq);
+                            P2C_CHECK(bret == 0 && bbest == ref_best && bsq == ref_sq);
+                        }
+#endif
+                        // d2_state_lazy full-window exact match
+                        Eval3::PreInvertedState st_d2{};
+                        ev.prepare_d2_state(st_d2);
+                        const int16_t sc_d2_lazy = ev.eval_score_from_d2_state_lazy(
+                            ply, st_d2, sc_stat - 1, sc_stat + 1, 2000);
+                        P2C_CHECK(sc_d2_lazy == sc_stat);
+                    }
+
                     const int cnt = bb::popcount(mv);
                     int pick = static_cast<int>(nxt() % static_cast<uint64_t>(cnt));
                     uint64_t m2 = mv;

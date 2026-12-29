@@ -506,6 +506,7 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.fm_own_weight         = static_cast<float>(std::clamp(ap.get_double("--fm-own-weight", 0.0), 0.0, 2.0));
     cfg.train_dual_screlu     = ap.has_flag("--dual-screlu");
     cfg.ds_exact_mob          = !ap.has_flag("--no-exact-mob");
+    cfg.ds_lin_mob_max        = static_cast<float>(std::clamp(ap.get_double("--ds-lin-mob-max", 31.5), 0.0, 31.5));
     cfg.ds_rank               = ap.get_int("--ds-rank", 16);
     if (cfg.ds_rank != 16 && cfg.ds_rank != 32) {
         std::fprintf(stderr, "Error: --ds-rank must be 16 or 32 (got %d)\n", cfg.ds_rank);

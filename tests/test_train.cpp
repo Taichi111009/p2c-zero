@@ -3168,6 +3168,136 @@ int main() {
     test_phase_e41_dual_screlu32_train();
     // Removed in E53-Prep: test_phase_e42_dual_screlu32_l2_pat8_train (ds_l2/ds_pat8)
 
+    // Phase E53-B: DS32 Exact Mobility + ds_lin_mob_max clamp (0.0 frozen & 0.40 bounded) + 1T==4T byte-exact
+    {
+        const std::string rp  = "/tmp/p2c_test_e53b_ring.ring";
+        const std::string op  = rp + ".own";
+        const std::string m0a = "/tmp/p2c_test_e53b_m0_1t.p2z";
+        const std::string m0b = "/tmp/p2c_test_e53b_m0_4t.p2z";
+        const std::string m4a = "/tmp/p2c_test_e53b_m4_1t.p2z";
+        const std::string m4b = "/tmp/p2c_test_e53b_m4_4t.p2z";
+        std::remove(rp.c_str()); std::remove(op.c_str());
+        std::remove(m0a.c_str()); std::remove(m0b.c_str());
+        std::remove(m4a.c_str()); std::remove(m4b.c_str());
+
+        MmapRingBufferV2 ring;
+        P2C_CHECK(ring.open(rp, 4096, true, false, true));
+        uint64_t rng = 0xE53B2026ULL;
+        auto nxt = [&]() -> uint64_t {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            return rng;
+        };
+        std::vector<Sample32> samples;
+        std::vector<Ownership16> owns;
+        samples.reserve(512);
+        owns.reserve(512);
+        for (int i = 0; i < 512; ++i) {
+            Board b = Board::initial();
+            const int target_m = 10 + (i % 30);
+            for (int m = 0; m < target_m; ++m) {
+                uint64_t mv = bb::get_moves(b.P, b.O);
+                if (!mv) {
+                    if (!bb::get_moves(b.O, b.P)) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                int pick = static_cast<int>(nxt() % static_cast<uint64_t>(bb::popcount(mv)));
+                int sq = 0;
+                while (mv) {
+                    const int s = bb::ctz(mv);
+                    mv &= (mv - 1ULL);
+                    if (pick-- == 0) { sq = s; break; }
+                }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+            const int ply = std::clamp(bb::popcount(b.P | b.O) - 4, 0, 59);
+            const int mob_diff = bb::popcount(bb::get_moves(b.P, b.O)) - bb::popcount(bb::get_moves(b.O, b.P));
+            const double val = std::clamp(1.2 * mob_diff, -32.0, 32.0);
+            Sample32 s{};
+            s.P = b.P; s.O = b.O; s.ply = static_cast<uint8_t>(ply);
+            s.depth_eff = 8u; s.weight_q8 = 255u; s.lambda_q8 = 192u;
+            s.leaf_val_q8 = discs_to_q8(val); s.td_anchor_q8 = s.leaf_val_q8;
+            samples.push_back(s);
+            owns.push_back(Ownership16{b.P, b.O});
+        }
+        ring.append_samples(samples, {}, &owns);
+        ring.sync();
+
+        auto read_bytes = [](const std::string& p) {
+            std::ifstream ifs(p, std::ios::binary);
+            return std::vector<uint8_t>((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        };
+
+        P2CoreTrainConfig tcfg{};
+        tcfg.batch_size        = 128;
+        tcfg.num_stages        = 60;
+        tcfg.use_pcg           = false;
+        tcfg.phase1_epochs     = 1;
+        tcfg.enable_qat        = true;
+        tcfg.qat_epochs        = 1;
+        tcfg.train_dual_screlu = true;
+        tcfg.ds_rank           = 32;
+        tcfg.ds_exact_mob      = true;
+        tcfg.fm_epochs         = 2;
+        tcfg.fm_joint_epochs   = 1;
+        tcfg.fm_own_weight     = 0.25f;
+        tcfg.train_sigma       = false;
+        tcfg.seed              = 0xE53B0001ULL;
+
+        // Mode A: ds_lin_mob_max = 0.0f -> lin_mob strictly 0, hidden v_mymob/v_oppmob active, 1T==4T exact
+        tcfg.ds_lin_mob_max = 0.0f;
+        tcfg.num_threads = 1;
+        const auto r0_1 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, m0a, tcfg);
+        tcfg.num_threads = 4;
+        const auto r0_4 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, m0b, tcfg);
+        P2C_CHECK(r0_1.saved && r0_4.saved);
+        P2C_CHECK(read_bytes(m0a) == read_bytes(m0b));
+        {
+            auto w0 = std::make_shared<p2c::eval::P2CoreV3Eval::Weights>();
+            P2C_CHECK(w0->load(m0a));
+            P2C_CHECK(w0->has_dual_screlu32() && w0->ds_table32[0].use_exact_mob == 1u);
+            const auto& ds = w0->ds_table32[0];
+            for (int st = 0; st < 60; ++st) {
+                for (int m = 0; m < 32; ++m) {
+                    P2C_CHECK(ds.stages[st].lin_mymob[m] == 0 && ds.stages[st].lin_oppmob[m] == 0);
+                }
+                for (int d = 0; d < 65; ++d) {
+                    P2C_CHECK(ds.stages[st].lin_mob_diff[d] == 0);
+                }
+            }
+        }
+
+        // Mode B: ds_lin_mob_max = 0.40f -> |lin_mob| <= ceil(0.40 * 1024) = 410, 1T==4T exact
+        tcfg.ds_lin_mob_max = 0.40f;
+        tcfg.num_threads = 1;
+        const auto r4_1 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, m4a, tcfg);
+        tcfg.num_threads = 4;
+        const auto r4_4 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, m4b, tcfg);
+        P2C_CHECK(r4_1.saved && r4_4.saved);
+        P2C_CHECK(read_bytes(m4a) == read_bytes(m4b));
+        {
+            auto w4 = std::make_shared<p2c::eval::P2CoreV3Eval::Weights>();
+            P2C_CHECK(w4->load(m4a));
+            P2C_CHECK(w4->has_dual_screlu32() && w4->ds_table32[0].use_exact_mob == 1u);
+            const auto& ds = w4->ds_table32[0];
+            for (int st = 0; st < 60; ++st) {
+                for (int m = 0; m < 32; ++m) {
+                    P2C_CHECK(std::abs(ds.stages[st].lin_mymob[m]) <= 410);
+                    P2C_CHECK(std::abs(ds.stages[st].lin_oppmob[m]) <= 410);
+                }
+                for (int d = 0; d < 65; ++d) {
+                    P2C_CHECK(std::abs(ds.stages[st].lin_mob_diff[d]) <= 410);
+                }
+            }
+        }
+
+        ring.close();
+        std::remove(rp.c_str()); std::remove(op.c_str());
+        std::remove(m0a.c_str()); std::remove(m0b.c_str());
+        std::remove(m4a.c_str()); std::remove(m4b.c_str());
+        std::printf("[PASS] Phase E53-B DS32 Exact Mobility (ds_lin_mob_max=0.0 & 0.40, 1T==4T byte-exact)\n");
+    }
+
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }

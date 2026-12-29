@@ -115,15 +115,20 @@
                     return static_cast<int16_t>(lin_sc);
                 }
                 if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
+                    uint8_t my_mob = 0u, opp_mob = 0u;
+                    if (__builtin_expect(ds32_pure_ptr_->use_exact_mob != 0u, 0)) {
+                        my_mob  = mob_idx(bb::get_moves(d2_st.P, d2_st.O));
+                        opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
+                    }
 #if defined(__ARM_NEON) || defined(__aarch64__)
                     total_q3 += eval_ds32_pure_q3_from_regs<true>(
                         *ds32_pure_ptr_, st_id,
                         vreinterpretq_u64_u16(v0), vreinterpretq_u64_u16(v1),
                         vreinterpretq_u64_u16(v4), vreinterpretq_u64_u16(v5),
-                        d2_st.my_discs, d2_st.parity, pot_idx, stab_idx);
+                        d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob);
 #else
                     total_q3 += eval_dual_screlu_q3_from_eff(
-                        *ds32_pure_ptr_, st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx);
+                        *ds32_pure_ptr_, st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob);
 #endif
                 }
                 return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));

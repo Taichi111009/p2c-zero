@@ -500,7 +500,8 @@
                         }
                     }
 
-                    if (use_mob) {
+                    const float mob_lim = std::clamp(cfg.ds_lin_mob_max, 0.0f, 31.5f);
+                    if (use_mob && mob_lim > 0.0f) {
                         if (++mob_gen == 0u) {
                             std::fill(mob_stamps.begin(), mob_stamps.end(), 0u);
                             mob_gen = 1u;
@@ -531,7 +532,7 @@
                             const uint32_t k_u  = flat % 129u;
                             auto& ms = ds_lin_mob[static_cast<size_t>(st_u)];
                             const float g = static_cast<float>(mob_acc[flat]) * inv_bn;
-                            adamw_update(ms.w[k_u], ms.m[k_u], ms.v[k_u], ms.step[k_u], g, lr_cur, 0.0f, 31.5f);
+                            adamw_update(ms.w[k_u], ms.m[k_u], ms.v[k_u], ms.step[k_u], g, lr_cur, 0.0f, mob_lim);
                         }
                     }
 
