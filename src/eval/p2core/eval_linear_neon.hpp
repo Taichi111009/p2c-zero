@@ -130,15 +130,13 @@
             }
         }
         if constexpr (PatternVer >= 3) {
-            const bool use_ds   = use_nl_head_ && weights_->has_dual_screlu();
-            const bool use_fm8  = use_nl_head_ && !use_ds && weights_->has_folded_fm8();
-            const bool use_fm16 = use_nl_head_ && !use_ds && !use_fm8 && weights_->has_folded_fm16();
-            if (use_ds || use_fm8 || use_fm16) {
+            const bool use_v5   = use_nl_head_ && weights_->has_hybrid_v5();
+            const bool use_ds   = use_nl_head_ && !use_v5 && weights_->has_dual_screlu();
+            const bool use_fm8  = use_nl_head_ && !use_v5 && !use_ds && weights_->has_folded_fm8();
+            const bool use_fm16 = use_nl_head_ && !use_v5 && !use_ds && !use_fm8 && weights_->has_folded_fm16();
+            if (use_v5 || use_ds || use_fm8 || use_fm16) {
                 const int st_id = stage_idx(ply);
-                const auto& tab = [&]() -> const auto& {
-                    if constexpr (CanonD4) return weights_->canon_stages[static_cast<size_t>(st_id)];
-                    else return weights_->stages[static_cast<size_t>(st_id)];
-                }();
+                const auto& tab = active_stage(st_id);
 #if defined(__ARM_NEON) || defined(__aarch64__)
                 uint16x8_t v[kNumNeonRegs];
                 for (int k = 0; k < kNumNeonRegs; ++k) {
@@ -170,7 +168,22 @@
                     return static_cast<int16_t>(lin_sc);
                 }
 #if defined(__ARM_NEON) || defined(__aarch64__)
-                if (use_ds) {
+                if (use_v5) {
+                    if (((v5_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
+                        uint8_t my_mob = 0u, opp_mob = 0u;
+                        if (v5_ptr_->use_exact_mob != 0u) {
+                            my_mob  = mob_idx(bb::get_moves(d2_st.P, d2_st.O));
+                            opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
+                        }
+                        if constexpr (PatternVer == 3 && !CanonD4) {
+                            total_q3 += fast_rt_v3_
+                                ? eval_v5_hybrid_q3_from_regs<true>(*v5_ptr_, tab, st_id, v, *v5_luts_ptr_,
+                                    d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob)
+                                : eval_v5_hybrid_q3_from_regs<false>(*v5_ptr_, tab, st_id, v, *v5_luts_ptr_,
+                                    d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob);
+                        }
+                    }
+                } else if (use_ds) {
                     auto run_ds = [&](const auto& ds) noexcept -> int32_t {
                         uint8_t my_mob = 0u, opp_mob = 0u;
                         if (ds.use_exact_mob != 0u) {
@@ -194,7 +207,19 @@
                         weights_->fm_v2_ptr16());
                 }
 #else
-                if (use_ds) {
+                if (use_v5) {
+                    if (((v5_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
+                        uint8_t my_mob = 0u, opp_mob = 0u;
+                        if (v5_ptr_->use_exact_mob != 0u) {
+                            my_mob  = mob_idx(bb::get_moves(d2_st.P, d2_st.O));
+                            opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
+                        }
+                        if constexpr (PatternVer == 3 && !CanonD4) {
+                            total_q3 += eval_v5_hybrid_q3_from_eff(*v5_ptr_, tab, st_id, d2_st.base,
+                                d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob, v5_luts_ptr_);
+                        }
+                    }
+                } else if (use_ds) {
                     auto run_ds = [&](const auto& ds) noexcept -> int32_t {
                         uint8_t my_mob = 0u, opp_mob = 0u;
                         if (ds.use_exact_mob != 0u) {
@@ -348,7 +373,16 @@
                       + static_cast<int32_t>(tab.potmob_diff[pot_idx])
                       + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
             if (use_nl_head_) {
-                if (weights_->has_dual_screlu()) {
+                if (weights_->has_hybrid_v5()) {
+                    const auto& v5 = weights_->v5_table[0];
+                    uint8_t my_mob = 0u, opp_mob = 0u;
+                    if (v5.use_exact_mob != 0u) {
+                        my_mob  = mob_idx(bb::get_moves(P, O));
+                        opp_mob = mob_idx(bb::get_moves(O, P));
+                    }
+                    total_q3 += eval_v5_hybrid_q3_from_eff(
+                        v5, tab, stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                } else if (weights_->has_dual_screlu()) {
                     auto run_ds = [&](const auto& ds) noexcept -> int32_t {
                         uint8_t my_mob = 0u, opp_mob = 0u;
                         if (ds.use_exact_mob != 0u) {

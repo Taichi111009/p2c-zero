@@ -7,6 +7,7 @@
         HugePageBuffer<FoldedFmTable> fm_table;
         HugePageBuffer<DualScreluTable> ds_table;
         HugePageBuffer<DualScreluTable32> ds_table32;
+        HugePageBuffer<HybridV5Table> v5_table;
         struct CopyableAtomicU8 {
             std::atomic<uint8_t> val{0u};
             CopyableAtomicU8() noexcept = default;
@@ -34,8 +35,10 @@
                 static std::mutex rt_mu;
                 std::lock_guard<std::mutex> lk(rt_mu);
                 if (rt_v3_cache_) return rt_v3_cache_;
-                if (!has_dual_screlu32() || ds_pat_ext_ptr() != nullptr ||
-                    ds_l2_ptr() != nullptr || ds_table32[0].use_exact_mob != 0u) {
+                const bool is_pure_ds32 = has_dual_screlu32() && ds_pat_ext_ptr() == nullptr &&
+                                          ds_l2_ptr() == nullptr && ds_table32[0].use_exact_mob == 0u;
+                const bool is_v5        = has_hybrid_v5();
+                if (!is_pure_ds32 && !is_v5) {
                     return nullptr;
                 }
                 const PatternTables& orig_tbl = kTables;
@@ -160,18 +163,39 @@
                     }
                 }
 
-                // Permute DualScreluTable32 v_pat[0..4]
-                rt->ds32.assign(1u, DualScreluTable32{});
-                std::memcpy(&rt->ds32[0], &ds_table32[0], sizeof(DualScreluTable32));
-                for (int ft = 0; ft < kFmNumTypes; ++ft) {
-                    uint8_t d[8]{};
-                    for (uint32_t s = 0; s < static_cast<uint32_t>(kFmStatesPerType); ++s) {
-                        uint32_t tmp = s;
-                        for (int i = 0; i < 8; ++i) { d[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
-                        uint32_t ns = 0u;
-                        for (int j = 0; j < 8; ++j) ns += static_cast<uint32_t>(d[pi8[ft][j]]) * pow3_arr[j];
-                        std::memcpy(rt->ds32[0].v_pat[ft][ns], ds_table32[0].v_pat[ft][s], 32u);
+                // Permute DualScreluTable32 v_pat[0..4] (DS32 pure) or build v5_luts mapping (HybridV5)
+                if (is_pure_ds32) {
+                    rt->ds32.assign(1u, DualScreluTable32{});
+                    std::memcpy(&rt->ds32[0], &ds_table32[0], sizeof(DualScreluTable32));
+                    for (int ft = 0; ft < kFmNumTypes; ++ft) {
+                        uint8_t d[8]{};
+                        for (uint32_t s = 0; s < static_cast<uint32_t>(kFmStatesPerType); ++s) {
+                            uint32_t tmp = s;
+                            for (int i = 0; i < 8; ++i) { d[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
+                            uint32_t ns = 0u;
+                            for (int j = 0; j < 8; ++j) ns += static_cast<uint32_t>(d[pi8[ft][j]]) * pow3_arr[j];
+                            std::memcpy(rt->ds32[0].v_pat[ft][ns], ds_table32[0].v_pat[ft][s], 32u);
+                        }
                     }
+                }
+                if (is_v5) {
+                    const V5CanonLuts& orig_v5 = v5_orig_canon_luts();
+                    auto map_cf_to_canon = [&](int ft,
+                                               const std::array<uint16_t, kFmStatesPerType>& orig_lut,
+                                               std::array<uint16_t, kFmStatesPerType>& cf_lut) {
+                        uint8_t d[8]{};
+                        for (uint32_t s = 0; s < static_cast<uint32_t>(kFmStatesPerType); ++s) {
+                            uint32_t tmp = s;
+                            for (int i = 0; i < 8; ++i) { d[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
+                            uint32_t s_cf = 0u;
+                            for (int j = 0; j < 8; ++j) s_cf += static_cast<uint32_t>(d[pi8[ft][j]]) * pow3_arr[j];
+                            cf_lut[s_cf] = orig_lut[s];
+                        }
+                    };
+                    // T0/T7/T10 share lr; verify runtime consistency if needed
+                    map_cf_to_canon(0, orig_v5.lr,  rt->v5_luts.lr);
+                    map_cf_to_canon(1, orig_v5.t3,  rt->v5_luts.t3);
+                    map_cf_to_canon(4, orig_v5.t11, rt->v5_luts.t11);
                 }
                 rt_v3_cache_ = rt;
                 return rt_v3_cache_;
@@ -207,6 +231,10 @@
 
         bool has_dual_screlu() const noexcept {
             return has_dual_screlu16() || has_dual_screlu32();
+        }
+
+        bool has_hybrid_v5() const noexcept {
+            return PatternVer == 3 && !v5_table.empty() && v5_table[0].enabled != 0u;
         }
 
         bool has_dual_screlu_l2() const noexcept { return false; }
@@ -248,7 +276,8 @@
                      + var_stages.size() * sizeof(VarStageTable)
                      + fm_table.size() * sizeof(FoldedFmTable)
                      + ds_table.size() * sizeof(DualScreluTable)
-                     + ds_table32.size() * sizeof(DualScreluTable32);
+                     + ds_table32.size() * sizeof(DualScreluTable32)
+                     + v5_table.size() * sizeof(HybridV5Table);
             } else {
                 return stages.size() * sizeof(StageTable);
             }
@@ -406,6 +435,9 @@
                 if (!ds_table32.empty()) {
                     symmetrize_dual_screlu(ds_table32[0]);
                 }
+                if (!v5_table.empty()) {
+                    symmetrize_hybrid_v5(v5_table[0]);
+                }
                 if constexpr (PatternVer == 3) {
                     canon_pending_.val.store(1u, std::memory_order_release);
                     rt_v3_cache_.reset();
@@ -426,17 +458,21 @@
                 payload += var_bytes;
                 csum = p2core_fnv1a64_update(csum, var_stages.data(), static_cast<size_t>(var_bytes));
             }
-            const bool save_ds32    = has_dual_screlu32();
+            const bool save_v5      = has_hybrid_v5();
+            const bool save_ds32    = !save_v5 && has_dual_screlu32();
             const bool save_ds_pat8 = save_ds32 && has_dual_screlu_pat8();
             const bool save_ds_l2   = save_ds32 && has_dual_screlu_l2();
-            const bool save_ds16    = !save_ds32 && has_dual_screlu16();
+            const bool save_ds16    = !save_v5 && !save_ds32 && has_dual_screlu16();
             const bool save_ds      = save_ds32 || save_ds16;
-            const bool save_fm16    = !save_ds && has_folded_fm16();
-            const bool save_fm8     = !save_ds && !save_fm16 && has_folded_fm8();
+            const bool save_fm16    = !save_v5 && !save_ds && has_folded_fm16();
+            const bool save_fm8     = !save_v5 && !save_ds && !save_fm16 && has_folded_fm8();
             const bool save_fm16_v2 = save_fm16 && has_folded_fm16_v2();
             const bool save_fm8_v2  = save_fm8 && has_folded_fm8_v2();
             if constexpr (PatternVer >= 3) {
-                if (save_ds32) {
+                if (save_v5) {
+                    payload += sizeof(HybridV5Table);
+                    csum = p2core_fnv1a64_update(csum, v5_table.data(), sizeof(HybridV5Table));
+                } else if (save_ds32) {
                     payload += sizeof(DualScreluTable32);
                     csum = p2core_fnv1a64_update(csum, ds_table32.data(), sizeof(DualScreluTable32));
                 } else if (save_ds16) {
@@ -458,7 +494,9 @@
             hdr.checksum_fnv1a64 = csum;
             if constexpr (PatternVer >= 3) {
                 hdr.reserved[0] |= kV3FlagStageShifts;
-                if (save_ds32) {
+                if (save_v5) {
+                    hdr.reserved[0] |= kV3FlagHybridV5;
+                } else if (save_ds32) {
                     hdr.reserved[0] |= kV3FlagDualScrelu32;
                     if (save_ds_pat8) hdr.reserved[0] |= kV3FlagDualScreluPat8;
                     if (save_ds_l2)   hdr.reserved[0] |= kV3FlagDualScreluL2;
@@ -481,7 +519,9 @@
                 ok = ok && (std::fwrite(var_stages.data(), sizeof(VarStageTable), static_cast<size_t>(n_stages), fp.get()) == static_cast<size_t>(n_stages));
             }
             if constexpr (PatternVer >= 3) {
-                if (save_ds32) {
+                if (save_v5) {
+                    ok = ok && (std::fwrite(v5_table.data(), sizeof(HybridV5Table), 1, fp.get()) == 1);
+                } else if (save_ds32) {
                     ok = ok && (std::fwrite(ds_table32.data(), sizeof(DualScreluTable32), 1, fp.get()) == 1);
                 } else if (save_ds16) {
                     ok = ok && (std::fwrite(ds_table.data(), sizeof(DualScreluTable), 1, fp.get()) == 1);
@@ -521,8 +561,11 @@
             const bool has_fm_v2 = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagFoldedFmV2) != 0u);
             const bool has_ds      = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScrelu) != 0u);
             const bool has_ds32    = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScrelu32) != 0u);
-            const bool has_ds_l2   = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScreluL2) != 0u);
+            const bool has_v5      = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagHybridV5) != 0u);
+            const bool has_ds_l2   = false;
             const bool has_ds_pat8 = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScreluPat8) != 0u);
+            if (has_v5 && PatternVer != 3) return false;
+            if (has_v5 && (has_ds || has_ds32 || has_fm16 || has_fm8 || has_fm_v2 || has_ds_pat8)) return false;
             if (has_fm16 && has_fm8) return false;
             if (has_fm_v2 && !has_fm16 && !has_fm8) return false;
             if ((has_ds && has_ds32) || ((has_ds || has_ds32) && (has_fm16 || has_fm8 || has_fm_v2))) return false;
@@ -534,7 +577,9 @@
                 expected_payload += static_cast<uint64_t>(hdr.num_stages) * sizeof(VarStageTable);
             }
             if constexpr (PatternVer >= 3) {
-                if (has_ds32) {
+                if (has_v5) {
+                    expected_payload += sizeof(HybridV5Table);
+                } else if (has_ds32) {
                     expected_payload += sizeof(DualScreluTable32);
                 } else if (has_ds) {
                     expected_payload += sizeof(DualScreluTable);
@@ -575,8 +620,14 @@
                 HugePageBuffer<FoldedFmTable8> tmp_fm8;
                 HugePageBuffer<DualScreluTable> tmp_ds;
                 HugePageBuffer<DualScreluTable32> tmp_ds32;
+                HugePageBuffer<HybridV5Table> tmp_v5;
                 if constexpr (PatternVer >= 3) {
-                    if (has_ds32) {
+                    if (has_v5) {
+                        tmp_v5.resize(1);
+                        if (!read_and_hash(tmp_v5.data(), sizeof(HybridV5Table), csum)) {
+                            return false;
+                        }
+                    } else if (has_ds32) {
                         tmp_ds32.resize(1);
                         if (std::fread(tmp_ds32.data(), sizeof(DualScreluTable32), 1, fp.get()) != 1) {
                             return false;
@@ -660,26 +711,67 @@
                         }
                         return true;
                     };
-                    if (has_ds32 && !validate_ds(tmp_ds32[0])) return false;
-                    if (has_ds   && !validate_ds(tmp_ds[0]))   return false;
-                    if (has_fm16 && !validate_fm(tmp_fm16[0])) return false;
-                    if (has_fm8  && !validate_fm(tmp_fm8[0]))  return false;
+                    auto validate_v5 = [](const HybridV5Table& v5) noexcept -> bool {
+                        if (v5.use_exact_mob > 1u) return false;
+                        for (int st = 0; st < kMaxStages; ++st) {
+                            const auto& sv = v5.stages[st];
+                            for (int f = 0; f < kV5Rank; ++f) {
+                                if (sv.w_pos[f] < -4096 || sv.w_pos[f] > 4096) return false;
+                                if (sv.w_neg[f] < -4096 || sv.w_neg[f] > 4096) return false;
+                                if (sv.bias[f]  < -1024 || sv.bias[f]  > 1024) return false;
+                            }
+                            for (int p = 0; p < kV5PairDim; ++p) {
+                                if (sv.w_pair[p] < -4096 || sv.w_pair[p] > 4096) return false;
+                            }
+                            for (int m = 0; m < kMobStates; ++m) {
+                                if (sv.lin_mymob[m]  < -32767 || sv.lin_mymob[m]  > 32767) return false;
+                                if (sv.lin_oppmob[m] < -32767 || sv.lin_oppmob[m] > 32767) return false;
+                            }
+                            for (int d = 0; d < kMobDiffStates; ++d) {
+                                if (sv.lin_mob_diff[d] < -32767 || sv.lin_mob_diff[d] > 32767) return false;
+                            }
+                            // Padding inputs i=22, 23 (group 5, lane 2 & 3) must be zero
+                            for (int og = 0; og < kV5OutGroups; ++og) {
+                                for (int o = 0; o < 4; ++o) {
+                                    if (sv.w_sp_packed[og][5][o * 4 + 2] != 0 ||
+                                        sv.w_sp_packed[og][5][o * 4 + 3] != 0) {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                        return true;
+                    };
+                    if (has_v5   && !validate_v5(tmp_v5[0]))     return false;
+                    if (has_ds32 && !validate_ds(tmp_ds32[0]))   return false;
+                    if (has_ds   && !validate_ds(tmp_ds[0]))     return false;
+                    if (has_fm16 && !validate_fm(tmp_fm16[0]))   return false;
+                    if (has_fm8  && !validate_fm(tmp_fm8[0]))    return false;
                 }
                 stages     = std::move(tmp);
                 var_stages = std::move(tmp_v);
-                if (has_ds32) {
+                if (has_v5) {
+                    v5_table = std::move(tmp_v5);
+                    ds_table32.clear();
+                    ds_table.clear();
+                    fm_table.clear();
+                } else if (has_ds32) {
+                    v5_table.clear();
                     ds_table32 = std::move(tmp_ds32);
                     ds_table.clear();
                     fm_table.clear();
                 } else if (has_ds) {
+                    v5_table.clear();
                     ds_table = std::move(tmp_ds);
                     ds_table32.clear();
                     fm_table.clear();
                 } else if (has_fm16) {
+                    v5_table.clear();
                     ds_table.clear();
                     ds_table32.clear();
                     fm_table = std::move(tmp_fm16);
                 } else {
+                    v5_table.clear();
                     ds_table.clear();
                     ds_table32.clear();
                     fm_table.clear();

@@ -90,6 +90,10 @@
     void refresh_ds_cache() noexcept {
         ds32_pure_ptr_ = nullptr;
         ds32_stage_mask_ = 0ULL;
+        v5_ptr_ = nullptr;
+        v5_luts_ptr_ = nullptr;
+        v5_stage_mask_ = 0ULL;
+        fast_rt_v3_ = false;
         if constexpr (PatternVer == 3 && !CanonD4) {
             active_tbl_ptr_        = &kTables;
             active_stages_ptr_     = weights_ ? weights_->stages.data() : nullptr;
@@ -102,12 +106,32 @@
                     active_tbl_ptr_        = &rt_v3_->tbl;
                     active_stages_ptr_     = rt_v3_->stages.data();
                     active_var_stages_ptr_ = rt_v3_->var_stages.data();
+                    fast_rt_v3_            = true;
                 }
                 if (use_nl_head_) {
                     ds32_pure_ptr_ = rt_v3_ ? &rt_v3_->ds32[0] : &weights_->ds_table32[0];
                     for (int st = 0; st < kMaxStages; ++st) {
                         if (ds32_pure_ptr_->stage_enabled[st] != 0u) {
                             ds32_stage_mask_ |= (1ULL << st);
+                        }
+                    }
+                }
+            } else if (weights_ && weights_->has_hybrid_v5()) {
+                if (!rt_v3_) rt_v3_ = weights_->ensure_runtime_v3();
+                if (rt_v3_) {
+                    active_tbl_ptr_        = &rt_v3_->tbl;
+                    active_stages_ptr_     = rt_v3_->stages.data();
+                    active_var_stages_ptr_ = rt_v3_->var_stages.data();
+                    v5_luts_ptr_           = &rt_v3_->v5_luts;
+                    fast_rt_v3_            = true;
+                } else {
+                    v5_luts_ptr_           = &v5_orig_canon_luts();
+                }
+                if (use_nl_head_) {
+                    v5_ptr_ = &weights_->v5_table[0];
+                    for (int st = 0; st < kMaxStages; ++st) {
+                        if (v5_ptr_->stage_enabled[st] != 0u) {
+                            v5_stage_mask_ |= (1ULL << st);
                         }
                     }
                 }
@@ -779,7 +803,7 @@
 
     bool has_v3_pure_ds32() const noexcept {
         if constexpr (PatternVer == 3 && !CanonD4) {
-            return ds32_pure_ptr_ != nullptr;
+            return ds32_pure_ptr_ != nullptr || (v5_ptr_ != nullptr && fast_rt_v3_);
         } else {
             return false;
         }
@@ -887,6 +911,187 @@
         }
     }
 
+    // Standalone Phase E53-A V5 d=1 child evaluator (does not perturb v31a DS32 hot loop)
+    template <bool UseFg>
+    __attribute__((noinline, aligned(64)))
+    int16_t eval_d1_child_v5(const PreInvertedState& st, int sq, uint64_t flipped,
+                             uint64_t cP, uint64_t cO, int child_ply,
+                             int alpha, int beta, int fg_margin) const noexcept {
+        uint8_t nf = 0u;
+        uint16x8_t v[kNumNeonRegs];
+        compute_d1_regs(st, sq, flipped, v, nf);
+        const uint8_t child_disc_p = static_cast<uint8_t>(st.opp_discs - nf);
+        const int st_id = stage_idx(child_ply);
+        const auto& tab = active_stage(st_id);
+        const StageMetaV3& meta = stage_meta_v3_[static_cast<size_t>(st_id)];
+        int32_t total_q3 = v3_linear_q3_from_regs_8(tab, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], child_disc_p, &meta);
+        if constexpr (UseFg) {
+            const int32_t safe_margin = std::max(0, fg_margin);
+            const int32_t pat_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
+            const int32_t glob_pad = meta.glob_pad;
+            const int32_t in1_base = (alpha - safe_margin - glob_pad) + 1;
+            const uint32_t in1_span = static_cast<uint32_t>((beta + safe_margin + glob_pad) - in1_base);
+            if (__builtin_expect(static_cast<uint32_t>(pat_sc - in1_base) >= in1_span, 1)) {
+                return static_cast<int16_t>(pat_sc);
+            }
+            const uint8_t child_pmask = static_cast<uint8_t>(st.parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)]);
+            uint8_t pot_idx = 32u, stab_idx = 16u;
+            compute_pot_and_estab_idx_neon(cP, cO, pot_idx, stab_idx);
+            total_q3 += static_cast<int32_t>(meta.parity_lut[child_pmask])
+                      + static_cast<int32_t>(meta.potmob_diff[pot_idx])
+                      + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
+            const int32_t lin_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
+            const int32_t in2_base = (alpha - safe_margin) + 1;
+            const uint32_t in2_span = static_cast<uint32_t>((beta + safe_margin) - in2_base);
+            if (static_cast<uint32_t>(lin_sc - in2_base) >= in2_span) {
+                return static_cast<int16_t>(lin_sc);
+            }
+            if (((v5_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
+                uint8_t my_mob = 0u, opp_mob = 0u;
+                if (v5_ptr_->use_exact_mob != 0u) {
+                    my_mob  = mob_idx(bb::get_moves(cP, cO));
+                    opp_mob = mob_idx(bb::get_moves(cO, cP));
+                }
+                total_q3 += eval_v5_hybrid_q3_from_regs<true>(
+                    *v5_ptr_, tab, st_id, v, *v5_luts_ptr_,
+                    child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob);
+            }
+            return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
+        } else {
+            (void)alpha; (void)beta; (void)fg_margin;
+            const uint8_t child_pmask = static_cast<uint8_t>(st.parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)]);
+            uint8_t pot_idx = 32u, stab_idx = 16u;
+            compute_pot_and_estab_idx_neon(cP, cO, pot_idx, stab_idx);
+            total_q3 += static_cast<int32_t>(meta.parity_lut[child_pmask])
+                      + static_cast<int32_t>(meta.potmob_diff[pot_idx])
+                      + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
+            if (((v5_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
+                uint8_t my_mob = 0u, opp_mob = 0u;
+                if (v5_ptr_->use_exact_mob != 0u) {
+                    my_mob  = mob_idx(bb::get_moves(cP, cO));
+                    opp_mob = mob_idx(bb::get_moves(cO, cP));
+                }
+                total_q3 += eval_v5_hybrid_q3_from_regs<true>(
+                    *v5_ptr_, tab, st_id, v, *v5_luts_ptr_,
+                    child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob);
+            }
+            return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
+        }
+    }
+
+    // Standalone Phase E53-A V5 d=1 NWS batch evaluator (computes exact mob ONLY after FastGate in2)
+    template <bool UseFg>
+    __attribute__((noinline, aligned(64)))
+    int eval_d1_nws_batch_v5(uint64_t P, uint64_t O, const PreInvertedState& st,
+                             int child_ply, int parent_alpha, int fg_margin,
+                             const uint64_t* tiers, int n_tiers,
+                             uint64_t& nodes, int& best, uint8_t& best_sq) const noexcept {
+        if constexpr (PatternVer == 3 && !CanonD4) {
+        const int st_id = stage_idx(child_ply);
+        const auto& tab = active_stage(st_id);
+        const StageMetaV3& meta = stage_meta_v3_[static_cast<size_t>(st_id)];
+        const bool v5_on = (((v5_stage_mask_ >> st_id) & 1ULL) != 0ULL);
+        const HybridV5Table* v5_p = v5_ptr_;
+        const V5CanonLuts* luts_p = v5_luts_ptr_;
+        const bool use_mob = v5_on && (v5_p->use_exact_mob != 0u);
+        const uint8_t st_opp_discs = st.opp_discs;
+        const uint8_t st_parity = st.parity;
+
+        const int32_t child_alpha = -parent_alpha - 1;
+        const int32_t child_beta  = -parent_alpha;
+        const int32_t safe_margin = std::max(0, fg_margin);
+        const int32_t in1_base = (child_alpha - safe_margin - meta.glob_pad) + 1;
+        const uint32_t in1_span = static_cast<uint32_t>((child_beta + safe_margin + meta.glob_pad) - in1_base);
+        const int32_t in2_base = (child_alpha - safe_margin) + 1;
+        const uint32_t in2_span = static_cast<uint32_t>((child_beta + safe_margin) - in2_base);
+
+        const bb::FlipContextHybrid fctx(P, O);
+        for (int ti = 0; ti < n_tiers; ++ti) {
+            uint64_t cur_m = tiers[ti];
+            while (cur_m != 0ULL) {
+                const int sq = bb::ctz(cur_m);
+                cur_m &= (cur_m - 1ULL);
+                const uint64_t flipped = fctx.calc_flip_unchecked(sq);
+                const uint64_t cP = O ^ flipped;
+                if (__builtin_expect(cP == 0ULL, 0)) {
+                    best = SCORE_MAX;
+                    best_sq = static_cast<uint8_t>(sq);
+                    return 2;
+                }
+                const uint64_t cO = P ^ flipped ^ (1ULL << sq);
+                ++nodes;
+
+                uint8_t nf = 0u;
+                uint16x8_t v[kNumNeonRegs];
+                compute_d1_regs(st, sq, flipped, v, nf);
+                const uint8_t child_disc_p = static_cast<uint8_t>(st_opp_discs - nf);
+                int32_t total_q3 = v3_linear_q3_from_regs_8(tab, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], child_disc_p, &meta);
+                int32_t child_sc;
+                if constexpr (UseFg) {
+                    const int32_t pat_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
+                    if (__builtin_expect(static_cast<uint32_t>(pat_sc - in1_base) >= in1_span, 1)) {
+                        child_sc = pat_sc;
+                    } else {
+                        const uint8_t child_pmask = static_cast<uint8_t>(st_parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)]);
+                        uint8_t pot_idx = 32u, stab_idx = 16u;
+                        compute_pot_and_estab_idx_neon(cP, cO, pot_idx, stab_idx);
+                        total_q3 += static_cast<int32_t>(meta.parity_lut[child_pmask])
+                                  + static_cast<int32_t>(meta.potmob_diff[pot_idx])
+                                  + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
+                        const int32_t lin_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
+                        if (static_cast<uint32_t>(lin_sc - in2_base) >= in2_span) {
+                            child_sc = lin_sc;
+                        } else {
+                            if (v5_on) {
+                                uint8_t my_mob = 0u, opp_mob = 0u;
+                                if (use_mob) {
+                                    my_mob  = mob_idx(bb::get_moves(cP, cO));
+                                    opp_mob = mob_idx(bb::get_moves(cO, cP));
+                                }
+                                total_q3 += eval_v5_hybrid_q3_from_regs<true>(
+                                    *v5_p, tab, st_id, v, *luts_p,
+                                    child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                            }
+                            child_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
+                        }
+                    }
+                } else {
+                    const uint8_t child_pmask = static_cast<uint8_t>(st_parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)]);
+                    uint8_t pot_idx = 32u, stab_idx = 16u;
+                    compute_pot_and_estab_idx_neon(cP, cO, pot_idx, stab_idx);
+                    total_q3 += static_cast<int32_t>(meta.parity_lut[child_pmask])
+                              + static_cast<int32_t>(meta.potmob_diff[pot_idx])
+                              + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
+                    if (v5_on) {
+                        uint8_t my_mob = 0u, opp_mob = 0u;
+                        if (use_mob) {
+                            my_mob  = mob_idx(bb::get_moves(cP, cO));
+                            opp_mob = mob_idx(bb::get_moves(cO, cP));
+                        }
+                        total_q3 += eval_v5_hybrid_q3_from_regs<true>(
+                            *v5_p, tab, st_id, v, *luts_p,
+                            child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                    }
+                    child_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
+                }
+                const int sc = -child_sc;
+                if (sc > best) {
+                    best = sc;
+                    best_sq = static_cast<uint8_t>(sq);
+                    if (best > parent_alpha) {
+                        return 1;
+                    }
+                }
+            }
+        }
+        return 0;
+        } else {
+            (void)P; (void)O; (void)st; (void)child_ply; (void)parent_alpha; (void)fg_margin;
+            (void)tiers; (void)n_tiers; (void)nodes; (void)best; (void)best_sq;
+            return 0;
+        }
+    }
+
     // Fused parent-level d=1 NWS batch evaluator (hoists stage/meta/FastGate bounds/st.base across sibling children).
     // Returns: 0 = fail-low, 1 = beta cutoff (update killer/countermove), 2 = wipeout cP==0 (no node inc, no killer update).
     template <bool UseFg>
@@ -896,6 +1101,10 @@
                                   const uint64_t* tiers, int n_tiers,
                                   uint64_t& nodes, int& best, uint8_t& best_sq) const noexcept {
         if constexpr (PatternVer == 3 && !CanonD4) {
+        if (__builtin_expect(v5_ptr_ != nullptr, 0)) {
+            return eval_d1_nws_batch_v5<UseFg>(P, O, st, child_ply, parent_alpha, fg_margin,
+                                               tiers, n_tiers, nodes, best, best_sq);
+        }
         const auto& tbl = active_tables();
         const uintptr_t tbl_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3.data());
         constexpr uintptr_t kRowBytes = sizeof(tbl.delta_pow3[0]);
@@ -1033,6 +1242,12 @@
                                  bool use_fg, uint64_t c_moves = ~0ULL) const noexcept {
 #if defined(__ARM_NEON) || defined(__aarch64__)
         if constexpr (PatternVer == 3 && !CanonD4) {
+            if (v5_ptr_ != nullptr && fast_rt_v3_) {
+                const int16_t sc = use_fg
+                    ? eval_d1_child_v5<true>(st, sq, flipped, cP, cO, child_ply, alpha, beta, fg_margin)
+                    : eval_d1_child_v5<false>(st, sq, flipped, cP, cO, child_ply, alpha, beta, fg_margin);
+                return EvalOutput{sc, 0u};
+            }
             if (ds32_pure_ptr_ != nullptr) {
                 const int16_t sc = use_fg
                     ? eval_d1_child_v3_pure<true>(st, sq, flipped, cP, cO, child_ply, alpha, beta, fg_margin)

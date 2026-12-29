@@ -1062,10 +1062,11 @@
         const int st_id = stage_idx(ply);
         const auto& tab = active_stage(st_id);
         if constexpr (PatternVer >= 3) {
-            const bool use_ds   = use_nl_head_ && weights_->has_dual_screlu();
-            const bool use_fm8  = use_nl_head_ && !use_ds && weights_->has_folded_fm8();
-            const bool use_fm16 = use_nl_head_ && !use_ds && !use_fm8 && weights_->has_folded_fm16();
-            const bool use_fm   = use_ds || use_fm8 || use_fm16;
+            const bool use_v5   = use_nl_head_ && weights_->has_hybrid_v5();
+            const bool use_ds   = use_nl_head_ && !use_v5 && weights_->has_dual_screlu();
+            const bool use_fm8  = use_nl_head_ && !use_v5 && !use_ds && weights_->has_folded_fm8();
+            const bool use_fm16 = use_nl_head_ && !use_v5 && !use_ds && !use_fm8 && weights_->has_folded_fm16();
+            const bool use_fm   = use_v5 || use_ds || use_fm8 || use_fm16;
             int32_t total_q3 = 0;
             if constexpr (kHasQuadBilinear) {
                 total_q3 = (use_nl_head_ && !use_fm && tab.qb_enabled)
@@ -1077,7 +1078,9 @@
             }
             if (use_fm) {
                 const uint64_t q0_lo = vgetq_lane_u64(vreinterpretq_u64_u16(v[0]), 0);
-                if (use_ds) {
+                if (use_v5) {
+                    // v5 prefetch handled inside noinline kernel
+                } else if (use_ds) {
                     auto pref_ds = [&](const auto& ds) noexcept {
                         __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo))], 0, 1);
                         __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 16))], 0, 1);
@@ -1105,7 +1108,23 @@
             total_q3 += static_cast<int32_t>(tab.parity_lut[pmask])
                       + static_cast<int32_t>(tab.potmob_diff[pot_idx])
                       + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
-            if (use_ds) {
+            if (use_v5) {
+                if (((v5_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
+                    uint8_t my_mob = 0u, opp_mob = 0u;
+                    if (v5_ptr_->use_exact_mob != 0u) {
+                        const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                        my_mob  = mob_idx(my_mv);
+                        opp_mob = mob_idx(bb::get_moves(O, P));
+                    }
+                    if constexpr (PatternVer == 3 && !CanonD4) {
+                        total_q3 += fast_rt_v3_
+                            ? eval_v5_hybrid_q3_from_regs<true>(*v5_ptr_, tab, st_id, v, *v5_luts_ptr_,
+                                disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob)
+                            : eval_v5_hybrid_q3_from_regs<false>(*v5_ptr_, tab, st_id, v, *v5_luts_ptr_,
+                                disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                    }
+                }
+            } else if (use_ds) {
                 auto run_ds = [&](const auto& ds) noexcept -> int32_t {
                     uint8_t my_mob = 0u, opp_mob = 0u;
                     if (ds.use_exact_mob != 0u) {
@@ -1206,15 +1225,13 @@
                                            bool& out_lazy_hit,
                                            uint64_t pre_my_moves) const noexcept {
         if constexpr (PatternVer >= 3) {
-            const bool use_ds   = use_nl_head_ && weights_->has_dual_screlu();
-            const bool use_fm8  = use_nl_head_ && !use_ds && weights_->has_folded_fm8();
-            const bool use_fm16 = use_nl_head_ && !use_ds && !use_fm8 && weights_->has_folded_fm16();
-            if (use_ds || use_fm8 || use_fm16) {
+            const bool use_v5   = use_nl_head_ && weights_->has_hybrid_v5();
+            const bool use_ds   = use_nl_head_ && !use_v5 && weights_->has_dual_screlu();
+            const bool use_fm8  = use_nl_head_ && !use_v5 && !use_ds && weights_->has_folded_fm8();
+            const bool use_fm16 = use_nl_head_ && !use_v5 && !use_ds && !use_fm8 && weights_->has_folded_fm16();
+            if (use_v5 || use_ds || use_fm8 || use_fm16) {
                 const int st_id = stage_idx(ply);
-                const auto& tab = [&]() -> const auto& {
-                    if constexpr (CanonD4) return weights_->canon_stages[static_cast<size_t>(st_id)];
-                    else return weights_->stages[static_cast<size_t>(st_id)];
-                }();
+                const auto& tab = active_stage(st_id);
                 int32_t total_q3 = v3_linear_q3_from_regs(tab, v, disc_p);
                 const int32_t safe_margin = std::max(0, fg_margin);
                 const int32_t pat_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
@@ -1234,7 +1251,23 @@
                     return static_cast<int16_t>(lin_sc);
                 }
                 out_lazy_hit = false;
-                if (use_ds) {
+                if (use_v5) {
+                    if (((v5_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
+                        uint8_t my_mob = 0u, opp_mob = 0u;
+                        if (v5_ptr_->use_exact_mob != 0u) {
+                            const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                            my_mob  = mob_idx(my_mv);
+                            opp_mob = mob_idx(bb::get_moves(O, P));
+                        }
+                        if constexpr (PatternVer == 3 && !CanonD4) {
+                            total_q3 += fast_rt_v3_
+                                ? eval_v5_hybrid_q3_from_regs<true>(*v5_ptr_, tab, st_id, v, *v5_luts_ptr_,
+                                    disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob)
+                                : eval_v5_hybrid_q3_from_regs<false>(*v5_ptr_, tab, st_id, v, *v5_luts_ptr_,
+                                    disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                        }
+                    }
+                } else if (use_ds) {
                     auto run_ds = [&](const auto& ds) noexcept -> int32_t {
                         uint8_t my_mob = 0u, opp_mob = 0u;
                         if (ds.use_exact_mob != 0u) {

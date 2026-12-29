@@ -179,10 +179,7 @@
                                        uint64_t P, uint64_t O,
                                        uint8_t pmask,
                                        uint64_t pre_my_moves = ~0ULL) const noexcept {
-        const auto& tab = [&]() -> const auto& {
-            if constexpr (CanonD4) return weights_->canon_stages[static_cast<size_t>(stage_idx(ply))];
-            else return weights_->stages[static_cast<size_t>(stage_idx(ply))];
-        }();
+        const auto& tab = active_stage(stage_idx(ply));
         if constexpr (PatternVer >= 3) {
             int32_t total_q3 = v3_linear_q3_from_eff(tab, eff, disc_p);
             uint8_t pot_idx = 32u, stab_idx = 16u;
@@ -195,7 +192,21 @@
                       + static_cast<int32_t>(tab.potmob_diff[pot_idx])
                       + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
             if (use_nl_head_) {
-                if (weights_->has_dual_screlu()) {
+                if (weights_->has_hybrid_v5()) {
+                    const int st_id = stage_idx(ply);
+                    if (((v5_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
+                        uint8_t my_mob = 0u, opp_mob = 0u;
+                        if (v5_ptr_->use_exact_mob != 0u) {
+                            const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                            my_mob  = mob_idx(my_mv);
+                            opp_mob = mob_idx(bb::get_moves(O, P));
+                        }
+                        if constexpr (PatternVer == 3 && !CanonD4) {
+                            total_q3 += eval_v5_hybrid_q3_from_eff(
+                                *v5_ptr_, tab, st_id, eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, v5_luts_ptr_);
+                        }
+                    }
+                } else if (weights_->has_dual_screlu()) {
                     auto run_ds = [&](const auto& ds) noexcept -> int32_t {
                         uint8_t my_mob = 0u, opp_mob = 0u;
                         if (ds.use_exact_mob != 0u) {
@@ -315,15 +326,13 @@
                                             bool& out_lazy_hit,
                                             uint64_t pre_my_moves = ~0ULL) const noexcept {
         if constexpr (PatternVer >= 3) {
-            const bool use_ds   = use_nl_head_ && weights_->has_dual_screlu();
-            const bool use_fm8  = use_nl_head_ && !use_ds && weights_->has_folded_fm8();
-            const bool use_fm16 = use_nl_head_ && !use_ds && !use_fm8 && weights_->has_folded_fm16();
-            if (use_ds || use_fm8 || use_fm16) {
+            const bool use_v5   = use_nl_head_ && weights_->has_hybrid_v5();
+            const bool use_ds   = use_nl_head_ && !use_v5 && weights_->has_dual_screlu();
+            const bool use_fm8  = use_nl_head_ && !use_v5 && !use_ds && weights_->has_folded_fm8();
+            const bool use_fm16 = use_nl_head_ && !use_v5 && !use_ds && !use_fm8 && weights_->has_folded_fm16();
+            if (use_v5 || use_ds || use_fm8 || use_fm16) {
                 const int st_id = stage_idx(ply);
-                const auto& tab = [&]() -> const auto& {
-                    if constexpr (CanonD4) return weights_->canon_stages[static_cast<size_t>(st_id)];
-                    else return weights_->stages[static_cast<size_t>(st_id)];
-                }();
+                const auto& tab = active_stage(st_id);
                 int32_t total_q3 = v3_linear_q3_from_eff(tab, eff, disc_p);
                 const int32_t safe_margin = std::max(0, fg_margin);
                 const int32_t pat_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
@@ -347,7 +356,20 @@
                     return static_cast<int16_t>(lin_sc);
                 }
                 out_lazy_hit = false;
-                if (use_ds) {
+                if (use_v5) {
+                    if (((v5_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
+                        uint8_t my_mob = 0u, opp_mob = 0u;
+                        if (v5_ptr_->use_exact_mob != 0u) {
+                            const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                            my_mob  = mob_idx(my_mv);
+                            opp_mob = mob_idx(bb::get_moves(O, P));
+                        }
+                        if constexpr (PatternVer == 3 && !CanonD4) {
+                            total_q3 += eval_v5_hybrid_q3_from_eff(
+                                *v5_ptr_, tab, st_id, eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, v5_luts_ptr_);
+                        }
+                    }
+                } else if (use_ds) {
                     auto run_ds = [&](const auto& ds) noexcept -> int32_t {
                         uint8_t my_mob = 0u, opp_mob = 0u;
                         if (ds.use_exact_mob != 0u) {
@@ -751,6 +773,10 @@
     const VarStageTable* active_var_stages_ptr_ = nullptr;
     const DualScreluTable32* ds32_pure_ptr_ = nullptr;
     uint64_t ds32_stage_mask_ = 0ULL;
+    const HybridV5Table* v5_ptr_ = nullptr;
+    const V5CanonLuts* v5_luts_ptr_ = nullptr;
+    uint64_t v5_stage_mask_ = 0ULL;
+    bool fast_rt_v3_ = false;
     int  num_stages_  = kDefaultStages;
     bool use_nl_head_ = true;
     bool use_sigma_   = true;

@@ -1959,6 +1959,229 @@ int main() {
         std::printf("[PASS] Phase E41 Dual-SCReLU H=32 (1,088,320 B, int64_t no-overflow, NEON==Scalar, CanonD4, D4, Lazy-NL, .p2z roundtrip & flag reject)\n");
     }
 
+    // -------------------------------------------------------------------------
+    // Phase E53-A: P2Core-V5 (HybridV5Table) unit tests
+    // -------------------------------------------------------------------------
+    {
+        using E = p2c::eval::P2CoreV3Eval;
+        P2C_CHECK(sizeof(E::BankV5) == 489920u);
+        P2C_CHECK(sizeof(E::StageV5) == 1280u);
+        P2C_CHECK(sizeof(E::HybridV5Table) == 2036544u);
+        P2C_CHECK(E::kV3FlagHybridV5 == 64u);
+        P2C_CHECK(E::v5_bank_for_stage(0) == 0 && E::v5_bank_for_stage(15) == 0);
+        P2C_CHECK(E::v5_bank_for_stage(16) == 1 && E::v5_bank_for_stage(27) == 1);
+        P2C_CHECK(E::v5_bank_for_stage(28) == 2 && E::v5_bank_for_stage(39) == 2);
+        P2C_CHECK(E::v5_bank_for_stage(40) == 3 && E::v5_bank_for_stage(59) == 3);
+
+        auto w = std::make_shared<E::Weights>(E::kMaxStages);
+        w->v5_table.assign(1u, E::HybridV5Table{});
+        auto& v5 = w->v5_table[0];
+        v5.enabled = 1u;
+        v5.use_exact_mob = 1u;
+
+        uint64_t rng = 0xE53A123456789ABCULL;
+        auto nxt = [&]() -> uint64_t {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            return rng * 2685821657736338717ULL;
+        };
+
+        // Populate linear stage weights across shifts 4..7
+        for (int st = 0; st < E::kMaxStages; ++st) {
+            auto& tab = w->stages[static_cast<size_t>(st)];
+            tab.stage_shift_a = static_cast<uint8_t>(4u + (st % 4));
+            tab.stage_shift_b = static_cast<uint8_t>(4u + ((st + 1) % 4));
+            tab.stage_shift_c = static_cast<uint8_t>(4u + ((st + 2) % 4));
+            tab.linear_bias = static_cast<int32_t>((nxt() % 2001ULL)) - 1000;
+            for (int i = 0; i < E::kSurplusStates; ++i) tab.surplus[i] = static_cast<int16_t>((nxt() % 401ULL) - 200);
+            for (int i = 0; i < E::kParityStates; ++i)  tab.parity_lut[i] = static_cast<int16_t>((nxt() % 301ULL) - 150);
+            for (int i = 0; i < E::kPotMobStates; ++i)  tab.potmob_diff[i] = static_cast<int16_t>((nxt() % 201ULL) - 100);
+            for (int i = 0; i < E::kEdgeStabStates; ++i) tab.edge_stab_diff[i] = static_cast<int16_t>((nxt() % 201ULL) - 100);
+            for (int i = 0; i < 64; ++i) {
+                const uint32_t r = static_cast<uint32_t>(nxt() % 50000ULL);
+                tab.w_i8[r] = static_cast<int8_t>(static_cast<int>(nxt() % 121ULL) - 60);
+            }
+            for (int i = 0; i < 16; ++i) {
+                tab.w_i16[i * 17] = static_cast<int16_t>(static_cast<int>(nxt() % 1001ULL) - 500);
+            }
+        }
+        // Populate V5 4 banks & 60 stages
+        for (int b = 0; b < E::kV5NumBanks; ++b) {
+            auto& bk = v5.banks[b];
+            for (int r = 0; r < E::kV5BankTotalPatStates; r += 7) {
+                for (int f = 0; f < E::kV5Rank; ++f) {
+                    bk.v_pat[r][f] = static_cast<int8_t>(static_cast<int>(nxt() % 61ULL) - 30);
+                }
+            }
+            for (int i = 0; i < E::kSurplusStates; ++i)
+                for (int f = 0; f < E::kV5Rank; ++f) bk.v_surplus[i][f] = static_cast<int8_t>(static_cast<int>(nxt() % 41ULL) - 20);
+            for (int i = 0; i < E::kParityStates; ++i)
+                for (int f = 0; f < E::kV5Rank; ++f) bk.v_parity[i][f] = static_cast<int8_t>(static_cast<int>(nxt() % 41ULL) - 20);
+            for (int i = 0; i < E::kPotMobStates; ++i)
+                for (int f = 0; f < E::kV5Rank; ++f) bk.v_potmob[i][f] = static_cast<int8_t>(static_cast<int>(nxt() % 41ULL) - 20);
+            for (int i = 0; i < E::kEdgeStabStates; ++i)
+                for (int f = 0; f < E::kV5Rank; ++f) bk.v_estab[i][f] = static_cast<int8_t>(static_cast<int>(nxt() % 41ULL) - 20);
+            for (int i = 0; i < E::kMobStates; ++i) {
+                for (int f = 0; f < E::kV5Rank; ++f) {
+                    bk.v_mymob[i][f]  = static_cast<int8_t>(static_cast<int>(nxt() % 41ULL) - 20);
+                    bk.v_oppmob[i][f] = static_cast<int8_t>(static_cast<int>(nxt() % 41ULL) - 20);
+                }
+            }
+        }
+        for (int st = 0; st < E::kMaxStages; ++st) {
+            v5.stage_enabled[st] = (st % 13 == 0) ? 0u : 1u;
+            auto& sv = v5.stages[st];
+            for (int og = 0; og < E::kV5OutGroups; ++og) {
+                for (int ig = 0; ig < E::kV5SpGroups; ++ig) {
+                    for (int k = 0; k < 16; ++k) {
+                        const int il = k & 3;
+                        if (ig == 5 && (il == 2 || il == 3)) sv.w_sp_packed[og][ig][k] = 0;
+                        else sv.w_sp_packed[og][ig][k] = static_cast<int8_t>(static_cast<int>(nxt() % 121ULL) - 60);
+                    }
+                }
+            }
+            for (int f = 0; f < E::kV5Rank; ++f) {
+                sv.bias[f]  = static_cast<int16_t>(static_cast<int>(nxt() % 201ULL) - 100);
+                sv.w_pos[f] = static_cast<int16_t>(static_cast<int>(nxt() % 2001ULL) - 1000);
+                sv.w_neg[f] = static_cast<int16_t>(static_cast<int>(nxt() % 2001ULL) - 1000);
+            }
+            for (int p = 0; p < E::kV5PairDim; ++p) {
+                sv.w_pair[p] = static_cast<int16_t>(static_cast<int>(nxt() % 2001ULL) - 1000);
+            }
+            for (int m = 0; m < E::kMobStates; ++m) {
+                sv.lin_mymob[m]  = static_cast<int16_t>(static_cast<int>(nxt() % 601ULL) - 300);
+                sv.lin_oppmob[m] = static_cast<int16_t>(static_cast<int>(nxt() % 601ULL) - 300);
+            }
+            for (int d = 0; d < E::kMobDiffStates; ++d) {
+                sv.lin_mob_diff[d] = static_cast<int16_t>(static_cast<int>(nxt() % 601ULL) - 300);
+            }
+        }
+        w->symmetrize();
+
+        // Save/load roundtrip & header flag rejection checks
+        const std::string p_v5 = "/tmp/test_e53a_v5_roundtrip.p2z";
+        P2C_CHECK(w->save(p_v5));
+        auto w2 = std::make_shared<E::Weights>(E::kMaxStages);
+        P2C_CHECK(w2->load(p_v5));
+        P2C_CHECK(w2->has_hybrid_v5());
+        P2C_CHECK(std::memcmp(&w->v5_table[0], &w2->v5_table[0], sizeof(E::HybridV5Table)) == 0);
+
+        // Corrupt padding byte in w_sp_packed (ig=5, il=2) -> must reject
+        {
+            auto w_bad = std::make_shared<E::Weights>(*w);
+            w_bad->v5_table.assign(1u, w->v5_table[0]);
+            w_bad->v5_table[0].stages[1].w_sp_packed[0][5][2] = 7;
+            const std::string p_bad = "/tmp/test_e53a_v5_badpad.p2z";
+            P2C_CHECK(w_bad->save(p_bad));
+            auto w_chk = std::make_shared<E::Weights>(E::kMaxStages);
+            P2C_CHECK(!w_chk->load(p_bad));
+            std::remove(p_bad.c_str());
+        }
+        // Reject mutually exclusive header flags (HybridV5 | DualScrelu32)
+        {
+            FILE* fp = std::fopen(p_v5.c_str(), "r+b");
+            P2C_CHECK(fp != nullptr);
+            E::P2CoreHeader hdr{};
+            P2C_CHECK(std::fread(&hdr, sizeof(hdr), 1, fp) == 1);
+            hdr.reserved[0] |= E::kV3FlagDualScrelu32;
+            std::fseek(fp, 0, SEEK_SET);
+            P2C_CHECK(std::fwrite(&hdr, sizeof(hdr), 1, fp) == 1);
+            std::fclose(fp);
+            auto w_chk = std::make_shared<E::Weights>(E::kMaxStages);
+            P2C_CHECK(!w_chk->load(p_v5));
+        }
+        std::remove(p_v5.c_str());
+
+        // Check NEON == Scalar == stack == d1 == d2_lazy == D4 symmetries over 20 random games (~500+ boards)
+        E ev(w2, true, false);
+        E ev_lin(w2, false, false);
+        int boards_checked = 0;
+        for (int g = 0; g < 22; ++g) {
+            Board b = Board::initial();
+            ev.reset(b.P, b.O);
+            ev_lin.reset(b.P, b.O);
+            int ply = 0;
+            for (int step = 0; step < 30; ++step) {
+                const uint64_t mv = bb::get_moves(b.P, b.O);
+                if (!mv) {
+                    if (!bb::get_moves(b.O, b.P)) break;
+                    b = Board{b.O, b.P};
+                    ev.make_pass();
+                    ev_lin.make_pass();
+                    continue;
+                }
+                const int16_t sc_inc  = ev.evaluate(b.P, b.O, ply).score;
+                const int16_t sc_stat = ev.evaluate_stateless(b.P, b.O, ply).score;
+                const int16_t sc_ref  = ev.evaluate_scalar_ref(b.P, b.O, ply).score;
+                const int16_t sc_lin  = ev_lin.evaluate(b.P, b.O, ply).score;
+                P2C_CHECK(sc_inc == sc_stat);
+                P2C_CHECK(sc_inc == sc_ref);
+                // D4 8-symmetry invariance
+                if (step % 5 == 0) {
+                    for (int sym = 1; sym < 8; ++sym) {
+                        const int16_t sc_sym = ev.evaluate_stateless(
+                            p2c::eval::transform_bb(b.P, sym),
+                            p2c::eval::transform_bb(b.O, sym), ply).score;
+                        P2C_CHECK(sc_sym == sc_stat);
+                    }
+                }
+                // d2_lazy tight window == sc_stat
+                E::PreInvertedState d2_st{};
+                ev.prepare_d2_state(d2_st);
+                const int16_t sc_d2_full = ev.eval_score_from_d2_state_lazy(ply, d2_st, sc_stat - 1, sc_stat + 1, 20000);
+                P2C_CHECK(sc_d2_full == sc_stat);
+                // evaluate_d1_child exact match for first legal move
+                const int sq0 = bb::ctz(mv);
+                const uint64_t fl0 = bb::calc_flip(b.P, b.O, sq0);
+                const uint64_t cP0 = b.O ^ fl0;
+                const uint64_t cO0 = b.P | (1ULL << sq0) | fl0;
+                E::PreInvertedState d1_st{};
+                ev.prepare_d1_state(d1_st);
+                const int16_t sc_d1 = ev.evaluate_d1_child(d1_st, sq0, fl0, cP0, cO0, ply + 1, -SCORE_MAX, SCORE_MAX, 0, false).score;
+                const int16_t sc_d1_ref = ev.evaluate_stateless(cP0, cO0, ply + 1).score;
+                P2C_CHECK(sc_d1 == sc_d1_ref);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                // Verify eval_d1_nws_batch_v3_pure dispatches to V5 and matches evaluate_stateless bit-exact
+                {
+                    uint64_t tier = (1ULL << sq0);
+                    uint64_t bn = 0ULL;
+                    int bbest = -SCORE_MAX;
+                    uint8_t bsq = 64u;
+                    const int ret = ev.eval_d1_nws_batch_v3_pure<false>(
+                        b.P, b.O, d1_st, ply + 1, SCORE_MAX, 0, &tier, 1, bn, bbest, bsq);
+                    if (cP0 != 0ULL) {
+                        P2C_CHECK(ret == 0 && bn == 1ULL && bbest == -static_cast<int>(sc_d1_ref) && bsq == static_cast<uint8_t>(sq0));
+                    } else {
+                        P2C_CHECK(ret == 2);
+                    }
+                }
+#endif
+
+                bool far_hit = false;
+                const int16_t sc_far = ev.evaluate_lazy(b.P, b.O, ply, sc_lin + 4000, sc_lin + 4001, 200, far_hit).score;
+                P2C_CHECK(far_hit && std::abs(sc_far) <= SCORE_MAX);
+
+                const int cnt = bb::popcount(mv);
+                int pick = static_cast<int>(nxt() % static_cast<uint64_t>(cnt));
+                uint64_t m2 = mv;
+                int sq = 0;
+                while (m2) {
+                    const int s = bb::ctz(m2);
+                    m2 &= (m2 - 1ULL);
+                    if (pick-- == 0) { sq = s; break; }
+                }
+                const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+                ev.make_move(b.P, b.O, sq, fl);
+                ev_lin.make_move(b.P, b.O, sq, fl);
+                b = apply_move(b, sq, fl);
+                ++ply;
+                ++boards_checked;
+            }
+        }
+        P2C_CHECK(boards_checked >= 500);
+        std::printf("[PASS] Phase E53-A HybridV5Table (%d boards, NEON/SDOT==Scalar==stack==d1==d2_lazy, D4, .p2z roundtrip & flag reject)\n", boards_checked);
+    }
 
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;

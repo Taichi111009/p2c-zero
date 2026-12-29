@@ -91,6 +91,7 @@ class P2CoreEvalBase {
 #include "eval/p2core/eval_d1_batch.hpp"
 #include "eval/p2core/eval_linear_neon.hpp"
 #include "eval/p2core/eval_ds32_neon.hpp"
+#include "eval/p2core/eval_v5_neon.hpp"
 #include "eval/p2core/eval_scalar_ref.hpp"
 };
 

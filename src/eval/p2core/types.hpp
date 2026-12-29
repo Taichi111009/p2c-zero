@@ -98,7 +98,8 @@ public:
     static constexpr uint8_t kV3FlagFoldedFmV2  = 8u; // P2CoreHeader::reserved[0] bit 3 (Stage-modulated Pairwise+Linear head)
     static constexpr uint8_t kV3FlagDualScrelu   = 16u;     // P2CoreHeader::reserved[0] bit 4 (H=16 Dual-SCReLU + optional Exact Mobility)
     static constexpr uint8_t kV3FlagDualScrelu32 = 32u;     // P2CoreHeader::reserved[0] bit 5 (H=32 Dual-SCReLU)
-    static constexpr uint8_t kV3FlagDualScreluL2   = 64u;   // P2CoreHeader::reserved[0] bit 6 (requires DS32: L1(64)->L2(16)->1 + Skip)
+    static constexpr uint8_t kV3FlagDualScreluL2   = 0u;    // Retired (repurposed bit 6 to kV3FlagHybridV5)
+    static constexpr uint8_t kV3FlagHybridV5       = 64u;   // P2CoreHeader::reserved[0] bit 6 (Phase E53-A: 4-Bank Pairwise-SCReLU + SDOT Spatial-Linear)
     static constexpr uint8_t kV3FlagDualScreluPat8 = 128u;  // P2CoreHeader::reserved[0] bit 7 (requires DS32 & V3: +T8,T9,T13)
     static constexpr int     kMobStates         = 32;      // Exact legal move count clamped to [0..31]
     static constexpr int     kMobDiffStates     = 65;      // 32 + my_mob - opp_mob in [1..63] subset of [0..64]
@@ -415,6 +416,86 @@ public:
     static constexpr std::array<int, kDsExtNumTypes> kDsExtSrcType = {8, 9, 13};
     static constexpr int kDsL2Dim = 16;
 
+    // =========================================================================
+    // Phase E53-A: P2Core-V5 (HybridV5Table)
+    //   - 4 Phase Banks x 15,066 D4-canonical 8-cell embeddings (kRank=32)
+    //   - 16-type spatial-linear SDOT input (x_sp[24], packed w_sp_packed[8][6][16])
+    //   - Pairwise-SCReLU (32 Dual-SCReLU + 16 Pairwise products)
+    //   - FastGate-gated exact legal move mobility (lin_mymob/oppmob/mob_diff)
+    // =========================================================================
+    static constexpr int kV5NumBanks           = 4;
+    static constexpr int kV5Rank               = 32;
+    static constexpr int kV5PairDim            = kV5Rank / 2; // 16
+    static constexpr int kV5SpRawDim           = 22;          // 16 pat types + surplus, parity, potmob, estab, my_mob, opp_mob
+    static constexpr int kV5SpPadDim           = 24;          // padded to multiple of 4 for SDOT (i=22,23 are 0)
+    static constexpr int kV5SpGroups           = kV5SpPadDim / 4; // 6
+    static constexpr int kV5OutGroups          = kV5Rank / 4;     // 8
+    static constexpr int kV5BankPatCount0      = 3321;        // T0 (Edge+2X 8-cell)
+    static constexpr int kV5BankPatCount1      = 3402;        // T3 (Corner3x3 8-cell)
+    static constexpr int kV5BankPatCount2      = 3321;        // T7 (Line2+2C 8-cell)
+    static constexpr int kV5BankPatCount3      = 3321;        // T10 (Diag8 8-cell)
+    static constexpr int kV5BankPatCount4      = 1701;        // T11 (Center2x4 8-cell)
+    static constexpr std::array<uint32_t, kFmNumTypes> kV5BankTypeCount = {
+        kV5BankPatCount0, kV5BankPatCount1, kV5BankPatCount2, kV5BankPatCount3, kV5BankPatCount4
+    };
+    static constexpr std::array<uint32_t, kFmNumTypes> kV5BankTypeOff = {
+        0u, 3321u, 6723u, 10044u, 13365u
+    };
+    static constexpr int kV5BankTotalPatStates = 15066; // 3321 + 3402 + 3321 + 3321 + 1701
+    static constexpr int kV5SpScaleW           = 64;    // int8_t weight scale for w_sp_packed (64 = 1.0)
+    static constexpr int kV5SpScaleX           = 16;    // int8_t input scale for x_sp (16 = 1.0 disc)
+
+    static constexpr int v5_bank_for_stage(int st) noexcept {
+        if (st <= 15) return 0;
+        if (st <= 27) return 1;
+        if (st <= 39) return 2;
+        return 3;
+    }
+
+    struct V5CanonLuts {
+        alignas(64) std::array<uint16_t, kFmStatesPerType> lr{};  // Shared by T0, T7, T10 -> [0, 3321)
+        alignas(64) std::array<uint16_t, kFmStatesPerType> t3{};  // T3 (Corner3x3 8-cell) -> [0, 3402)
+        alignas(64) std::array<uint16_t, kFmStatesPerType> t11{}; // T11 (Center2x4 8-cell) -> [0, 1701)
+    };
+
+    struct alignas(64) BankV5 {
+        int8_t  v_pat[kV5BankTotalPatStates][kV5Rank]{}; // 482,112 B
+        int8_t  v_surplus[kSurplusStates][kV5Rank]{};    //   2,080 B -> 484,192
+        int8_t  v_parity[kParityStates][kV5Rank]{};      //     512 B -> 484,704
+        int8_t  v_potmob[kPotMobStates][kV5Rank]{};      //   2,080 B -> 486,784
+        int8_t  v_estab[kEdgeStabStates][kV5Rank]{};     //   1,056 B -> 487,840
+        int8_t  v_mymob[kMobStates][kV5Rank]{};          //   1,024 B -> 488,864
+        int8_t  v_oppmob[kMobStates][kV5Rank]{};         //   1,024 B -> 489,888
+        uint8_t pad[32]{};                               //      32 B -> 489,920 (478.4375 KiB)
+    };
+    static_assert(sizeof(BankV5) == 489920 && sizeof(BankV5) % 64 == 0,
+                  "BankV5 must be exactly 489,920 bytes (64-byte aligned)");
+
+    struct alignas(64) StageV5 {
+        int8_t  w_sp_packed[kV5OutGroups][kV5SpGroups][16]{}; // 768 B: [og][ig][o*4+i] for vdotq_laneq_s32
+        int16_t bias[kV5Rank]{};                              //  64 B ->   832
+        int16_t w_pos[kV5Rank]{};                             //  64 B ->   896
+        int16_t w_neg[kV5Rank]{};                             //  64 B ->   960
+        int16_t w_pair[kV5PairDim]{};                         //  32 B ->   992
+        int16_t lin_mymob[kMobStates]{};                      //  64 B -> 1,056
+        int16_t lin_oppmob[kMobStates]{};                     //  64 B -> 1,120
+        int16_t lin_mob_diff[kMobDiffStates]{};               // 130 B -> 1,250
+        uint8_t pad[30]{};                                    //  30 B -> 1,280 (1.25 KiB)
+    };
+    static_assert(sizeof(StageV5) == 1280 && sizeof(StageV5) % 64 == 0,
+                  "StageV5 must be exactly 1,280 bytes (64-byte aligned)");
+
+    struct alignas(64) HybridV5Table {
+        BankV5  banks[kV5NumBanks]{};     // 4 * 489,920 = 1,959,680 B
+        StageV5 stages[kMaxStages]{};     // 60 *  1,280 =    76,800 B -> 2,036,480
+        uint8_t stage_enabled[kMaxStages]{}; //                 60 B -> 2,036,540
+        uint8_t enabled       = 0u;          //                  1 B -> 2,036,541
+        uint8_t use_exact_mob = 1u;          //                  1 B -> 2,036,542
+        uint8_t pad[2]{};                    //                  2 B -> 2,036,544
+    };
+    static_assert(sizeof(HybridV5Table) == 2036544 && sizeof(HybridV5Table) % 64 == 0,
+                  "HybridV5Table must be exactly 2,036,544 bytes (64-byte aligned)");
+
     struct alignas(8) P2CoreHeader {
         char     magic[8];        // "P2CORE64"
         uint32_t version;         // 1
@@ -603,6 +684,59 @@ public:
         }
     }
 
+    static const V5CanonLuts& v5_orig_canon_luts() noexcept {
+        static const V5CanonLuts luts = []() {
+            V5CanonLuts out{};
+            if constexpr (PatternVer == 3) {
+                const auto& canon8 = fm_canon8_tables();
+                auto build_dense = [](const std::array<uint16_t, kFmStatesPerType>& src,
+                                      std::array<uint16_t, kFmStatesPerType>& dst,
+                                      uint32_t expected_cnt) {
+                    std::array<uint16_t, kFmStatesPerType> rep_to_id{};
+                    rep_to_id.fill(0xFFFFu);
+                    uint32_t next_id = 0u;
+                    for (uint32_t s = 0; s < static_cast<uint32_t>(kFmStatesPerType); ++s) {
+                        const uint16_t c = src[s];
+                        if (rep_to_id[c] == 0xFFFFu) {
+                            rep_to_id[c] = static_cast<uint16_t>(next_id++);
+                        }
+                        dst[s] = rep_to_id[c];
+                    }
+                    if (next_id != expected_cnt) std::abort();
+                };
+                build_dense(canon8[0], out.lr,  kV5BankPatCount0);
+                build_dense(canon8[1], out.t3,  kV5BankPatCount1);
+                build_dense(canon8[4], out.t11, kV5BankPatCount4);
+            }
+            return out;
+        }();
+        return luts;
+    }
+
+    static inline void symmetrize_hybrid_v5(HybridV5Table& v5) noexcept {
+        static constexpr uint8_t kParityCanon[kParityStates] = {
+            0, 1, 1, 3, 1, 5, 3, 7, 1, 3, 5, 7, 3, 7, 7, 15
+        };
+        for (int b = 0; b < kV5NumBanks; ++b) {
+            auto& bk = v5.banks[b];
+            int32_t  p_sum[kParityStates][kV5Rank]{};
+            uint32_t p_cnt[kParityStates]{};
+            for (int m = 0; m < kParityStates; ++m) {
+                const uint8_t c = kParityCanon[m];
+                ++p_cnt[c];
+                for (int f = 0; f < kV5Rank; ++f) p_sum[c][f] += bk.v_parity[m][f];
+            }
+            for (int m = 0; m < kParityStates; ++m) {
+                const uint8_t c = kParityCanon[m];
+                const double inv = 1.0 / static_cast<double>(p_cnt[c]);
+                for (int f = 0; f < kV5Rank; ++f) {
+                    const long avg = std::lround(static_cast<double>(p_sum[c][f]) * inv);
+                    bk.v_parity[m][f] = static_cast<int8_t>(std::clamp<long>(avg, -127L, 127L));
+                }
+            }
+        }
+    }
+
     static const std::array<std::array<uint16_t, kFmStatesPerType>, kDsExtNumTypes>& ds_ext_canon8_tables() noexcept {
         static const auto tbls = []() {
             std::array<std::array<uint16_t, kFmStatesPerType>, kDsExtNumTypes> out{};
@@ -660,5 +794,6 @@ public:
         HugePageBuffer<StageTable>    stages;
         HugePageBuffer<VarStageTable> var_stages;
         HugePageBuffer<DualScreluTable32> ds32;
+        V5CanonLuts                   v5_luts{};
     };
 
