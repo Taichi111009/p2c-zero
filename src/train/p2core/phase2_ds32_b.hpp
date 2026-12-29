@@ -835,10 +835,12 @@
         if constexpr (EvalT::kPatternVer >= 3) {
             if (ctx.cfg.train_folded_fm && ctx.cfg.fm_epochs > 0 && !ctx.train_idx.empty()) {
                 std::fprintf(stderr, "Warning: Folded-FM training removed in E53-Prep (inference preserved); skipping Phase 2-FM.\n");
+            } else if (ctx.cfg.train_hybrid_v5 && ctx.cfg.fm_epochs > 0 && !ctx.train_idx.empty()) {
+                run_phase2_v5_train(ctx);
             } else if (ctx.cfg.train_dual_screlu && ctx.cfg.fm_epochs > 0 && !ctx.train_idx.empty()) {
                 if (ctx.cfg.ds_rank == 32) run_phase2_ds_train<32>(ctx);
                 else                       run_phase2_ds_train<16>(ctx);
             }
         }
-        ctx.has_built_nl = ctx.has_built_fm || ctx.has_built_ds;
+        ctx.has_built_nl = ctx.has_built_fm || ctx.has_built_ds || ctx.has_built_v5;
     }

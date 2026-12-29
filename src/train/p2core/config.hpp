@@ -175,6 +175,8 @@ struct P2CoreTrainConfig {
     int      ds_rank               = 16;      // Phase E41: Dual-SCReLU hidden rank (16 or 32; default 16 = 0-bit compat)
     bool     ds_l2                 = false;   // Phase E42: Enable L2(16, SCReLU) + Skip head (requires ds_rank == 32)
     bool     ds_pat8               = false;   // Phase E42: Enable 8-type Dual-SCReLU (+T8,T9,T13; requires V3 & ds_rank == 32)
+    // Phase E53-A: HybridV5Table (4-bank D4-canonical + 16-type SDOT spatial-linear + Pairwise-SCReLU)
+    bool     train_hybrid_v5       = false;   // Mutually exclusive with train_folded_fm & train_dual_screlu
     // Phase E38: Pure Tabula-Rasa Multi-Teacher GLS Self-Distillation + Close-Weight + QAT EMA/Dampening
     std::vector<std::string> distill_teachers;      // Comma-separated same-arch .p2z paths (empty = disabled, max 8)
     float    distill_alpha        = 0.50f;          // Max soft teacher blend weight for ply < distill_max_ply

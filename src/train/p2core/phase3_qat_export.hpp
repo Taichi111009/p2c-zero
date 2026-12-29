@@ -53,6 +53,8 @@
         auto& built_fm16 = ctx.built_fm16;
         auto& built_ds = ctx.built_ds;
         auto& built_ds32 = ctx.built_ds32;
+        auto& built_v5   = ctx.built_v5;
+        auto& has_built_v5 = ctx.has_built_v5;
         auto& has_built_fm = ctx.has_built_fm;
         auto& has_built_ds = ctx.has_built_ds;
         auto& has_built_nl = ctx.has_built_nl;
@@ -62,7 +64,7 @@
         const auto& tbl = EvalT::tables();
         (void)pmap; (void)glob_lvl; (void)c6_lvls; (void)mid22_lvls; (void)hier_folded;
         (void)val_idx; (void)train_pairs; (void)lifted_hmap; (void)val_cache; (void)ens_cache;
-        (void)built_fm16; (void)built_ds; (void)built_ds32;
+        (void)built_fm16; (void)built_ds; (void)built_ds32; (void)built_v5; (void)has_built_v5;
         (void)has_built_fm; (void)has_built_ds; (void)has_built_nl;
         (void)n_stages; (void)is_60; (void)n_threads; (void)tbl;
         auto at_merged = [&](uint64_t gidx) -> const Sample32& { return ctx.at_merged(gidx); };
@@ -72,8 +74,8 @@
         auto coarse_of_st = [&](int st_id) noexcept -> int { return ctx.coarse_of_st(st_id); };
         auto loss_grad_scalar = [&](int st_id, float pred, float target) noexcept -> float { return ctx.loss_grad_scalar(st_id, pred, target); };
         auto ds_uses_exact_mob = [&]() noexcept -> bool { return ctx.ds_uses_exact_mob(); };
-        auto eval_built_fm_q3 = [&](int st_id, const uint16_t eff[kNumPatterns], uint8_t dp, uint8_t par_i, uint8_t pot_i, uint8_t est_i, uint8_t my_mob = 0u, uint8_t opp_mob = 0u) noexcept -> int32_t {
-            return ctx.eval_built_fm_q3(st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
+        auto eval_built_fm_q3 = [&](int st_id, const uint16_t eff[kNumPatterns], uint8_t dp, uint8_t par_i, uint8_t pot_i, uint8_t est_i, uint8_t my_mob = 0u, uint8_t opp_mob = 0u, const typename EvalT::StageTableV3* qtab = nullptr) noexcept -> int32_t {
+            return ctx.eval_built_fm_q3(st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob, qtab);
         };
         auto forward_hpf_linear = [&](int st_id, const uint16_t eff[kNumPatterns], float g_out[kNumGroups], int disc_p = 0, uint8_t par_idx = 0u, uint8_t pot_idx = 32u, uint8_t stab_idx = 16u) noexcept -> float {
             return ctx.forward_hpf_linear(st_id, eff, g_out, disc_p, par_idx, pot_idx, stab_idx);
@@ -273,6 +275,38 @@
                                   + qs.potmob_fq[static_cast<size_t>(pot_i)]
                                   + qs.estab_fq[static_cast<size_t>(est_i)];
                         const float* wfq = qs.w_fq.data();
+                        if constexpr (EvalT::kPatternVer >= 3) {
+                            if (has_built_v5 && built_v5) {
+                                int32_t t_lin_q3[kNumTypes]{};
+                                float t_fp[kNumTypes]{};
+                                for (int p = 0; p < kNumPatterns; ++p) {
+                                    const uint32_t cid = hmap.raw_to_canon[tbl.w_off[static_cast<size_t>(p)] + eff[p]];
+                                    const float wv = wfq[cid];
+                                    sum += wv;
+                                    t_fp[tbl.pats[static_cast<size_t>(p)].type_id] += wv;
+                                }
+                                typename EvalT::StageTableV3 tmp_tab{};
+                                tmp_tab.stage_shift_a = stage_shifts[static_cast<size_t>(st_id)][0];
+                                tmp_tab.stage_shift_b = stage_shifts[static_cast<size_t>(st_id)][1];
+                                tmp_tab.stage_shift_c = stage_shifts[static_cast<size_t>(st_id)][2];
+                                tmp_tab.surplus[dp] = static_cast<int16_t>(std::clamp<long>(
+                                    std::lround(static_cast<double>(qs.surplus_fq[static_cast<size_t>(dp)]) * 1024.0), -32767L, 32767L));
+                                tmp_tab.parity_lut[par_i] = static_cast<int16_t>(std::clamp<long>(
+                                    std::lround(static_cast<double>(qs.parity_fq[static_cast<size_t>(par_i)]) * 1024.0), -32767L, 32767L));
+                                tmp_tab.potmob_diff[pot_i] = static_cast<int16_t>(std::clamp<long>(
+                                    std::lround(static_cast<double>(qs.potmob_fq[static_cast<size_t>(pot_i)]) * 1024.0), -32767L, 32767L));
+                                tmp_tab.edge_stab_diff[est_i] = static_cast<int16_t>(std::clamp<long>(
+                                    std::lround(static_cast<double>(qs.estab_fq[static_cast<size_t>(est_i)]) * 1024.0), -32767L, 32767L));
+                                for (int tid = 0; tid < kNumTypes; ++tid) {
+                                    t_lin_q3[tid] = static_cast<int32_t>(std::llround(static_cast<double>(t_fp[tid]) * 1024.0));
+                                }
+                                sum += static_cast<float>(EvalT::eval_v5_hybrid_q3_from_eff_tlin(
+                                    *built_v5, tmp_tab, st_id, eff, t_lin_q3,
+                                    static_cast<uint8_t>(dp), par_i, pot_i, est_i,
+                                    my_mob, opp_mob, EvalT::v5_orig_canon_luts())) * (1.0f / 1024.0f);
+                                return sum;
+                            }
+                        }
                         for (int p = 0; p < kNumPatterns; ++p) {
                             const uint32_t cid = hmap.raw_to_canon[tbl.w_off[static_cast<size_t>(p)] + eff[p]];
                             sum += wfq[cid];
@@ -918,7 +952,9 @@
                 dst.qb_enabled = 0u;
                 for (int j = 0; j < kQuadBilinearDim; ++j) dst.qb_w[j] = 0.0f;
             }
-            if (built_ds32) {
+            if (built_v5) {
+                qw->v5_table.assign(1u, *built_v5);
+            } else if (built_ds32) {
                 qw->ds_table32.assign(1u, *built_ds32);
             } else if (built_ds) {
                 qw->ds_table.assign(1u, *built_ds);
@@ -961,7 +997,7 @@
                                 mm = EvalT::mob_idx(bb::get_moves(s.P, s.O));
                                 om = EvalT::mob_idx(bb::get_moves(s.O, s.P));
                             }
-                            fp_raw += static_cast<double>(eval_built_fm_q3(st_id, eff, dp, pm, po, es, mm, om)) / 1024.0;
+                            fp_raw += static_cast<double>(eval_built_fm_q3(st_id, eff, dp, pm, po, es, mm, om, &qw->stages[static_cast<size_t>(st_id)])) / 1024.0;
                         }
                         const double fp_lin = std::clamp(fp_raw, -64.0, 64.0);
                         const double qp_lin = static_cast<double>(qeval_lin.evaluate_stateless(s.P, s.O, ply).score) / static_cast<double>(SCORE_UNIT);
@@ -980,7 +1016,9 @@
             }
         }
 
-        rep.phase2_val = rep.phase1_val;
+        if (!has_built_nl) {
+            rep.phase2_val = rep.phase1_val;
+        }
 
         // Release lifted canonical map now that Phase 1.5 QAT is complete
         lifted_hmap.reset();
@@ -1082,7 +1120,7 @@
             float fp = forward_hpf_linear(st_id, vc.eff, g, vc.dp, vc.pmask, vc.pot_i, vc.stab_i);
             if constexpr (EvalT::kPatternVer >= 3) {
                 if (has_built_nl) {
-                    fp += static_cast<float>(eval_built_fm_q3(st_id, vc.eff, vc.dp, vc.pmask, vc.pot_i, vc.stab_i, vc.my_mob, vc.opp_mob)) / 1024.0f;
+                    fp += static_cast<float>(eval_built_fm_q3(st_id, vc.eff, vc.dp, vc.pmask, vc.pot_i, vc.stab_i, vc.my_mob, vc.opp_mob, &qw->stages[static_cast<size_t>(st_id)])) / 1024.0f;
                 }
             }
             fp = std::clamp(fp, -64.0f, 64.0f);

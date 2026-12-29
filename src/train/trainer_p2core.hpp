@@ -36,6 +36,7 @@ public:
 #include "p2core/phase1_adamw.hpp"
 #include "p2core/phase2_ds32_a.hpp"
 #include "p2core/phase2_ds32_b.hpp"
+#include "p2core/phase2_v5.hpp"
 #include "p2core/phase3_qat_export.hpp"
 };
 

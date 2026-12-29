@@ -640,8 +640,10 @@ public:
         std::unique_ptr<typename EvalT::FoldedFmTable>     built_fm16;
         std::unique_ptr<typename EvalT::DualScreluTable>   built_ds;
         std::unique_ptr<typename EvalT::DualScreluTable32> built_ds32;
+        std::unique_ptr<typename EvalT::HybridV5Table>     built_v5;
         bool has_built_fm = false;
         bool has_built_ds = false;
+        bool has_built_v5 = false;
         bool has_built_nl = false;
 
         const Sample32& at_merged(uint64_t gidx) const {
@@ -707,7 +709,8 @@ public:
         }
         bool ds_uses_exact_mob() const noexcept {
             return (built_ds && built_ds->use_exact_mob != 0u) ||
-                   (built_ds32 && built_ds32->use_exact_mob != 0u);
+                   (built_ds32 && built_ds32->use_exact_mob != 0u) ||
+                   (built_v5 && built_v5->use_exact_mob != 0u);
         }
         bool filter_and_weight_sample(uint64_t idx, const Sample32& s, double& target_d, double& wt,
                                       double* out_hard_target = nullptr) const noexcept {
@@ -790,13 +793,17 @@ public:
         }
         int32_t eval_built_fm_q3(int st_id, const uint16_t eff[kNumPatterns],
                                  uint8_t dp, uint8_t par_i, uint8_t pot_i, uint8_t est_i,
-                                 uint8_t my_mob = 0u, uint8_t opp_mob = 0u) const noexcept {
+                                 uint8_t my_mob = 0u, uint8_t opp_mob = 0u,
+                                 const typename EvalT::StageTableV3* qtab = nullptr) const noexcept {
             if constexpr (EvalT::kPatternVer >= 3) {
+                if (built_v5 && qtab != nullptr) {
+                    return EvalT::eval_v5_hybrid_q3_from_eff(*built_v5, *qtab, st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
+                }
                 if (built_ds32) return EvalT::eval_dual_screlu_q3_from_eff(*built_ds32, st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
                 if (built_ds)   return EvalT::eval_dual_screlu_q3_from_eff(*built_ds,   st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
                 if (built_fm16) return EvalT::eval_folded_fm_q3_from_eff(*built_fm16, st_id, eff, dp, par_i, pot_i, est_i);
             } else {
-                (void)st_id; (void)eff; (void)dp; (void)par_i; (void)pot_i; (void)est_i; (void)my_mob; (void)opp_mob;
+                (void)st_id; (void)eff; (void)dp; (void)par_i; (void)pot_i; (void)est_i; (void)my_mob; (void)opp_mob; (void)qtab;
             }
             return 0;
         }

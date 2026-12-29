@@ -365,7 +365,7 @@
                                       ((s.flags & S32_IS_LEAF_RESEARCH) == 0u);
                 vc.is_close = is_close ? 1u : 0u;
                 if constexpr (EvalT::kPatternVer >= 3) {
-                    if (cfg.train_dual_screlu && cfg.ds_exact_mob) {
+                    if ((cfg.train_dual_screlu || cfg.train_hybrid_v5) && cfg.ds_exact_mob) {
                         vc.my_mob  = EvalT::mob_idx(bb::get_moves(s.P, s.O));
                         vc.opp_mob = EvalT::mob_idx(bb::get_moves(s.O, s.P));
                     }

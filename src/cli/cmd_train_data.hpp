@@ -505,6 +505,7 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.fm_joint_pair_weight  = static_cast<float>(std::clamp(ap.get_double("--fm-joint-pair-weight", 0.30), 0.0, 4.0));
     cfg.fm_own_weight         = static_cast<float>(std::clamp(ap.get_double("--fm-own-weight", 0.0), 0.0, 2.0));
     cfg.train_dual_screlu     = ap.has_flag("--dual-screlu");
+    cfg.train_hybrid_v5       = ap.has_flag("--train-hybrid-v5");
     cfg.ds_exact_mob          = !ap.has_flag("--no-exact-mob");
     cfg.ds_rank               = ap.get_int("--ds-rank", 16);
     if (cfg.ds_rank != 16 && cfg.ds_rank != 32) {
@@ -521,8 +522,13 @@ inline int cmd_train_p2core(const ArgParser& ap) {
         std::fprintf(stderr, "Error: --ds-pat8 requires --arch v3\n");
         return 1;
     }
-    if (cfg.train_folded_fm && cfg.train_dual_screlu) {
-        std::fprintf(stderr, "Error: --folded-fm and --dual-screlu are mutually exclusive\n");
+    if (cfg.train_hybrid_v5 && arch != "v3") {
+        std::fprintf(stderr, "Error: --train-hybrid-v5 requires --arch v3\n");
+        return 1;
+    }
+    if ((cfg.train_folded_fm && cfg.train_dual_screlu) ||
+        (cfg.train_hybrid_v5 && (cfg.train_folded_fm || cfg.train_dual_screlu))) {
+        std::fprintf(stderr, "Error: --folded-fm, --dual-screlu, and --train-hybrid-v5 are mutually exclusive\n");
         return 1;
     }
     {
@@ -592,6 +598,11 @@ inline int cmd_train_p2core(const ArgParser& ap) {
                     cfg.ds_rank,
                     cfg.ds_l2 ? "+L2" : "",
                     cfg.ds_pat8 ? "+P8" : "",
+                    cfg.ds_exact_mob ? 1 : 0,
+                    rep.fm_stages_enabled, report_stages, rep.fm_val_mae_discs);
+    }
+    if (cfg.train_hybrid_v5) {
+        std::printf(" V5(4bank H=32+P16+SDOT22 mob=%d en=%d/%d valMAE=%.3f)",
                     cfg.ds_exact_mob ? 1 : 0,
                     rep.fm_stages_enabled, report_stages, rep.fm_val_mae_discs);
     }

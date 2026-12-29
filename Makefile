@@ -87,6 +87,7 @@ TRAIN_HDRS := \
 	src/train/p2core/phase1_adamw.hpp \
 	src/train/p2core/phase2_ds32_a.hpp \
 	src/train/p2core/phase2_ds32_b.hpp \
+	src/train/p2core/phase2_v5.hpp \
 	src/train/p2core/phase3_qat_export.hpp \
 	src/train/reanalyze.hpp \
 	src/train/mpc_calibrator.hpp

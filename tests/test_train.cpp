@@ -3168,6 +3168,135 @@ int main() {
     test_phase_e41_dual_screlu32_train();
     // Removed in E53-Prep: test_phase_e42_dual_screlu32_l2_pat8_train (ds_l2/ds_pat8)
 
+    // Phase E53-A: HybridV5Table 4-bank Pairwise-SCReLU + SDOT trainer (1T == 4T byte-identical, QuantRMS, D4)
+    {
+        using namespace p2c;
+        using namespace p2c::train;
+        using namespace p2c::eval;
+
+        const std::string rp     = "/tmp/p2c_test_e53a_v5_ring.ring";
+        const std::string rp_own = rp + ".own";
+        const std::string out_1t = "/tmp/p2c_test_e53a_v5_1t.p2z";
+        const std::string out_4t = "/tmp/p2c_test_e53a_v5_4t.p2z";
+        for (const auto& f : {rp, rp_own, out_1t, out_4t}) std::remove(f.c_str());
+
+        MmapRingBufferV2 ring;
+        P2C_CHECK(ring.open(rp, 4096, true, false, false));
+        uint64_t rng = 0xE53A000012345678ULL;
+        auto nxt = [&]() -> uint64_t {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            return rng;
+        };
+        constexpr uint64_t kCorners = 0x8100000000000081ULL;
+        auto rand_board = [&](int target_moves) -> Board {
+            Board b = Board::initial();
+            for (int m = 0; m < target_moves; ++m) {
+                uint64_t mv = bb::get_moves(b.P, b.O);
+                if (!mv) {
+                    if (!bb::get_moves(b.O, b.P)) break;
+                    b = apply_pass(b);
+                    continue;
+                }
+                const int cnt = bb::popcount(mv);
+                int pick = static_cast<int>(nxt() % static_cast<uint64_t>(cnt));
+                int sq = 0;
+                while (mv) {
+                    const int s = bb::ctz(mv);
+                    mv &= (mv - 1ULL);
+                    if (pick-- == 0) { sq = s; break; }
+                }
+                b = apply_move(b, sq, bb::calc_flip(b.P, b.O, sq));
+            }
+            return b;
+        };
+        std::vector<Sample32> singles;
+        singles.reserve(2400);
+        for (int i = 0; i < 2400; ++i) {
+            const int ply = 8 + (i % 44);
+            Board b = rand_board(ply);
+            const int mc = bb::popcount(bb::get_moves(b.P, b.O));
+            const int oc = bb::popcount(bb::get_moves(b.O, b.P));
+            const int cc = bb::popcount(b.P & kCorners) - bb::popcount(b.O & kCorners);
+            const double val = std::clamp(0.45 * (mc - oc) + 4.5 * cc + 0.15 * (mc * cc), -48.0, 48.0);
+            Sample32 s{};
+            s.P = b.P; s.O = b.O;
+            s.ply = static_cast<uint8_t>(ply);
+            s.depth_eff = 10u;
+            s.weight_q8 = 256u;
+            s.td_anchor_q8 = static_cast<int16_t>(std::lround(val * 256.0));
+            s.leaf_val_q8  = s.td_anchor_q8;
+            s.root_q_q8    = s.td_anchor_q8;
+            s.flags = 0u;
+            singles.push_back(s);
+        }
+        ring.append_samples(singles, {});
+
+        P2CoreTrainConfig tcfg{};
+        tcfg.num_stages      = 60;
+        tcfg.batch_size      = 1024;
+        tcfg.phase1_epochs   = 2;
+        tcfg.sigma_epochs    = 0;
+        tcfg.train_sigma     = false;
+        tcfg.train_hybrid_v5 = true;
+        tcfg.ds_exact_mob    = true;
+        tcfg.fm_epochs       = 2;
+        tcfg.fm_joint_epochs = 1;
+        tcfg.fm_joint_pair_weight = 0.0f;
+        tcfg.fm_hl_weight    = 0.10f;
+        tcfg.enable_qat      = true;
+        tcfg.qat_epochs      = 1;
+        tcfg.seed            = 20265301ULL;
+
+        tcfg.num_threads = 1;
+        const auto r1 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, out_1t, tcfg);
+        tcfg.num_threads = 4;
+        const auto r4 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, out_4t, tcfg);
+        P2C_CHECK(r1.saved && r4.saved);
+        P2C_CHECK(r1.quant_rms_discs < 0.25);
+
+        auto read_all = [](const std::string& p) {
+            std::vector<uint8_t> buf;
+            FILE* f = std::fopen(p.c_str(), "rb");
+            if (!f) return buf;
+            std::fseek(f, 0, SEEK_END);
+            const long sz = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            if (sz > 0) {
+                buf.resize(static_cast<size_t>(sz));
+                const size_t nr = std::fread(buf.data(), 1, buf.size(), f);
+                if (nr != buf.size()) buf.clear();
+            }
+            std::fclose(f);
+            return buf;
+        };
+        const auto b1 = read_all(out_1t);
+        const auto b4 = read_all(out_4t);
+        P2C_CHECK(!b1.empty() && b1 == b4);
+        if (r1.nl_stages_enabled > 0) {
+            P2C_CHECK(b1.size() == 61111168u);
+        }
+
+        auto w = std::make_shared<P2CoreV3Eval::Weights>(60);
+        P2C_CHECK(w->load(out_1t));
+        P2CoreV3Eval ev(w, true, false);
+        for (int i = 0; i < 16; ++i) {
+            const auto& s = singles[static_cast<size_t>(i * 100)];
+            const int16_t sc_neon = ev.evaluate_stateless(s.P, s.O, s.ply).score;
+            const int16_t sc_ref  = ev.evaluate_scalar_ref(s.P, s.O, s.ply).score;
+            P2C_CHECK(sc_neon == sc_ref);
+            for (int sym = 1; sym < 8; ++sym) {
+                const int16_t sc_sym = ev.evaluate_stateless(
+                    transform_bb(s.P, sym), transform_bb(s.O, sym), s.ply).score;
+                P2C_CHECK(sc_sym == sc_neon);
+            }
+        }
+        ring.close();
+        for (const auto& f : {rp, rp_own, out_1t, out_4t}) std::remove(f.c_str());
+        std::printf("[PASS] Phase E53-A HybridV5Trainer (1T==4T %zu B, en=%d/60, QuantRMS=%.4f, P1=%.3f -> P2=%.3f, D4 exact)\n",
+                    b1.size(), r1.nl_stages_enabled, r1.quant_rms_discs,
+                    r1.phase1_val.overall_mae_discs, r1.phase2_val.overall_mae_discs);
+    }
+
     std::printf("All test_train CI checks PASSED!\n");
     return 0;
 }

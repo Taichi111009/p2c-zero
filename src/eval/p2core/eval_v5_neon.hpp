@@ -1,6 +1,8 @@
 // Responsibility: Phase E53-A P2Core-V5 (HybridV5Table) SDOT spatial-linear + Pairwise-SCReLU kernels.
 // Included inside class P2CoreEvalBase; complete #if/#endif-balanced member functions only.
 
+public:
+
     static inline void pack_v5_xsp_from_tlin_q3(const StageTableV3& tab,
                                                 const int32_t t_lin_q3[kNumTypes],
                                                 uint8_t disc_p,
@@ -540,3 +542,5 @@
         }
     }
 #endif
+
+private:
