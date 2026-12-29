@@ -18,16 +18,11 @@
 #include "core/types.hpp"
 #include "eval/endgame_mo.hpp"
 #include "eval/eval_baseline.hpp"
-#include "eval/eval_eofm.hpp"
-#include "eval/eval_l2_hybrid.hpp"
 #include "eval/eval_p2core.hpp"
 #include "search/mpc.hpp"
-#include "train/fastgate_calibrator.hpp"
 #include "train/mpc_calibrator.hpp"
-#include "train/quantize.hpp"
 #include "train/ring_buffer.hpp"
 #include "train/selfplay.hpp"
-#include "train/trainer.hpp"
 
 using namespace p2c;
 using namespace p2c::arena;
@@ -194,195 +189,7 @@ static void test_mpc_calibrator(const std::vector<XotOpening>& openings) {
                 cr.pairs_fitted, static_cast<unsigned long long>(cr.nodes), cr.elapsed_sec);
 }
 
-static void test_e2e_gen0_to_gen1_vs_null(const std::vector<XotOpening>& openings) {
-    const std::string ring_path = "/tmp/p2c_test_e2e.ring";
-    const std::string p2z_path  = "/tmp/p2c_test_e2e.p2z";
-    std::remove(ring_path.c_str());
-    std::remove(p2z_path.c_str());
 
-    // 1. Gen 0 self-play (2000 games, 4 threads)
-    MmapRingBuffer ring;
-    CHECK(ring.open(ring_path, 150000, true));
-
-    SelfPlayConfig sp_cfg{};
-    sp_cfg.num_threads          = 4;
-    sp_cfg.num_games            = 2000;
-    sp_cfg.tt_mb_per_thread     = 8;
-    sp_cfg.gen0_bootstrap       = true;
-    sp_cfg.endgame_empties      = 10;
-    sp_cfg.opening_random_plies = 8;
-    sp_cfg.gen_id               = 0;
-    sp_cfg.seed                 = 0xE2E00001ULL;
-
-    const auto sp_st = run_selfplay(NullEval{}, nullptr, ring, sp_cfg);
-    CHECK(sp_st.games_completed == 2000);
-    CHECK(ring.size() > 50000);
-
-    // 2. Train Cand B(32->8) for 200 steps (150 FP32 + 50 QAT)
-    L2HybridTrainer<8> trainer(0xB2E2E001ULL);
-    TrainConfig tcfg{};
-    tcfg.batch_size     = 256;
-    tcfg.num_threads    = 4;
-    tcfg.lr             = 0.5f;
-    tcfg.lambda         = 0.0f;
-    tcfg.bellman_weight = 0.0f;
-
-    BatchMetrics last_m{};
-    for (int s = 0; s < 200; ++s) {
-        tcfg.qat_enabled = (s >= 150);
-        auto batch = p2c::train::detail::sample_batch_from_ring(
-            ring, static_cast<size_t>(tcfg.batch_size), 0x7000ULL + static_cast<uint64_t>(s) * 131ULL
-        );
-        last_m = trainer.train_step(batch, tcfg);
-    }
-
-    // 3. Export & verify INT8 Quantization Gate
-    auto val_items = p2c::train::detail::sample_batch_from_ring(ring, 1500, 0x91919ULL);
-    std::vector<TrainingSample> val_samples;
-    val_samples.reserve(val_items.size());
-    for (const auto& it : val_items) val_samples.push_back(it.sample);
-
-    const auto qrep = verify_quantization_gate_cand_b(trainer, val_samples, p2z_path);
-    std::printf("[INFO] QuantGate CandB-8: n=%zu FP32_RMS=%.4f Max=%.4f | QAT_RMS=%.4f Max=%.4f | RMSE=%.2f\n",
-                qrep.num_positions, qrep.rms_err_discs, qrep.max_err_discs,
-                qrep.qat_rms_discs, qrep.qat_max_discs, last_m.rmse_discs);
-    CHECK(qrep.passed);
-
-    // 4. Play 30-pair (60-game) XOT Arena: Gen 1 Cand B(32->8) vs NullEval at d=3
-    auto gen1_w = std::make_shared<L2HybridEval<8>::Weights>();
-    CHECK(gen1_w->load_p2z(p2z_path));
-    L2HybridEval<8> gen1_eval(gen1_w);
-
-    ArenaConfig acfg{};
-    acfg.depth           = 3;
-    acfg.endgame_empties = 10;
-    acfg.num_threads     = 4;
-    acfg.tt_mb           = 8;
-    acfg.smp             = false;
-    acfg.sprt.max_games  = 60; // 30 pairs
-
-    const auto ar = run_xot_arena(gen1_eval, nullptr, NullEval{}, nullptr, openings, acfg);
-    std::printf("[PASS] Tabula-rasa E2E (Gen0->Train200->Gen1 vs NullEval d=3): RMSE=%.2f QAT_RMS=%.4f | %s\n",
-                last_m.rmse_discs, qrep.qat_rms_discs, ar.sprt.format_summary().c_str());
-
-    CHECK(ar.sprt.total_games() == 60);
-    CHECK(ar.sprt.mean_score() >= 0.55);
-    CHECK(ar.sprt.avg_disc_diff() > 0.0);
-
-    ring.close();
-    std::remove(ring_path.c_str());
-    std::remove(p2z_path.c_str());
-}
-
-static void test_cand_a_phase2_e2e_promotion(const std::vector<XotOpening>& openings) {
-    const std::string ring_path = "/tmp/p2c_test_ca_p2.ring";
-    const std::string p2z_path  = "/tmp/p2c_test_ca_p2.p2z";
-    std::remove(ring_path.c_str());
-    std::remove(p2z_path.c_str());
-
-    MmapRingBuffer ring;
-    CHECK(ring.open(ring_path, 60000, true));
-
-    // Gen 0 bootstrap (500 games) -> Phase 1 linear fit (30 steps)
-    SelfPlayConfig sp0{};
-    sp0.num_threads          = 4;
-    sp0.num_games            = 500;
-    sp0.tt_mb_per_thread     = 8;
-    sp0.gen0_bootstrap       = true;
-    sp0.endgame_empties      = 10;
-    sp0.opening_random_plies = 8;
-    sp0.seed                 = 0xCA400001ULL;
-    const auto st0 = run_selfplay(NullEval{}, nullptr, ring, sp0);
-    CHECK(st0.games_completed == 500);
-
-    FusedNTupleTrainer trainer(false);
-    trainer.init_phase0_zero();
-
-    TrainConfig tcfg{};
-    tcfg.batch_size        = 256;
-    tcfg.num_threads       = 4;
-    tcfg.ply_smooth_lambda = 0.01f;
-
-    for (int s = 0; s < 30; ++s) {
-        tcfg.qat_enabled = (s >= 22);
-        tcfg.lr          = tcfg.qat_enabled ? 0.20f : 0.40f;
-        auto batch = p2c::train::detail::sample_batch_from_ring(
-            ring, static_cast<size_t>(tcfg.batch_size), 0x8000ULL + static_cast<uint64_t>(s) * 97ULL
-        );
-        trainer.train_step(batch, tcfg);
-    }
-    auto p1_w = export_weights_cand_a(trainer);
-    CHECK(p1_w->save_p2z(p2z_path, false));
-
-    auto p1_reload = std::make_shared<FusedNTupleEval::Weights>();
-    {
-        bool nl_check = true;
-        CHECK(p1_reload->load_p2z(p2z_path, &nl_check) && nl_check == false);
-        FusedNTupleEval p1_ev(p1_reload, false);
-
-        SelfPlayConfig sp1{};
-        sp1.num_threads          = 4;
-        sp1.num_games            = 300;
-        sp1.tt_mb_per_thread     = 8;
-        sp1.gen0_bootstrap       = false;
-        sp1.search_depth         = 2;
-        sp1.endgame_empties      = 10;
-        sp1.opening_random_plies = 8;
-        sp1.gen_id               = 1;
-        sp1.seed                 = 0xCA400002ULL;
-        const auto st1 = run_selfplay(p1_ev, nullptr, ring, sp1);
-        CHECK(st1.games_completed == 300);
-    }
-
-    // Merge Phase 2 (preserving linear weights) + train nonlinear SDOT on recent 18k window
-    trainer.init_phase2_nonlinear(0x94A5E2ULL, false);
-    trainer.set_use_nonlinear(true);
-    tcfg.batch_size     = 256;
-    tcfg.lambda         = 0.55f;
-    tcfg.bellman_weight = 0.05f;
-    BatchMetrics last_m{};
-    for (int s = 0; s < 50; ++s) {
-        tcfg.qat_enabled = (s >= 38);
-        tcfg.lr          = tcfg.qat_enabled ? 0.10f : 0.20f;
-        auto batch = p2c::train::detail::sample_batch_from_ring(
-            ring, static_cast<size_t>(tcfg.batch_size), 0x9000ULL + static_cast<uint64_t>(s) * 97ULL, 18000
-        );
-        last_m = trainer.train_step(batch, tcfg);
-    }
-
-    auto val_items = p2c::train::detail::sample_batch_from_ring(ring, 1500, 0xCAFEULL, 18000);
-    std::vector<TrainingSample> val_samples;
-    val_samples.reserve(val_items.size());
-    for (const auto& it : val_items) val_samples.push_back(it.sample);
-
-    const auto qrep = verify_quantization_gate_cand_a(trainer, val_samples, p2z_path);
-    CHECK(qrep.passed);
-    CHECK(qrep.qat_rms_discs <= 0.02);
-    CHECK(qrep.qat_max_discs <= 0.05);
-
-    auto w = std::make_shared<FusedNTupleEval::Weights>();
-    bool file_nonlin = false;
-    CHECK(w->load_p2z(p2z_path, &file_nonlin));
-    CHECK(file_nonlin == true);
-    FusedNTupleEval ev(w, file_nonlin);
-    FusedNTupleEval p1_ev(p1_reload, false);
-
-    ArenaConfig acfg{};
-    acfg.depth           = 3;
-    acfg.endgame_empties = 10;
-    acfg.num_threads     = 4;
-    acfg.tt_mb           = 8;
-    acfg.sprt.max_games  = 20; // 10 pairs Phase 2 (nonlin=1) vs Phase 1 (nonlin=0)
-
-    const auto ar = run_xot_arena(ev, nullptr, p1_ev, nullptr, openings, acfg);
-    CHECK(ar.sprt.total_games() == 20);
-    std::printf("[PASS] CandA Phase2 E2E (Linear+Merge+QAT Gate PASS, nonlin=1): RMSE=%.2f FP32_RMS=%.4f QAT_RMS=%.4f | %s\n",
-                last_m.rmse_discs, qrep.rms_err_discs, qrep.qat_rms_discs, ar.sprt.format_summary().c_str());
-
-    ring.close();
-    std::remove(ring_path.c_str());
-    std::remove(p2z_path.c_str());
-}
 
 static void test_edax_protocol_smoke(const std::vector<XotOpening>& openings) {
     const std::string edax_bin = "/home/ubuntu/edax-reversi/bin/lEdax-armv8.2-a";
@@ -455,43 +262,6 @@ static void test_nonreg_gate_and_phase4_schedule() {
     std::printf("[PASS] NonReg/Continuous gate & Phase 4 (d=3..10 eg_d2) verification\n");
 }
 
-static void test_continuous_and_init_fp_cli_smoke() {
-    namespace fs = std::filesystem;
-    const std::string src_fp  = "/tmp/p2c_test_init_src.p2zfp";
-    const std::string workdir = "/tmp/p2c_test_init_wd";
-    fs::remove(src_fp);
-    fs::remove_all(workdir);
-
-    CHECK(fs::exists("./build/p2c_zero"));
-
-    // Save an untrained/tiny CandB-8 FP32 checkpoint and launch evolve with --init-fp & continuous mode
-    {
-        L2HybridTrainer<8> tr(0x114514ULL);
-        CHECK(save_checkpoint_cand_b(tr, src_fp));
-    }
-
-    const std::string cmd =
-        "./build/p2c_zero evolve --model cand_b8 --workdir " + workdir +
-        " --init-fp " + src_fp +
-        " --gate-mode continuous --treestrap --treestrap-min-depth 2 --treestrap-max-game 80"
-        " --opening-min 4 --opening-max 14 --p4-gen 0 --p4-depth 3 --p4-endgame 8"
-        " --games-per-gen 12 --train-steps 4 --batch 64 --ring-cap 20000 --max-gens 2 --threads 4"
-        " > /dev/null";
-    const int rc = std::system(cmd.c_str());
-    CHECK(rc == 0);
-    CHECK(fs::exists(workdir + "/champion.p2z"));
-    CHECK(fs::exists(workdir + "/champion.p2zfp"));
-    CHECK(fs::exists(workdir + "/state.txt"));
-    CHECK(fs::exists(workdir + "/evolution_log.csv"));
-
-    std::ifstream ifs(workdir + "/evolution_log.csv");
-    std::string all_log((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    CHECK(all_log.find("CONTINUOUS_UPDATE") != std::string::npos);
-
-    fs::remove(src_fp);
-    fs::remove_all(workdir);
-    std::printf("[PASS] --init-fp + --gate-mode continuous + --treestrap CLI E2E smoke\n");
-}
 
 static void test_mpc_calib_excludes_treestrap(const std::vector<XotOpening>& openings) {
     namespace fs = std::filesystem;
@@ -987,79 +757,6 @@ static void test_endgame_mpc_node_reduction(const std::vector<XotOpening>& /*ope
     std::printf("[PASS] Endgame MPC significantly reduces nodes vs exact solver\n");
 }
 
-static void test_phase_e2_local_tt_and_egmo() {
-    // 1. EndgameMoEval extract_from_ntuple + D4 symmetry invariance + .egmo save/load & corruption rejection
-    auto w = std::make_shared<FusedNTupleEval::Weights>();
-    w->randomize(0xE22B1234ULL);
-    auto mo = EndgameMoEval::extract_from_ntuple(*w);
-    CHECK(mo != nullptr && mo->loaded);
-
-    Board test_b = board_from_string(
-        "----------------"
-        "--OOOO--X-OOOO--"
-        "-XXXOXXOXOOOOX--"
-        "OOXXXXXOXXXXXXXX"
-        "OOOOX--OXXXXXXXX", 'X');
-    (void)test_b;
-    {
-        std::ifstream ifs("data/ffo40_59.pos");
-        CHECK(static_cast<bool>(ifs));
-        std::string line;
-        int checked = 0;
-        TranspositionTable tt(32);
-        while (std::getline(ifs, line) && checked < 8) {
-            if (line.empty() || line[0] == '#') continue;
-            std::istringstream iss(line);
-            int id = 0, exp_sc = 0;
-            std::string b64, exp_mv;
-            char side = 'X';
-            if (!(iss >> id >> b64 >> side >> exp_sc >> exp_mv)) continue;
-            Board fb = board_from_string(b64, side);
-            const int emp = fb.empties();
-            const int32_t ref_mo = mo->evaluate(fb.P, fb.O, emp);
-            for (int sym = 0; sym < 8; ++sym) {
-                const uint64_t tP = transform_bb(fb.P, sym);
-                const uint64_t tO = transform_bb(fb.O, sym);
-                CHECK(mo->evaluate(tP, tO, emp) == ref_mo);
-            }
-
-            tt.clear();
-            int mv = MOVE_NONE;
-            uint64_t nodes = 0;
-            const int sc = solve_endgame_nws_smp(fb.P, fb.O, tt, 1, 4, mv, nodes, 0, mo.get(), true);
-            CHECK(sc == exp_sc);
-            CHECK(mv >= 0 && mv < 64);
-            CHECK(((bb::get_moves(fb.P, fb.O) >> mv) & 1ULL) != 0ULL);
-            ++checked;
-        }
-        CHECK(checked == 8);
-    }
-
-    const std::string egmo_p = "/tmp/p2c_test_e2.egmo";
-    CHECK(mo->save(egmo_p));
-    EndgameMoEval mo_reloaded;
-    CHECK(mo_reloaded.load(egmo_p) && mo_reloaded.loaded);
-    CHECK(mo_reloaded.bias[0] == mo->bias[0] && mo_reloaded.bias[1] == mo->bias[1]);
-    CHECK(mo_reloaded.weights[0][123] == mo->weights[0][123]);
-    CHECK(mo_reloaded.weights[1][50000] == mo->weights[1][50000]);
-
-    // Corrupt a payload byte and check FNV-1a64 rejection
-    {
-        std::fstream fs(egmo_p, std::ios::in | std::ios::out | std::ios::binary);
-        CHECK(static_cast<bool>(fs));
-        fs.seekg(64);
-        char c = 0;
-        fs.read(&c, 1);
-        c ^= 0x5A;
-        fs.seekp(64);
-        fs.write(&c, 1);
-        fs.flush();
-    }
-    EndgameMoEval mo_bad;
-    CHECK(!mo_bad.load(egmo_p));
-    std::remove(egmo_p.c_str());
-    std::printf("[PASS] Phase E2 LocalEndgameTT + EndgameMoEval FFO #40-47 (4T 8/8 exact) & .egmo checksum\n");
-}
 
 static void test_phase_e2_wld_first_proof(const std::vector<XotOpening>& openings) {
     TranspositionTable ex_tt(16);
@@ -1322,144 +1019,7 @@ static void test_phase_e3_edax_equal_time_smoke(const std::vector<XotOpening>& o
                 res.p2c_total_sec / 4.0, res.p2c_avg_depth, res.edax_total_sec / 4.0, res.protocol_errors);
 }
 
-static void test_phase_e4_safety_fast_gate_and_lmr(const std::vector<XotOpening>& openings) {
-    // 1. # fast_gate_sigma: CSV round-trip & legacy CSV fallback (640.0f)
-    const std::string csv_p = "/tmp/p2c_test_e4_fg_mpc.csv";
-    {
-        std::ofstream ofs(csv_p);
-        ofs << "# mean_leaf_sigma: 500.00 510.00 520.00 530.00 540.00 550.00\n"
-            << "# fast_gate_sigma: 320.50 280.25 250.00 220.75 190.50 160.00\n"
-            << "ply_bucket,depth,d_shallow,a,b,sigma\n"
-            << "4,4,2,0.99000,0.000,200.000\n"
-            << "# eg_mpc: 22,6,1.000000,0.000,320.000\n";
-    }
-    MpcTable tab;
-    CHECK(load_calibrated_mpc(csv_p, tab));
-    std::remove(csv_p.c_str());
-    CHECK(std::abs(tab.mean_leaf_sigma(2) - 520.0f) < 0.1f);
-    CHECK(std::abs(tab.fast_gate_sigma(0) - 320.50f) < 0.1f);
-    CHECK(std::abs(tab.fast_gate_sigma(5) - 160.00f) < 0.1f);
 
-    const std::string leg_p = "/tmp/p2c_test_e4_legacy.csv";
-    {
-        std::ofstream ofs(leg_p);
-        ofs << "# mean_leaf_sigma: 480.00 480.00 480.00 480.00 480.00 480.00\n"
-            << "ply_bucket,depth,d_shallow,a,b,sigma\n"
-            << "4,4,2,1.00000,0.000,200.000\n";
-    }
-    MpcTable tab_leg;
-    CHECK(load_calibrated_mpc(leg_p, tab_leg));
-    std::remove(leg_p.c_str());
-    CHECK(std::abs(tab_leg.fast_gate_sigma(0) - 640.0f) < 0.1f);
-
-    // 2. Endgame abort safety pass (pre-sel_eg at eg=22) + low-remaining-time guard + E4 search flags
-    Board b22 = Board::initial();
-    {
-        uint64_t rng = 0xE45AFE01ULL;
-        const auto& op = openings[3];
-        b22 = op.board;
-        while (b22.empties() > 22) {
-            uint64_t m = bb::get_moves(b22.P, b22.O);
-            if (!m) { b22 = apply_pass(b22); continue; }
-            int cnt = bb::popcount(m), pick = static_cast<int>((rng = rng * 6364136223846793005ULL + 1ULL) % cnt);
-            int sq = bb::ctz(m);
-            while (m) { int s = bb::ctz(m); m &= (m - 1); if (pick-- == 0) { sq = s; break; } }
-            b22 = apply_move(b22, sq, bb::calc_flip(b22.P, b22.O, sq));
-        }
-    }
-    CHECK(b22.empties() == 22);
-    auto wf = std::make_shared<eval::FusedNTupleEval::Weights>();
-    wf->randomize(0xE47E5701ULL, false);
-    eval::FusedNTupleEval f_ev(wf, true);
-
-    TranspositionTable tt(8);
-    SearchEngine<eval::FusedNTupleEval> eng(tt, &tab, f_ev);
-    SearchConfig scfg{};
-    scfg.max_depth             = 60;
-    scfg.endgame_exact_empties = 22;
-    scfg.endgame_wld_empties   = 24;
-    scfg.endgame_mpc_empties   = 26;
-    scfg.soft_time_limit_ms    = 40;
-    scfg.time_limit_ms         = 120;
-    scfg.mpc_enabled           = true;
-    scfg.multi_stage_mpc       = true;
-    scfg.static_mpc            = true;
-    scfg.fast_gate             = true;
-    scfg.fast_gate_mult        = 2.5f;
-    scfg.fast_move_order       = true;
-    scfg.midgame_lmr_v2        = true;
-    scfg.num_threads           = 2;
-
-    const auto r_safe = eng.search(b22.P, b22.O, 60 - b22.empties(), scfg);
-    const uint64_t legal22 = bb::get_moves(b22.P, b22.O);
-    CHECK(r_safe.best_move >= 0 && r_safe.best_move < 64 && ((legal22 >> r_safe.best_move) & 1ULL));
-    CHECK(r_safe.completed_depth == b22.empties() || r_safe.completed_depth >= 6);
-
-    // Low-remaining-time guard (< 100ms) skips full exact=22, keeps midgame/sel_eg fast & legal
-    scfg.soft_time_limit_ms = 25;
-    scfg.time_limit_ms      = 60;
-    tt.clear();
-    const auto r_low = eng.search(b22.P, b22.O, 60 - b22.empties(), scfg);
-    CHECK(r_low.best_move >= 0 && r_low.best_move < 64 && ((legal22 >> r_low.best_move) & 1ULL));
-
-    // Midgame Fast Gate + Fast MO + mid_lmr smoke
-    tt.clear();
-    scfg.soft_time_limit_ms = 0;
-    scfg.time_limit_ms      = 0;
-    scfg.max_depth          = 7;
-    const auto r_mid = eng.search(openings[0].board.P, openings[0].board.O, openings[0].ply, scfg);
-    CHECK(r_mid.best_move >= 0 && r_mid.best_move < 64 &&
-          ((bb::get_moves(openings[0].board.P, openings[0].board.O) >> r_mid.best_move) & 1ULL));
-
-    std::printf("[PASS] Phase E4 fast_gate_sigma CSV, endgame safety pass (cd=%d), low-rem guard, & FastGate+FastMO+MidLMR\n",
-                r_safe.completed_depth);
-}
-
-static void test_phase_e5a_d1_nws_and_etc(const std::vector<XotOpening>& openings) {
-    auto w = std::make_shared<FusedNTupleEval::Weights>();
-    w->randomize(0xE5A5E5A5ULL, false);
-    FusedNTupleEval ev(w, true);
-    TranspositionTable tt(8);
-    SearchEngine<FusedNTupleEval> eng(tt, nullptr, ev);
-
-    // 1. Midgame d=1..6 search exercises pvs_depth1_nws, depth==2 TT guard, 2-pass ETC, Key-14 MO
-    SearchConfig cfg{};
-    cfg.max_depth             = 6;
-    cfg.endgame_exact_empties = 14;
-    cfg.num_threads           = 1;
-    cfg.mpc_enabled           = false;
-    for (int i = 0; i < 4 && i < static_cast<int>(openings.size()); ++i) {
-        const Board& b = openings[static_cast<size_t>(i)].board;
-        const int ply  = openings[static_cast<size_t>(i)].ply;
-        const auto r = eng.search(b.P, b.O, ply, cfg);
-        const uint64_t leg = bb::get_moves(b.P, b.O);
-        CHECK(r.best_move >= 0 && r.best_move < 64 && ((leg >> r.best_move) & 1ULL));
-        CHECK(std::abs(r.score) <= SCORE_MAX);
-        CHECK(r.completed_depth == 6);
-    }
-
-    // 2. Pass position & wipeout/terminal soundness at shallow depth (d=2 triggering d=1 NWS)
-    Board wipe_b{};
-    wipe_b.P = (1ULL << 0);
-    wipe_b.O = (1ULL << 1); // playing sq=2 flips sq=1 -> opponent has 0 discs (wipeout!)
-    SearchConfig wcfg{};
-    wcfg.max_depth             = 2;
-    wcfg.endgame_exact_empties = 0;
-    wcfg.num_threads           = 1;
-    const auto wr = eng.search(wipe_b.P, wipe_b.O, 57, wcfg);
-    CHECK(wr.best_move == 2);
-    CHECK(wr.score == SCORE_MAX);
-
-    // 3. Double-pass terminal position
-    Board dp_b{};
-    dp_b.P = (1ULL << 0);
-    dp_b.O = (1ULL << 63);
-    const auto dpr = eng.search(dp_b.P, dp_b.O, 58, wcfg);
-    CHECK(dpr.best_move == MOVE_NONE);
-    CHECK(dpr.score == 0);
-
-    std::printf("[PASS] Phase E5-A pvs_depth1_nws (pass/wipeout/beta-cut), depth==2 TT guard, & 2-pass ETC\n");
-}
 
 static void test_phase_e5b_predictive_tm_and_eg_ladder(const std::vector<XotOpening>& openings) {
     MpcTable mpc;
@@ -1604,167 +1164,7 @@ static void test_phase_e5c_mpc_and_local_tt_smoke(const std::vector<XotOpening>&
     std::printf("[PASS] Phase E5-C Part 1 surgical MPC + use_local_tt=true default smoke\n");
 }
 
-static void test_phase_e6a_eofm_search_smoke(const std::vector<XotOpening>& openings) {
-    CHECK(!openings.empty());
-    auto w = std::make_shared<eval::EoFmEval::Weights>();
-    w->randomize(0xE6A5EAC4ULL, false);
-    eval::EoFmEval ev(w);
 
-    const Board& b0 = openings[0].board;
-    const uint64_t leg = bb::get_moves(b0.P, b0.O);
-
-    // 1. Fixed d=6 search with FastGate OFF vs mpc_lvl=0 guard (must match identically!)
-    SearchResult r_off{};
-    {
-        TranspositionTable tt(16);
-        SearchEngine<eval::EoFmEval> eng(tt, nullptr, ev);
-        SearchConfig cfg{};
-        cfg.max_depth = 6;
-        cfg.num_threads = 1;
-        cfg.fast_gate = false;
-        cfg.mpc_enabled = false;
-        r_off = eng.search(b0.P, b0.O, openings[0].ply, cfg);
-        CHECK(r_off.best_move >= 0 && r_off.best_move < 64 && ((leg >> r_off.best_move) & 1ULL));
-        CHECK(std::abs(r_off.score) <= SCORE_MAX);
-        CHECK(r_off.completed_depth == 6);
-    }
-
-    {
-        // Guard test: even if cfg.fast_gate = true, mpc_lvl == 0 (mpc_enabled=false) must NOT trigger FastGate
-        TranspositionTable tt(16);
-        SearchEngine<eval::EoFmEval> eng(tt, nullptr, ev);
-        SearchConfig cfg{};
-        cfg.max_depth = 6;
-        cfg.num_threads = 1;
-        cfg.fast_gate = true;
-        cfg.mpc_enabled = false;
-        const auto r_guard = eng.search(b0.P, b0.O, openings[0].ply, cfg);
-        CHECK(r_guard.best_move == r_off.best_move);
-        CHECK(r_guard.score == r_off.score);
-        CHECK(r_guard.nodes == r_off.nodes);
-    }
-
-    // 2. Fixed d=6 search with FastGate ON (empty MpcTable + # eofm_fg override, mpc_enabled=true, mpc_level=1)
-    {
-        const std::string fg_mpc_csv = "/tmp/p2c_test_eofm_mpc_override.csv";
-        {
-            std::ofstream ofs(fg_mpc_csv);
-            CHECK(ofs.good());
-            ofs << "# eofm_fg: 1,0,384,384,256,256\n";
-            ofs << "# eofm_fg: 1,1,640,640,512,512\n";
-        }
-        MpcTable mpc_fg;
-        CHECK(mpc_fg.load_csv(fg_mpc_csv));
-        CHECK(mpc_fg.has_eofm_fg());
-        std::remove(fg_mpc_csv.c_str());
-
-        TranspositionTable tt(16);
-        SearchEngine<eval::EoFmEval> eng(tt, &mpc_fg, ev);
-        SearchConfig cfg{};
-        cfg.max_depth = 6;
-        cfg.num_threads = 1;
-        cfg.fast_gate = true;
-        cfg.fast_move_order = true;
-        cfg.mpc_enabled = true;
-        cfg.mpc_level = 1;
-        const auto r_fg = eng.search(b0.P, b0.O, openings[0].ply, cfg);
-        CHECK(r_fg.best_move >= 0 && r_fg.best_move < 64 && ((leg >> r_fg.best_move) & 1ULL));
-        CHECK(std::abs(r_fg.score) <= SCORE_MAX);
-        CHECK(r_fg.completed_depth == 6);
-    }
-
-    // 3. 1ms timeout safety + 4T SMP d=6 search smoke
-    {
-        TranspositionTable tt(16);
-        SearchEngine<eval::EoFmEval> eng(tt, nullptr, ev);
-
-        SearchConfig cfg_to{};
-        cfg_to.max_depth = 20;
-        cfg_to.time_limit_ms = 1;
-        cfg_to.num_threads = 1;
-        const auto r_to = eng.search(b0.P, b0.O, openings[0].ply, cfg_to);
-        CHECK(r_to.best_move >= 0 && r_to.best_move < 64 && ((leg >> r_to.best_move) & 1ULL));
-        CHECK(std::abs(r_to.score) <= SCORE_MAX);
-        CHECK(r_to.nodes > 0);
-
-        tt.clear();
-        SearchConfig cfg_smp{};
-        cfg_smp.max_depth = 6;
-        cfg_smp.num_threads = 4;
-        cfg_smp.fast_gate = true;
-        MpcTable empty_mpc;
-        eng.set_mpc(&empty_mpc);
-        cfg_smp.mpc_enabled = true;
-        cfg_smp.mpc_level = 1;
-        const auto r_smp = eng.search(b0.P, b0.O, openings[0].ply, cfg_smp);
-        CHECK(r_smp.best_move >= 0 && r_smp.best_move < 64 && ((leg >> r_smp.best_move) & 1ULL));
-        CHECK(std::abs(r_smp.score) <= SCORE_MAX);
-    }
-
-    std::printf("[PASS] Phase E6-A SearchEngine<EoFmEval> d=6 (Full, mpc_lvl=0 guard, Cascade FastGate ON, 1ms timeout, 4T SMP)\n");
-}
-
-static void test_phase_e6b_calibrate_fastgate_smoke(const std::vector<XotOpening>& openings) {
-    auto w = std::make_shared<eval::EoFmEval::Weights>();
-    w->randomize(0xE6B0F601ULL, false);
-    for (int st = 0; st < eval::EoFmEval::kNumStages; ++st) {
-        auto& tab = w->stages[static_cast<size_t>(st)];
-        for (int i = 0; i < eval::EoFmEval::kS1States; ++i) {
-            tab.s1[i].var = static_cast<uint16_t>(tab.s1[i].var % 64u);
-        }
-    }
-    w->symmetrize();
-    eval::EoFmEval ev(w);
-
-    const std::string mpc_path = "/tmp/p2c_test_e6b_mpc.csv";
-    const std::string fg_path  = "/tmp/p2c_test_e6b_fg.csv";
-    {
-        std::ofstream ofs(mpc_path);
-        CHECK(ofs.good());
-        ofs << "ply_bucket,depth,d_shallow,a,b,sigma\n";
-        for (int pb = 0; pb < 6; ++pb) {
-            ofs << pb << ",4,2,1.0,0.0,320.0\n";
-            ofs << pb << ",6,4,1.0,0.0,320.0\n";
-        }
-    }
-    MpcTable mpc;
-    CHECK(mpc.load_csv(mpc_path));
-
-    FastGateCalibConfig fcfg{};
-    fcfg.depth          = 5;
-    fcfg.target_samples = 4000;
-    fcfg.num_threads    = 4;
-    // P1-4: empty openings must return safely without crashing
-    {
-        const auto empty_res = calibrate_fastgate(ev, &mpc, std::vector<XotOpening>{}, fg_path, mpc_path, fcfg);
-        CHECK(empty_res.total_collected == 0u);
-        CHECK(!empty_res.saved);
-    }
-    const auto res = calibrate_fastgate(ev, &mpc, openings, fg_path, mpc_path, fcfg);
-    CHECK(res.saved);
-    CHECK(res.merged);
-    CHECK(res.total_collected >= 2000);
-
-    MpcTable mpc_merged;
-    CHECK(mpc_merged.load_csv(mpc_path));
-    CHECK(mpc_merged.has_eofm_fg());
-    CHECK(mpc_merged.eofm_fg_rows().size() == 44u);
-
-    // Verify explicit --fg-csv priority over # eofm_fg: in MpcTable
-    eval::EoFmEval::FastGateParams custom_fg;
-    custom_fg.params[0][0] = eval::EoFmEval::StageGateParams{777, 123, 666, 99};
-    CHECK(custom_fg.save_csv(fg_path));
-    eval::EoFmEval ev_pri(w);
-    CHECK(ev_pri.load_fast_gate_csv(fg_path));
-    CHECK(ev_pri.has_explicit_fg_params());
-    search::detail::apply_mpc_fg_overrides(ev_pri, &mpc_merged);
-    CHECK(ev_pri.fast_gate_params().params[0][0].c1_q8 == 777);
-
-    std::remove(mpc_path.c_str());
-    std::remove(fg_path.c_str());
-    std::printf("[PASS] Phase E6-B calibrate_fastgate smoke (collected=%llu, merged=44 rows, --fg-csv override OK)\n",
-                static_cast<unsigned long long>(res.total_collected));
-}
 
 static void test_phase_e6c_mpc_level_tag_regression(const std::vector<XotOpening>& openings) {
     CHECK(MpcTable::midgame_mpc_level_for_t(0.0f)  == 0u);
@@ -1830,72 +1230,6 @@ static void test_phase_e6c_mpc_level_tag_regression(const std::vector<XotOpening
     std::printf("[PASS] Phase E6-C mpc_level false-tag regression (t=1.45->lvl4, t=2.60->lvl2, t=3.30->lvl1 TT isolation OK)\n");
 }
 
-static void test_phase_e7a_eofm_selfplay_dcr_smoke() {
-    auto w = std::make_shared<eval::EoFmEval::Weights>();
-    w->randomize(0xE7AD0C21ULL, false);
-    eval::EoFmEval ev(w);
-
-    MpcTable mpc;
-    CHECK(mpc.load_csv("data/mpc_default.csv"));
-
-    const std::string ring_p = "/tmp/p2c_test_e7a_dcr.ring";
-    std::remove(ring_p.c_str());
-
-    train::DcrSelfPlayConfig dcfg{};
-    dcfg.num_threads       = 4;
-    dcfg.num_games         = 20;
-    dcfg.tt_mb_per_thread  = 8;
-    dcfg.d_fast            = 3;
-    dcfg.d_deep            = 5;
-    dcfg.d_deep_mpc        = true;
-    dcfg.d_deep_mpc_t      = 2.2f;
-    dcfg.p_deep            = 0.35f;
-    dcfg.eg_anchor_empties = 12;
-    dcfg.fast_gate         = true;
-    dcfg.gen_id            = 7u;
-    dcfg.seed              = 0xE7AD0C22ULL;
-
-    train::DcrSelfPlayStats st{};
-    {
-        train::MmapRingBufferV2 rv2;
-        CHECK(rv2.open(ring_p, 65536ULL, true, false));
-        train::ForkQueue fq;
-        std::vector<eval::EoFmEval> empty_pool;
-        st = train::run_selfplay_dcr(ev, empty_pool, &mpc, rv2, &fq, dcfg);
-        rv2.sync();
-        rv2.close();
-    }
-
-    CHECK(st.games_completed == 20u);
-    CHECK(st.samples_written > 0u);
-    CHECK(st.pair_count >= 1u);
-
-    {
-        train::MmapRingBufferV2 rv2_ro;
-        CHECK(rv2_ro.open(ring_p, 0ULL, false, true));
-        const uint64_t n = rv2_ro.size();
-        CHECK(n == st.samples_written);
-        bool saw_single = false;
-        bool saw_pair = false;
-        for (uint64_t i = 0; i < n; ++i) {
-            const train::Sample32& s = rv2_ro.at(i);
-            if (s.weight_q8 > 0u) saw_single = true;
-            if ((i & 1ULL) == 0ULL && i + 1ULL < n && (s.flags & S32_PAIR_FIRST) != 0u) {
-                const train::Sample32& s2 = rv2_ro.at(i + 1ULL);
-                if ((s2.flags & S32_PAIR_SECOND) != 0u && s.pair_salt != 0u && s.pair_salt == s2.pair_salt) {
-                    saw_pair = true;
-                }
-            }
-        }
-        CHECK(saw_single && saw_pair);
-        rv2_ro.close();
-    }
-    std::remove(ring_p.c_str());
-    std::printf("[PASS] Phase E7-A selfplay-dcr eofm_50 smoke (games=%llu, samples=%llu, pairs=%llu, FastGate=ON)\n",
-                static_cast<unsigned long long>(st.games_completed),
-                static_cast<unsigned long long>(st.samples_written),
-                static_cast<unsigned long long>(st.pair_count));
-}
 
 static void test_phase_e7c_skip_ladder_and_partial_proof(const std::vector<XotOpening>& openings) {
     // 1. E18-A white-symmetric endgame ladder schedule + WLD stage verification
@@ -5649,7 +4983,6 @@ static void test_phase_e45_midgame_fastpaths_and_kv(const std::vector<XotOpening
 int main() {
     test_pentanomial_sprt();
     test_nonreg_gate_and_phase4_schedule();
-    test_continuous_and_init_fp_cli_smoke();
     const auto openings = test_xot_openings();
     test_mpc_calib_excludes_treestrap(openings);
     test_mpc_calib_v2_excludes_ts_and_fork(openings);
@@ -5659,19 +4992,13 @@ int main() {
     test_mpc_two_stage_d12_and_d15_recursive_probe(openings);
     test_endgame_mpc_tt_nonpollution_and_abort(openings);
     test_endgame_mpc_node_reduction(openings);
-    test_phase_e2_local_tt_and_egmo();
     test_phase_e2_wld_first_proof(openings);
     test_phase_e2_multi_mpc_and_static_probcut(openings);
     test_phase_e3_dynamic_time_and_forced_move(openings);
     test_phase_e3_edax_equal_time_smoke(openings);
-    test_phase_e4_safety_fast_gate_and_lmr(openings);
-    test_phase_e5a_d1_nws_and_etc(openings);
     test_phase_e5b_predictive_tm_and_eg_ladder(openings);
     test_phase_e5c_mpc_and_local_tt_smoke(openings);
-    test_phase_e6a_eofm_search_smoke(openings);
-    test_phase_e6b_calibrate_fastgate_smoke(openings);
     test_phase_e6c_mpc_level_tag_regression(openings);
-    test_phase_e7a_eofm_selfplay_dcr_smoke();
     test_phase_e7c_skip_ladder_and_partial_proof(openings);
     test_phase_e16c_sel_eg_nws_and_budget(openings);
     test_phase_e18a_d2_static_mpc_and_parity_lock(openings);
@@ -5680,8 +5007,6 @@ int main() {
     test_phase_e20_p2core_v3_search_smoke(openings);
     test_phase_e21c_param_eg_v2_and_sel_eg(openings);
     test_phase_e22c_spsa_and_params(openings);
-    test_e2e_gen0_to_gen1_vs_null(openings);
-    test_cand_a_phase2_e2e_promotion(openings);
     test_edax_protocol_smoke(openings);
     test_p0_pre_e23a_regressions(openings);
     test_phase_e23a_clock_and_borrow();

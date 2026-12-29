@@ -44,16 +44,12 @@ EVAL_HDRS := \
 	src/eval/eval_common.hpp \
 	src/eval/endgame_mo.hpp \
 	src/eval/midgame_mo.hpp \
-	src/eval/eval_ntuple.hpp \
-	src/eval/eval_l2_hybrid.hpp \
-	src/eval/eval_eofm.hpp \
 	src/eval/eval_p2core.hpp
 
 SEARCH_HDRS := \
 	src/eval/eval_common.hpp \
 	src/eval/endgame_mo.hpp \
 	src/eval/midgame_mo.hpp \
-	src/eval/eval_eofm.hpp \
 	src/search/tt.hpp \
 	src/search/stability.hpp \
 	src/search/mpc.hpp \
@@ -64,14 +60,9 @@ TRAIN_HDRS := \
 	src/train/ring_buffer.hpp \
 	src/train/open_dag.hpp \
 	src/train/selfplay.hpp \
-	src/train/trainer.hpp \
-	src/train/trainer_eofm.hpp \
-	src/train/mlp_complete.hpp \
 	src/train/trainer_p2core.hpp \
-             src/train/reanalyze.hpp \
-	src/train/quantize.hpp \
-	src/train/mpc_calibrator.hpp \
-	src/train/fastgate_calibrator.hpp
+	src/train/reanalyze.hpp \
+	src/train/mpc_calibrator.hpp
 
 ARENA_HDRS := \
 	src/arena/xot.hpp \

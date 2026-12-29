@@ -21,7 +21,6 @@
 #include "core/bitboard_simd.hpp"
 #include "core/types.hpp"
 #include "eval/eval_common.hpp"
-#include "eval/eval_eofm.hpp"
 #include "eval/eval_interface.hpp"
 
 namespace p2c::eval {
@@ -381,8 +380,23 @@ public:
     static constexpr int kWeightScaleQ3  = 1024; // 1 disc = 1024 (8 * SCORE_UNIT)
     static constexpr int kVarScaleQ6     = 64;   // 1 disc^2 = 64 units in uint8_t var
 
+    static constexpr std::array<uint8_t, 60> kPlyToStage22 = {
+        0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+        2, 3, 2, 3, 2, 3, 2, 3,
+        4, 5, 4, 5, 4, 5,
+        6, 7, 6, 7,
+        8, 9, 8, 9,
+        10, 11,
+        12, 13,
+        14, 15,
+        16, 17, 16, 17,
+        18, 19, 18, 19,
+        20, 21, 20, 21, 20, 21, 20, 21, 20, 21, 20, 21
+    };
+
     static constexpr int stage_for_ply(int ply) noexcept {
-        return EoFmEval::stage_for_ply(ply);
+        const int p = (ply < 0) ? 0 : ((ply >= kNumPlies) ? (kNumPlies - 1) : ply);
+        return static_cast<int>(kPlyToStage22[static_cast<size_t>(p)]);
     }
 
     inline int stage_idx(int ply) const noexcept {
@@ -1964,74 +1978,6 @@ public:
     template <typename Self>
     struct WeightsSelector<true, Self> { using type = typename P2CoreEvalBase<PatternVer, false>::WeightsDef; };
     using Weights = typename WeightsSelector<CanonD4, P2CoreEvalBase>::type;
-
-    // Convert existing EoFmEval::Weights (12 shared pattern types) into P2CoreEval::Weights
-    // for zero-training warm-start & direct speed/accuracy A/B benchmarking.
-    template <int V = PatternVer, std::enable_if_t<V == 1, int> = 0>
-    static std::shared_ptr<Weights> convert_from_eofm(const EoFmEval::Weights& src) {
-        auto dst = std::make_shared<Weights>();
-        const auto& et = EoFmEval::tables();
-        const auto& pt = tables();
-
-        // Map EoFm type_id -> P2Core type_id (12 shared pattern types):
-        // EoFm:   0:Edge+2X, 1:Edge+2C, 2:Corner3x3, 3:Diag8, 4:Line2, 5:Line3, 6:Line4,
-        //         7:Corner2x5, 8:Corner3x3+Diag, 9:Corner10_tri, 10:Diag7, 11:Diag6
-        // P2Core: 0:Edge+2X, 1:Edge+2C, 2:Corner3x3, 3:Corner3x3+Diag, 4:Corner2x5,
-        //         5:Corner10_tri, 6:Inner3x3, 7:Line2, 8:Line3, 9:Line4, 10:Diag8,
-        //         11:Center2x4, 12:Diag7, 13:Diag6, 14:Diag5, 15:Diag4
-        static constexpr int kEoFmToP2CoreType[EoFmEval::kNumTypes] = {
-            0,  // 0: Edge+2X
-            1,  // 1: Edge+2C
-            2,  // 2: Corner3x3
-            10, // 3: Diag8
-            7,  // 4: Line2
-            8,  // 5: Line3
-            9,  // 6: Line4
-            4,  // 7: Corner2x5
-            3,  // 8: Corner3x3+Diag
-            5,  // 9: Corner10_tri
-            12, // 10: Diag7
-            13  // 11: Diag6
-        };
-
-        for (int st = 0; st < kNumStages; ++st) {
-            const auto& stab = src.stages[static_cast<size_t>(st)];
-            auto& dtab       = dst->stages[static_cast<size_t>(st)];
-            // EoFm linear weights are Q4 (2048/disc), P2Core is Q3 (1024/disc) -> divide by 2
-            dtab.linear_bias = asr32<1>(stab.linear_bias + 1);
-            dtab.nl_enabled  = 0u;
-
-            for (int etid = 0; etid < EoFmEval::kNumTypes; ++etid) {
-                const int ptid = kEoFmToP2CoreType[etid];
-                const auto& ets = et.types[static_cast<size_t>(etid)];
-                const auto& pts = pt.types[static_cast<size_t>(ptid)];
-                const uint32_t sc = ets.state_count;
-                if (sc != pts.state_count) continue;
-
-                int16_t* dw = dtab.w + pts.w_offset;
-                if (ets.stage_group == 0) {
-                    const auto* sw = stab.s1 + ets.table_offset;
-                    uint8_t* dv = pts.has_var ? (dtab.var + pts.var_offset) : nullptr;
-                    for (uint32_t s = 0; s < sc; ++s) {
-                        const int32_t wq3 = asr32<1>(static_cast<int32_t>(sw[s].w_tilde) + 1);
-                        dw[s] = static_cast<int16_t>(std::clamp<int32_t>(wq3, -32767, 32767));
-                        if (dv) {
-                            // EoFm var: 2048 units/disc^2 -> P2Core var: 64 units/disc^2 (>> 5)
-                            const uint32_t vq6 = (static_cast<uint32_t>(sw[s].var) + 16u) >> 5;
-                            dv[s] = static_cast<uint8_t>(std::min<uint32_t>(vq6, 255u));
-                        }
-                    }
-                } else {
-                    const int16_t* sw = stab.s2 + ets.table_offset;
-                    for (uint32_t s = 0; s < sc; ++s) {
-                        const int32_t wq3 = asr32<1>(static_cast<int32_t>(sw[s]) + 1);
-                        dw[s] = static_cast<int16_t>(std::clamp<int32_t>(wq3, -32767, 32767));
-                    }
-                }
-            }
-        }
-        return dst;
-    }
 
     struct alignas(64) StageMetaV3 {
         int32_t linear_bias = 0;                   //  4 B

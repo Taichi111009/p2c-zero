@@ -11,9 +11,6 @@
 #include "core/hash.hpp"
 #include "core/types.hpp"
 #include "eval/eval_baseline.hpp"
-#include "eval/eval_eofm.hpp"
-#include "eval/eval_l2_hybrid.hpp"
-#include "eval/eval_ntuple.hpp"
 #include "eval/eval_p2core.hpp"
 #include "search/search.hpp"
 #include "search/tt.hpp"
@@ -430,42 +427,7 @@ int main(int argc, char** argv) {
     const auto pos_d6   = make_search_positions(8, 22, 0xD62026ULL);
     const auto pos_d8   = make_search_positions(4, 24, 0xD82026ULL);
 
-    auto w_a = std::make_shared<FusedNTupleEval::Weights>();
-    w_a->randomize(0xA1A2A3A4ULL, false);
-
-    auto w_b8 = std::make_shared<L2HybridEval<8>::Weights>();
-    w_b8->randomize(0xB8B8B8B8ULL, false);
-
-    auto w_b16 = std::make_shared<L2HybridEval<16>::Weights>();
-    w_b16->randomize(0xB16B16B1ULL, false);
-
-    auto w_eofm = std::make_shared<EoFmEval::Weights>();
-    if (!eofm_weights_path.empty()) {
-        if (!w_eofm->load_p2z(eofm_weights_path)) {
-            std::fprintf(stderr, "Failed to load --eofm-weights '%s'\n", eofm_weights_path.c_str());
-            return 1;
-        }
-    } else {
-        w_eofm->randomize(0xE0F50050ULL, false);
-        for (int st = 0; st < EoFmEval::kNumStages; ++st) {
-            auto& tab = w_eofm->stages[static_cast<size_t>(st)];
-            for (int i = 0; i < EoFmEval::kS1States; ++i) {
-                tab.s1[i].var = static_cast<uint16_t>(tab.s1[i].var % 64u);
-            }
-        }
-        w_eofm->symmetrize();
-    }
-
     MobilityEval mob_eval;
-    FusedNTupleEval raw64_eval(w_a, false);
-    FusedNTupleEval cand_a_eval(w_a, true);
-    L2HybridEval<8> cand_b8_eval(w_b8);
-    L2HybridEval<16> cand_b16_eval(w_b16);
-    EoFmEval eofm_eval(w_eofm);
-    if (!eofm_fg_path.empty() && !eofm_eval.load_fast_gate_csv(eofm_fg_path)) {
-        std::fprintf(stderr, "Failed to load --eofm-fg '%s'\n", eofm_fg_path.c_str());
-        return 1;
-    }
 
     auto w_p2core = std::make_shared<P2CoreEval::Weights>();
     if (!p2core_weights_path.empty()) {
@@ -565,46 +527,6 @@ int main(int argc, char** argv) {
     P2CoreV3Eval p2core_v3_60_lin_eval(w_p2core_v3_60, false, false);
     P2CoreV3Eval p2core_v3_60_full_eval(w_p2core_v3_60, true, false);
 
-    // Measure empirical Gate-1 / Gate-2 / Stage-3 breakdown across the leaf trace for EO-FM 50 (FG ON)
-    {
-        EoFmEval probe = eofm_eval;
-        int64_t acc = 0;
-        uint64_t g1 = 0, g2 = 0, s3 = 0;
-        for (const auto& op : leaf_ops) {
-            switch (op.kind) {
-                case TraceOp::RESET:      probe.reset(op.P, op.O); break;
-                case TraceOp::PUSH_MOVE:  probe.make_move(op.P, op.O, op.sq, op.fl); break;
-                case TraceOp::POP_MOVE:   probe.unmake_move(op.P, op.O, op.sq, op.fl); break;
-                case TraceOp::PUSH_PASS:  probe.make_pass(); break;
-                case TraceOp::POP_PASS:   probe.unmake_pass(); break;
-                case TraceOp::LEAF_MOVE_EVAL: {
-                    probe.make_move(op.parent_P, op.parent_O, op.sq, op.fl);
-                    bool hit = false;
-                    uint8_t stg = 0;
-                    const int a = static_cast<int>(((acc * 37LL + static_cast<int64_t>(op.sq) * 131LL) & 4095LL)) - 2048;
-                    const auto eo = probe.evaluate_cascade_lazy(op.P, op.O, op.ply, ~0ULL, a, a + 1, 0, hit, &stg);
-                    probe.unmake_move(op.parent_P, op.parent_O, op.sq, op.fl);
-                    acc += eo.score + static_cast<int64_t>(eo.sigma);
-                    if (stg == 1u) ++g1;
-                    else if (stg == 2u) ++g2;
-                    else ++s3;
-                    break;
-                }
-            }
-        }
-        const double tot = static_cast<double>(std::max<uint64_t>(1, g1 + g2 + s3));
-        std::printf("EO-FM FG Trace Skip Breakdown (n=%llu): G1=%.1f%% G2=%.1f%% TotalSkip=%.1f%% S3_Full=%.1f%%\n",
-                    static_cast<unsigned long long>(g1 + g2 + s3),
-                    100.0 * static_cast<double>(g1) / tot,
-                    100.0 * static_cast<double>(g2) / tot,
-                    100.0 * static_cast<double>(g1 + g2) / tot,
-                    100.0 * static_cast<double>(s3) / tot);
-    }
-
-    const double ca_kib   = static_cast<double>(w_a->memory_bytes()) / 1024.0;
-    const double cb8_kib  = static_cast<double>(L2HybridEval<8>::Weights::memory_bytes()) / 1024.0;
-    const double cb16_kib = static_cast<double>(L2HybridEval<16>::Weights::memory_bytes()) / 1024.0;
-    const double eofm_kib   = static_cast<double>(w_eofm->memory_bytes()) / 1024.0;
     const double p2core_kib   = static_cast<double>(w_p2core->memory_bytes()) / 1024.0;
     const double p2core60_kib    = static_cast<double>(w_p2core60->memory_bytes()) / 1024.0;
     const double p2core_v2_60_kib = static_cast<double>(w_p2core_v2_60->memory_bytes()) / 1024.0;
@@ -612,12 +534,6 @@ int main(int argc, char** argv) {
 
     std::vector<BenchRow> rows;
     rows.push_back(benchmark_evaluator("MobilityEval",     0.0,          mob_eval,          leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("RAW_NTUPLE_64",    ca_kib,       raw64_eval,        leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("Cand A Full SDOT", ca_kib,       cand_a_eval,       leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("Cand B (32->8)",   cb8_kib,      cand_b8_eval,      leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("Cand B (32->16)",  cb16_kib,     cand_b16_eval,     leaf_ops, actual_evals, pos_d6, pos_d8));
-    rows.push_back(benchmark_evaluator("EO-FM 50 (Full)",  eofm_kib,     eofm_eval,         leaf_ops, actual_evals, pos_d6, pos_d8, false));
-    rows.push_back(benchmark_evaluator("EO-FM 50 (FG ON)", eofm_kib,     eofm_eval,         leaf_ops, actual_evals, pos_d6, pos_d8, true));
     rows.push_back(benchmark_evaluator("P2Core-Lin",       p2core_kib,   p2core_lin_eval,   leaf_ops, actual_evals, pos_d6, pos_d8, false));
     rows.push_back(benchmark_evaluator("P2Core-Lin (60st)",p2core60_kib, p2core60_lin_eval, leaf_ops, actual_evals, pos_d6, pos_d8, false));
     rows.push_back(benchmark_evaluator("P2Core-Lin (d1)",  p2core_kib,   p2core_lin_eval,   leaf_ops, actual_evals, pos_d6, pos_d8, false, true));
