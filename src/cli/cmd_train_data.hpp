@@ -3,7 +3,7 @@
 
 inline int cmd_selfplay_dcr(const ArgParser& ap) {
     ModelKind mk = ModelKind::P2CoreV3;
-    const std::string model_str = ap.get_str("--model", "eofm_50");
+    const std::string model_str = ap.get_str("--model", "p2core_v3");
     if (!parse_model_kind(model_str, mk)) {
         std::fprintf(stderr, "Unknown --model '%s'\n", model_str.c_str());
         return 1;
@@ -174,7 +174,7 @@ inline int cmd_selfplay_dcr(const ArgParser& ap) {
 
 inline int cmd_gen_open_dag(const ArgParser& ap) {
     ModelKind mk = ModelKind::P2CoreV3;
-    const std::string model_str = ap.get_str("--model", "p2core_v2");
+    const std::string model_str = ap.get_str("--model", "p2core_v3");
     if (!parse_model_kind(model_str, mk)) {
         std::fprintf(stderr, "Unknown --model '%s'\n", model_str.c_str());
         return 1;
@@ -239,7 +239,7 @@ inline int cmd_gen_open_dag(const ArgParser& ap) {
 
 inline int cmd_calibrate_mpc(const ArgParser& ap) {
     ModelKind mk = ModelKind::P2CoreV3;
-    const std::string model_str = ap.get_str("--model", "cand_b8");
+    const std::string model_str = ap.get_str("--model", "p2core_v3");
     if (!parse_model_kind(model_str, mk)) return 1;
 
     const std::string weights   = ap.get_str("--weights", "");
@@ -326,7 +326,7 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     const std::string ring_v2_extra3_p = ap.get_str("--ring-v2-extra3", "");
     const std::string ring_v2_extra4_p = ap.get_str("--ring-v2-extra4", "");
     const std::string ring_v2_dag_p    = ap.get_str("--ring-v2-dag", "");
-    const std::string arch            = ap.get_str("--arch", "v1");
+    const std::string arch            = ap.get_str("--arch", "v3");
     const std::string out_p2z         = ap.get_str("--out", "p2core_v1.p2z");
     const uint64_t    ring_cap        = ap.get_u64("--ring-cap", 0ULL);
     if (ring_v2_p.empty()) {

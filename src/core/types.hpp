@@ -164,7 +164,7 @@ constexpr std::array<uint64_t, 64> FLIP_NEIGHBOR_MASK = make_flip_neighbor_masks
 
 /**
  * Aligned container using 2 MiB alignment + MADV_HUGEPAGE (Linux) when
- * byte_size >= 2 MiB, falling back automatically to 64-byte cacheline alignment.
+ * byte_size >= kHugeMinBytes (256 KiB), falling back automatically to 64-byte cacheline alignment.
  */
 template <typename T>
 class HugePageBuffer {

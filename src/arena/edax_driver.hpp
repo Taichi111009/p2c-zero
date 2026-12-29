@@ -470,6 +470,7 @@ struct EdaxBenchConfig {
     int         etc_min_depth          = 6;
     bool        use_corr_hist          = false;
     float       corr_hist_scale        = 1.00f;
+    bool        mpc_tt_store           = false;
     bool        use_ua_mpc             = false;
     float       ua_mpc_strength        = 1.00f;
     bool        edax_restart_per_game  = false;
@@ -881,6 +882,7 @@ inline EdaxBenchResult run_edax_benchmark(const Eval& base_eval,
             scfg.etc_min_depth          = cfg.etc_min_depth;
             scfg.use_corr_hist          = cfg.use_corr_hist;
             scfg.corr_hist_scale        = cfg.corr_hist_scale;
+            scfg.mpc_tt_store           = cfg.mpc_tt_store;
             scfg.use_ua_mpc             = cfg.use_ua_mpc;
             scfg.ua_mpc_strength        = cfg.ua_mpc_strength;
             if (!cfg.params_file.empty()) {

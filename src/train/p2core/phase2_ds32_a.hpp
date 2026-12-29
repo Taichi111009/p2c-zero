@@ -456,12 +456,34 @@
                             ingest_ds_vec((*extra_ds_grads)[static_cast<size_t>(t)]);
                         }
                     }
+                    static const auto ds_bc1_lut = []() {
+                        std::array<float, 256> lut{};
+                        lut[0] = 1.0f;
+                        double p = 1.0;
+                        for (size_t s = 1; s < 256; ++s) {
+                            p *= 0.9;
+                            lut[s] = static_cast<float>(1.0 / (1.0 - p));
+                        }
+                        return lut;
+                    }();
+                    static const auto ds_bc2_lut = []() {
+                        std::array<float, 4096> lut{};
+                        lut[0] = 1.0f;
+                        double p = 1.0;
+                        for (size_t s = 1; s < 4096; ++s) {
+                            p *= 0.999;
+                            lut[s] = static_cast<float>(1.0 / (1.0 - p));
+                        }
+                        return lut;
+                    }();
                     const float inv_bn = 1.0f / static_cast<float>(std::max<size_t>(1u, bn_cur));
                     for (uint32_t r : ds_touched) {
                         auto& rw = ds_rows[r];
                         ++rw.step;
-                        const float bc1_f = static_cast<float>(1.0 / (1.0 - std::pow(0.9, static_cast<double>(rw.step))));
-                        const float bc2_f = static_cast<float>(1.0 / (1.0 - std::pow(0.999, static_cast<double>(rw.step))));
+                        const float bc1_f = (rw.step < 256u) ? ds_bc1_lut[rw.step] : 1.0f;
+                        const float bc2_f = (rw.step < 4096u)
+                            ? ds_bc2_lut[rw.step]
+                            : static_cast<float>(1.0 / (1.0 - std::pow(0.999, static_cast<double>(rw.step))));
                         const bool is_bias = (r >= row_bias);
                         const bool is_wout = (r >= row_wpos && r < row_bias);
                         const float wd     = is_bias ? 0.0f : cfg.fm_l2_reg;

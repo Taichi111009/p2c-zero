@@ -722,7 +722,6 @@ struct ThreadState {
         int16_t etc_bonus[MAX_MOVES];
         int16_t base_arr[MAX_MOVES];
         uint8_t idx_arr[MAX_MOVES];
-        uint8_t ord[MAX_MOVES];
         uint64_t sort_key[MAX_MOVES];
     };
     std::unique_ptr<PlyScratch[]> scratch_pool;

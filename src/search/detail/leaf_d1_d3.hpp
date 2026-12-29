@@ -494,8 +494,7 @@
             if constexpr (Eval::kHasFastGate && detail::has_eval_score_from_d2_state_lazy_v<Eval>) {
                 if (cfg.fast_gate && ts.corr_hist == nullptr &&
                     std::abs(me.a - 1.0f) < 1e-4f && std::abs(me.b) < 1e-4f) {
-                    const float fg_sig = mpc_->fast_gate_sigma(ply / 10);
-                    const int fg_margin = static_cast<int>(std::ceil(cfg.fast_gate_mult * fg_sig));
+                    const int fg_margin = ts.fg_margins[static_cast<size_t>(std::min(ply / 10, 5))];
                     static_sc = static_cast<int>(eval.eval_score_from_d2_state_lazy(
                         ply, d2_st, alpha - s_margin, beta + s_margin, fg_margin));
                 } else {

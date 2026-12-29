@@ -134,26 +134,18 @@ public:
         const uint64x2_t d23  = vld1q_u64(&b.data[2]);
         const uint64x2_t k23  = vld1q_u64(&b.key_xor_data[2]);
         const uint64x2_t vkey = vdupq_n_u64(key);
-        const uint64x2_t eq01 = vceqq_u64(veorq_u64(k01, d01), vkey);
-        const uint64x2_t eq23 = vceqq_u64(veorq_u64(k23, d23), vkey);
-        const uint64x2_t masked = vorrq_u64(vandq_u64(d01, eq01), vandq_u64(d23, eq23));
-#if defined(__aarch64__)
-        const uint64_t d = vaddvq_u64(masked);
-        if (d == 0ULL) {
+        const uint64x2_t valid01 = vcltzq_s64(vreinterpretq_s64_u64(d01));
+        const uint64x2_t valid23 = vcltzq_s64(vreinterpretq_s64_u64(d23));
+        const uint64x2_t eq01 = vandq_u64(vceqq_u64(veorq_u64(k01, d01), vkey), valid01);
+        const uint64x2_t eq23 = vandq_u64(vceqq_u64(veorq_u64(k23, d23), vkey), valid23);
+        const uint16x4_t eq16 = vmovn_u32(vuzp1q_u32(vreinterpretq_u32_u64(eq01), vreinterpretq_u32_u64(eq23)));
+        const uint64_t hit64  = vget_lane_u64(vreinterpret_u64_u16(eq16), 0);
+        if (hit64 == 0ULL) {
             return false;
         }
-        out = unpack(d);
+        const int w = __builtin_ctzll(hit64) >> 4;
+        out = unpack(b.data[w]);
         return true;
-#else
-        const uint64_t d0 = vgetq_lane_u64(masked, 0);
-        const uint64_t d1 = vgetq_lane_u64(masked, 1);
-        const uint64_t d  = d0 | d1;
-        if (d == 0ULL) {
-            return false;
-        }
-        out = unpack((d0 != 0ULL) ? d0 : d1);
-        return true;
-#endif
 #else
         for (int w = 0; w < 4; ++w) {
             const uint64_t d = b.data[w];
@@ -346,14 +338,7 @@ private:
             const uint64_t hit64 = vget_lane_u64(vreinterpret_u64_u16(eq16), 0);
             if (hit64 != 0ULL) {
                 const int w = __builtin_ctzll(hit64) >> 4;
-                const uint64x2_t masked = vorrq_u64(vandq_u64(d01, eq01), vandq_u64(d23, eq23));
-#if defined(__aarch64__)
-                handle_match(w, vaddvq_u64(masked));
-#else
-                const uint64_t m0 = vgetq_lane_u64(masked, 0);
-                const uint64_t m1 = vgetq_lane_u64(masked, 1);
-                handle_match(w, (m0 != 0ULL) ? m0 : m1);
-#endif
+                handle_match(w, b.data[w]);
                 return;
             }
             const uint16x4_t occ16 = vmovn_u32(vuzp1q_u32(vreinterpretq_u32_u64(valid01), vreinterpretq_u32_u64(valid23)));
@@ -363,9 +348,9 @@ private:
                 victim = __builtin_ctzll(empty64) >> 4;
                 has_empty = true;
             } else {
-                rw0 = b.data[0];
-                rw1 = b.data[1];
-                rw2 = b.data[2];
+                rw0 = vgetq_lane_u64(d01, 0);
+                rw1 = vgetq_lane_u64(d01, 1);
+                rw2 = vgetq_lane_u64(d23, 0);
             }
 #else
             auto set_rw = [&](int w, uint64_t v) noexcept {

@@ -4,7 +4,7 @@
 
     inline void compute_d1_eff(const PreInvertedState& st, int sq, uint64_t flipped,
                                uint16_t eff[kNumPatterns], uint8_t& out_nf) const noexcept {
-        const auto& tbl = tables();
+        const auto& tbl = active_tables();
         uint8_t nf = 0u;
 #if defined(__ARM_NEON) || defined(__aarch64__)
         const uint16_t* dp_sq = tbl.delta_pow3[static_cast<size_t>(sq)].data();

@@ -974,53 +974,19 @@
                     }
                 }
             });
+            qw->invalidate_runtime_v3();
             if (has_built_nl) {
                 rep.nl_stages_enabled = rep.fm_stages_enabled;
                 rep.phase2_val        = evaluate_quant_val_v3(true);
             }
         }
 
-        rep.phase2_val = rep.phase1_val;
+        if (!has_built_nl) {
+            rep.phase2_val = rep.phase1_val;
+        }
 
         // Release lifted canonical map now that Phase 1.5 QAT is complete
         lifted_hmap.reset();
-
-        // Build G x Z2 canonical orbit map for var states (matches EvalT::Weights::symmetrize())
-        std::vector<uint32_t> var_raw_to_canon(static_cast<size_t>(kVarStates), 0u);
-        {
-            uint32_t pow3_arr[11];
-            pow3_arr[0] = 1u;
-            for (int i = 1; i <= 10; ++i) pow3_arr[i] = pow3_arr[i - 1] * 3u;
-            for (int tid = 0; tid < kNumTypes; ++tid) {
-                const auto& ts = tbl.types[static_cast<size_t>(tid)];
-                if (!ts.has_var) continue;
-                const int k = ts.num_cells;
-                const uint32_t sc = ts.state_count;
-                const uint32_t max_i = sc - 1u;
-                uint8_t digits[10]{};
-                auto min_orbit = [&](uint32_t s) noexcept -> uint32_t {
-                    uint32_t tmp = s;
-                    for (int i = 0; i < k; ++i) {
-                        digits[i] = static_cast<uint8_t>(tmp % 3u);
-                        tmp /= 3u;
-                    }
-                    uint32_t canon = s;
-                    for (int si = 1; si < ts.num_stab; ++si) {
-                        uint32_t ps = 0u;
-                        for (int i = 0; i < k; ++i) {
-                            ps += static_cast<uint32_t>(digits[ts.stab_perms[si][i]]) * pow3_arr[i];
-                        }
-                        if (ps < canon) canon = ps;
-                    }
-                    return canon;
-                };
-                for (uint32_t s = 0u; s < sc; ++s) {
-                    const uint32_t cp = min_orbit(s);
-                    const uint32_t cn = min_orbit(max_i - s);
-                    var_raw_to_canon[ts.var_offset + s] = ts.var_offset + std::min(cp, cn);
-                }
-            }
-        }
 
         // ---------------------------------------------------------------------
         // Phase 2b: Split uint8_t Heteroscedastic Uncertainty (var) on Val/OOF

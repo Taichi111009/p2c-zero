@@ -4,7 +4,7 @@
 inline int cmd_arena(const ArgParser& ap) {
     ModelKind mk_cand = ModelKind::P2CoreV3;
     ModelKind mk_base = ModelKind::Null;
-    if (!parse_model_kind(ap.get_str("--cand-model", "cand_b8"), mk_cand)) return 1;
+    if (!parse_model_kind(ap.get_str("--cand-model", "p2core_v3"), mk_cand)) return 1;
     if (!parse_model_kind(ap.get_str("--base-model", "null"), mk_base)) return 1;
 
     const std::string cand_w     = ap.get_str("--cand-weights", "");
@@ -187,7 +187,7 @@ inline int cmd_arena(const ArgParser& ap) {
 
 inline int cmd_bench_edax(const ArgParser& ap) {
     ModelKind mk = ModelKind::P2CoreV3;
-    if (!parse_model_kind(ap.get_str("--model", "cand_b8"), mk)) return 1;
+    if (!parse_model_kind(ap.get_str("--model", "p2core_v3"), mk)) return 1;
     const std::string weights = ap.get_str("--weights", "");
     const std::string xot_p   = ap.get_str("--xot", "data/xot_openings.txt");
     const std::string mpc_p   = ap.get_str("--mpc-csv", "");
@@ -281,8 +281,7 @@ inline int cmd_bench_edax(const ArgParser& ap) {
     cfg.etc_min_depth          = scli.etc_min_depth;
     cfg.use_corr_hist          = scli.use_corr_hist;
     cfg.corr_hist_scale        = scli.corr_hist_scale;
-    cfg.use_ua_mpc             = scli.use_ua_mpc;
-    cfg.ua_mpc_strength        = scli.ua_mpc_strength;
+    cfg.mpc_tt_store           = scli.mpc_tt_store;
     cfg.use_ua_mpc             = scli.use_ua_mpc;
     cfg.ua_mpc_strength        = scli.ua_mpc_strength;
     cfg.edax_restart_per_game  = ap.has_flag("--edax-restart-per-game");
@@ -350,7 +349,7 @@ inline int cmd_bench_edax(const ArgParser& ap) {
 
 inline int cmd_bench_ffo(const ArgParser& ap) {
     ModelKind mk = ModelKind::P2CoreV3;
-    if (!parse_model_kind(ap.get_str("--model", "cand_a_auto"), mk)) return 1;
+    if (!parse_model_kind(ap.get_str("--model", "p2core_v3"), mk)) return 1;
     const std::string weights = ap.get_str("--weights", "");
     const std::string ffo_p   = ap.get_str("--ffo", "data/ffo40_59.pos");
     const std::string mpc_p   = ap.get_str("--mpc-csv", "");
@@ -575,7 +574,7 @@ inline int cmd_bench_ffo(const ArgParser& ap) {
                     exact_ms / 1000.0, mnps);
     }
     if (!jitter_ring_p.empty()) {
-        const std::string jlabel = weights.empty() ? ap.get_str("--model", "cand_a_auto") : weights;
+        const std::string jlabel = weights.empty() ? ap.get_str("--model", "p2core_v3") : weights;
         std::printf("EvalJitter[%s]: n=%llu all=%.4f eg19_26=%.4f (n_eg=%llu) discs\n",
                     jlabel.c_str(),
                     static_cast<unsigned long long>(jitter_stats.count_all),
@@ -648,6 +647,14 @@ inline int cmd_spsa_tune(const ArgParser& ap) {
     cfg.fast_move_order        = scli.fast_move_order;
     cfg.midgame_lmr_v2         = scli.midgame_lmr_v2;
     cfg.endgame_ladder         = scli.endgame_ladder;
+    cfg.eg_wld_first           = scli.eg_wld_first;
+    cfg.cut_asym_mpc           = scli.cut_asym_mpc;
+    cfg.cut_mpc_t_delta        = scli.cut_mpc_t_delta;
+    cfg.mid_iir                = scli.mid_iir;
+    cfg.iir_min_depth          = scli.iir_min_depth;
+    cfg.mid_multicut           = scli.mid_multicut;
+    cfg.multicut_m             = scli.multicut_m;
+    cfg.multicut_c             = scli.multicut_c;
     cfg.disable_lmr            = scli.disable_lmr;
     cfg.mpc_no_recursive       = scli.mpc_no_recursive;
     cfg.mid_mpc_recursive      = scli.mid_mpc_recursive;
@@ -659,6 +666,7 @@ inline int cmd_spsa_tune(const ArgParser& ap) {
     cfg.etc_min_depth          = scli.etc_min_depth;
     cfg.use_corr_hist          = scli.use_corr_hist;
     cfg.corr_hist_scale        = scli.corr_hist_scale;
+    cfg.mpc_tt_store           = scli.mpc_tt_store;
     cfg.use_ua_mpc             = scli.use_ua_mpc;
     cfg.ua_mpc_strength        = scli.ua_mpc_strength;
     cfg.mo_eval                = mo_eval;
@@ -697,6 +705,14 @@ inline int cmd_spsa_tune(const ArgParser& ap) {
     init_scfg.fast_move_order        = cfg.fast_move_order;
     init_scfg.midgame_lmr_v2         = cfg.midgame_lmr_v2;
     init_scfg.endgame_ladder         = cfg.endgame_ladder;
+    init_scfg.eg_wld_first           = cfg.eg_wld_first;
+    init_scfg.cut_asym_mpc           = cfg.cut_asym_mpc;
+    init_scfg.cut_mpc_t_delta        = cfg.cut_mpc_t_delta;
+    init_scfg.mid_iir                = cfg.mid_iir;
+    init_scfg.iir_min_depth          = cfg.iir_min_depth;
+    init_scfg.mid_multicut           = cfg.mid_multicut;
+    init_scfg.multicut_m             = cfg.multicut_m;
+    init_scfg.multicut_c             = cfg.multicut_c;
     init_scfg.disable_lmr            = cfg.disable_lmr;
     init_scfg.mpc_no_recursive       = cfg.mpc_no_recursive;
     init_scfg.mid_mpc_recursive      = cfg.mid_mpc_recursive;
@@ -708,6 +724,7 @@ inline int cmd_spsa_tune(const ArgParser& ap) {
     init_scfg.etc_min_depth          = cfg.etc_min_depth;
     init_scfg.use_corr_hist          = cfg.use_corr_hist;
     init_scfg.corr_hist_scale        = cfg.corr_hist_scale;
+    init_scfg.mpc_tt_store           = cfg.mpc_tt_store;
     init_scfg.use_ua_mpc             = cfg.use_ua_mpc;
     init_scfg.ua_mpc_strength        = cfg.ua_mpc_strength;
     if (!cfg.init_params_file.empty()) {

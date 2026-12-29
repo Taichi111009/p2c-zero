@@ -135,10 +135,7 @@
             const bool use_fm16 = use_nl_head_ && !use_ds && !use_fm8 && weights_->has_folded_fm16();
             if (use_ds || use_fm8 || use_fm16) {
                 const int st_id = stage_idx(ply);
-                const auto& tab = [&]() -> const auto& {
-                    if constexpr (CanonD4) return weights_->canon_stages[static_cast<size_t>(st_id)];
-                    else return weights_->stages[static_cast<size_t>(st_id)];
-                }();
+                const auto& tab = active_stage(st_id);
 #if defined(__ARM_NEON) || defined(__aarch64__)
                 uint16x8_t v[kNumNeonRegs];
                 for (int k = 0; k < kNumNeonRegs; ++k) {
@@ -182,7 +179,7 @@
                             weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
                     };
                     total_q3 += weights_->has_dual_screlu32()
-                        ? run_ds(weights_->ds_table32[0])
+                        ? run_ds((rt_v3_ && !rt_v3_->ds32.empty()) ? rt_v3_->ds32[0] : weights_->ds_table32[0])
                         : run_ds(weights_->ds_table[0]);
                 } else if (use_fm8) {
                     total_q3 += eval_folded_fm_q3_from_regs(
@@ -206,7 +203,7 @@
                             weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
                     };
                     total_q3 += weights_->has_dual_screlu32()
-                        ? run_ds(weights_->ds_table32[0])
+                        ? run_ds((rt_v3_ && !rt_v3_->ds32.empty()) ? rt_v3_->ds32[0] : weights_->ds_table32[0])
                         : run_ds(weights_->ds_table[0]);
                 } else if (use_fm8) {
                     total_q3 += eval_folded_fm_q3_from_eff(

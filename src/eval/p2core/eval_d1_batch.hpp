@@ -266,7 +266,7 @@
             auto edge_nc = [&](uint8_t pm, uint8_t om) noexcept -> int {
                 const int32_t vp = static_cast<int32_t>(luts.stab_full_nc[pm]);
                 const int32_t vo = static_cast<int32_t>(luts.stab_full_nc[om]);
-                const int32_t f_d = vp >> 8;
+                const int32_t f_d = asr32<8>(vp);
                 const int32_t o_d = (vp & 0xFF) - (vo & 0xFF);
                 const int32_t mask = -static_cast<int32_t>(static_cast<uint8_t>(pm | om) == 0xFFu);
                 return o_d ^ ((o_d ^ f_d) & mask);
@@ -274,7 +274,7 @@
             auto edge_c = [&](uint8_t pm, uint8_t om) noexcept -> int {
                 const int32_t vp = static_cast<int32_t>(luts.stab_full[pm]);
                 const int32_t vo = static_cast<int32_t>(luts.stab_full[om]);
-                const int32_t f_d = vp >> 8;
+                const int32_t f_d = asr32<8>(vp);
                 const int32_t o_d = (vp & 0xFF) - (vo & 0xFF);
                 const int32_t mask = -static_cast<int32_t>(static_cast<uint8_t>(pm | om) == 0xFFu);
                 return o_d ^ ((o_d ^ f_d) & mask);
@@ -330,7 +330,7 @@
         auto edge_nc = [&](uint8_t pm, uint8_t om) noexcept -> int {
             const int32_t vp = static_cast<int32_t>(luts.stab_full_nc[pm]);
             const int32_t vo = static_cast<int32_t>(luts.stab_full_nc[om]);
-            const int32_t f_d = vp >> 8;
+            const int32_t f_d = asr32<8>(vp);
             const int32_t o_d = (vp & 0xFF) - (vo & 0xFF);
             const int32_t mask = -static_cast<int32_t>(static_cast<uint8_t>(pm | om) == 0xFFu);
             return o_d ^ ((o_d ^ f_d) & mask);
@@ -338,7 +338,7 @@
         auto edge_c = [&](uint8_t pm, uint8_t om) noexcept -> int {
             const int32_t vp = static_cast<int32_t>(luts.stab_full[pm]);
             const int32_t vo = static_cast<int32_t>(luts.stab_full[om]);
-            const int32_t f_d = vp >> 8;
+            const int32_t f_d = asr32<8>(vp);
             const int32_t o_d = (vp & 0xFF) - (vo & 0xFF);
             const int32_t mask = -static_cast<int32_t>(static_cast<uint8_t>(pm | om) == 0xFFu);
             return o_d ^ ((o_d ^ f_d) & mask);

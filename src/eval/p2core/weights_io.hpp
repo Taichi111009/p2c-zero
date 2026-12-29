@@ -26,13 +26,22 @@
         mutable CopyableAtomicU8 canon_pending_{};
         mutable std::shared_ptr<const RuntimeV3Data> rt_v3_cache_;
 
+        static std::mutex& rt_v3_mutex() noexcept {
+            static std::mutex rt_mu;
+            return rt_mu;
+        }
+
+        void invalidate_runtime_v3() const noexcept {
+            std::lock_guard<std::mutex> lk(rt_v3_mutex());
+            rt_v3_cache_.reset();
+        }
+
         std::shared_ptr<const RuntimeV3Data> ensure_runtime_v3() const {
 #if defined(__ARM_NEON) || defined(__aarch64__)
             if constexpr (PatternVer != 3) {
                 return nullptr;
             } else {
-                static std::mutex rt_mu;
-                std::lock_guard<std::mutex> lk(rt_mu);
+                std::lock_guard<std::mutex> lk(rt_v3_mutex());
                 if (rt_v3_cache_) return rt_v3_cache_;
                 if (!has_dual_screlu32() || ds_pat_ext_ptr() != nullptr ||
                     ds_l2_ptr() != nullptr || ds_table32[0].use_exact_mob != 0u) {
@@ -408,7 +417,7 @@
                 }
                 if constexpr (PatternVer == 3) {
                     canon_pending_.val.store(1u, std::memory_order_release);
-                    rt_v3_cache_.reset();
+                    invalidate_runtime_v3();
                 }
             }
         }
@@ -487,9 +496,6 @@
                     ok = ok && (std::fwrite(ds_table.data(), sizeof(DualScreluTable), 1, fp.get()) == 1);
                 } else if (save_fm16) {
                     ok = ok && (std::fwrite(fm_table.data(), sizeof(FoldedFmTable), 1, fp.get()) == 1);
-                } else if (save_fm8) {
-                    if (save_fm8_v2) {
-                    }
                 }
             }
             return ok;
@@ -523,11 +529,8 @@
             const bool has_ds32    = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScrelu32) != 0u);
             const bool has_ds_l2   = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScreluL2) != 0u);
             const bool has_ds_pat8 = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScreluPat8) != 0u);
-            if (has_fm16 && has_fm8) return false;
-            if (has_fm_v2 && !has_fm16 && !has_fm8) return false;
-            if ((has_ds && has_ds32) || ((has_ds || has_ds32) && (has_fm16 || has_fm8 || has_fm_v2))) return false;
-            if ((has_ds_l2 || has_ds_pat8) && !has_ds32) return false;
-            if (has_ds_pat8 && PatternVer != 3) return false;
+            if (has_fm8 || has_fm_v2 || has_ds_l2 || has_ds_pat8) return false;
+            if ((has_ds && has_ds32) || ((has_ds || has_ds32) && has_fm16)) return false;
             const uint64_t stages_bytes = static_cast<uint64_t>(hdr.num_stages) * sizeof(StageTable);
             uint64_t expected_payload = stages_bytes;
             if constexpr (PatternVer >= 2) {
@@ -694,7 +697,7 @@
             }
             if constexpr (PatternVer == 3) {
                 canon_pending_.val.store(1u, std::memory_order_release);
-                rt_v3_cache_.reset();
+                invalidate_runtime_v3();
             }
             return true;
         }

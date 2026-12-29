@@ -287,12 +287,15 @@ inline ReanalyzeReport run_reanalyze_ring(const ReanalyzeConfig& cfg) {
         scfg.soft_time_limit_ms = 0;
         scfg.mpc_enabled       = (cfg.mpc != nullptr);
 
+        uint32_t local_cnt = 0u;
         while (true) {
             const size_t k = next_k.fetch_add(1u, std::memory_order_relaxed);
             if (k >= M) break;
             const auto& cand = cands[selected_idx[k]];
 
-            tt.clear();
+            if ((local_cnt++ & 15u) == 0u) {
+                tt.clear();
+            }
             eng.clear_aux_tt();
             const int cply = std::clamp<int>(static_cast<int>(cand.s.ply), 0, 59);
             const auto sr = eng.search(cand.s.P, cand.s.O, cply, scfg);

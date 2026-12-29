@@ -1927,8 +1927,8 @@ public:
 
     LocalEndgameTT() noexcept { clear(); }
 
-    // Phase E22-B: Dual-mode sizing (compact=true: ~80 KiB for selective-EG leaves;
-    // compact=false: 288 KiB for pure exact endgame).
+    // Phase E22-B: Dual-mode sizing (compact=true: active mask subset ~112 KiB for selective-EG leaves;
+    // compact=false: full 480 KiB [56:4096 + 7:4096 + 8..9:2*2048 + 10:16384 buckets * 16B] for exact endgame).
     void set_compact_mode(bool compact) noexcept {
         compact_mode_ = compact;
         mask56_  = compact ? 1023u : kMask56;
@@ -4496,7 +4496,7 @@ inline int solve_endgame_tt_abort_impl(uint64_t P, uint64_t O, int alpha, int be
             if (!tt_m1_trusted && try_list_move(tt_m1)) {
                 if (aborted) return SCORE_ABORT;
             }
-            if (!cutoff && try_list_move(tt_m2)) {
+            if (!cutoff && !tt_m1_trusted && try_list_move(tt_m2)) {
                 if (aborted) return SCORE_ABORT;
             }
 

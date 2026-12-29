@@ -1084,8 +1084,12 @@
                         __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 32))], 0, 1);
                         __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 48))], 0, 1);
                     };
-                    if (weights_->has_dual_screlu32()) pref_ds(weights_->ds_table32[0]);
-                    else                               pref_ds(weights_->ds_table[0]);
+                    if (weights_->has_dual_screlu32()) {
+                        const auto& ds32 = (rt_v3_ && !rt_v3_->ds32.empty()) ? rt_v3_->ds32[0] : weights_->ds_table32[0];
+                        pref_ds(ds32);
+                    } else {
+                        pref_ds(weights_->ds_table[0]);
+                    }
                 } else if (use_fm8) {
                     const auto& fm8 = weights_->fm_table[0];
                     __builtin_prefetch(fm8.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo))], 0, 1);
@@ -1118,7 +1122,7 @@
                         weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
                 };
                 total_q3 += weights_->has_dual_screlu32()
-                    ? run_ds(weights_->ds_table32[0])
+                    ? run_ds((rt_v3_ && !rt_v3_->ds32.empty()) ? rt_v3_->ds32[0] : weights_->ds_table32[0])
                     : run_ds(weights_->ds_table[0]);
             } else if (use_fm8) {
                 total_q3 += eval_folded_fm_q3_from_regs(
@@ -1211,10 +1215,7 @@
             const bool use_fm16 = use_nl_head_ && !use_ds && !use_fm8 && weights_->has_folded_fm16();
             if (use_ds || use_fm8 || use_fm16) {
                 const int st_id = stage_idx(ply);
-                const auto& tab = [&]() -> const auto& {
-                    if constexpr (CanonD4) return weights_->canon_stages[static_cast<size_t>(st_id)];
-                    else return weights_->stages[static_cast<size_t>(st_id)];
-                }();
+                const auto& tab = active_stage(st_id);
                 int32_t total_q3 = v3_linear_q3_from_regs(tab, v, disc_p);
                 const int32_t safe_margin = std::max(0, fg_margin);
                 const int32_t pat_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);

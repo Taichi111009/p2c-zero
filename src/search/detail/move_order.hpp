@@ -319,7 +319,6 @@
                 list[n].key = 0ULL;
                 list[n].order_score = ord;
                 list[n].sq = static_cast<uint8_t>(sq);
-                scratch.ord[n] = static_cast<uint8_t>(n);
                 scratch.sort_key[n] = (static_cast<uint64_t>(static_cast<uint32_t>(ord) ^ 0x80000000u) << 32) | static_cast<uint64_t>(n);
                 if (ord > best_ord) {
                     best_ord = ord;
@@ -332,7 +331,6 @@
                 return 0;
             }
             if (best_0 != 0) {
-                std::swap(scratch.ord[0], scratch.ord[best_0]);
                 std::swap(scratch.sort_key[0], scratch.sort_key[best_0]);
             }
             if (depth >= 2 && (empties > 16 || depth < empties)) {
@@ -453,7 +451,6 @@
         if (n == 1) {
             list[0].c_moves = ~0ULL;
             list[0].order_score = 0;
-            scratch.ord[0] = 0;
             scratch.sort_key[0] = 0x80000000ULL << 32;
             out_has_child_mo3 = false;
             return 1;
@@ -562,12 +559,10 @@
 
         int best_0 = 0;
         for (int i = 0; i < n; ++i) {
-            scratch.ord[i] = static_cast<uint8_t>(i);
             scratch.sort_key[i] = (static_cast<uint64_t>(static_cast<uint32_t>(list[i].order_score) ^ 0x80000000u) << 32) | static_cast<uint64_t>(i);
             if (list[i].order_score > list[best_0].order_score) best_0 = i;
         }
         if (best_0 != 0) {
-            std::swap(scratch.ord[0], scratch.ord[best_0]);
             std::swap(scratch.sort_key[0], scratch.sort_key[best_0]);
         }
         if (!do_etc && depth >= 2 && (empties > 16 || depth < empties) && list[best_0].key == 0ULL) {
