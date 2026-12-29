@@ -1536,19 +1536,12 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     cfg.seed                 = ap.get_u64("--seed", 0xC0DE6401ULL);
 
     p2c::train::P2CorePipelineReport rep{};
-    if (arch == "v4") {
-        p2c::train::P2CoreV4Trainer trainer(cfg.seed);
-        rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr, dag_ptr, extra2_ptr, extra3_ptr, extra4_ptr);
-    } else if (arch == "v3") {
-        p2c::train::P2CoreV3Trainer trainer(cfg.seed);
-        rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr, dag_ptr, extra2_ptr, extra3_ptr, extra4_ptr);
-    } else if (arch == "v2") {
-        p2c::train::P2CoreV2Trainer trainer(cfg.seed);
-        rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr, dag_ptr, extra2_ptr, extra3_ptr, extra4_ptr);
-    } else {
-        p2c::train::P2CoreTrainer trainer(cfg.seed);
-        rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr, dag_ptr, extra2_ptr, extra3_ptr, extra4_ptr);
+    if (arch != "v3") {
+        std::fprintf(stderr, "Error: only --arch v3 is supported (got '%s')\n", arch.c_str());
+        return 1;
     }
+    p2c::train::P2CoreV3Trainer trainer(cfg.seed);
+    rep = trainer.train_from_ring_v2(ring_v2, out_p2z, cfg, extra_ptr, dag_ptr, extra2_ptr, extra3_ptr, extra4_ptr);
     const int report_stages = (cfg.num_stages == 60) ? 60 : p2c::eval::P2CoreEval::kDefaultStages;
     std::printf("TrainP2Core: Train=%llu Val=%llu | P1(MAE=%.3f mid20_30=%.3f) -> P2(MAE=%.3f mid20_30=%.3f PairAcc=%.4f nl_stages=%d/%d) | SigRMSE=%.3f | QuantRMS=%.4f (%s) QuantVal(MAE=%.3f mid20_30=%.3f PairAcc=%.4f)",
                 static_cast<unsigned long long>(rep.train_count),
