@@ -2127,6 +2127,58 @@ int main() {
         std::printf("[PASS] Phase E53-C Signed Pairwise[16] (mob=1, lin_mob=0/1, neg/boundary NEON==Scalar==d1_batch==d2_lazy, .p2z roundtrip)\n");
     }
 
+    // Phase E54 Step 1: 32-dim simultaneous saturation (s=+/-1024, w_pos=w_neg=w_pair=+/-4096) overflow regression
+    // Verifies both eval_dual_screlu_q3_from_regs (NEON) and eval_ds32_pure_q3_from_regs / P2CoreV3Eval == Scalar
+    {
+        using Eval3 = p2c::eval::P2CoreV3Eval;
+        for (int sign_mode = 0; sign_mode < 2; ++sign_mode) {
+            const int16_t s_bias = (sign_mode == 0) ? 1024 : -1024;
+            const int8_t  v_val  = (sign_mode == 0) ? 127 : -127;
+            const int16_t w_val  = (sign_mode == 0) ? 4096 : -4096;
+            auto w = std::make_shared<Eval3::Weights>(60);
+            w->ds_table32.resize(1);
+            auto& ds = w->ds_table32[0];
+            ds.enabled       = 1u;
+            ds.use_exact_mob = 1u;
+            ds.use_pairwise  = 1u;
+            ds.stage_enabled[5] = 1u;
+            for (int f = 0; f < 32; ++f) {
+                ds.stages[5].bias[f]  = s_bias;
+                ds.stages[5].w_pos[f] = w_val;
+                ds.stages[5].w_neg[f] = w_val;
+                for (int ft = 0; ft < Eval3::kFmNumTypes; ++ft) {
+                    for (int s = 0; s < Eval3::kFmStatesPerType; ++s) {
+                        ds.v_pat[ft][s][f] = v_val;
+                    }
+                }
+            }
+            for (int j = 0; j < 16; ++j) {
+                ds.stages[5].w_pair[j] = w_val;
+            }
+            uint16_t eff_z[Eval3::kNumPatterns]{};
+            const int32_t q3_sc = Eval3::eval_dual_screlu_q3_from_eff(ds, 5, eff_z, 10, 0, 32, 16, 4, 4);
+            // 32 sq terms + 16 pairwise terms = 48 * (+/-4096) * 32767 = +/-6,442,254,336 > INT32_MAX
+            const int64_t exp_dot = static_cast<int64_t>(w_val) * 32767LL * 48LL;
+            const int32_t exp_q3  = Eval3::asr64_8(exp_dot + 128LL);
+            P2C_CHECK(q3_sc == exp_q3);
+            if (sign_mode == 0) P2C_CHECK(q3_sc > 25000000);
+            else                P2C_CHECK(q3_sc < -25000000);
+            // Verify end-to-end P2CoreV3Eval (NEON eval_ds32_pure_q3_from_regs + lazy + d1_child) == Scalar, no sign flip
+            Eval3 ev(w, true, false);
+            Board b = Board::initial();
+            ev.reset(b.P, b.O);
+            const int16_t sc_inc  = ev.evaluate(b.P, b.O, 5).score;
+            const int16_t sc_ev   = ev.evaluate_stateless(b.P, b.O, 5).score;
+            const int16_t sc_ref  = ev.evaluate_scalar_ref(b.P, b.O, 5).score;
+            bool lhit = false;
+            const int16_t sc_lazy = ev.evaluate_lazy(b.P, b.O, 5, -1, 1, 16000, lhit).score;
+            P2C_CHECK(sc_inc == sc_ref && sc_ev == sc_ref && sc_lazy == sc_ref && !lhit);
+            if (sign_mode == 0) P2C_CHECK(sc_ev == SCORE_MAX);
+            else                P2C_CHECK(sc_ev == -SCORE_MAX);
+        }
+        std::printf("[PASS] Phase E54 Step 1 32-dim saturation int64_t overflow regression (NEON == Scalar, no sign flip)\n");
+    }
+
 
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;

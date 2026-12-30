@@ -810,10 +810,10 @@
             acc = vmlal_high_s16(acc, w_lo_e, sq_lo);
             acc = vmlal_high_s16(acc, w_hi_e, sq_hi);
             if (ds.use_pairwise != 0u) {
+                const int16x8_t w_pr = vld1q_s16(sd.w_pair + (off >> 1));
                 const int16x8_t pq = vqrshrn_high_n_s32(
                     vqrshrn_n_s32(vmull_s16(vget_low_s16(s_lo), vget_low_s16(s_hi)), 5),
                     vmull_high_s16(s_lo, s_hi), 5);
-                const int16x8_t w_pr = vld1q_s16(sd.w_pair + (off >> 1));
                 acc = vmlal_s16(acc, vget_low_s16(w_pr), vget_low_s16(pq));
                 acc = vmlal_high_s16(acc, w_pr, pq);
             }
@@ -935,12 +935,12 @@
             s_lo = vminq_s16(vmaxq_s16(s_lo, vmin), vmax);
             s_hi = vminq_s16(vmaxq_s16(s_hi, vmin), vmax);
 
-            const int16x8_t sq_lo = vcombine_s16(
+            const int16x8_t sq_lo = vqrshrn_high_n_s32(
                 vqrshrn_n_s32(vmull_s16(vget_low_s16(s_lo), vget_low_s16(s_lo)), 5),
-                vqrshrn_n_s32(vmull_high_s16(s_lo, s_lo), 5));
-            const int16x8_t sq_hi = vcombine_s16(
+                vmull_high_s16(s_lo, s_lo), 5);
+            const int16x8_t sq_hi = vqrshrn_high_n_s32(
                 vqrshrn_n_s32(vmull_s16(vget_low_s16(s_hi), vget_low_s16(s_hi)), 5),
-                vqrshrn_n_s32(vmull_high_s16(s_hi, s_hi), 5));
+                vmull_high_s16(s_hi, s_hi), 5);
 
             const int16x8_t vzero  = vdupq_n_s16(0);
             const int16x8_t w_lo_e = vbslq_s16(vcgeq_s16(s_lo, vzero), vld1q_s16(sd.w_pos),     vld1q_s16(sd.w_neg));
@@ -950,10 +950,10 @@
             acc = vmlal_high_s16(acc, w_lo_e, sq_lo);
             acc = vmlal_high_s16(acc, w_hi_e, sq_hi);
             if (ds.use_pairwise != 0u) {
+                const int16x8_t w_pr = vld1q_s16(sd.w_pair);
                 const int16x8_t pq = vqrshrn_high_n_s32(
                     vqrshrn_n_s32(vmull_s16(vget_low_s16(s_lo), vget_low_s16(s_hi)), 5),
                     vmull_high_s16(s_lo, s_hi), 5);
-                const int16x8_t w_pr = vld1q_s16(sd.w_pair);
                 acc = vmlal_s16(acc, vget_low_s16(w_pr), vget_low_s16(pq));
                 acc = vmlal_high_s16(acc, w_pr, pq);
             }
@@ -1004,18 +1004,18 @@
 
             auto half_dot = [&](int16x8_t a_lo, int16x8_t b_lo,
                                 int16x8_t a_hi, int16x8_t b_hi, int off,
-                                int8x16_t& out_pos, int8x16_t& out_neg) noexcept -> int32_t {
+                                int8x16_t& out_pos, int8x16_t& out_neg) noexcept -> int32x4_t {
             (void)out_pos; (void)out_neg;
                 int16x8_t s_lo = vaddq_s16(vaddq_s16(a_lo, b_lo), vld1q_s16(sd.bias + off));
                 int16x8_t s_hi = vaddq_s16(vaddq_s16(a_hi, b_hi), vld1q_s16(sd.bias + off + 8));
                 s_lo = vminq_s16(vmaxq_s16(s_lo, vmin), vmax);
                 s_hi = vminq_s16(vmaxq_s16(s_hi, vmin), vmax);
-                const int16x8_t sq_lo = vcombine_s16(
+                const int16x8_t sq_lo = vqrshrn_high_n_s32(
                     vqrshrn_n_s32(vmull_s16(vget_low_s16(s_lo), vget_low_s16(s_lo)), 5),
-                    vqrshrn_n_s32(vmull_high_s16(s_lo, s_lo), 5));
-                const int16x8_t sq_hi = vcombine_s16(
+                    vmull_high_s16(s_lo, s_lo), 5);
+                const int16x8_t sq_hi = vqrshrn_high_n_s32(
                     vqrshrn_n_s32(vmull_s16(vget_low_s16(s_hi), vget_low_s16(s_hi)), 5),
-                    vqrshrn_n_s32(vmull_high_s16(s_hi, s_hi), 5));
+                    vmull_high_s16(s_hi, s_hi), 5);
                 if constexpr (false) { }
                 const int16x8_t w_lo_e = vbslq_s16(vcgeq_s16(s_lo, vzero),
                                                    vld1q_s16(sd.w_pos + off), vld1q_s16(sd.w_neg + off));
@@ -1026,17 +1026,18 @@
                 acc = vmlal_high_s16(acc, w_lo_e, sq_lo);
                 acc = vmlal_high_s16(acc, w_hi_e, sq_hi);
                 if (ds.use_pairwise != 0u) {
+                    const int16x8_t w_pr = vld1q_s16(sd.w_pair + (off >> 1));
                     const int16x8_t pq = vqrshrn_high_n_s32(
                         vqrshrn_n_s32(vmull_s16(vget_low_s16(s_lo), vget_low_s16(s_hi)), 5),
                         vmull_high_s16(s_lo, s_hi), 5);
-                    const int16x8_t w_pr = vld1q_s16(sd.w_pair + (off >> 1));
                     acc = vmlal_s16(acc, vget_low_s16(w_pr), vget_low_s16(pq));
                     acc = vmlal_high_s16(acc, w_pr, pq);
                 }
-                return vaddvq_s64(vpaddlq_s32(acc));
+                return acc;
             };
-            const int64_t dot = half_dot(a0_lo, b0_lo, a0_hi, b0_hi, 0,  u0, u2)
-                              + half_dot(a1_lo, b1_lo, a1_hi, b1_hi, 16, u1, u3);
+            const int32x4_t acc0 = half_dot(a0_lo, b0_lo, a0_hi, b0_hi, 0,  u0, u2);
+            const int32x4_t acc1 = half_dot(a1_lo, b1_lo, a1_hi, b1_hi, 16, u1, u3);
+            const int64_t dot = vaddvq_s64(vpadalq_s32(vpaddlq_s32(acc0), acc1));
             out = asr64_8(dot + 128);
             if constexpr (false) { }
         }
@@ -1310,9 +1311,28 @@
                             ds, st_id, v, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob,
                             weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
                     };
-                    total_q3 += weights_->has_dual_screlu32()
-                        ? run_ds(weights_->ds_table32[0])
-                        : run_ds(weights_->ds_table[0]);
+                    if (weights_->has_dual_screlu32()) {
+                        if (rt_v3_ && !rt_v3_->ds32.empty()) {
+                            const auto& ds = rt_v3_->ds32[0];
+                            if (ds.stage_enabled[st_id] != 0u) {
+                                uint8_t my_mob = 0u, opp_mob = 0u;
+                                if (ds.use_exact_mob != 0u) {
+                                    const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                                    my_mob  = mob_idx(my_mv);
+                                    opp_mob = mob_idx(bb::get_moves(O, P));
+                                }
+                                total_q3 += eval_ds32_pure_q3_from_regs<true>(
+                                    ds, st_id,
+                                    vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
+                                    vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
+                                    disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_);
+                            }
+                        } else {
+                            total_q3 += run_ds(weights_->ds_table32[0]);
+                        }
+                    } else {
+                        total_q3 += run_ds(weights_->ds_table[0]);
+                    }
                 } else if (use_fm8) {
                     total_q3 += eval_folded_fm_q3_from_regs(
                         weights_->fm_table[0], st_id, v, disc_p, pmask, pot_idx, stab_idx,
