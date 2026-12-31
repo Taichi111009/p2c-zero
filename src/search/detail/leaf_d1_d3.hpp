@@ -266,11 +266,17 @@
                     if (m_norm)    tiers[n_tiers++] = m_norm;
                     if (m_badx)    tiers[n_tiers++] = m_badx;
                 }
-                const int rc = use_fg
-                    ? eval.template eval_d1_nws_batch_v3_pure<true>(
-                          P, O, d1_st, ply + 1, alpha, fg_margin, tiers, n_tiers, ts.nodes, best, best_sq)
-                    : eval.template eval_d1_nws_batch_v3_pure<false>(
-                          P, O, d1_st, ply + 1, alpha, fg_margin, tiers, n_tiers, ts.nodes, best, best_sq);
+                const int rc = eval.has_v3_pure_p10()
+                    ? (use_fg
+                        ? eval.template eval_d1_nws_batch_v3_pure<true, true>(
+                              P, O, d1_st, ply + 1, alpha, fg_margin, tiers, n_tiers, ts.nodes, best, best_sq)
+                        : eval.template eval_d1_nws_batch_v3_pure<false, true>(
+                              P, O, d1_st, ply + 1, alpha, fg_margin, tiers, n_tiers, ts.nodes, best, best_sq))
+                    : (use_fg
+                        ? eval.template eval_d1_nws_batch_v3_pure<true, false>(
+                              P, O, d1_st, ply + 1, alpha, fg_margin, tiers, n_tiers, ts.nodes, best, best_sq)
+                        : eval.template eval_d1_nws_batch_v3_pure<false, false>(
+                              P, O, d1_st, ply + 1, alpha, fg_margin, tiers, n_tiers, ts.nodes, best, best_sq));
                 if (rc == 1) {
                     ts.update_killer(ply, best_sq);
                     ts.update_countermove(ply, prev_sq, best_sq);

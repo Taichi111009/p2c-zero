@@ -1093,6 +1093,7 @@ private:
         }
     }
 
+public:
     __attribute__((noinline))
     int16_t eval_score_from_regs_slow(int ply, const uint16x8_t v[kNumNeonRegs],
                                       uint8_t disc_p, uint8_t disc_o,
@@ -1124,7 +1125,9 @@ private:
                         __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 32))], 0, 1);
                         __builtin_prefetch(ds.v_pat[0][fm_idx_lr5(static_cast<uint16_t>(q0_lo >> 48))], 0, 1);
                     };
-                    if (weights_->has_dual_screlu32()) {
+                    if (weights_->has_dual_screlu_p10()) {
+                        // DS32-P10 uses D4-canonical LUTs inside eval_ds32_p10_pure_q3_from_regs; do not touch ds_table[0]
+                    } else if (weights_->has_dual_screlu32()) {
                         if (!(rt_v3_ && !rt_v3_->ds32.empty())) {
                             pref_ds(weights_->ds_table32[0]);
                         }
@@ -1162,7 +1165,27 @@ private:
                         ds, st_id, v, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob,
                         weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
                 };
-                if (weights_->has_dual_screlu32()) {
+                if (weights_->has_dual_screlu_p10()) {
+                    const auto& ds = weights_->ds_p10_table[0];
+                    if (ds.stage_enabled[st_id] != 0u) {
+                        uint8_t my_mob = 0u, opp_mob = 0u;
+                        if (ds.use_exact_mob != 0u) {
+                            const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                            my_mob  = mob_idx(my_mv);
+                            opp_mob = mob_idx(bb::get_moves(O, P));
+                        }
+                        if (rt_v3_ && rt_v3_->p10_luts) {
+                            total_q3 += eval_ds32_p10_pure_q3_from_regs(
+                                ds, st_id, v[0], v[1], v[4], v[5], v[6], *rt_v3_->p10_luts,
+                                pack_p10_meta(disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, true));
+                        } else {
+                            alignas(16) uint16_t eff_tmp[kNumPatterns];
+                            for (int k = 0; k < kNumNeonRegs; ++k) vst1q_u16(eff_tmp + k * 8, v[k]);
+                            total_q3 += eval_ds32_p10_q3_from_eff(
+                                ds, st_id, eff_tmp, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                        }
+                    }
+                } else if (weights_->has_dual_screlu32()) {
                     if (rt_v3_ && !rt_v3_->ds32.empty()) {
                         const auto& ds = rt_v3_->ds32[0];
                         if (ds.stage_enabled[st_id] != 0u) {
@@ -1261,7 +1284,7 @@ private:
                     if (ds32_p10_ptr_ != nullptr) {
                         total_q3 += eval_ds32_p10_pure_q3_from_regs(
                             *ds32_p10_ptr_, st_id, v[0], v[1], v[4], v[5], v[6], *p10_luts_ptr_,
-                            disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_);
+                            pack_p10_meta(disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_));
                     } else {
                         total_q3 += eval_ds32_pure_q3_from_regs<true>(
                             *ds32_pure_ptr_, st_id,
@@ -1322,7 +1345,27 @@ private:
                             ds, st_id, v, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob,
                             weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
                     };
-                    if (weights_->has_dual_screlu32()) {
+                    if (weights_->has_dual_screlu_p10()) {
+                        const auto& ds = weights_->ds_p10_table[0];
+                        if (ds.stage_enabled[st_id] != 0u) {
+                            uint8_t my_mob = 0u, opp_mob = 0u;
+                            if (ds.use_exact_mob != 0u) {
+                                const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                                my_mob  = mob_idx(my_mv);
+                                opp_mob = mob_idx(bb::get_moves(O, P));
+                            }
+                            if (rt_v3_ && rt_v3_->p10_luts) {
+                                total_q3 += eval_ds32_p10_pure_q3_from_regs(
+                                    ds, st_id, v[0], v[1], v[4], v[5], v[6], *rt_v3_->p10_luts,
+                                    pack_p10_meta(disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, true));
+                            } else {
+                                alignas(16) uint16_t eff_tmp[kNumPatterns];
+                                for (int k = 0; k < kNumNeonRegs; ++k) vst1q_u16(eff_tmp + k * 8, v[k]);
+                                total_q3 += eval_ds32_p10_q3_from_eff(
+                                    ds, st_id, eff_tmp, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                            }
+                        }
+                    } else if (weights_->has_dual_screlu32()) {
                         if (rt_v3_ && !rt_v3_->ds32.empty()) {
                             const auto& ds = rt_v3_->ds32[0];
                             if (ds.stage_enabled[st_id] != 0u) {
@@ -1360,6 +1403,7 @@ private:
         out_lazy_hit = false;
         return eval_score_from_regs(ply, v, disc_p, disc_o, P, O, pmask, pre_my_moves);
     }
+private:
 
     // Phase E34-A: Lazy-NL FastGate (NEON) — skips 531 KiB NL head on out-of-window NWS leaves
     inline int16_t eval_score_from_regs_lazy(int ply, const uint16x8_t v[kNumNeonRegs],
@@ -1406,7 +1450,7 @@ private:
                     if (ds32_p10_ptr_ != nullptr) {
                         total_q3 += eval_ds32_p10_pure_q3_from_regs(
                             *ds32_p10_ptr_, st_id, v[0], v[1], v[4], v[5], v[6], *p10_luts_ptr_,
-                            disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_);
+                            pack_p10_meta(disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_));
                     } else {
                         total_q3 += eval_ds32_pure_q3_from_regs<true>(
                             *ds32_pure_ptr_, st_id,

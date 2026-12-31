@@ -2191,7 +2191,7 @@ int main() {
     {
         using Eval3 = p2c::eval::P2CoreV3Eval;
         std::mt19937_64 rng_p10(0xE55A1010ULL);
-        for (int lin_mode = 0; lin_mode < 2; ++lin_mode) {
+        for (int lin_mode = 0; lin_mode < 3; ++lin_mode) {
             auto w = std::make_shared<Eval3::Weights>(60);
             for (int st = 0; st < 60; ++st) {
                 auto& tab = w->stages[static_cast<size_t>(st)];
@@ -2211,7 +2211,7 @@ int main() {
             auto& ds = w->ds_p10_table[0];
             ds.enabled       = 1u;
             ds.use_exact_mob = 1u;
-            ds.use_pairwise  = 0u;
+            ds.use_pairwise  = (lin_mode == 2) ? 1u : 0u;
             for (int r = 0; r < Eval3::kP10TotalPatStates; ++r) {
                 for (int f = 0; f < 32; ++f) {
                     ds.v_pat[r][f] = static_cast<int8_t>(static_cast<int>(rng_p10() % 65ULL) - 32);
@@ -2248,6 +2248,11 @@ int main() {
                         sd.lin_mob_diff[d] = static_cast<int16_t>((d - 32) * 5);
                     }
                 }
+                if (lin_mode == 2) {
+                    for (int j = 0; j < 16; ++j) {
+                        sd.w_pair[j] = static_cast<int16_t>(static_cast<int>(rng_p10() % 601ULL) - 300);
+                    }
+                }
             }
             w->symmetrize();
 
@@ -2278,6 +2283,21 @@ int main() {
                     bool lhit = false;
                     const int16_t sc_lazy = ev.evaluate_lazy(b.P, b.O, ply, -SCORE_MAX, SCORE_MAX, 4096, lhit).score;
                     P2C_CHECK(sc_inc == sc_ref && sc_ev == sc_ref && sc_lazy == sc_ref && !lhit);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                    {
+                        typename Eval3::PreInvertedState cur_d2;
+                        ev.prepare_d2_state(cur_d2);
+                        uint16x8_t vcur[Eval3::kNumNeonRegs];
+                        for (int r = 0; r < Eval3::kNumNeonRegs; ++r) vcur[r] = vld1q_u16(cur_d2.base + r * 8);
+                        const int16_t sc_slow = ev.eval_score_from_regs_slow(
+                            ply, vcur, cur_d2.my_discs, cur_d2.opp_discs, cur_d2.P, cur_d2.O, cur_d2.parity, mv);
+                        bool lhit_slow = false;
+                        const int16_t sc_lslow = ev.eval_score_from_regs_lazy_slow(
+                            ply, vcur, cur_d2.my_discs, cur_d2.opp_discs, cur_d2.P, cur_d2.O, cur_d2.parity,
+                            -SCORE_MAX, SCORE_MAX, 4096, lhit_slow, mv);
+                        P2C_CHECK(sc_slow == sc_ref && sc_lslow == sc_ref && !lhit_slow);
+                    }
+#endif
 
                     // D4 8-symmetry invariance check
                     if ((step & 3) == 0) {
@@ -2329,7 +2349,7 @@ int main() {
                         uint64_t b_nodes = 0;
                         int b_best = -SCORE_INF;
                         uint8_t b_sq = 64u;
-                        const int ret = ev.eval_d1_nws_batch_v3_pure<false>(
+                        const int ret = ev.eval_d1_nws_batch_v3_pure<false, true>(
                             b.P, b.O, pre, ply + 1, SCORE_INF, 4096, tiers, 1, b_nodes, b_best, b_sq);
                         if (ret != 2) {
                             P2C_CHECK(ret == 0 && b_best == best_ref);
@@ -2371,7 +2391,8 @@ int main() {
             {
                 const uint16x8_t vz = vdupq_n_u16(0u);
                 const int32_t q3_neon = Eval3::eval_ds32_p10_pure_q3_from_regs(
-                    ds, 5, vz, vz, vz, vz, vz, Eval3::p10_canon_luts(), 10, 0, 32, 16, 4, 4, false);
+                    ds, 5, vz, vz, vz, vz, vz, Eval3::p10_canon_luts(),
+                    Eval3::pack_p10_meta(10, 0, 32, 16, 4, 4, false));
                 P2C_CHECK(q3_neon == exp_q3);
             }
 #endif

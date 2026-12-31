@@ -130,7 +130,7 @@
                     if (ds32_p10_ptr_ != nullptr) {
                         total_q3 += eval_ds32_p10_pure_q3_from_regs(
                             *ds32_p10_ptr_, st_id, v0, v1, v4, v5, v6, *p10_luts_ptr_,
-                            d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_);
+                            pack_p10_meta(d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_));
                     } else {
                         total_q3 += eval_ds32_pure_q3_from_regs<true>(
                             *ds32_pure_ptr_, st_id,
@@ -201,7 +201,25 @@
                             ds, st_id, v, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob,
                             weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
                     };
-                    if (weights_->has_dual_screlu32()) {
+                    if (weights_->has_dual_screlu_p10()) {
+                        const auto& ds = weights_->ds_p10_table[0];
+                        if (ds.stage_enabled[st_id] != 0u) {
+                            uint8_t my_mob = 0u, opp_mob = 0u;
+                            if (ds.use_exact_mob != 0u) {
+                                const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(d2_st.P, d2_st.O);
+                                my_mob  = mob_idx(my_mv);
+                                opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
+                            }
+                            if (rt_v3_ && rt_v3_->p10_luts) {
+                                total_q3 += eval_ds32_p10_pure_q3_from_regs(
+                                    ds, st_id, v[0], v[1], v[4], v[5], v[6], *rt_v3_->p10_luts,
+                                    pack_p10_meta(d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob, true));
+                            } else {
+                                total_q3 += eval_ds32_p10_q3_from_eff(
+                                    ds, st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob);
+                            }
+                        }
+                    } else if (weights_->has_dual_screlu32()) {
                         if (rt_v3_ && !rt_v3_->ds32.empty()) {
                             const auto& ds = rt_v3_->ds32[0];
                             if (ds.stage_enabled[st_id] != 0u) {
@@ -245,9 +263,21 @@
                             ds, st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob,
                             weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
                     };
-                    total_q3 += weights_->has_dual_screlu32()
-                        ? run_ds(weights_->ds_table32[0])
-                        : run_ds(weights_->ds_table[0]);
+                    if (weights_->has_dual_screlu_p10()) {
+                        const auto& ds = weights_->ds_p10_table[0];
+                        uint8_t my_mob = 0u, opp_mob = 0u;
+                        if (ds.use_exact_mob != 0u) {
+                            const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(d2_st.P, d2_st.O);
+                            my_mob  = mob_idx(my_mv);
+                            opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
+                        }
+                        total_q3 += eval_ds32_p10_q3_from_eff(
+                            ds, st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob);
+                    } else {
+                        total_q3 += weights_->has_dual_screlu32()
+                            ? run_ds(weights_->ds_table32[0])
+                            : run_ds(weights_->ds_table[0]);
+                    }
                 } else if (use_fm8) {
                     total_q3 += eval_folded_fm_q3_from_eff(
                         weights_->fm_table[0], st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx,

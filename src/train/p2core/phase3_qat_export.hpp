@@ -337,33 +337,6 @@
                     t_scratch.reserve(static_cast<size_t>(n_threads));
                     for (int t = 0; t < n_threads; ++t) t_scratch.emplace_back(C_c);
 
-                    auto forward_qat_canon = [&](int st_id, const uint16_t local_canon[kNumPatterns],
-                                                 int dp, uint8_t par_i, uint8_t pot_i, uint8_t est_i) noexcept -> float {
-                        const auto& qs = qst[static_cast<size_t>(st_id)];
-                        float sum = qs.bias_fq
-                                  + qs.surplus_fq[static_cast<size_t>(dp)]
-                                  + qs.parity_fq[static_cast<size_t>(par_i)]
-                                  + qs.potmob_fq[static_cast<size_t>(pot_i)]
-                                  + qs.estab_fq[static_cast<size_t>(est_i)];
-                        const float* wfq = qs.w_fq.data();
-                        for (int p = 0; p < kNumPatterns; ++p) {
-                            sum += wfq[qat_pat_canon_off[static_cast<size_t>(p)] + local_canon[p]];
-                        }
-                        if constexpr (EvalT::kPatternVer >= 3) {
-                            if (has_built_fm) {
-                                uint16_t fm_eff[kNumPatterns]{};
-                                auto set_eff = [&](int p) noexcept {
-                                    fm_eff[p] = static_cast<uint16_t>(
-                                        canon_rep[qat_pat_canon_off[static_cast<size_t>(p)] + local_canon[p]] - tbl.w_off[static_cast<size_t>(p)]);
-                                };
-                                for (int p : EvalT::kFmPatIdx) set_eff(p);
-                                sum += static_cast<float>(eval_built_fm_q3(
-                                    st_id, fm_eff, static_cast<uint8_t>(dp), par_i, pot_i, est_i)) * (1.0f / 1024.0f);
-                            }
-                        }
-                        return sum;
-                    };
-
                     std::vector<uint64_t> q_porder = train_pairs;
                     size_t q_pair_cursor = 0u;
                     const size_t q_ep_n = train_idx.size();

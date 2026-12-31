@@ -84,6 +84,19 @@ public:
         }
     }
 
+    static constexpr uint64_t pack_p10_meta(uint8_t disc_p, uint8_t pmask,
+                                            uint8_t pot_idx, uint8_t stab_idx,
+                                            uint8_t my_mob, uint8_t opp_mob,
+                                            bool has_lin_mob) noexcept {
+        return static_cast<uint64_t>(disc_p)
+             | (static_cast<uint64_t>(pmask) << 8)
+             | (static_cast<uint64_t>(pot_idx) << 16)
+             | (static_cast<uint64_t>(stab_idx) << 24)
+             | (static_cast<uint64_t>(my_mob) << 32)
+             | (static_cast<uint64_t>(opp_mob) << 40)
+             | (static_cast<uint64_t>(has_lin_mob ? 1u : 0u) << 48);
+    }
+
 #if defined(__ARM_NEON) || defined(__aarch64__)
     __attribute__((noinline))
     static int32_t eval_ds32_p10_pure_q3_from_regs(const DualScreluP10Table& ds,
@@ -94,19 +107,19 @@ public:
                                                    uint16x8_t v5,
                                                    uint16x8_t v6,
                                                    const P10CanonLuts& luts,
-                                                   uint8_t disc_p,
-                                                   uint8_t pmask,
-                                                   uint8_t pot_idx,
-                                                   uint8_t stab_idx,
-                                                   uint8_t my_mob,
-                                                   uint8_t opp_mob,
-                                                   bool has_lin_mob) noexcept {
+                                                   uint64_t packed_meta) noexcept {
         if constexpr (PatternVer != 3) {
             (void)ds; (void)st; (void)v0; (void)v1; (void)v4; (void)v5; (void)v6;
-            (void)luts; (void)disc_p; (void)pmask; (void)pot_idx; (void)stab_idx;
-            (void)my_mob; (void)opp_mob; (void)has_lin_mob;
+            (void)luts; (void)packed_meta;
             return 0;
         } else {
+            const uint8_t disc_p   = static_cast<uint8_t>(packed_meta & 0xFFu);
+            const uint8_t pmask    = static_cast<uint8_t>((packed_meta >> 8) & 0xFFu);
+            const uint8_t pot_idx  = static_cast<uint8_t>((packed_meta >> 16) & 0xFFu);
+            const uint8_t stab_idx = static_cast<uint8_t>((packed_meta >> 24) & 0xFFu);
+            const uint8_t my_mob   = static_cast<uint8_t>((packed_meta >> 32) & 0xFFu);
+            const uint8_t opp_mob  = static_cast<uint8_t>((packed_meta >> 40) & 0xFFu);
+            const bool has_lin_mob = ((packed_meta >> 48) & 1ULL) != 0ULL;
             const auto& sd = ds.stages[st];
             const uint16x4_t c58255  = vdup_n_u16(58255u);
             const uint16x8_t c58255q = vdupq_n_u16(58255u);
@@ -263,7 +276,7 @@ public:
             const int32x4_t acc1 = half_dot(a1_lo, b1_lo, a1_hi, b1_hi, 16);
             const int64_t dot = vaddvq_s64(vpadalq_s32(vpaddlq_s32(acc0), acc1));
             int32_t out = asr64_8(dot + 128);
-            if (__builtin_expect(has_lin_mob, 0)) {
+            if (__builtin_expect(has_lin_mob && ds.use_exact_mob != 0u, 0)) {
                 const int mdiff = 32 + static_cast<int>(my_mob) - static_cast<int>(opp_mob);
                 out += static_cast<int32_t>(sd.lin_mymob[my_mob])
                      + static_cast<int32_t>(sd.lin_oppmob[opp_mob])
