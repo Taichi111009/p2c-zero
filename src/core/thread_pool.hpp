@@ -68,7 +68,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             task_fn_   = trampoline;
-            task_ctx_  = static_cast<void*>(&fn);
+            task_ctx_  = const_cast<void*>(static_cast<const void*>(&fn));
             active_    = n_threads_ - 1;
             first_exc_ = nullptr;
             ++epoch_;

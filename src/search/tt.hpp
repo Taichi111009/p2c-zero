@@ -114,7 +114,7 @@ public:
     inline bool probe(uint64_t key, TTData& out) const noexcept {
         const TTBucket& b = buckets_[bucket_index(key)];
         for (int w = 0; w < 4; ++w) {
-            const uint64_t d = __atomic_load_n(&b.data[w], __ATOMIC_ACQUIRE);
+            const uint64_t d = __atomic_load_n(&b.data[w], __ATOMIC_RELAXED);
             const uint64_t k = __atomic_load_n(&b.key_xor_data[w], __ATOMIC_RELAXED);
             if (((k ^ d) == key) && ((d >> 63) != 0ULL)) {
                 out = unpack(d);
@@ -144,7 +144,10 @@ public:
             return false;
         }
         const int w = __builtin_ctzll(hit64) >> 4;
-        out = unpack(b.data[w]);
+        const uint64_t raw_d = (w < 2)
+            ? ((w == 0) ? vgetq_lane_u64(d01, 0) : vgetq_lane_u64(d01, 1))
+            : ((w == 2) ? vgetq_lane_u64(d23, 0) : vgetq_lane_u64(d23, 1));
+        out = unpack(raw_d);
         return true;
 #else
         for (int w = 0; w < 4; ++w) {
@@ -265,7 +268,7 @@ private:
                     new_best, new_sec);
                 if (packed != raw_d) {
                     store_u64<Atomic, __ATOMIC_RELAXED>(&b.key_xor_data[w], key ^ packed);
-                    store_u64<Atomic, __ATOMIC_RELEASE>(&b.data[w], packed);
+                    store_u64<Atomic, __ATOMIC_RELAXED>(&b.data[w], packed);
                 }
                 return;
             }
@@ -293,7 +296,7 @@ private:
                     const uint64_t packed = (raw_d & ~(0x7FULL << 40)) |
                                             (static_cast<uint64_t>(move & 0x7FU) << 40);
                     store_u64<Atomic, __ATOMIC_RELAXED>(&b.key_xor_data[w], key ^ packed);
-                    store_u64<Atomic, __ATOMIC_RELEASE>(&b.data[w], packed);
+                    store_u64<Atomic, __ATOMIC_RELAXED>(&b.data[w], packed);
                 }
                 return;
             }
@@ -315,7 +318,7 @@ private:
                 (meta & ~(0x1FULL << 58)) | (static_cast<uint64_t>(new_cost) << 58),
                 new_best, new_sec);
             store_u64<Atomic, __ATOMIC_RELAXED>(&b.key_xor_data[w], key ^ packed);
-            store_u64<Atomic, __ATOMIC_RELEASE>(&b.data[w], packed);
+            store_u64<Atomic, __ATOMIC_RELAXED>(&b.data[w], packed);
         };
 
         // 1. Check for existing slot with matching key (scalar vars avoid stack-protector spill)
@@ -338,7 +341,10 @@ private:
             const uint64_t hit64 = vget_lane_u64(vreinterpret_u64_u16(eq16), 0);
             if (hit64 != 0ULL) {
                 const int w = __builtin_ctzll(hit64) >> 4;
-                handle_match(w, b.data[w]);
+                const uint64_t raw_d = (w < 2)
+                    ? ((w == 0) ? vgetq_lane_u64(d01, 0) : vgetq_lane_u64(d01, 1))
+                    : ((w == 2) ? vgetq_lane_u64(d23, 0) : vgetq_lane_u64(d23, 1));
+                handle_match(w, raw_d);
                 return;
             }
             const uint16x4_t occ16 = vmovn_u32(vuzp1q_u32(vreinterpretq_u32_u64(valid01), vreinterpretq_u32_u64(valid23)));
@@ -351,6 +357,7 @@ private:
                 rw0 = vgetq_lane_u64(d01, 0);
                 rw1 = vgetq_lane_u64(d01, 1);
                 rw2 = vgetq_lane_u64(d23, 0);
+                rw3 = vgetq_lane_u64(d23, 1);
             }
 #else
             auto set_rw = [&](int w, uint64_t v) noexcept {
@@ -383,7 +390,7 @@ private:
                 else rw3 = v;
             };
             for (int w = 0; w < 4; ++w) {
-                const uint64_t raw_d = load_u64<Atomic, __ATOMIC_ACQUIRE>(&b.data[w]);
+                const uint64_t raw_d = load_u64<Atomic, __ATOMIC_RELAXED>(&b.data[w]);
                 set_rw(w, raw_d);
                 if ((raw_d >> 63) == 0ULL) {
                     if (!has_empty) {
@@ -439,9 +446,6 @@ private:
             } else if (!is_exact && d_clamped <= 4u && (new_prio + 16 < min_prio02)) {
                 return;
             } else {
-                if constexpr (!Atomic) {
-                    rw3 = b.data[3];
-                }
                 int a3 = 0;
                 const int p3 = calc_prio(rw3, a3);
                 const bool e3 = ((rw3 >> 36) & 1ULL) != 0ULL;
@@ -456,7 +460,7 @@ private:
         const uint8_t new_best = (move < 64) ? move : MOVE_NONE;
         const uint64_t packed = pack_with_meta(lo, hi, meta, new_best, MOVE_NONE);
         store_u64<Atomic, __ATOMIC_RELAXED>(&b.key_xor_data[victim], key ^ packed);
-        store_u64<Atomic, __ATOMIC_RELEASE>(&b.data[victim], packed);
+        store_u64<Atomic, __ATOMIC_RELAXED>(&b.data[victim], packed);
     }
 
     static_assert(SCORE_INF <= 16383, "SCORE_INF must fit in 15-bit signed");

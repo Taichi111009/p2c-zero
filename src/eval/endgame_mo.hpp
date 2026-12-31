@@ -573,15 +573,15 @@ public:
 #endif
         };
         const uintptr_t base = reinterpret_cast<uintptr_t>(tbl.delta_pow3.data());
+        const uintptr_t x2_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3_x2.data());
         constexpr uintptr_t kRowBytes = sizeof(tbl.delta_pow3[0]);
-        constexpr uintptr_t kX2Off    = sizeof(tbl.delta_pow3);
         const uint16_t* sp = reinterpret_cast<const uint16_t*>(base + static_cast<uintptr_t>(sq) * kRowBytes);
         const uint64_t f0 = ctz_or_64(flipped);
         const uint64_t f1_mask = flipped & (flipped - 1ULL);
         const uint64_t f1 = ctz_or_64(f1_mask);
         uint64_t f2 = f1_mask & (f1_mask - 1ULL);
-        const uint16_t* fp2_0 = reinterpret_cast<const uint16_t*>(base + kX2Off + static_cast<uintptr_t>(f0) * kRowBytes);
-        const uint16_t* fp2_1 = reinterpret_cast<const uint16_t*>(base + kX2Off + static_cast<uintptr_t>(f1) * kRowBytes);
+        const uint16_t* fp2_0 = reinterpret_cast<const uint16_t*>(x2_base + static_cast<uintptr_t>(f0) * kRowBytes);
+        const uint16_t* fp2_1 = reinterpret_cast<const uint16_t*>(x2_base + static_cast<uintptr_t>(f1) * kRowBytes);
         uint16x8_t lo = vaddq_u16(vaddq_u16(inv_st.lo, vld1q_u16(sp + 0)),
                                   vaddq_u16(vld1q_u16(fp2_0 + 0), vld1q_u16(fp2_1 + 0)));
         uint16x8_t hi = vaddq_u16(vaddq_u16(inv_st.hi, vld1q_u16(sp + 8)),
@@ -590,7 +590,7 @@ public:
             do {
                 const int fsq = bb::ctz(f2);
                 f2 &= (f2 - 1ULL);
-                const uint16_t* fp2 = reinterpret_cast<const uint16_t*>(base + kX2Off + static_cast<uintptr_t>(fsq) * kRowBytes);
+                const uint16_t* fp2 = reinterpret_cast<const uint16_t*>(x2_base + static_cast<uintptr_t>(fsq) * kRowBytes);
                 lo = vaddq_u16(lo, vld1q_u16(fp2 + 0));
                 hi = vaddq_u16(hi, vld1q_u16(fp2 + 8));
             } while (f2);
@@ -1004,7 +1004,7 @@ public:
 
         tmp->version = 1;
         tmp->loaded  = true;
-        *this = *tmp;
+        *this = std::move(*tmp);
         return true;
     }
 

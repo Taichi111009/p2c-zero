@@ -816,15 +816,15 @@
         uint16x8_t v0, v1, v2, v3, v4, v5, v6, v7;
         const auto& tbl = active_tables();
         const uintptr_t tbl_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3.data());
+        const uintptr_t tbl_x2_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3_x2.data());
         constexpr uintptr_t kRowBytes = sizeof(tbl.delta_pow3[0]);
-        constexpr uintptr_t kX2Off = sizeof(tbl.delta_pow3);
         const uint16_t* dp_sq = reinterpret_cast<const uint16_t*>(tbl_base + static_cast<uintptr_t>(sq) * kRowBytes);
         const uint64_t f0 = ctz_or_64(flipped);
         const uint64_t f1_mask = flipped & (flipped - 1ULL);
         const uint64_t f1 = ctz_or_64(f1_mask);
         uint64_t f2_mask = f1_mask & (f1_mask - 1ULL);
-        const uint16_t* dp2_0 = reinterpret_cast<const uint16_t*>(tbl_base + kX2Off + static_cast<uintptr_t>(f0) * kRowBytes);
-        const uint16_t* dp2_1 = reinterpret_cast<const uint16_t*>(tbl_base + kX2Off + static_cast<uintptr_t>(f1) * kRowBytes);
+        const uint16_t* dp2_0 = reinterpret_cast<const uint16_t*>(tbl_x2_base + static_cast<uintptr_t>(f0) * kRowBytes);
+        const uint16_t* dp2_1 = reinterpret_cast<const uint16_t*>(tbl_x2_base + static_cast<uintptr_t>(f1) * kRowBytes);
         v0 = vaddq_u16(vaddq_u16(vld1q_u16(st.base +  0), vld1q_u16(dp_sq +  0)), vaddq_u16(vld1q_u16(dp2_0 +  0), vld1q_u16(dp2_1 +  0)));
         v1 = vaddq_u16(vaddq_u16(vld1q_u16(st.base +  8), vld1q_u16(dp_sq +  8)), vaddq_u16(vld1q_u16(dp2_0 +  8), vld1q_u16(dp2_1 +  8)));
         v2 = vaddq_u16(vaddq_u16(vld1q_u16(st.base + 16), vld1q_u16(dp_sq + 16)), vaddq_u16(vld1q_u16(dp2_0 + 16), vld1q_u16(dp2_1 + 16)));
@@ -839,7 +839,7 @@
             do {
                 const int fsq = __builtin_ctzll(f2_mask);
                 f2_mask &= (f2_mask - 1ULL);
-                const uint16_t* dp2 = reinterpret_cast<const uint16_t*>(tbl_base + kX2Off + static_cast<uintptr_t>(fsq) * kRowBytes);
+                const uint16_t* dp2 = reinterpret_cast<const uint16_t*>(tbl_x2_base + static_cast<uintptr_t>(fsq) * kRowBytes);
                 v0 = vaddq_u16(v0, vld1q_u16(dp2 +  0));
                 v1 = vaddq_u16(v1, vld1q_u16(dp2 +  8));
                 v2 = vaddq_u16(v2, vld1q_u16(dp2 + 16));
@@ -859,9 +859,9 @@
             const int32_t safe_margin = std::max(0, fg_margin);
             const int32_t pat_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
             const int32_t glob_pad = meta.glob_pad;
-            const int32_t in1_base = (alpha - safe_margin - glob_pad) + 1;
-            const uint32_t in1_span = static_cast<uint32_t>((beta + safe_margin + glob_pad) - in1_base);
-            if (__builtin_expect(static_cast<uint32_t>(pat_sc - in1_base) >= in1_span, 1)) {
+            const int32_t lo1 = alpha - safe_margin - glob_pad;
+            const int32_t hi1 = beta  + safe_margin + glob_pad;
+            if (__builtin_expect(pat_sc <= lo1 || pat_sc >= hi1, 1)) {
                 return static_cast<int16_t>(pat_sc);
             }
             const uint8_t child_pmask = static_cast<uint8_t>(st.parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)]);
@@ -871,9 +871,9 @@
                       + static_cast<int32_t>(meta.potmob_diff[pot_idx])
                       + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
             const int32_t lin_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
-            const int32_t in2_base = (alpha - safe_margin) + 1;
-            const uint32_t in2_span = static_cast<uint32_t>((beta + safe_margin) - in2_base);
-            if (static_cast<uint32_t>(lin_sc - in2_base) >= in2_span) {
+            const int32_t lo2 = alpha - safe_margin;
+            const int32_t hi2 = beta  + safe_margin;
+            if (lin_sc <= lo2 || lin_sc >= hi2) {
                 return static_cast<int16_t>(lin_sc);
             }
             if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
@@ -926,8 +926,8 @@
         if constexpr (PatternVer == 3 && !CanonD4) {
         const auto& tbl = active_tables();
         const uintptr_t tbl_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3.data());
+        const uintptr_t tbl_x2_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3_x2.data());
         constexpr uintptr_t kRowBytes = sizeof(tbl.delta_pow3[0]);
-        constexpr uintptr_t kX2Off = sizeof(tbl.delta_pow3);
         const int st_id = stage_idx(child_ply);
         const auto& tab = active_stage(st_id);
         const StageMetaV3& meta = stage_meta_v3_[static_cast<size_t>(st_id)];
@@ -941,10 +941,19 @@
         const int32_t child_alpha = -parent_alpha - 1;
         const int32_t child_beta  = -parent_alpha;
         const int32_t safe_margin = std::max(0, fg_margin);
-        const int32_t in1_base = (child_alpha - safe_margin - meta.glob_pad) + 1;
-        const uint32_t in1_span = static_cast<uint32_t>((child_beta + safe_margin + meta.glob_pad) - in1_base);
-        const int32_t in2_base = (child_alpha - safe_margin) + 1;
-        const uint32_t in2_span = static_cast<uint32_t>((child_beta + safe_margin) - in2_base);
+        const int32_t lo1 = child_alpha - safe_margin - meta.glob_pad;
+        const int32_t hi1 = child_beta  + safe_margin + meta.glob_pad;
+        const int32_t lo2 = child_alpha - safe_margin;
+        const int32_t hi2 = child_beta  + safe_margin;
+
+        const uint16x8_t b0 = vld1q_u16(st.base +  0);
+        const uint16x8_t b1 = vld1q_u16(st.base +  8);
+        const uint16x8_t b2 = vld1q_u16(st.base + 16);
+        const uint16x8_t b3 = vld1q_u16(st.base + 24);
+        const uint16x8_t b4 = vld1q_u16(st.base + 32);
+        const uint16x8_t b5 = vld1q_u16(st.base + 40);
+        const uint16x8_t b6 = vld1q_u16(st.base + 48);
+        const uint16x8_t b7 = vld1q_u16(st.base + 56);
 
         const bb::FlipContextHybrid fctx(P, O);
         for (int ti = 0; ti < n_tiers; ++ti) {
@@ -967,23 +976,23 @@
                 const uint64_t f1_mask = flipped & (flipped - 1ULL);
                 const uint64_t f1 = ctz_or_64(f1_mask);
                 uint64_t f2_mask = f1_mask & (f1_mask - 1ULL);
-                const uint16_t* dp2_0 = reinterpret_cast<const uint16_t*>(tbl_base + kX2Off + static_cast<uintptr_t>(f0) * kRowBytes);
-                const uint16_t* dp2_1 = reinterpret_cast<const uint16_t*>(tbl_base + kX2Off + static_cast<uintptr_t>(f1) * kRowBytes);
-                uint16x8_t v0 = vaddq_u16(vaddq_u16(vld1q_u16(st.base +  0), vld1q_u16(dp_sq +  0)), vaddq_u16(vld1q_u16(dp2_0 +  0), vld1q_u16(dp2_1 +  0)));
-                uint16x8_t v1 = vaddq_u16(vaddq_u16(vld1q_u16(st.base +  8), vld1q_u16(dp_sq +  8)), vaddq_u16(vld1q_u16(dp2_0 +  8), vld1q_u16(dp2_1 +  8)));
-                uint16x8_t v2 = vaddq_u16(vaddq_u16(vld1q_u16(st.base + 16), vld1q_u16(dp_sq + 16)), vaddq_u16(vld1q_u16(dp2_0 + 16), vld1q_u16(dp2_1 + 16)));
-                uint16x8_t v3 = vaddq_u16(vaddq_u16(vld1q_u16(st.base + 24), vld1q_u16(dp_sq + 24)), vaddq_u16(vld1q_u16(dp2_0 + 24), vld1q_u16(dp2_1 + 24)));
-                uint16x8_t v4 = vaddq_u16(vaddq_u16(vld1q_u16(st.base + 32), vld1q_u16(dp_sq + 32)), vaddq_u16(vld1q_u16(dp2_0 + 32), vld1q_u16(dp2_1 + 32)));
-                uint16x8_t v5 = vaddq_u16(vaddq_u16(vld1q_u16(st.base + 40), vld1q_u16(dp_sq + 40)), vaddq_u16(vld1q_u16(dp2_0 + 40), vld1q_u16(dp2_1 + 40)));
-                uint16x8_t v6 = vaddq_u16(vaddq_u16(vld1q_u16(st.base + 48), vld1q_u16(dp_sq + 48)), vaddq_u16(vld1q_u16(dp2_0 + 48), vld1q_u16(dp2_1 + 48)));
-                uint16x8_t v7 = vaddq_u16(vaddq_u16(vld1q_u16(st.base + 56), vld1q_u16(dp_sq + 56)), vaddq_u16(vld1q_u16(dp2_0 + 56), vld1q_u16(dp2_1 + 56)));
+                const uint16_t* dp2_0 = reinterpret_cast<const uint16_t*>(tbl_x2_base + static_cast<uintptr_t>(f0) * kRowBytes);
+                const uint16_t* dp2_1 = reinterpret_cast<const uint16_t*>(tbl_x2_base + static_cast<uintptr_t>(f1) * kRowBytes);
+                uint16x8_t v0 = vaddq_u16(vaddq_u16(b0, vld1q_u16(dp_sq +  0)), vaddq_u16(vld1q_u16(dp2_0 +  0), vld1q_u16(dp2_1 +  0)));
+                uint16x8_t v1 = vaddq_u16(vaddq_u16(b1, vld1q_u16(dp_sq +  8)), vaddq_u16(vld1q_u16(dp2_0 +  8), vld1q_u16(dp2_1 +  8)));
+                uint16x8_t v2 = vaddq_u16(vaddq_u16(b2, vld1q_u16(dp_sq + 16)), vaddq_u16(vld1q_u16(dp2_0 + 16), vld1q_u16(dp2_1 + 16)));
+                uint16x8_t v3 = vaddq_u16(vaddq_u16(b3, vld1q_u16(dp_sq + 24)), vaddq_u16(vld1q_u16(dp2_0 + 24), vld1q_u16(dp2_1 + 24)));
+                uint16x8_t v4 = vaddq_u16(vaddq_u16(b4, vld1q_u16(dp_sq + 32)), vaddq_u16(vld1q_u16(dp2_0 + 32), vld1q_u16(dp2_1 + 32)));
+                uint16x8_t v5 = vaddq_u16(vaddq_u16(b5, vld1q_u16(dp_sq + 40)), vaddq_u16(vld1q_u16(dp2_0 + 40), vld1q_u16(dp2_1 + 40)));
+                uint16x8_t v6 = vaddq_u16(vaddq_u16(b6, vld1q_u16(dp_sq + 48)), vaddq_u16(vld1q_u16(dp2_0 + 48), vld1q_u16(dp2_1 + 48)));
+                uint16x8_t v7 = vaddq_u16(vaddq_u16(b7, vld1q_u16(dp_sq + 56)), vaddq_u16(vld1q_u16(dp2_0 + 56), vld1q_u16(dp2_1 + 56)));
                 uint8_t nf = static_cast<uint8_t>((flipped != 0ULL) + (f1_mask != 0ULL));
                 if (__builtin_expect(f2_mask != 0ULL, 0)) {
                     nf = static_cast<uint8_t>(2 + __builtin_popcountll(f2_mask));
                     do {
                         const int fsq = __builtin_ctzll(f2_mask);
                         f2_mask &= (f2_mask - 1ULL);
-                        const uint16_t* dp2 = reinterpret_cast<const uint16_t*>(tbl_base + kX2Off + static_cast<uintptr_t>(fsq) * kRowBytes);
+                        const uint16_t* dp2 = reinterpret_cast<const uint16_t*>(tbl_x2_base + static_cast<uintptr_t>(fsq) * kRowBytes);
                         v0 = vaddq_u16(v0, vld1q_u16(dp2 +  0));
                         v1 = vaddq_u16(v1, vld1q_u16(dp2 +  8));
                         v2 = vaddq_u16(v2, vld1q_u16(dp2 + 16));
@@ -999,7 +1008,7 @@
                 int32_t child_sc;
                 if constexpr (UseFg) {
                     const int32_t pat_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
-                    if (__builtin_expect(static_cast<uint32_t>(pat_sc - in1_base) >= in1_span, 1)) {
+                    if (__builtin_expect(pat_sc <= lo1 || pat_sc >= hi1, 1)) {
                         child_sc = pat_sc;
                     } else {
                         const uint8_t child_pmask = static_cast<uint8_t>(st_parity ^ kEvalClockQuadBit[static_cast<size_t>(sq)]);
@@ -1009,7 +1018,7 @@
                                   + static_cast<int32_t>(meta.potmob_diff[pot_idx])
                                   + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
                         const int32_t lin_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
-                        if (static_cast<uint32_t>(lin_sc - in2_base) >= in2_span) {
+                        if (lin_sc <= lo2 || lin_sc >= hi2) {
                             child_sc = lin_sc;
                         } else {
                             if (ds_on) {

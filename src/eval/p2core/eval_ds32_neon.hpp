@@ -6,15 +6,15 @@
                                 uint16x8_t v[kNumNeonRegs], uint8_t& out_nf) const noexcept {
         const auto& tbl = active_tables();
         const uintptr_t tbl_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3.data());
+        const uintptr_t tbl_x2_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3_x2.data());
         constexpr uintptr_t kRowBytes = sizeof(tbl.delta_pow3[0]);
-        constexpr uintptr_t kX2Off = sizeof(tbl.delta_pow3);
         const uint16_t* dp_sq = reinterpret_cast<const uint16_t*>(tbl_base + static_cast<uintptr_t>(sq) * kRowBytes);
         const uint64_t f0 = ctz_or_64(flipped);
         const uint64_t f1_mask = flipped & (flipped - 1ULL);
         const uint64_t f1 = ctz_or_64(f1_mask);
         uint64_t f2_mask = f1_mask & (f1_mask - 1ULL);
-        const uint16_t* dp2_0 = reinterpret_cast<const uint16_t*>(tbl_base + kX2Off + static_cast<uintptr_t>(f0) * kRowBytes);
-        const uint16_t* dp2_1 = reinterpret_cast<const uint16_t*>(tbl_base + kX2Off + static_cast<uintptr_t>(f1) * kRowBytes);
+        const uint16_t* dp2_0 = reinterpret_cast<const uint16_t*>(tbl_x2_base + static_cast<uintptr_t>(f0) * kRowBytes);
+        const uint16_t* dp2_1 = reinterpret_cast<const uint16_t*>(tbl_x2_base + static_cast<uintptr_t>(f1) * kRowBytes);
         for (int k = 0; k < kNumNeonRegs; ++k) {
             const int off = k * 8;
             const uint16x8_t sum_f = vaddq_u16(vld1q_u16(dp2_0 + off), vld1q_u16(dp2_1 + off));
@@ -26,7 +26,7 @@
             do {
                 const int fsq = __builtin_ctzll(f2_mask);
                 f2_mask &= (f2_mask - 1ULL);
-                const uint16_t* dp2 = reinterpret_cast<const uint16_t*>(tbl_base + kX2Off + static_cast<uintptr_t>(fsq) * kRowBytes);
+                const uint16_t* dp2 = reinterpret_cast<const uint16_t*>(tbl_x2_base + static_cast<uintptr_t>(fsq) * kRowBytes);
                 for (int k = 0; k < kNumNeonRegs; ++k) {
                     v[k] = vaddq_u16(v[k], vld1q_u16(dp2 + k * 8));
                 }
@@ -38,15 +38,15 @@
                                       uint16x8_t v[kNumNeonRegs], uint8_t& out_nf) const noexcept {
         const auto& tbl = active_tables();
         const uintptr_t tbl_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3.data());
+        const uintptr_t tbl_x2_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3_x2.data());
         constexpr uintptr_t kRowBytes = sizeof(tbl.delta_pow3[0]);
-        constexpr uintptr_t kX2Off = sizeof(tbl.delta_pow3);
         const uint16_t* dp_sq = reinterpret_cast<const uint16_t*>(tbl_base + static_cast<uintptr_t>(sq) * kRowBytes);
         const uint64_t f0 = ctz_or_64(flipped);
         const uint64_t f1_mask = flipped & (flipped - 1ULL);
         const uint64_t f1 = ctz_or_64(f1_mask);
         uint64_t f2_mask = f1_mask & (f1_mask - 1ULL);
-        const uint16_t* dp2_0 = reinterpret_cast<const uint16_t*>(tbl_base + kX2Off + static_cast<uintptr_t>(f0) * kRowBytes);
-        const uint16_t* dp2_1 = reinterpret_cast<const uint16_t*>(tbl_base + kX2Off + static_cast<uintptr_t>(f1) * kRowBytes);
+        const uint16_t* dp2_0 = reinterpret_cast<const uint16_t*>(tbl_x2_base + static_cast<uintptr_t>(f0) * kRowBytes);
+        const uint16_t* dp2_1 = reinterpret_cast<const uint16_t*>(tbl_x2_base + static_cast<uintptr_t>(f1) * kRowBytes);
         for (int k = 0; k < kNumNeonRegs; ++k) {
             const int off = k * 8;
             const uint16x8_t sum_f = vaddq_u16(vld1q_u16(dp2_0 + off), vld1q_u16(dp2_1 + off));
@@ -58,7 +58,7 @@
             do {
                 const int fsq = __builtin_ctzll(f2_mask);
                 f2_mask &= (f2_mask - 1ULL);
-                const uint16_t* dp2 = reinterpret_cast<const uint16_t*>(tbl_base + kX2Off + static_cast<uintptr_t>(fsq) * kRowBytes);
+                const uint16_t* dp2 = reinterpret_cast<const uint16_t*>(tbl_x2_base + static_cast<uintptr_t>(fsq) * kRowBytes);
                 for (int k = 0; k < kNumNeonRegs; ++k) {
                     v[k] = vsubq_u16(v[k], vld1q_u16(dp2 + k * 8));
                 }
@@ -574,12 +574,12 @@
         s_lo = vminq_s16(vmaxq_s16(s_lo, vmin), vmax);
         s_hi = vminq_s16(vmaxq_s16(s_hi, vmin), vmax);
 
-        const int16x8_t sq_lo = vcombine_s16(
+        const int16x8_t sq_lo = vqrshrn_high_n_s32(
             vqrshrn_n_s32(vmull_s16(vget_low_s16(s_lo), vget_low_s16(s_lo)), 5),
-            vqrshrn_n_s32(vmull_high_s16(s_lo, s_lo), 5));
-        const int16x8_t sq_hi = vcombine_s16(
+            vmull_high_s16(s_lo, s_lo), 5);
+        const int16x8_t sq_hi = vqrshrn_high_n_s32(
             vqrshrn_n_s32(vmull_s16(vget_low_s16(s_hi), vget_low_s16(s_hi)), 5),
-            vqrshrn_n_s32(vmull_high_s16(s_hi, s_hi), 5));
+            vmull_high_s16(s_hi, s_hi), 5);
 
         const int16x8_t a_lo_w = vld1q_s16(fm.alpha[st]);
         const int16x8_t a_hi_w = vld1q_s16(fm.alpha[st] + 8);
@@ -676,9 +676,9 @@
         int16x8_t s = vaddq_s16(vaddq_s16(vaddq_s16(s0, s1), vaddq_s16(s2, s3)),
                                 vld1q_s16(fm.fm_bias[st]));
         s = vminq_s16(vmaxq_s16(s, vdupq_n_s16(-1024)), vdupq_n_s16(1024));
-        const int16x8_t sq = vcombine_s16(
+        const int16x8_t sq = vqrshrn_high_n_s32(
             vqrshrn_n_s32(vmull_s16(vget_low_s16(s), vget_low_s16(s)), 5),
-            vqrshrn_n_s32(vmull_high_s16(s, s), 5));
+            vmull_high_s16(s, s), 5);
         const int16x8_t a = vld1q_s16(fm.alpha[st]);
         int32x4_t acc = vmull_s16(vget_low_s16(a), vget_low_s16(sq));
         acc = vmlal_high_s16(acc, a, sq);
@@ -833,6 +833,7 @@
         return out;
     }
 
+public:
     template <typename DsTable, typename PatExtT = void, typename L2HeadT = void>
     static inline int32_t eval_dual_screlu_q3_from_regs(const DsTable& ds,
                                                         int st,
@@ -1049,6 +1050,7 @@
         }
         return out;
     }
+private:
 
     inline int16_t eval_linear_from_regs(int ply, const uint16x8_t v[kNumNeonRegs], uint8_t disc_p) const noexcept {
         const int st_id = stage_idx(ply);

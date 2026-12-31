@@ -564,15 +564,15 @@ private:
                                       const PatternTables& tbl = kTables) noexcept {
 #if defined(__ARM_NEON) || defined(__aarch64__)
         const uintptr_t tbl_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3.data());
+        const uintptr_t tbl_x2_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3_x2.data());
         constexpr uintptr_t kRowBytes = sizeof(tbl.delta_pow3[0]);
-        constexpr uintptr_t kX2Off = sizeof(tbl.delta_pow3);
         const uint16_t* dp_sq = reinterpret_cast<const uint16_t*>(tbl_base + static_cast<uintptr_t>(sq) * kRowBytes);
         const uint64_t f0 = ctz_or_64(flipped);
         const uint64_t f1_mask = flipped & (flipped - 1ULL);
         const uint64_t f1 = ctz_or_64(f1_mask);
         uint64_t f2_mask = f1_mask & (f1_mask - 1ULL);
-        const uint16_t* dp2_0 = reinterpret_cast<const uint16_t*>(tbl_base + kX2Off + static_cast<uintptr_t>(f0) * kRowBytes);
-        const uint16_t* dp2_1 = reinterpret_cast<const uint16_t*>(tbl_base + kX2Off + static_cast<uintptr_t>(f1) * kRowBytes);
+        const uint16_t* dp2_0 = reinterpret_cast<const uint16_t*>(tbl_x2_base + static_cast<uintptr_t>(f0) * kRowBytes);
+        const uint16_t* dp2_1 = reinterpret_cast<const uint16_t*>(tbl_x2_base + static_cast<uintptr_t>(f1) * kRowBytes);
         uint16x8_t d[kNumNeonRegs];
         for (int k = 0; k < kNumNeonRegs; ++k) {
             const int off = k * 8;
@@ -585,7 +585,7 @@ private:
             do {
                 const int fsq = __builtin_ctzll(f2_mask);
                 f2_mask &= (f2_mask - 1ULL);
-                const uint16_t* dp2 = reinterpret_cast<const uint16_t*>(tbl_base + kX2Off + static_cast<uintptr_t>(fsq) * kRowBytes);
+                const uint16_t* dp2 = reinterpret_cast<const uint16_t*>(tbl_x2_base + static_cast<uintptr_t>(fsq) * kRowBytes);
                 for (int k = 0; k < kNumNeonRegs; ++k) {
                     d[k] = vaddq_u16(d[k], vld1q_u16(dp2 + k * 8));
                 }

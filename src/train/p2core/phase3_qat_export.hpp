@@ -493,6 +493,7 @@
                                             if (is_old && cfg.old_weight <= 0.0f) continue;
                                             const Sample32& s1 = at_merged(idx);
                                             const Sample32& s2 = at_merged(idx + 1ULL);
+                                            if (s1.root_q_q8 == s2.root_q_q8) continue;
                                             const int ply = std::clamp<int>(static_cast<int>(s1.ply), 0, EvalT::kNumPlies - 1);
                                             const int st_id = stage_of(ply);
                                             const int dp1 = std::clamp(bb::popcount(s1.P), 0, kSurplusStates - 1);

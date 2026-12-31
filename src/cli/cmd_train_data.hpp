@@ -515,12 +515,8 @@ inline int cmd_train_p2core(const ArgParser& ap) {
     }
     cfg.ds_l2                 = ap.has_flag("--ds-l2");
     cfg.ds_pat8               = ap.has_flag("--ds-pat8");
-    if ((cfg.ds_l2 || cfg.ds_pat8) && (!cfg.train_dual_screlu || cfg.ds_rank != 32)) {
-        std::fprintf(stderr, "Error: --ds-l2 and --ds-pat8 require --dual-screlu --ds-rank 32\n");
-        return 1;
-    }
-    if (cfg.ds_pat8 && arch != "v3") {
-        std::fprintf(stderr, "Error: --ds-pat8 requires --arch v3\n");
+    if (cfg.ds_l2 || cfg.ds_pat8) {
+        std::fprintf(stderr, "Error: --ds-pat8 / --ds-l2 は推論未対応です（--ds-p10 を使用してください）\n");
         return 1;
     }
     if (cfg.train_folded_fm && cfg.train_dual_screlu) {

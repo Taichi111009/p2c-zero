@@ -2163,6 +2163,14 @@ int main() {
             P2C_CHECK(q3_sc == exp_q3);
             if (sign_mode == 0) P2C_CHECK(q3_sc > 25000000);
             else                P2C_CHECK(q3_sc < -25000000);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            {
+                uint16x8_t vz[Eval3::kNumNeonRegs];
+                for (int r = 0; r < Eval3::kNumNeonRegs; ++r) vz[r] = vdupq_n_u16(0u);
+                const int32_t q3_neon = Eval3::eval_dual_screlu_q3_from_regs(ds, 5, vz, 10, 0, 32, 16, 4, 4);
+                P2C_CHECK(q3_neon == exp_q3);
+            }
+#endif
             // Verify end-to-end P2CoreV3Eval (NEON eval_ds32_pure_q3_from_regs + lazy + d1_child) == Scalar, no sign flip
             Eval3 ev(w, true, false);
             Board b = Board::initial();
