@@ -321,7 +321,9 @@ __attribute__((always_inline)) inline uint64x2_t rbit64q(uint64x2_t v) noexcept 
 // Okuhara-style ARM64 64-bit scalar get_moves (zero NEON V0/V1 vector pressure):
 //   +1/-1 use carry-propagation addition (with rbit64 for -1);
 //   +/-8, +/-7, +/-9 use 64-bit GPR Kogge-Stone.
-inline uint64_t get_moves_okuhara(uint64_t P, uint64_t O) noexcept {
+// Forced-inline variant dedicated to leaf kernels (e.g. eval_ds32_pure_q3_from_regs)
+// so they emit bl==0 without affecting L1I across the other 300+ call sites.
+__attribute__((always_inline)) inline uint64_t get_moves_okuhara_inline(uint64_t P, uint64_t O) noexcept {
     constexpr uint64_t kMaskH = 0x7E7E7E7E7E7E7E7EULL;
     const uint64_t mO_h = O & kMaskH;
 
@@ -349,6 +351,10 @@ inline uint64_t get_moves_okuhara(uint64_t P, uint64_t O) noexcept {
                        | ks_pair(P, mO_h, 7)
                        | ks_pair(P, mO_h, 9);
     return raw & ~(P | O);
+}
+
+inline uint64_t get_moves_okuhara(uint64_t P, uint64_t O) noexcept {
+    return get_moves_okuhara_inline(P, O);
 }
 
 template <int S>

@@ -79,20 +79,18 @@
                                           int cut_lo, int cut_hi, int fg_margin,
                                           uint64_t pre_my_moves = ~0ULL) const noexcept {
         if constexpr (PatternVer == 3 && !CanonD4) {
-            if (ds32_pure_ptr_ != nullptr || ds32_p10_ptr_ != nullptr) {
+            if (ds32_pure_ptr_ != nullptr) {
                 const int st_id = stage_idx(ply);
                 const auto& tab = active_stage(st_id);
                 const StageMetaV3& meta = stage_meta_v3_[static_cast<size_t>(st_id)];
 #if defined(__ARM_NEON) || defined(__aarch64__)
-                const uint16x8_t v0 = vld1q_u16(d2_st.base + 0);
-                const uint16x8_t v1 = vld1q_u16(d2_st.base + 8);
-                const uint16x8_t v2 = vld1q_u16(d2_st.base + 16);
-                const uint16x8_t v3 = vld1q_u16(d2_st.base + 24);
-                const uint16x8_t v4 = vld1q_u16(d2_st.base + 32);
-                const uint16x8_t v5 = vld1q_u16(d2_st.base + 40);
-                const uint16x8_t v6 = vld1q_u16(d2_st.base + 48);
-                const uint16x8_t v7 = vld1q_u16(d2_st.base + 56);
-                int32_t total_q3 = v3_linear_q3_from_regs_8(tab, v0, v1, v2, v3, v4, v5, v6, v7, d2_st.my_discs, &meta);
+                int32_t total_q3 = v3_linear_q3_from_regs_8(
+                    tab,
+                    vld1q_u16(d2_st.base + 0),  vld1q_u16(d2_st.base + 8),
+                    vld1q_u16(d2_st.base + 16), vld1q_u16(d2_st.base + 24),
+                    vld1q_u16(d2_st.base + 32), vld1q_u16(d2_st.base + 40),
+                    vld1q_u16(d2_st.base + 48), vld1q_u16(d2_st.base + 56),
+                    d2_st.my_discs, &meta);
 #else
                 int32_t total_q3 = v3_linear_q3_from_eff(tab, d2_st.base, d2_st.my_discs);
 #endif
@@ -119,41 +117,23 @@
                 }
                 if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
 #if defined(__ARM_NEON) || defined(__aarch64__)
-                    if (ds32_p10_ptr_ != nullptr) {
-                        uint8_t my_mob = 0u, opp_mob = 0u;
-                        if (ds32_p10_ptr_->use_exact_mob != 0u) {
-                            const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(d2_st.P, d2_st.O);
-                            my_mob  = mob_idx(my_mv);
-                            opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
-                        }
-                        total_q3 += eval_ds32_p10_pure_q3_from_regs(
-                            *ds32_p10_ptr_, st_id, v0, v1, v4, v5, v6, *p10_luts_ptr_,
-                            pack_ds_meta(d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_));
-                    } else {
-                        total_q3 += eval_ds32_pure_q3_from_regs<true>(
-                            *ds32_pure_ptr_, st_id,
-                            vreinterpretq_u64_u16(v0), vreinterpretq_u64_u16(v1),
-                            vreinterpretq_u64_u16(v4), vreinterpretq_u64_u16(v5),
-                            pack_ds_meta(d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
-                            d2_st.P, d2_st.O, pre_my_moves);
-                    }
+                    total_q3 += eval_ds32_pure_q3_from_regs<true>(
+                        *ds32_pure_ptr_, st_id,
+                        vreinterpretq_u64_u16(vld1q_u16(d2_st.base + 0)),
+                        vreinterpretq_u64_u16(vld1q_u16(d2_st.base + 8)),
+                        vreinterpretq_u64_u16(vld1q_u16(d2_st.base + 32)),
+                        vreinterpretq_u64_u16(vld1q_u16(d2_st.base + 40)),
+                        pack_ds_meta(d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
+                        d2_st.P, d2_st.O, pre_my_moves);
 #else
                     uint8_t my_mob = 0u, opp_mob = 0u;
-                    const bool use_mob = (ds32_p10_ptr_ != nullptr)
-                        ? (ds32_p10_ptr_->use_exact_mob != 0u)
-                        : (ds32_pure_ptr_->use_exact_mob != 0u);
-                    if (use_mob) {
+                    if (ds32_pure_ptr_->use_exact_mob != 0u) {
                         const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(d2_st.P, d2_st.O);
                         my_mob  = mob_idx(my_mv);
                         opp_mob = mob_idx(bb::get_moves(d2_st.O, d2_st.P));
                     }
-                    if (ds32_p10_ptr_ != nullptr) {
-                        total_q3 += eval_ds32_p10_q3_from_eff(
-                            *ds32_p10_ptr_, st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob);
-                    } else {
-                        total_q3 += eval_dual_screlu_q3_from_eff(
-                            *ds32_pure_ptr_, st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob);
-                    }
+                    total_q3 += eval_dual_screlu_q3_from_eff(
+                        *ds32_pure_ptr_, st_id, d2_st.base, d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob);
 #endif
                 }
                 return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
@@ -242,7 +222,7 @@
                                     ds, st_id,
                                     vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
                                     vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
-                                    pack_ds_meta(d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
+                                    pack_ds_meta(d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, 0u, 0u, true),
                                     d2_st.P, d2_st.O, pre_my_moves);
                             }
                         } else {

@@ -737,9 +737,11 @@ public:
         uint8_t       opp_mob     = static_cast<uint8_t>((packed_meta >> 40) & 0xFFu);
         const bool    has_lin_mob = ((packed_meta >> 48) & 1ULL) != 0ULL;
         if (ds.use_exact_mob != 0u && ((cP | cO) != 0ULL)) {
-            const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(cP, cO);
+            const uint64_t my_mv = (pre_my_moves != ~0ULL)
+                ? pre_my_moves
+                : bb::neon::get_moves_okuhara_inline(cP, cO);
             my_mob  = mob_idx(my_mv);
-            opp_mob = mob_idx(bb::get_moves(cO, cP));
+            opp_mob = mob_idx(bb::neon::get_moves_okuhara_inline(cO, cP));
         }
         const auto& sd = ds.stages[st];
 
@@ -1205,7 +1207,7 @@ public:
                                 ds, st_id,
                                 vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
                                 vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
-                                pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
+                                pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, true),
                                 P, O, pre_my_moves);
                         }
                     } else {
@@ -1268,7 +1270,7 @@ public:
                                         uint8_t pmask,
                                         uint64_t pre_my_moves = ~0ULL) const noexcept {
         if constexpr (PatternVer == 3 && !CanonD4) {
-            if (ds32_pure_ptr_ != nullptr || ds32_p10_ptr_ != nullptr) {
+            if (ds32_pure_ptr_ != nullptr) {
                 const int st_id = stage_idx(ply);
                 const auto& tab = active_stage(st_id);
                 const StageMetaV3& meta = stage_meta_v3_[static_cast<size_t>(st_id)];
@@ -1279,24 +1281,12 @@ public:
                           + static_cast<int32_t>(meta.potmob_diff[pot_idx])
                           + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
                 if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
-                    if (ds32_p10_ptr_ != nullptr) {
-                        uint8_t my_mob = 0u, opp_mob = 0u;
-                        if (ds32_p10_ptr_->use_exact_mob != 0u) {
-                            const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
-                            my_mob  = mob_idx(my_mv);
-                            opp_mob = mob_idx(bb::get_moves(O, P));
-                        }
-                        total_q3 += eval_ds32_p10_pure_q3_from_regs(
-                            *ds32_p10_ptr_, st_id, v[0], v[1], v[4], v[5], v[6], *p10_luts_ptr_,
-                            pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_));
-                    } else {
-                        total_q3 += eval_ds32_pure_q3_from_regs<true>(
-                            *ds32_pure_ptr_, st_id,
-                            vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
-                            vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
-                            pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
-                            P, O, pre_my_moves);
-                    }
+                    total_q3 += eval_ds32_pure_q3_from_regs<true>(
+                        *ds32_pure_ptr_, st_id,
+                        vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
+                        vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
+                        pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
+                        P, O, pre_my_moves);
                 }
                 return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
             }
@@ -1378,7 +1368,7 @@ public:
                                     ds, st_id,
                                     vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
                                     vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
-                                    pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
+                                    pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, true),
                                     P, O, pre_my_moves);
                             }
                         } else {
@@ -1414,7 +1404,7 @@ private:
                                              bool& out_lazy_hit,
                                              uint64_t pre_my_moves = ~0ULL) const noexcept {
         if constexpr (PatternVer == 3 && !CanonD4) {
-            if (ds32_pure_ptr_ != nullptr || ds32_p10_ptr_ != nullptr) {
+            if (ds32_pure_ptr_ != nullptr) {
                 const int st_id = stage_idx(ply);
                 const auto& tab = active_stage(st_id);
                 const StageMetaV3& meta = stage_meta_v3_[static_cast<size_t>(st_id)];
@@ -1438,24 +1428,12 @@ private:
                 }
                 out_lazy_hit = false;
                 if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
-                    if (ds32_p10_ptr_ != nullptr) {
-                        uint8_t my_mob = 0u, opp_mob = 0u;
-                        if (ds32_p10_ptr_->use_exact_mob != 0u) {
-                            const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
-                            my_mob  = mob_idx(my_mv);
-                            opp_mob = mob_idx(bb::get_moves(O, P));
-                        }
-                        total_q3 += eval_ds32_p10_pure_q3_from_regs(
-                            *ds32_p10_ptr_, st_id, v[0], v[1], v[4], v[5], v[6], *p10_luts_ptr_,
-                            pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_));
-                    } else {
-                        total_q3 += eval_ds32_pure_q3_from_regs<true>(
-                            *ds32_pure_ptr_, st_id,
-                            vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
-                            vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
-                            pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
-                            P, O, pre_my_moves);
-                    }
+                    total_q3 += eval_ds32_pure_q3_from_regs<true>(
+                        *ds32_pure_ptr_, st_id,
+                        vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
+                        vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
+                        pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
+                        P, O, pre_my_moves);
                 }
                 return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
             }
