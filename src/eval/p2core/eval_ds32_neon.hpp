@@ -687,6 +687,7 @@
         return q3;
     }
 
+public:
     template <bool CenterFirst = false>
     __attribute__((noinline))
     static int32_t eval_ds32_pure_q3_from_regs(const DualScreluTable32& ds,
@@ -695,14 +696,11 @@
                                                uint64x2_t q1,
                                                uint64x2_t q4,
                                                uint64x2_t q5,
-                                               uint8_t disc_p,
-                                               uint8_t pmask,
-                                               uint8_t pot_idx,
-                                               uint8_t stab_idx,
-                                               uint8_t my_mob = 0u,
-                                               uint8_t opp_mob = 0u,
-                                               bool has_lin_mob = true) noexcept {
-        const auto& sd = ds.stages[st];
+                                               uint64_t packed_meta,
+                                               uint64_t cP = 0ULL,
+                                               uint64_t cO = 0ULL,
+                                               uint64_t pre_my_moves = ~0ULL) noexcept {
+        // Extract all 4 GPR index words FIRST so zero Q registers stay live across bb::get_moves()
         const uint16x8_t x0 = vcombine_u16(vget_low_u16(vreinterpretq_u16_u64(q0)),
                                            vget_high_u16(vreinterpretq_u16_u64(q1)));
         const uint16x8_t x1 = vcombine_u16(vget_low_u16(vreinterpretq_u16_u64(q4)),
@@ -730,6 +728,20 @@
         const uint64_t i1 = vgetq_lane_u64(vreinterpretq_u64_u16(m0), 1);
         const uint64_t i2 = vgetq_lane_u64(vreinterpretq_u64_u16(m1), 0);
         const uint64_t i3 = vgetq_lane_u64(vreinterpretq_u64_u16(m1), 1);
+
+        const uint8_t disc_p      = static_cast<uint8_t>(packed_meta & 0xFFu);
+        const uint8_t pmask       = static_cast<uint8_t>((packed_meta >> 8) & 0xFFu);
+        const uint8_t pot_idx     = static_cast<uint8_t>((packed_meta >> 16) & 0xFFu);
+        const uint8_t stab_idx    = static_cast<uint8_t>((packed_meta >> 24) & 0xFFu);
+        uint8_t       my_mob      = static_cast<uint8_t>((packed_meta >> 32) & 0xFFu);
+        uint8_t       opp_mob     = static_cast<uint8_t>((packed_meta >> 40) & 0xFFu);
+        const bool    has_lin_mob = ((packed_meta >> 48) & 1ULL) != 0ULL;
+        if (ds.use_exact_mob != 0u && ((cP | cO) != 0ULL)) {
+            const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(cP, cO);
+            my_mob  = mob_idx(my_mv);
+            opp_mob = mob_idx(bb::get_moves(cO, cP));
+        }
+        const auto& sd = ds.stages[st];
 
         auto init_pair32 = [](const int8_t* px, const int8_t* py,
                               int16x8_t& l0, int16x8_t& h0,
@@ -1177,7 +1189,7 @@ public:
                         if (rt_v3_ && rt_v3_->p10_luts) {
                             total_q3 += eval_ds32_p10_pure_q3_from_regs(
                                 ds, st_id, v[0], v[1], v[4], v[5], v[6], *rt_v3_->p10_luts,
-                                pack_p10_meta(disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, true));
+                                pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, true));
                         } else {
                             alignas(16) uint16_t eff_tmp[kNumPatterns];
                             for (int k = 0; k < kNumNeonRegs; ++k) vst1q_u16(eff_tmp + k * 8, v[k]);
@@ -1189,17 +1201,12 @@ public:
                     if (rt_v3_ && !rt_v3_->ds32.empty()) {
                         const auto& ds = rt_v3_->ds32[0];
                         if (ds.stage_enabled[st_id] != 0u) {
-                            uint8_t my_mob = 0u, opp_mob = 0u;
-                            if (ds.use_exact_mob != 0u) {
-                                const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
-                                my_mob  = mob_idx(my_mv);
-                                opp_mob = mob_idx(bb::get_moves(O, P));
-                            }
                             total_q3 += eval_ds32_pure_q3_from_regs<true>(
                                 ds, st_id,
                                 vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
                                 vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
-                                disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_);
+                                pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
+                                P, O, pre_my_moves);
                         }
                     } else {
                         total_q3 += run_ds(weights_->ds_table32[0]);
@@ -1272,25 +1279,23 @@ public:
                           + static_cast<int32_t>(meta.potmob_diff[pot_idx])
                           + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
                 if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
-                    uint8_t my_mob = 0u, opp_mob = 0u;
-                    const bool use_mob = (ds32_p10_ptr_ != nullptr)
-                        ? (ds32_p10_ptr_->use_exact_mob != 0u)
-                        : (ds32_pure_ptr_->use_exact_mob != 0u);
-                    if (use_mob) {
-                        const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
-                        my_mob  = mob_idx(my_mv);
-                        opp_mob = mob_idx(bb::get_moves(O, P));
-                    }
                     if (ds32_p10_ptr_ != nullptr) {
+                        uint8_t my_mob = 0u, opp_mob = 0u;
+                        if (ds32_p10_ptr_->use_exact_mob != 0u) {
+                            const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                            my_mob  = mob_idx(my_mv);
+                            opp_mob = mob_idx(bb::get_moves(O, P));
+                        }
                         total_q3 += eval_ds32_p10_pure_q3_from_regs(
                             *ds32_p10_ptr_, st_id, v[0], v[1], v[4], v[5], v[6], *p10_luts_ptr_,
-                            pack_p10_meta(disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_));
+                            pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_));
                     } else {
                         total_q3 += eval_ds32_pure_q3_from_regs<true>(
                             *ds32_pure_ptr_, st_id,
                             vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
                             vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
-                            disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_);
+                            pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
+                            P, O, pre_my_moves);
                     }
                 }
                 return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
@@ -1357,7 +1362,7 @@ public:
                             if (rt_v3_ && rt_v3_->p10_luts) {
                                 total_q3 += eval_ds32_p10_pure_q3_from_regs(
                                     ds, st_id, v[0], v[1], v[4], v[5], v[6], *rt_v3_->p10_luts,
-                                    pack_p10_meta(disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, true));
+                                    pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, true));
                             } else {
                                 alignas(16) uint16_t eff_tmp[kNumPatterns];
                                 for (int k = 0; k < kNumNeonRegs; ++k) vst1q_u16(eff_tmp + k * 8, v[k]);
@@ -1369,17 +1374,12 @@ public:
                         if (rt_v3_ && !rt_v3_->ds32.empty()) {
                             const auto& ds = rt_v3_->ds32[0];
                             if (ds.stage_enabled[st_id] != 0u) {
-                                uint8_t my_mob = 0u, opp_mob = 0u;
-                                if (ds.use_exact_mob != 0u) {
-                                    const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
-                                    my_mob  = mob_idx(my_mv);
-                                    opp_mob = mob_idx(bb::get_moves(O, P));
-                                }
                                 total_q3 += eval_ds32_pure_q3_from_regs<true>(
                                     ds, st_id,
                                     vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
                                     vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
-                                    disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_);
+                                    pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
+                                    P, O, pre_my_moves);
                             }
                         } else {
                             total_q3 += run_ds(weights_->ds_table32[0]);
@@ -1438,25 +1438,23 @@ private:
                 }
                 out_lazy_hit = false;
                 if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
-                    uint8_t my_mob = 0u, opp_mob = 0u;
-                    const bool use_mob = (ds32_p10_ptr_ != nullptr)
-                        ? (ds32_p10_ptr_->use_exact_mob != 0u)
-                        : (ds32_pure_ptr_->use_exact_mob != 0u);
-                    if (use_mob) {
-                        const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
-                        my_mob  = mob_idx(my_mv);
-                        opp_mob = mob_idx(bb::get_moves(O, P));
-                    }
                     if (ds32_p10_ptr_ != nullptr) {
+                        uint8_t my_mob = 0u, opp_mob = 0u;
+                        if (ds32_p10_ptr_->use_exact_mob != 0u) {
+                            const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                            my_mob  = mob_idx(my_mv);
+                            opp_mob = mob_idx(bb::get_moves(O, P));
+                        }
                         total_q3 += eval_ds32_p10_pure_q3_from_regs(
                             *ds32_p10_ptr_, st_id, v[0], v[1], v[4], v[5], v[6], *p10_luts_ptr_,
-                            pack_p10_meta(disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_));
+                            pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_));
                     } else {
                         total_q3 += eval_ds32_pure_q3_from_regs<true>(
                             *ds32_pure_ptr_, st_id,
                             vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
                             vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
-                            disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_);
+                            pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
+                            P, O, pre_my_moves);
                     }
                 }
                 return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));

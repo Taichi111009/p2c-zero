@@ -268,7 +268,7 @@
         }
 
         bool has_dual_screlu_p10() const noexcept {
-            return PatternVer == 3 && !ds_p10_table.empty() && ds_p10_table[0].enabled != 0u;
+            return PatternVer == 3 && !CanonD4 && !ds_p10_table.empty() && ds_p10_table[0].enabled != 0u;
         }
 
         bool has_dual_screlu() const noexcept {
@@ -601,6 +601,7 @@
             const bool has_ds_p10  = (PatternVer == 3) && ((hdr.reserved[1] & kV3Flag1DualScreluP10) != 0u);
             if ((hdr.reserved[1] & ~kV3Flag1DualScreluP10) != 0u) return false;
             if (PatternVer != 3 && (hdr.reserved[1] != 0u)) return false;
+            if constexpr (CanonD4) { if (has_ds_p10) return false; }
             if (has_fm8 || has_fm_v2 || has_ds_l2 || has_ds_pat8) return false;
             if (has_ds_p10 && (has_ds || has_ds32 || has_fm16)) return false;
             if ((has_ds && has_ds32) || ((has_ds || has_ds32) && has_fm16)) return false;
@@ -800,9 +801,5 @@
         }
     };
 
-    template <bool IsCanon, typename Self>
-    struct WeightsSelector { using type = typename Self::WeightsDef; };
-    template <typename Self>
-    struct WeightsSelector<true, Self> { using type = typename P2CoreEvalBase<PatternVer, false>::WeightsDef; };
-    using Weights = typename WeightsSelector<CanonD4, P2CoreEvalBase>::type;
+    using Weights = WeightsDef;
 

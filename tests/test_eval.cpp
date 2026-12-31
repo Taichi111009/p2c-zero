@@ -2264,6 +2264,12 @@ int main() {
             P2C_CHECK(w2->load(p_p10));
             P2C_CHECK(w2->has_dual_screlu_p10() && !w2->has_dual_screlu32() && !w2->has_dual_screlu16());
             P2C_CHECK(std::memcmp(&w->ds_p10_table[0], &w2->ds_p10_table[0], sizeof(Eval3::DualScreluP10Table)) == 0);
+            // Phase E55-C: CanonD4 Weights::load() must safely reject DS32-P10 .p2z
+            {
+                p2c::eval::P2CoreV3CanonEval::Weights w_canon_bad;
+                P2C_CHECK(!w_canon_bad.load(p_p10));
+                P2C_CHECK(!w_canon_bad.has_dual_screlu_p10());
+            }
             std::remove(p_p10.c_str());
 
             Eval3 ev(w2, true, false);
@@ -2335,12 +2341,13 @@ int main() {
                         P2C_CHECK(c_d1 == c_ref && c_d1f == c_ref);
                         if (-static_cast<int>(c_ref) > best_ref) best_ref = -static_cast<int>(c_ref);
 
-                        // d2_lazy check
+                        // d2_lazy + d2_lazy_slow check
                         ev.make_move(b.P, b.O, sq, fl);
                         typename Eval3::PreInvertedState d2_st;
                         ev.prepare_d2_state(d2_st);
                         const int16_t c_d2 = ev.eval_score_from_d2_state_lazy(ply + 1, d2_st, -1, 1, 16000, cmv);
-                        P2C_CHECK(c_d2 == c_ref);
+                        const int16_t c_d2_slow = ev.eval_score_from_d2_state_lazy_slow(ply + 1, d2_st, -1, 1, 16000, cmv);
+                        P2C_CHECK(c_d2 == c_ref && c_d2_slow == c_ref);
                         ev.unmake_move(b.P, b.O, sq, fl);
                     }
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -2404,6 +2411,102 @@ int main() {
             P2C_CHECK(sc_ev == (sign_mode == 0 ? SCORE_MAX : -SCORE_MAX));
         }
         std::printf("[PASS] Phase E55-A DS32-P10 (mob=1, lin_mob=0/1, NEON==Scalar==stack==d1_batch==d2_lazy, D4 8-sym, .p2z, 32-dim sat)\n");
+    }
+
+    // Phase E55-C: Direct unit test for eval_ds32_pure_q3_from_regs internal get_moves
+    // (pre_my_moves == ~0ULL, pre_my_moves == mv, and packed_meta fallback with cP==cO==0)
+    // plus eval_score_from_d2_state_lazy_slow bit-exactness on DS32 mob=1.
+    {
+        using Eval3 = p2c::eval::P2CoreV3Eval;
+        uint64_t s55c = 0x55C0E55C12345678ULL;
+        auto nxt55c = [&]() -> uint64_t {
+            s55c ^= s55c >> 12; s55c ^= s55c << 25; s55c ^= s55c >> 27;
+            return s55c * 0x2545F4914F6CDD1DULL;
+        };
+        auto w = std::make_shared<Eval3::Weights>(60);
+        w->ds_table32.resize(1);
+        auto& ds = w->ds_table32[0];
+        ds.enabled = 1u;
+        ds.use_exact_mob = 1u;
+        for (int st = 0; st < 20; ++st) {
+            ds.stage_enabled[st] = 1u;
+            for (int f = 0; f < 32; ++f) {
+                ds.stages[st].bias[f]  = static_cast<int16_t>(static_cast<int>(nxt55c() % 201u) - 100);
+                ds.stages[st].w_pos[f] = static_cast<int16_t>(static_cast<int>(nxt55c() % 1201u) - 600);
+                ds.stages[st].w_neg[f] = static_cast<int16_t>(static_cast<int>(nxt55c() % 1201u) - 600);
+            }
+            for (int m = 0; m < Eval3::kMobStates; ++m) {
+                ds.stages[st].lin_mymob[m]  = static_cast<int16_t>(static_cast<int>(nxt55c() % 81u) - 40);
+                ds.stages[st].lin_oppmob[m] = static_cast<int16_t>(static_cast<int>(nxt55c() % 81u) - 40);
+            }
+            for (int d = 0; d < Eval3::kMobDiffStates; ++d) {
+                ds.stages[st].lin_mob_diff[d] = static_cast<int16_t>(static_cast<int>(nxt55c() % 81u) - 40);
+            }
+        }
+        for (int ft = 0; ft < Eval3::kFmNumTypes; ++ft)
+            for (int s = 0; s < Eval3::kFmStatesPerType; ++s)
+                for (int f = 0; f < 32; ++f)
+                    ds.v_pat[ft][s][f] = static_cast<int8_t>(static_cast<int>(nxt55c() % 65u) - 32);
+        for (int i = 0; i < Eval3::kSurplusStates; ++i)
+            for (int f = 0; f < 32; ++f) ds.v_surplus[i][f] = static_cast<int8_t>(static_cast<int>(nxt55c() % 33u) - 16);
+        for (int i = 0; i < Eval3::kParityStates; ++i)
+            for (int f = 0; f < 32; ++f) ds.v_parity[i][f] = static_cast<int8_t>(static_cast<int>(nxt55c() % 33u) - 16);
+        for (int i = 0; i < Eval3::kPotMobStates; ++i)
+            for (int f = 0; f < 32; ++f) ds.v_potmob[i][f] = static_cast<int8_t>(static_cast<int>(nxt55c() % 33u) - 16);
+        for (int i = 0; i < Eval3::kEdgeStabStates; ++i)
+            for (int f = 0; f < 32; ++f) ds.v_estab[i][f] = static_cast<int8_t>(static_cast<int>(nxt55c() % 33u) - 16);
+        for (int i = 0; i < Eval3::kMobStates; ++i) {
+            for (int f = 0; f < 32; ++f) {
+                ds.v_mymob[i][f]  = static_cast<int8_t>(static_cast<int>(nxt55c() % 33u) - 16);
+                ds.v_oppmob[i][f] = static_cast<int8_t>(static_cast<int>(nxt55c() % 33u) - 16);
+            }
+        }
+        w->symmetrize();
+        Eval3 ev(w, true, false);
+        auto rt = w->ensure_runtime_v3();
+        Board b = Board::initial();
+        ev.reset(b.P, b.O);
+        for (int ply = 0; ply < 18; ++ply) {
+            const uint64_t mv = bb::get_moves(b.P, b.O);
+            if (!mv) break;
+            const int16_t sc_ref = ev.evaluate_scalar_ref(b.P, b.O, ply).score;
+            Eval3::PreInvertedState d2_st{};
+            ev.prepare_d2_state(d2_st);
+            const int16_t sc_d2_fast = ev.eval_score_from_d2_state_lazy(ply, d2_st, -1, 1, 16000, mv);
+            const int16_t sc_d2_slow = ev.eval_score_from_d2_state_lazy_slow(ply, d2_st, -1, 1, 16000, mv);
+            const int16_t sc_d2_unk  = ev.eval_score_from_d2_state_lazy_slow(ply, d2_st, -1, 1, 16000, ~0ULL);
+            P2C_CHECK(sc_d2_fast == sc_ref && sc_d2_slow == sc_ref && sc_d2_unk == sc_ref);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            if (rt && !rt->ds32.empty()) {
+                uint8_t pot_idx = 32u, stab_idx = 16u;
+                Eval3::compute_pot_and_estab_idx_neon(b.P, b.O, pot_idx, stab_idx);
+                const uint8_t my_mob  = Eval3::mob_idx(mv);
+                const uint8_t opp_mob = Eval3::mob_idx(bb::get_moves(b.O, b.P));
+                const uint64x2_t q0 = vreinterpretq_u64_u16(vld1q_u16(d2_st.base + 0));
+                const uint64x2_t q1 = vreinterpretq_u64_u16(vld1q_u16(d2_st.base + 8));
+                const uint64x2_t q4 = vreinterpretq_u64_u16(vld1q_u16(d2_st.base + 32));
+                const uint64x2_t q5 = vreinterpretq_u64_u16(vld1q_u16(d2_st.base + 40));
+                const int32_t q3_packed = Eval3::eval_ds32_pure_q3_from_regs<true>(
+                    rt->ds32[0], ply, q0, q1, q4, q5,
+                    Eval3::pack_ds_meta(d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, my_mob, opp_mob, true),
+                    0ULL, 0ULL, ~0ULL);
+                const int32_t q3_int_unk = Eval3::eval_ds32_pure_q3_from_regs<true>(
+                    rt->ds32[0], ply, q0, q1, q4, q5,
+                    Eval3::pack_ds_meta(d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, 0u, 0u, true),
+                    b.P, b.O, ~0ULL);
+                const int32_t q3_int_pre = Eval3::eval_ds32_pure_q3_from_regs<true>(
+                    rt->ds32[0], ply, q0, q1, q4, q5,
+                    Eval3::pack_ds_meta(d2_st.my_discs, d2_st.parity, pot_idx, stab_idx, 0u, 0u, true),
+                    b.P, b.O, mv);
+                P2C_CHECK(q3_packed == q3_int_unk && q3_packed == q3_int_pre);
+            }
+#endif
+            const int sq = bb::ctz(mv);
+            const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+            ev.make_move(b.P, b.O, sq, fl);
+            b = apply_move(b, sq, fl);
+        }
+        std::printf("[PASS] Phase E55-C DS32 packed_meta internal get_moves & d2_state_lazy_slow bit-exact\n");
     }
 
 

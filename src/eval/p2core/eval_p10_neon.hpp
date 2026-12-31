@@ -88,13 +88,7 @@ public:
                                             uint8_t pot_idx, uint8_t stab_idx,
                                             uint8_t my_mob, uint8_t opp_mob,
                                             bool has_lin_mob) noexcept {
-        return static_cast<uint64_t>(disc_p)
-             | (static_cast<uint64_t>(pmask) << 8)
-             | (static_cast<uint64_t>(pot_idx) << 16)
-             | (static_cast<uint64_t>(stab_idx) << 24)
-             | (static_cast<uint64_t>(my_mob) << 32)
-             | (static_cast<uint64_t>(opp_mob) << 40)
-             | (static_cast<uint64_t>(has_lin_mob ? 1u : 0u) << 48);
+        return pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob, has_lin_mob);
     }
 
 #if defined(__ARM_NEON) || defined(__aarch64__)

@@ -1,6 +1,19 @@
 // Responsibility: StageMetaV3, stack incremental state, eval_d1_nws_batch_v3_pure, evaluate_d1_child.
 // Included inside class P2CoreEvalBase; complete member functions only.
 
+    static constexpr uint64_t pack_ds_meta(uint8_t disc_p, uint8_t pmask,
+                                           uint8_t pot_idx, uint8_t stab_idx,
+                                           uint8_t my_mob, uint8_t opp_mob,
+                                           bool has_lin_mob) noexcept {
+        return static_cast<uint64_t>(disc_p)
+             | (static_cast<uint64_t>(pmask) << 8)
+             | (static_cast<uint64_t>(pot_idx) << 16)
+             | (static_cast<uint64_t>(stab_idx) << 24)
+             | (static_cast<uint64_t>(my_mob) << 32)
+             | (static_cast<uint64_t>(opp_mob) << 40)
+             | (static_cast<uint64_t>(has_lin_mob ? 1u : 0u) << 48);
+    }
+
     struct alignas(64) StageMetaV3 {
         int32_t linear_bias = 0;                   //  4 B
         int32_t glob_pad = 0;                      //  4 B
@@ -98,7 +111,7 @@
             active_stages_ptr_     = weights_ ? weights_->stages.data() : nullptr;
             active_var_stages_ptr_ = weights_ ? weights_->var_stages.data() : nullptr;
             if (weights_ && weights_->has_dual_screlu_p10()) {
-                if (!rt_v3_) rt_v3_ = weights_->ensure_runtime_v3();
+                rt_v3_ = weights_->ensure_runtime_v3();
                 if (rt_v3_) {
                     active_tbl_ptr_        = &rt_v3_->tbl;
                     active_stages_ptr_     = rt_v3_->stages.data();
@@ -135,7 +148,7 @@
                 }
             } else if (weights_ && weights_->has_dual_screlu32() &&
                 !weights_->ds_pat_ext_ptr() && !weights_->ds_l2_ptr()) {
-                if (!rt_v3_) rt_v3_ = weights_->ensure_runtime_v3();
+                rt_v3_ = weights_->ensure_runtime_v3();
                 if (rt_v3_) {
                     active_tbl_ptr_        = &rt_v3_->tbl;
                     active_stages_ptr_     = rt_v3_->stages.data();
@@ -931,25 +944,23 @@
                 return static_cast<int16_t>(lin_sc);
             }
             if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
-                uint8_t my_mob = 0u, opp_mob = 0u;
-                const bool use_mob = (ds32_p10_ptr_ != nullptr)
-                    ? (ds32_p10_ptr_->use_exact_mob != 0u)
-                    : (ds32_pure_ptr_->use_exact_mob != 0u);
-                if (use_mob) {
-                    const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(cP, cO);
-                    my_mob  = mob_idx(my_mv);
-                    opp_mob = mob_idx(bb::get_moves(cO, cP));
-                }
                 if (ds32_p10_ptr_ != nullptr) {
+                    uint8_t my_mob = 0u, opp_mob = 0u;
+                    if (ds32_p10_ptr_->use_exact_mob != 0u) {
+                        const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(cP, cO);
+                        my_mob  = mob_idx(my_mv);
+                        opp_mob = mob_idx(bb::get_moves(cO, cP));
+                    }
                     total_q3 += eval_ds32_p10_pure_q3_from_regs(
                         *ds32_p10_ptr_, st_id, v0, v1, v4, v5, v6, *p10_luts_ptr_,
-                        pack_p10_meta(child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_));
+                        pack_ds_meta(child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_));
                 } else {
                     total_q3 += eval_ds32_pure_q3_from_regs<true>(
                         *ds32_pure_ptr_, st_id,
                         vreinterpretq_u64_u16(v0), vreinterpretq_u64_u16(v1),
                         vreinterpretq_u64_u16(v4), vreinterpretq_u64_u16(v5),
-                        child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_);
+                        pack_ds_meta(child_disc_p, child_pmask, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
+                        cP, cO, pre_my_moves);
                 }
             }
             return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
@@ -962,25 +973,23 @@
                       + static_cast<int32_t>(meta.potmob_diff[pot_idx])
                       + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
             if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
-                uint8_t my_mob = 0u, opp_mob = 0u;
-                const bool use_mob = (ds32_p10_ptr_ != nullptr)
-                    ? (ds32_p10_ptr_->use_exact_mob != 0u)
-                    : (ds32_pure_ptr_->use_exact_mob != 0u);
-                if (use_mob) {
-                    const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(cP, cO);
-                    my_mob  = mob_idx(my_mv);
-                    opp_mob = mob_idx(bb::get_moves(cO, cP));
-                }
                 if (ds32_p10_ptr_ != nullptr) {
+                    uint8_t my_mob = 0u, opp_mob = 0u;
+                    if (ds32_p10_ptr_->use_exact_mob != 0u) {
+                        const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(cP, cO);
+                        my_mob  = mob_idx(my_mv);
+                        opp_mob = mob_idx(bb::get_moves(cO, cP));
+                    }
                     total_q3 += eval_ds32_p10_pure_q3_from_regs(
                         *ds32_p10_ptr_, st_id, v0, v1, v4, v5, v6, *p10_luts_ptr_,
-                        pack_p10_meta(child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_));
+                        pack_ds_meta(child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_));
                 } else {
                     total_q3 += eval_ds32_pure_q3_from_regs<true>(
                         *ds32_pure_ptr_, st_id,
                         vreinterpretq_u64_u16(v0), vreinterpretq_u64_u16(v1),
                         vreinterpretq_u64_u16(v4), vreinterpretq_u64_u16(v5),
-                        child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob, ds32_has_lin_mob_);
+                        pack_ds_meta(child_disc_p, child_pmask, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
+                        cP, cO, pre_my_moves);
                 }
             }
             return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
@@ -1004,10 +1013,6 @@
         const auto& tab = active_stage(st_id);
         const StageMetaV3& meta = stage_meta_v3_[static_cast<size_t>(st_id)];
         const bool ds_on = (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL);
-        const bool ds_mob = [&]() noexcept {
-            if constexpr (UseP10) return ds_on && (ds32_p10_ptr_->use_exact_mob != 0u);
-            else                  return ds_on && (ds32_pure_ptr_->use_exact_mob != 0u);
-        }();
         const bool ds_lin_mob = ds32_has_lin_mob_;
         const uint8_t st_opp_discs = st.opp_discs;
         const uint8_t st_parity = st.parity;
@@ -1087,21 +1092,22 @@
                             child_sc = lin_sc;
                         } else {
                             if (ds_on) {
-                                uint8_t my_mob = 0u, opp_mob = 0u;
-                                if (ds_mob) {
-                                    my_mob  = mob_idx(bb::get_moves(cP, cO));
-                                    opp_mob = mob_idx(bb::get_moves(cO, cP));
-                                }
                                 if constexpr (UseP10) {
+                                    uint8_t my_mob = 0u, opp_mob = 0u;
+                                    if (ds32_p10_ptr_->use_exact_mob != 0u) {
+                                        my_mob  = mob_idx(bb::get_moves(cP, cO));
+                                        opp_mob = mob_idx(bb::get_moves(cO, cP));
+                                    }
                                     total_q3 += eval_ds32_p10_pure_q3_from_regs(
                                         *ds32_p10_ptr_, st_id, v0, v1, v4, v5, v6, *p10_luts_ptr_,
-                                        pack_p10_meta(child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob, ds_lin_mob));
+                                        pack_ds_meta(child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob, ds_lin_mob));
                                 } else {
                                     total_q3 += eval_ds32_pure_q3_from_regs<true>(
                                         *ds32_pure_ptr_, st_id,
                                         vreinterpretq_u64_u16(v0), vreinterpretq_u64_u16(v1),
                                         vreinterpretq_u64_u16(v4), vreinterpretq_u64_u16(v5),
-                                        child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob, ds_lin_mob);
+                                        pack_ds_meta(child_disc_p, child_pmask, pot_idx, stab_idx, 0u, 0u, ds_lin_mob),
+                                        cP, cO);
                                 }
                             }
                             child_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
@@ -1115,21 +1121,22 @@
                               + static_cast<int32_t>(meta.potmob_diff[pot_idx])
                               + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
                     if (ds_on) {
-                        uint8_t my_mob = 0u, opp_mob = 0u;
-                        if (ds_mob) {
-                            my_mob  = mob_idx(bb::get_moves(cP, cO));
-                            opp_mob = mob_idx(bb::get_moves(cO, cP));
-                        }
                         if constexpr (UseP10) {
+                            uint8_t my_mob = 0u, opp_mob = 0u;
+                            if (ds32_p10_ptr_->use_exact_mob != 0u) {
+                                my_mob  = mob_idx(bb::get_moves(cP, cO));
+                                opp_mob = mob_idx(bb::get_moves(cO, cP));
+                            }
                             total_q3 += eval_ds32_p10_pure_q3_from_regs(
                                 *ds32_p10_ptr_, st_id, v0, v1, v4, v5, v6, *p10_luts_ptr_,
-                                pack_p10_meta(child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob, ds_lin_mob));
+                                pack_ds_meta(child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob, ds_lin_mob));
                         } else {
                             total_q3 += eval_ds32_pure_q3_from_regs<true>(
                                 *ds32_pure_ptr_, st_id,
                                 vreinterpretq_u64_u16(v0), vreinterpretq_u64_u16(v1),
                                 vreinterpretq_u64_u16(v4), vreinterpretq_u64_u16(v5),
-                                child_disc_p, child_pmask, pot_idx, stab_idx, my_mob, opp_mob, ds_lin_mob);
+                                pack_ds_meta(child_disc_p, child_pmask, pot_idx, stab_idx, 0u, 0u, ds_lin_mob),
+                                cP, cO);
                         }
                     }
                     child_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
