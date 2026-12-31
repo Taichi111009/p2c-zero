@@ -941,11 +941,10 @@
         const StageMetaV3& meta = stage_meta_v3_[static_cast<size_t>(st_id)];
         int32_t total_q3 = v3_linear_q3_from_regs_8(tab, v0, v1, v2, v3, v4, v5, v6, v7, child_disc_p, &meta);
         if constexpr (UseFg) {
-            const int32_t safe_margin = std::max<int32_t>(0, fg_margin);
             const int32_t pat_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
             const int32_t glob_pad = meta.glob_pad;
-            const int32_t lo1 = alpha - safe_margin - glob_pad;
-            const int32_t hi1 = beta  + safe_margin + glob_pad;
+            const int32_t lo1 = alpha - fg_margin - glob_pad;
+            const int32_t hi1 = beta  + fg_margin + glob_pad;
             if (__builtin_expect(pat_sc <= lo1 || pat_sc >= hi1, 1)) {
                 return static_cast<int16_t>(pat_sc);
             }
@@ -956,8 +955,8 @@
                       + static_cast<int32_t>(meta.potmob_diff[pot_idx])
                       + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
             const int32_t lin_sc = std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX);
-            const int32_t lo2 = alpha - safe_margin;
-            const int32_t hi2 = beta  + safe_margin;
+            const int32_t lo2 = alpha - fg_margin;
+            const int32_t hi2 = beta  + fg_margin;
             if (lin_sc <= lo2 || lin_sc >= hi2) {
                 return static_cast<int16_t>(lin_sc);
             }
@@ -990,15 +989,37 @@
         }
     }
 
-    // Fused parent-level d=1 NWS batch evaluator (isolated DS32 vs P10 instantiations to keep production hot loop minimal).
+    struct D1BatchOut {
+        uint64_t* nodes;
+        int*      best;
+        uint8_t*  best_sq;
+    };
+
+    static constexpr uint64_t pack_d1_batch_args(int child_ply, int parent_alpha,
+                                                 int fg_margin, int n_tiers) noexcept {
+        const uint16_t ua = static_cast<uint16_t>(static_cast<int16_t>(std::clamp(parent_alpha, -32000, 32000)));
+        const uint16_t um = static_cast<uint16_t>(std::clamp(fg_margin, 0, 32767));
+        return static_cast<uint64_t>(static_cast<uint8_t>(child_ply))
+             | (static_cast<uint64_t>(ua) << 8)
+             | (static_cast<uint64_t>(um) << 24)
+             | (static_cast<uint64_t>(static_cast<uint8_t>(n_tiers)) << 40);
+    }
+
+    // Fused parent-level d=1 NWS batch evaluator (isolated DS32 vs P10 instantiations; 7 GPR args = 0 stack args).
     // Returns: 0 = fail-low, 1 = beta cutoff (update killer/countermove), 2 = wipeout cP==0 (no node inc, no killer update).
     template <bool UseFg, bool UseP10 = false>
     __attribute__((noinline, aligned(64)))
     int eval_d1_nws_batch_v3_pure(uint64_t P, uint64_t O, const PreInvertedState& st,
-                                  int child_ply, int parent_alpha, int fg_margin,
-                                  const uint64_t* tiers, int n_tiers,
-                                  uint64_t& nodes, int& best, uint8_t& best_sq) const noexcept {
+                                  uint64_t packed_args, const uint64_t* tiers,
+                                  D1BatchOut* out) const noexcept {
         if constexpr (PatternVer == 3 && !CanonD4) {
+        const int child_ply       = static_cast<int>(packed_args & 0xFFu);
+        const int32_t parent_alpha = static_cast<int32_t>(static_cast<int16_t>(static_cast<uint16_t>((packed_args >> 8) & 0xFFFFu)));
+        const int32_t safe_margin  = static_cast<int32_t>(static_cast<uint16_t>((packed_args >> 24) & 0xFFFFu));
+        const int n_tiers          = static_cast<int>((packed_args >> 40) & 0xFFu);
+        uint64_t& nodes   = *out->nodes;
+        int& best         = *out->best;
+        uint8_t& best_sq  = *out->best_sq;
         const auto& tbl = active_tables();
         const uintptr_t tbl_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3.data());
         const uintptr_t tbl_x2_base = reinterpret_cast<uintptr_t>(tbl.delta_pow3_x2.data());
@@ -1013,7 +1034,6 @@
 
         const int32_t child_alpha = -parent_alpha - 1;
         const int32_t child_beta  = -parent_alpha;
-        const int32_t safe_margin = std::max(0, fg_margin);
         const int32_t lo1 = child_alpha - safe_margin - meta.glob_pad;
         const int32_t hi1 = child_beta  + safe_margin + meta.glob_pad;
         const int32_t lo2 = child_alpha - safe_margin;
@@ -1147,8 +1167,7 @@
         }
         return 0;
         } else {
-            (void)P; (void)O; (void)st; (void)child_ply; (void)parent_alpha; (void)fg_margin;
-            (void)tiers; (void)n_tiers; (void)nodes; (void)best; (void)best_sq;
+            (void)P; (void)O; (void)st; (void)packed_args; (void)tiers; (void)out;
             return 0;
         }
     }

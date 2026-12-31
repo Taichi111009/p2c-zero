@@ -3883,22 +3883,13 @@ inline int32_t shallow_mo_2ply_ab(uint64_t cP, uint64_t cO, uint64_t opp_moves, 
     return best;
 }
 
-inline void score_endgame_moves_abort(EndgameMoveEntry list[MAX_MOVES], int n,
-                                      uint64_t P, uint64_t O, int alpha, int tt_upper,
-                                      uint8_t parity, int empties, uint64_t& nodes, int tid,
-                                      const eval::EndgameMoEval* mo_eval,
-                                      const eval::EndgameMoEval::MoState3* inv_st3 = nullptr,
-                                      eval::EndgameMoEval::MoState3* out_child_mo = nullptr,
-                                      const LocalEndgameTT* local_tt = nullptr) noexcept {
-    const bool use_v3_delta = (mo_eval != nullptr && mo_eval->is_v3() && empties >= kMoEvalMinEmpties);
-    const bool use_v2_delta = (!use_v3_delta && mo_eval != nullptr && mo_eval->is_v2() && empties >= kMoEvalMinEmpties);
-
-    eval::EndgameMoEval::MoState3 inv_st3_local{};
-    if (use_v3_delta) {
-        inv_st3_local = (inv_st3 != nullptr)
-            ? *inv_st3
-            : eval::EndgameMoEval::invert_v3(eval::EndgameMoEval::init_state_v3(P, O));
-    }
+__attribute__((noinline))
+inline void score_endgame_moves_abort_legacy(EndgameMoveEntry list[MAX_MOVES], int n,
+                                             uint64_t P, uint64_t O, int alpha, int tt_upper,
+                                             uint8_t parity, int empties, uint64_t& nodes, int tid,
+                                             const eval::EndgameMoEval* mo_eval,
+                                             const LocalEndgameTT* local_tt) noexcept {
+    const bool use_v2_delta = (mo_eval != nullptr && mo_eval->is_v2() && empties >= kMoEvalMinEmpties);
 
     eval::EndgameMoEval::D1State st0{};
     if (use_v2_delta) {
@@ -3915,8 +3906,6 @@ inline void score_endgame_moves_abort(EndgameMoveEntry list[MAX_MOVES], int n,
     const uint8_t k1 = (local_tt != nullptr) ? local_tt->killer1(empties) : MOVE_NONE;
 
     int eval_terms[MAX_MOVES]{};
-    const int8_t* mo_v3_w = use_v3_delta ? mo_eval->stage_weights_v3(empties - 1) : nullptr;
-    const int32_t mo_v3_b = use_v3_delta ? mo_eval->stage_bias_v3(empties - 1) : 0;
     for (int i = 0; i < n; ++i) {
         const uint64_t cP = list[i].cP;
         const uint64_t cO = list[i].cO;
@@ -3941,18 +3930,10 @@ inline void score_endgame_moves_abort(EndgameMoveEntry list[MAX_MOVES], int n,
         int eval_term = 0;
         if (empties >= kMoEvalMinEmpties) {
             if (mo_eval != nullptr) {
-                int32_t opp_eval = 0;
-                if (use_v3_delta) {
-                    const auto cst = eval::EndgameMoEval::step_from_inv_v3(inv_st3_local, sq, fl);
-                    if (out_child_mo != nullptr) out_child_mo[i] = cst;
-                    ++nodes;
-                    opp_eval = mo_eval->evaluate_state_v3_with_ptr(cst, mo_v3_w, mo_v3_b);
-                } else {
-                    ++nodes;
-                    opp_eval = use_v2_delta
-                        ? mo_eval->evaluate_d1_child(st0, sq, fl, empties - 1)
-                        : mo_eval->evaluate(cP, cO, empties - 1);
-                }
+                ++nodes;
+                const int32_t opp_eval = use_v2_delta
+                    ? mo_eval->evaluate_d1_child(st0, sq, fl, empties - 1)
+                    : mo_eval->evaluate(cP, cO, empties - 1);
                 eval_term = (static_cast<int>(opp_eval) * eval_w) >> 7;
             } else if (empties >= 13) {
                 const int d_ord = (empties >= 26) ? 3 : ((empties >= 20) ? 2 : 1);
@@ -4011,29 +3992,145 @@ inline void score_endgame_moves_abort(EndgameMoveEntry list[MAX_MOVES], int n,
             const int32_t dyn_beta = (best_opp_eval < SCORE_INF - 512)
                 ? std::max<int32_t>(sort_alpha + 1, std::min<int32_t>(sort_beta, best_opp_eval + 384))
                 : sort_beta;
-            int32_t opp_eval1 = 0;
-            if (use_v3_delta) {
-                const auto cst = (out_child_mo != nullptr)
-                    ? out_child_mo[idx]
-                    : eval::EndgameMoEval::step_from_inv_v3(inv_st3_local, sq, fl);
-                opp_eval1 = shallow_mo_1ply_ab_v3(cP, cO, list[idx].opp_moves, empties - 1, mo_eval,
-                                                  cst, sort_alpha, dyn_beta, nodes);
-            } else {
-                eval::EndgameMoEval::D1State st1{};
-                const eval::EndgameMoEval::D1State* st1_ptr = nullptr;
-                if (use_v2_delta) {
-                    eval::EndgameMoEval::step_d1_state(st0, sq, fl, st1);
-                    st1_ptr = &st1;
-                }
-                opp_eval1 = shallow_mo_1ply_ab(cP, cO, list[idx].opp_moves, empties - 1, mo_eval, st1_ptr,
-                                               sort_alpha, dyn_beta, nodes);
+            eval::EndgameMoEval::D1State st1{};
+            const eval::EndgameMoEval::D1State* st1_ptr = nullptr;
+            if (use_v2_delta) {
+                eval::EndgameMoEval::step_d1_state(st0, sq, fl, st1);
+                st1_ptr = &st1;
             }
+            const int32_t opp_eval1 = shallow_mo_1ply_ab(cP, cO, list[idx].opp_moves, empties - 1, mo_eval, st1_ptr,
+                                                         sort_alpha, dyn_beta, nodes);
             if (opp_eval1 < best_opp_eval) best_opp_eval = opp_eval1;
             const int new_eval_term = (static_cast<int>(opp_eval1) * eval_w) >> 7;
             list[idx].key_score += (new_eval_term - eval_terms[idx]);
             eval_terms[idx] = new_eval_term;
         }
-        if (use_v3_delta && empties >= 21) {
+    }
+}
+
+inline void score_endgame_moves_abort(EndgameMoveEntry list[MAX_MOVES], int n,
+                                      uint64_t P, uint64_t O, int alpha, int tt_upper,
+                                      uint8_t parity, int empties, uint64_t& nodes, int tid,
+                                      const eval::EndgameMoEval* mo_eval,
+                                      const eval::EndgameMoEval::MoState3* inv_st3 = nullptr,
+                                      eval::EndgameMoEval::MoState3* out_child_mo = nullptr,
+                                      const LocalEndgameTT* local_tt = nullptr) noexcept {
+    if (__builtin_expect(mo_eval == nullptr || !mo_eval->is_v3(), 0)) {
+        score_endgame_moves_abort_legacy(list, n, P, O, alpha, tt_upper, parity, empties, nodes, tid, mo_eval, local_tt);
+        return;
+    }
+    const bool use_v3_delta = (empties >= kMoEvalMinEmpties);
+
+    eval::EndgameMoEval::MoState3 inv_st3_local{};
+    if (use_v3_delta) {
+        inv_st3_local = (inv_st3 != nullptr)
+            ? *inv_st3
+            : eval::EndgameMoEval::invert_v3(eval::EndgameMoEval::init_state_v3(P, O));
+    }
+
+    const bool want_1ply = (empties >= kMo1PlyMinEmpties && tt_upper >= alpha);
+    const int eval_w = (empties >= 20) ? 160 : ((empties >= 16) ? 128 : 96);
+    const int32_t sort_alpha = std::clamp<int32_t>((-alpha - 6) * SCORE_UNIT, -SCORE_MAX, SCORE_MAX - 128);
+    const int32_t sort_beta  = std::clamp<int32_t>((-alpha + 8) * SCORE_UNIT, -SCORE_MAX + 128, SCORE_MAX);
+
+    const uint64_t lone_q_bb = bb::lone_empties_gpr(~(P | O));
+    const uint8_t k0 = (local_tt != nullptr) ? local_tt->killer0(empties) : MOVE_NONE;
+    const uint8_t k1 = (local_tt != nullptr) ? local_tt->killer1(empties) : MOVE_NONE;
+
+    int eval_terms[MAX_MOVES]{};
+    const int8_t* mo_v3_w = use_v3_delta ? mo_eval->stage_weights_v3(empties - 1) : nullptr;
+    const int32_t mo_v3_b = use_v3_delta ? mo_eval->stage_bias_v3(empties - 1) : 0;
+    for (int i = 0; i < n; ++i) {
+        const uint64_t cP = list[i].cP;
+        const uint64_t cO = list[i].cO;
+        const int sq = list[i].sq;
+        const uint64_t fl = (cP ^ O);
+        uint64_t pot_bb = 0ULL;
+        uint64_t opp_moves;
+        if (list[i].opp_moves != ~0ULL) {
+            opp_moves = list[i].opp_moves;
+            pot_bb = (list[i].pot_bb != ~0ULL) ? list[i].pot_bb : bb::get_potential_mobility_bb(cP, cO);
+        } else {
+            opp_moves = bb::get_moves_and_potential(cP, cO, pot_bb);
+            list[i].opp_moves = opp_moves;
+            list[i].pot_bb = pot_bb;
+        }
+        const int opp_mob = bb::popcount(opp_moves) + bb::popcount_corners(opp_moves);
+        const int pot_mob = bb::popcount(pot_bb) + bb::popcount_corners(pot_bb);
+        const int c_stab  = get_corner_stability(cO);
+        const bool is_lone = ((lone_q_bb >> sq) & 1ULL) != 0ULL;
+        const bool is_odd  = (parity & QUADRANT_BIT[sq]) != 0u;
+
+        int eval_term = 0;
+        if (use_v3_delta) {
+            const auto cst = eval::EndgameMoEval::step_from_inv_v3(inv_st3_local, sq, fl);
+            if (out_child_mo != nullptr) out_child_mo[i] = cst;
+            ++nodes;
+            const int32_t opp_eval = mo_eval->evaluate_state_v3_with_ptr(cst, mo_v3_w, mo_v3_b);
+            eval_term = (static_cast<int>(opp_eval) * eval_w) >> 7;
+        }
+        eval_terms[i] = eval_term;
+
+        const int etc_term = list[i].etc_bonus * 8;
+        int key_score;
+        if (empties <= 10) {
+            const int par_bonus = is_lone ? 384 : (is_odd ? 192 : 0);
+            key_score = opp_mob * 512 + pot_mob * 48 - c_stab * 128 - par_bonus - EG_SQUARE_VALUE[sq] * 4 - etc_term;
+        } else if (empties <= 14) {
+            const int par_bonus = is_lone ? 256 : (is_odd ? 128 : 0);
+            key_score = opp_mob * 384 + eval_term + pot_mob * 40 - c_stab * 96 - par_bonus - EG_SQUARE_VALUE[sq] * 3 - etc_term;
+        } else if (empties <= 19) {
+            const int par_bonus = is_lone ? 128 : (is_odd ? 64 : 0);
+            key_score = opp_mob * 256 + eval_term + pot_mob * 32 - c_stab * 64 - par_bonus - EG_SQUARE_VALUE[sq] * 2 - etc_term;
+        } else {
+            const int par_bonus = is_lone ? 64 : (is_odd ? 32 : 0);
+            key_score = opp_mob * 192 + eval_term + pot_mob * 24 - c_stab * 48 - par_bonus - EG_SQUARE_VALUE[sq] * 2 - etc_term;
+        }
+        if (static_cast<uint8_t>(sq) == k0)      key_score -= 160;
+        else if (static_cast<uint8_t>(sq) == k1) key_score -= 80;
+        if (tid > 0) {
+            key_score += ((sq * 7 + tid * 13) & 7);
+        }
+        list[i].key_score = key_score;
+    }
+
+    if (want_1ply && n > 0) {
+        const int top_k = std::min(n, 6);
+        uint8_t top_idx[MAX_MOVES];
+        for (int i = 0; i < n; ++i) top_idx[i] = static_cast<uint8_t>(i);
+        for (int k = 0; k < top_k; ++k) {
+            int bi = k;
+            int bks = list[top_idx[k]].key_score;
+            for (int j = k + 1; j < n; ++j) {
+                const int ks = list[top_idx[j]].key_score;
+                if (ks < bks) {
+                    bks = ks;
+                    bi = j;
+                }
+            }
+            if (bi != k) std::swap(top_idx[k], top_idx[bi]);
+        }
+        int32_t best_opp_eval = SCORE_INF;
+        for (int k = 0; k < top_k; ++k) {
+            const int idx = static_cast<int>(top_idx[k]);
+            const uint64_t cP = list[idx].cP;
+            const uint64_t cO = list[idx].cO;
+            const int sq = list[idx].sq;
+            const uint64_t fl = (cP ^ O);
+            const int32_t dyn_beta = (best_opp_eval < SCORE_INF - 512)
+                ? std::max<int32_t>(sort_alpha + 1, std::min<int32_t>(sort_beta, best_opp_eval + 384))
+                : sort_beta;
+            const auto cst = (out_child_mo != nullptr)
+                ? out_child_mo[idx]
+                : eval::EndgameMoEval::step_from_inv_v3(inv_st3_local, sq, fl);
+            const int32_t opp_eval1 = shallow_mo_1ply_ab_v3(cP, cO, list[idx].opp_moves, empties - 1, mo_eval,
+                                                            cst, sort_alpha, dyn_beta, nodes);
+            if (opp_eval1 < best_opp_eval) best_opp_eval = opp_eval1;
+            const int new_eval_term = (static_cast<int>(opp_eval1) * eval_w) >> 7;
+            list[idx].key_score += (new_eval_term - eval_terms[idx]);
+            eval_terms[idx] = new_eval_term;
+        }
+        if (empties >= 21) {
             const int top2 = std::min(n, 6);
             for (int k = 0; k < top2; ++k) {
                 int bi = k;

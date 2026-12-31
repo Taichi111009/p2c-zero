@@ -1972,8 +1972,9 @@ int main() {
                             uint64_t bnodes = 0;
                             int bbest = -SCORE_INF;
                             uint8_t bsq = MOVE_NONE;
+                            typename Eval3::D1BatchOut bout{&bnodes, &bbest, &bsq};
                             const int bret = ev.eval_d1_nws_batch_v3_pure<false>(
-                                b.P, b.O, st_d1, ply + 1, SCORE_MAX, 0, tiers, 1, bnodes, bbest, bsq);
+                                b.P, b.O, st_d1, Eval3::pack_d1_batch_args(ply + 1, SCORE_MAX, 0, 1), tiers, &bout);
                             P2C_CHECK(bret == 0 && bbest == ref_best && bsq == ref_sq);
                         }
 #endif
@@ -2107,8 +2108,9 @@ int main() {
                         if (ref_sq != MOVE_NONE) {
                             uint64_t tiers[1] = {mv};
                             uint64_t bn = 0; int bb_sc = -SCORE_INF; uint8_t bb_sq = MOVE_NONE;
+                            typename Eval3::D1BatchOut bout{&bn, &bb_sc, &bb_sq};
                             const int br = ev.eval_d1_nws_batch_v3_pure<false>(
-                                b.P, b.O, st_d1, ply + 1, SCORE_MAX, 0, tiers, 1, bn, bb_sc, bb_sq);
+                                b.P, b.O, st_d1, Eval3::pack_d1_batch_args(ply + 1, SCORE_MAX, 0, 1), tiers, &bout);
                             P2C_CHECK(br == 0 && bb_sc == ref_best && bb_sq == ref_sq);
                         }
 #endif
@@ -2356,8 +2358,9 @@ int main() {
                         uint64_t b_nodes = 0;
                         int b_best = -SCORE_INF;
                         uint8_t b_sq = 64u;
+                        typename Eval3::D1BatchOut bout{&b_nodes, &b_best, &b_sq};
                         const int ret = ev.eval_d1_nws_batch_v3_pure<false, true>(
-                            b.P, b.O, pre, ply + 1, SCORE_INF, 4096, tiers, 1, b_nodes, b_best, b_sq);
+                            b.P, b.O, pre, Eval3::pack_d1_batch_args(ply + 1, SCORE_INF, 4096, 1), tiers, &bout);
                         if (ret != 2) {
                             P2C_CHECK(ret == 0 && b_best == best_ref);
                         }

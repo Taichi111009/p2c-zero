@@ -304,7 +304,7 @@ inline int popcount(uint64_t x) noexcept {
     return static_cast<int>(vaddv_u8(vcnt_u8(vcreate_u8(x))));
 }
 
-inline uint64_t rbit64(uint64_t x) noexcept {
+__attribute__((always_inline)) inline uint64_t rbit64(uint64_t x) noexcept {
 #if defined(__aarch64__)
     uint64_t r;
     __asm__("rbit %0, %1" : "=r"(r) : "r"(x));
@@ -764,7 +764,7 @@ inline uint64_t get_moves_and_potential(uint64_t P, uint64_t O, uint64_t& out_po
     return get_moves(P, O);
 }
 
-inline uint64_t rbit64(uint64_t x) noexcept {
+__attribute__((always_inline)) inline uint64_t rbit64(uint64_t x) noexcept {
 #if defined(__aarch64__)
     return neon::rbit64(x);
 #else
