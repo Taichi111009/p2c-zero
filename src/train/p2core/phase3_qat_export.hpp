@@ -53,6 +53,7 @@
         auto& built_fm16 = ctx.built_fm16;
         auto& built_ds = ctx.built_ds;
         auto& built_ds32 = ctx.built_ds32;
+        auto& built_ds_p10 = ctx.built_ds_p10;
         auto& has_built_fm = ctx.has_built_fm;
         auto& has_built_ds = ctx.has_built_ds;
         auto& has_built_nl = ctx.has_built_nl;
@@ -919,7 +920,9 @@
                 dst.qb_enabled = 0u;
                 for (int j = 0; j < kQuadBilinearDim; ++j) dst.qb_w[j] = 0.0f;
             }
-            if (built_ds32) {
+            if (built_ds_p10) {
+                qw->ds_p10_table.assign(1u, *built_ds_p10);
+            } else if (built_ds32) {
                 qw->ds_table32.assign(1u, *built_ds32);
             } else if (built_ds) {
                 qw->ds_table.assign(1u, *built_ds);

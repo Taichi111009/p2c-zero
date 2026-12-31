@@ -637,9 +637,10 @@ public:
         std::vector<EnsTarget4>     ens_cache;
         std::vector<double>         p1_st_mae;
 
-        std::unique_ptr<typename EvalT::FoldedFmTable>     built_fm16;
-        std::unique_ptr<typename EvalT::DualScreluTable>   built_ds;
-        std::unique_ptr<typename EvalT::DualScreluTable32> built_ds32;
+        std::unique_ptr<typename EvalT::FoldedFmTable>      built_fm16;
+        std::unique_ptr<typename EvalT::DualScreluTable>    built_ds;
+        std::unique_ptr<typename EvalT::DualScreluTable32>  built_ds32;
+        std::unique_ptr<typename EvalT::DualScreluP10Table> built_ds_p10;
         bool has_built_fm = false;
         bool has_built_ds = false;
         bool has_built_nl = false;
@@ -707,7 +708,8 @@ public:
         }
         bool ds_uses_exact_mob() const noexcept {
             return (built_ds && built_ds->use_exact_mob != 0u) ||
-                   (built_ds32 && built_ds32->use_exact_mob != 0u);
+                   (built_ds32 && built_ds32->use_exact_mob != 0u) ||
+                   (built_ds_p10 && built_ds_p10->use_exact_mob != 0u);
         }
         bool filter_and_weight_sample(uint64_t idx, const Sample32& s, double& target_d, double& wt,
                                       double* out_hard_target = nullptr) const noexcept {
@@ -792,9 +794,10 @@ public:
                                  uint8_t dp, uint8_t par_i, uint8_t pot_i, uint8_t est_i,
                                  uint8_t my_mob = 0u, uint8_t opp_mob = 0u) const noexcept {
             if constexpr (EvalT::kPatternVer >= 3) {
-                if (built_ds32) return EvalT::eval_dual_screlu_q3_from_eff(*built_ds32, st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
-                if (built_ds)   return EvalT::eval_dual_screlu_q3_from_eff(*built_ds,   st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
-                if (built_fm16) return EvalT::eval_folded_fm_q3_from_eff(*built_fm16, st_id, eff, dp, par_i, pot_i, est_i);
+                if (built_ds_p10) return EvalT::eval_ds32_p10_q3_from_eff(*built_ds_p10, st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
+                if (built_ds32)   return EvalT::eval_dual_screlu_q3_from_eff(*built_ds32, st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
+                if (built_ds)     return EvalT::eval_dual_screlu_q3_from_eff(*built_ds,   st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
+                if (built_fm16)   return EvalT::eval_folded_fm_q3_from_eff(*built_fm16, st_id, eff, dp, par_i, pot_i, est_i);
             } else {
                 (void)st_id; (void)eff; (void)dp; (void)par_i; (void)pot_i; (void)est_i; (void)my_mob; (void)opp_mob;
             }

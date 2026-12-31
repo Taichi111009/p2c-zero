@@ -196,20 +196,32 @@
                       + static_cast<int32_t>(tab.edge_stab_diff[stab_idx]);
             if (use_nl_head_) {
                 if (weights_->has_dual_screlu()) {
-                    auto run_ds = [&](const auto& ds) noexcept -> int32_t {
+                    if (weights_->has_dual_screlu_p10()) {
+                        const auto& ds = weights_->ds_p10_table[0];
                         uint8_t my_mob = 0u, opp_mob = 0u;
                         if (ds.use_exact_mob != 0u) {
                             const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
                             my_mob  = mob_idx(my_mv);
                             opp_mob = mob_idx(bb::get_moves(O, P));
                         }
-                        return eval_dual_screlu_q3_from_eff(
-                            ds, stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob,
-                            weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
-                    };
-                    total_q3 += weights_->has_dual_screlu32()
-                        ? run_ds(weights_->ds_table32[0])
-                        : run_ds(weights_->ds_table[0]);
+                        total_q3 += eval_ds32_p10_q3_from_eff(
+                            ds, stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                    } else {
+                        auto run_ds = [&](const auto& ds) noexcept -> int32_t {
+                            uint8_t my_mob = 0u, opp_mob = 0u;
+                            if (ds.use_exact_mob != 0u) {
+                                const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                                my_mob  = mob_idx(my_mv);
+                                opp_mob = mob_idx(bb::get_moves(O, P));
+                            }
+                            return eval_dual_screlu_q3_from_eff(
+                                ds, stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob,
+                                weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
+                        };
+                        total_q3 += weights_->has_dual_screlu32()
+                            ? run_ds(weights_->ds_table32[0])
+                            : run_ds(weights_->ds_table[0]);
+                    }
                 } else if (weights_->has_folded_fm8()) {
                     total_q3 += eval_folded_fm_q3_from_eff(
                         weights_->fm_table[0], stage_idx(ply), eff, disc_p, pmask, pot_idx, stab_idx,
@@ -348,20 +360,32 @@
                 }
                 out_lazy_hit = false;
                 if (use_ds) {
-                    auto run_ds = [&](const auto& ds) noexcept -> int32_t {
+                    if (weights_->has_dual_screlu_p10()) {
+                        const auto& ds = weights_->ds_p10_table[0];
                         uint8_t my_mob = 0u, opp_mob = 0u;
                         if (ds.use_exact_mob != 0u) {
                             const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
                             my_mob  = mob_idx(my_mv);
                             opp_mob = mob_idx(bb::get_moves(O, P));
                         }
-                        return eval_dual_screlu_q3_from_eff(
-                            ds, st_id, eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob,
-                            weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
-                    };
-                    total_q3 += weights_->has_dual_screlu32()
-                        ? run_ds(weights_->ds_table32[0])
-                        : run_ds(weights_->ds_table[0]);
+                        total_q3 += eval_ds32_p10_q3_from_eff(
+                            ds, st_id, eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob);
+                    } else {
+                        auto run_ds = [&](const auto& ds) noexcept -> int32_t {
+                            uint8_t my_mob = 0u, opp_mob = 0u;
+                            if (ds.use_exact_mob != 0u) {
+                                const uint64_t my_mv = (pre_my_moves != ~0ULL) ? pre_my_moves : bb::get_moves(P, O);
+                                my_mob  = mob_idx(my_mv);
+                                opp_mob = mob_idx(bb::get_moves(O, P));
+                            }
+                            return eval_dual_screlu_q3_from_eff(
+                                ds, st_id, eff, disc_p, pmask, pot_idx, stab_idx, my_mob, opp_mob,
+                                weights_->ds_pat_ext_ptr(), weights_->ds_l2_ptr());
+                        };
+                        total_q3 += weights_->has_dual_screlu32()
+                            ? run_ds(weights_->ds_table32[0])
+                            : run_ds(weights_->ds_table[0]);
+                    }
                 } else if (use_fm8) {
                     total_q3 += eval_folded_fm_q3_from_eff(
                         weights_->fm_table[0], st_id, eff, disc_p, pmask, pot_idx, stab_idx,
@@ -750,6 +774,8 @@
     const StageTable* active_stages_ptr_ = nullptr;
     const VarStageTable* active_var_stages_ptr_ = nullptr;
     const DualScreluTable32* ds32_pure_ptr_ = nullptr;
+    const DualScreluP10Table* ds32_p10_ptr_ = nullptr;
+    const P10CanonLuts* p10_luts_ptr_ = nullptr;
     uint64_t ds32_stage_mask_ = 0ULL;
     bool ds32_has_lin_mob_ = false;
     int  num_stages_  = kDefaultStages;

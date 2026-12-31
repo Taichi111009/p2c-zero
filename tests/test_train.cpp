@@ -3322,11 +3322,47 @@ int main() {
         }
         std::remove(mpa.c_str()); std::remove(mpb.c_str());
 
+        // Mode D: Phase E55-A DS32-P10 (--ds-p10 --ds-lin-mob-max 0.0) -> 1T==4T byte-exact & .p2z load match
+        const std::string mp10a = "/tmp/p2c_test_e55a_p10_1t.p2z";
+        const std::string mp10b = "/tmp/p2c_test_e55a_p10_4t.p2z";
+        std::remove(mp10a.c_str()); std::remove(mp10b.c_str());
+        tcfg.ds_lin_mob_max = 0.0f;
+        tcfg.ds_pairwise    = false;
+        tcfg.ds_p10         = true;
+        tcfg.num_threads    = 1;
+        const auto rp10_1 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, mp10a, tcfg);
+        tcfg.num_threads    = 4;
+        const auto rp10_4 = P2CoreV3Trainer(tcfg.seed).train_from_ring_v2(ring, mp10b, tcfg);
+        P2C_CHECK(rp10_1.saved && rp10_4.saved);
+        P2C_CHECK(read_bytes(mp10a) == read_bytes(mp10b));
+        P2C_CHECK(rp10_1.quant_rms_discs < 0.35);
+        P2C_CHECK(rp10_1.fm_own_val_mae > 0.0 && rp10_1.fm_own_val_mae < 1.5);
+        {
+            auto wp10 = std::make_shared<p2c::eval::P2CoreV3Eval::Weights>();
+            P2C_CHECK(wp10->load(mp10a));
+            P2C_CHECK(wp10->has_dual_screlu_p10() && !wp10->has_dual_screlu32());
+            const auto& ds = wp10->ds_p10_table[0];
+            P2C_CHECK(ds.enabled == 1u && ds.use_exact_mob == 1u);
+            for (int st = 0; st < 60; ++st) {
+                for (int m = 0; m < 32; ++m) {
+                    P2C_CHECK(ds.stages[st].lin_mymob[m] == 0 && ds.stages[st].lin_oppmob[m] == 0);
+                }
+                for (int d = 0; d < 65; ++d) {
+                    P2C_CHECK(ds.stages[st].lin_mob_diff[d] == 0);
+                }
+            }
+            p2c::eval::P2CoreV3Eval evp10(wp10, true, false);
+            Board b = Board::initial();
+            P2C_CHECK(evp10.evaluate_stateless(b.P, b.O, 10).score ==
+                      evp10.evaluate_scalar_ref(b.P, b.O, 10).score);
+        }
+        std::remove(mp10a.c_str()); std::remove(mp10b.c_str());
+
         ring.close();
         std::remove(rp.c_str()); std::remove(op.c_str());
         std::remove(m0a.c_str()); std::remove(m0b.c_str());
         std::remove(m4a.c_str()); std::remove(m4b.c_str());
-        std::printf("[PASS] Phase E53-B/C DS32 Exact Mobility (ds_lin_mob_max=0.0/0.40 & ds_pairwise=1, 1T==4T byte-exact)\n");
+        std::printf("[PASS] Phase E53-B/C & E55-A DS32/DS32-P10 Exact Mobility (1T==4T byte-exact)\n");
     }
 
     std::printf("All test_train CI checks PASSED!\n");

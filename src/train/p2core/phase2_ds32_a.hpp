@@ -4,7 +4,7 @@
     template <int kRank, typename DsRowsVec, typename DsMobVec>
     void export_dual_screlu_table(
         TrainCtx& ctx,
-        bool use_mob, bool use_lin_mob, bool use_pw,
+        bool use_mob, bool use_lin_mob, bool use_pw, bool use_p10,
         const std::array<std::vector<uint16_t>, EvalT::kFmNumTypes>& canon8_compact,
         const std::array<uint32_t, EvalT::kFmNumTypes>& c8_off,
         uint32_t row_surplus, uint32_t row_parity, uint32_t row_potmob, uint32_t row_estab,
@@ -17,80 +17,97 @@
         if (en_cnt <= 0) return;
         constexpr int kFmTypes = EvalT::kFmNumTypes;
         const int n_stages = ctx.n_stages;
+        auto q_v = [](float x) noexcept -> int8_t {
+            return static_cast<int8_t>(std::clamp<long>(
+                std::lround(static_cast<double>(x) * EvalT::kFmScaleV), -127L, 127L));
+        };
+        auto fill_common = [&](auto& ds) {
+            ds.enabled       = 1u;
+            ds.use_exact_mob = use_mob ? 1u : 0u;
+            ds.use_pairwise  = use_pw ? 1u : 0u;
+            for (int st = 0; st < n_stages; ++st) ds.stage_enabled[st] = st_en[static_cast<size_t>(st)];
+            for (int dp = 0; dp < kSurplusStates; ++dp) {
+                for (int f = 0; f < kRank; ++f) ds.v_surplus[dp][f] = q_v(ds_rows[row_surplus + static_cast<uint32_t>(dp)].w[f]);
+            }
+            for (int m = 0; m < kParityStates; ++m) {
+                for (int f = 0; f < kRank; ++f) ds.v_parity[m][f] = q_v(ds_rows[row_parity + static_cast<uint32_t>(kParityCanon[m])].w[f]);
+            }
+            for (int k = 0; k < kPotMobStates; ++k) {
+                for (int f = 0; f < kRank; ++f) ds.v_potmob[k][f] = q_v(ds_rows[row_potmob + static_cast<uint32_t>(k)].w[f]);
+            }
+            for (int k = 0; k < kEdgeStabStates; ++k) {
+                for (int f = 0; f < kRank; ++f) ds.v_estab[k][f] = q_v(ds_rows[row_estab + static_cast<uint32_t>(k)].w[f]);
+            }
+            if (use_mob) {
+                for (int m = 0; m < EvalT::kMobStates; ++m) {
+                    for (int f = 0; f < kRank; ++f) {
+                        ds.v_mymob[m][f]  = q_v(ds_rows[row_mymob  + static_cast<uint32_t>(m)].w[f]);
+                        ds.v_oppmob[m][f] = q_v(ds_rows[row_oppmob + static_cast<uint32_t>(m)].w[f]);
+                    }
+                }
+            }
+            for (int st = 0; st < n_stages; ++st) {
+                auto& sd = ds.stages[st];
+                for (int f = 0; f < kRank; ++f) {
+                    sd.w_pos[f] = static_cast<int16_t>(std::clamp<long>(
+                        std::lround(static_cast<double>(ds_rows[row_wpos + static_cast<uint32_t>(st)].w[f]) * EvalT::kFmScaleAlpha),
+                        -4096L, 4096L));
+                    sd.w_neg[f] = static_cast<int16_t>(std::clamp<long>(
+                        std::lround(static_cast<double>(ds_rows[row_wneg + static_cast<uint32_t>(st)].w[f]) * EvalT::kFmScaleAlpha),
+                        -4096L, 4096L));
+                    sd.bias[f]  = static_cast<int16_t>(std::clamp<long>(
+                        std::lround(static_cast<double>(ds_rows[row_bias + static_cast<uint32_t>(st)].w[f]) * EvalT::kFmScaleV),
+                        -1024L, 1024L));
+                }
+                if (use_pw) {
+                    for (int j = 0; j < kRank / 2; ++j) {
+                        sd.w_pair[j] = static_cast<int16_t>(std::clamp<long>(
+                            std::lround(static_cast<double>(ds_rows[row_wpair + static_cast<uint32_t>(st)].w[j]) * EvalT::kFmScaleAlpha),
+                            -4096L, 4096L));
+                    }
+                }
+                if (use_lin_mob) {
+                    const auto& ms = ds_lin_mob[static_cast<size_t>(st)];
+                    auto q_mob = [](float x) noexcept -> int16_t {
+                        return static_cast<int16_t>(std::clamp<long>(
+                            std::lround(static_cast<double>(x) * EvalT::kWeightScaleQ3),
+                            -32767L, 32767L));
+                    };
+                    for (int m = 0; m < EvalT::kMobStates; ++m) {
+                        sd.lin_mymob[m]  = q_mob(ms.w[m]);
+                        sd.lin_oppmob[m] = q_mob(ms.w[32 + m]);
+                    }
+                    for (int d = 0; d < EvalT::kMobDiffStates; ++d) {
+                        sd.lin_mob_diff[d] = q_mob(ms.w[64 + d]);
+                    }
+                }
+            }
+        };
+        if constexpr (EvalT::kPatternVer == 3 && kRank == 32) {
+            if (use_p10) {
+                auto ds_ptr = std::make_unique<typename EvalT::DualScreluP10Table>();
+                auto& ds = *ds_ptr;
+                fill_common(ds);
+                for (uint32_t r = 0u; r < static_cast<uint32_t>(EvalT::kP10TotalPatStates); ++r) {
+                    for (int f = 0; f < 32; ++f) ds.v_pat[r][f] = q_v(ds_rows[r].w[f]);
+                }
+                EvalT::symmetrize_dual_screlu_p10(ds);
+                ctx.built_ds_p10 = std::move(ds_ptr);
+                ctx.has_built_ds = true;
+                return;
+            }
+        }
+        (void)use_p10;
         using DsTableT = std::conditional_t<kRank == 32,
                                             typename EvalT::DualScreluTable32,
                                             typename EvalT::DualScreluTable>;
         auto ds_ptr = std::make_unique<DsTableT>();
         auto& ds = *ds_ptr;
-        ds.enabled       = 1u;
-        ds.use_exact_mob = use_mob ? 1u : 0u;
-        ds.use_pairwise  = use_pw ? 1u : 0u;
-        for (int st = 0; st < n_stages; ++st) ds.stage_enabled[st] = st_en[static_cast<size_t>(st)];
-
-        auto q_v = [](float x) noexcept -> int8_t {
-            return static_cast<int8_t>(std::clamp<long>(
-                std::lround(static_cast<double>(x) * EvalT::kFmScaleV), -127L, 127L));
-        };
+        fill_common(ds);
         for (int ft = 0; ft < kFmTypes; ++ft) {
             for (int s = 0; s < EvalT::kFmStatesPerType; ++s) {
                 const uint32_t r = c8_off[static_cast<size_t>(ft)] + canon8_compact[static_cast<size_t>(ft)][static_cast<size_t>(s)];
                 for (int f = 0; f < kRank; ++f) ds.v_pat[ft][s][f] = q_v(ds_rows[r].w[f]);
-            }
-        }
-        for (int dp = 0; dp < kSurplusStates; ++dp) {
-            for (int f = 0; f < kRank; ++f) ds.v_surplus[dp][f] = q_v(ds_rows[row_surplus + static_cast<uint32_t>(dp)].w[f]);
-        }
-        for (int m = 0; m < kParityStates; ++m) {
-            for (int f = 0; f < kRank; ++f) ds.v_parity[m][f] = q_v(ds_rows[row_parity + static_cast<uint32_t>(kParityCanon[m])].w[f]);
-        }
-        for (int k = 0; k < kPotMobStates; ++k) {
-            for (int f = 0; f < kRank; ++f) ds.v_potmob[k][f] = q_v(ds_rows[row_potmob + static_cast<uint32_t>(k)].w[f]);
-        }
-        for (int k = 0; k < kEdgeStabStates; ++k) {
-            for (int f = 0; f < kRank; ++f) ds.v_estab[k][f] = q_v(ds_rows[row_estab + static_cast<uint32_t>(k)].w[f]);
-        }
-        if (use_mob) {
-            for (int m = 0; m < EvalT::kMobStates; ++m) {
-                for (int f = 0; f < kRank; ++f) {
-                    ds.v_mymob[m][f]  = q_v(ds_rows[row_mymob  + static_cast<uint32_t>(m)].w[f]);
-                    ds.v_oppmob[m][f] = q_v(ds_rows[row_oppmob + static_cast<uint32_t>(m)].w[f]);
-                }
-            }
-        }
-        for (int st = 0; st < n_stages; ++st) {
-            auto& sd = ds.stages[st];
-            for (int f = 0; f < kRank; ++f) {
-                sd.w_pos[f] = static_cast<int16_t>(std::clamp<long>(
-                    std::lround(static_cast<double>(ds_rows[row_wpos + static_cast<uint32_t>(st)].w[f]) * EvalT::kFmScaleAlpha),
-                    -4096L, 4096L));
-                sd.w_neg[f] = static_cast<int16_t>(std::clamp<long>(
-                    std::lround(static_cast<double>(ds_rows[row_wneg + static_cast<uint32_t>(st)].w[f]) * EvalT::kFmScaleAlpha),
-                    -4096L, 4096L));
-                sd.bias[f]  = static_cast<int16_t>(std::clamp<long>(
-                    std::lround(static_cast<double>(ds_rows[row_bias + static_cast<uint32_t>(st)].w[f]) * EvalT::kFmScaleV),
-                    -1024L, 1024L));
-            }
-            if (use_pw) {
-                for (int j = 0; j < kRank / 2; ++j) {
-                    sd.w_pair[j] = static_cast<int16_t>(std::clamp<long>(
-                        std::lround(static_cast<double>(ds_rows[row_wpair + static_cast<uint32_t>(st)].w[j]) * EvalT::kFmScaleAlpha),
-                        -4096L, 4096L));
-                }
-            }
-            if (use_lin_mob) {
-                const auto& ms = ds_lin_mob[static_cast<size_t>(st)];
-                auto q_mob = [](float x) noexcept -> int16_t {
-                    return static_cast<int16_t>(std::clamp<long>(
-                        std::lround(static_cast<double>(x) * EvalT::kWeightScaleQ3),
-                        -32767L, 32767L));
-                };
-                for (int m = 0; m < EvalT::kMobStates; ++m) {
-                    sd.lin_mymob[m]  = q_mob(ms.w[m]);
-                    sd.lin_oppmob[m] = q_mob(ms.w[32 + m]);
-                }
-                for (int d = 0; d < EvalT::kMobDiffStates; ++d) {
-                    sd.lin_mob_diff[d] = q_mob(ms.w[64 + d]);
-                }
             }
         }
         EvalT::symmetrize_dual_screlu(ds);
@@ -163,28 +180,33 @@
                 const float mob_lim    = std::clamp(cfg.ds_lin_mob_max, 0.0f, 31.5f);
                 const bool use_lin_mob = use_mob && (mob_lim > 0.0f);
                 const bool use_pw      = cfg.ds_pairwise;
-                const bool use_pat8    = (EvalT::kPatternVer == 3 && kRank == 32 && cfg.ds_pat8);
-                const bool use_l2      = (kRank == 32 && cfg.ds_l2);
-                const int  n_pat_rows  = use_pat8 ? 28 : 16;
+                const bool use_p10     = (EvalT::kPatternVer == 3 && kRank == 32 && cfg.ds_p10);
+                const bool use_pat8    = (!use_p10 && EvalT::kPatternVer == 3 && kRank == 32 && cfg.ds_pat8);
+                const bool use_l2      = (!use_p10 && kRank == 32 && cfg.ds_l2);
+                const int  n_pat_rows  = use_p10 ? EvalT::kP10NumInsts : (use_pat8 ? 28 : 16);
                 const int  n_frows     = n_pat_rows + 4 + (use_mob ? 2 : 0);
 
                 const auto& canon8_raw = EvalT::fm_canon8_tables();
                 std::array<std::vector<uint16_t>, kFmTypes> canon8_compact;
                 std::array<uint32_t, kFmTypes> c8_off{};
                 uint32_t total_pat_canon = 0u;
-                for (int ft = 0; ft < kFmTypes; ++ft) {
-                    canon8_compact[static_cast<size_t>(ft)].assign(
-                        static_cast<size_t>(EvalT::kFmStatesPerType), 0u);
-                    std::vector<int32_t> remap(static_cast<size_t>(EvalT::kFmStatesPerType), -1);
-                    uint32_t cnt_c = 0u;
-                    for (int s = 0; s < EvalT::kFmStatesPerType; ++s) {
-                        const uint16_t c = canon8_raw[static_cast<size_t>(ft)][static_cast<size_t>(s)];
-                        if (remap[c] < 0) remap[c] = static_cast<int32_t>(cnt_c++);
-                        canon8_compact[static_cast<size_t>(ft)][static_cast<size_t>(s)] =
-                            static_cast<uint16_t>(remap[c]);
+                if (use_p10) {
+                    total_pat_canon = static_cast<uint32_t>(EvalT::kP10TotalPatStates);
+                } else {
+                    for (int ft = 0; ft < kFmTypes; ++ft) {
+                        canon8_compact[static_cast<size_t>(ft)].assign(
+                            static_cast<size_t>(EvalT::kFmStatesPerType), 0u);
+                        std::vector<int32_t> remap(static_cast<size_t>(EvalT::kFmStatesPerType), -1);
+                        uint32_t cnt_c = 0u;
+                        for (int s = 0; s < EvalT::kFmStatesPerType; ++s) {
+                            const uint16_t c = canon8_raw[static_cast<size_t>(ft)][static_cast<size_t>(s)];
+                            if (remap[c] < 0) remap[c] = static_cast<int32_t>(cnt_c++);
+                            canon8_compact[static_cast<size_t>(ft)][static_cast<size_t>(s)] =
+                                static_cast<uint16_t>(remap[c]);
+                        }
+                        c8_off[static_cast<size_t>(ft)] = total_pat_canon;
+                        total_pat_canon += cnt_c;
                     }
-                    c8_off[static_cast<size_t>(ft)] = total_pat_canon;
-                    total_pat_canon += cnt_c;
                 }
                 constexpr int kExtTypes = EvalT::kDsExtNumTypes;
                 std::array<std::vector<uint16_t>, kExtTypes> ext_compact;
@@ -233,7 +255,10 @@
                         z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
                         return z ^ (z >> 31);
                     };
-                    const double init_std = (kRank == 32) ? (use_pat8 ? (0.05 / std::sqrt(3.2)) : (0.05 / std::sqrt(2.0))) : 0.05;
+                    const double init_std = (kRank == 32)
+                        ? (use_p10 ? (0.05 / std::sqrt(4.5))
+                                   : (use_pat8 ? (0.05 / std::sqrt(3.2)) : (0.05 / std::sqrt(2.0))))
+                        : 0.05;
                     auto rand_n05 = [&]() noexcept -> float {
                         const double u1 = std::max(1e-12, (static_cast<double>(next_u64() >> 11) + 0.5) * (1.0 / 9007199254740992.0));
                         const double u2 = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
@@ -382,20 +407,41 @@
                 auto extract_ds_rows = [&](const uint16_t eff[kNumPatterns],
                                            uint8_t dp, uint8_t par_i, uint8_t pot_i, uint8_t est_i,
                                            uint8_t my_mob, uint8_t opp_mob,
-                                           uint32_t out_rows[34]) noexcept {
-                    constexpr auto kP = EvalT::kFmPatIdx;
+                                           uint32_t out_rows[44]) noexcept {
                     int k = 0;
-                    for (int i = 0;  i < 4;  ++i) out_rows[k++] = c8_off[0] + canon8_compact[0][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
-                    for (int i = 4;  i < 8;  ++i) out_rows[k++] = c8_off[1] + canon8_compact[1][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
-                    for (int i = 8;  i < 12; ++i) out_rows[k++] = c8_off[2] + canon8_compact[2][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
-                    for (int i = 12; i < 14; ++i) out_rows[k++] = c8_off[3] + canon8_compact[3][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
-                    for (int i = 14; i < 16; ++i) out_rows[k++] = c8_off[4] + canon8_compact[4][eff[kP[static_cast<size_t>(i)]]];
                     if constexpr (EvalT::kPatternVer == 3 && kRank == 32) {
-                        if (use_pat8) {
-                            for (int p = 36; p < 40; ++p) out_rows[k++] = ext_off[0] + ext_compact[0][EvalT::fm_idx_lr5(eff[p])];
-                            for (int p = 40; p < 44; ++p) out_rows[k++] = ext_off[1] + ext_compact[1][EvalT::fm_idx_lr5(eff[p])];
-                            for (int p = 52; p < 56; ++p) out_rows[k++] = ext_off[2] + ext_compact[2][eff[p]];
+                        if (use_p10) {
+                            const auto& pluts = EvalT::p10_canon_luts();
+                            for (int p = 0;  p < 4;  ++p) out_rows[k++] = EvalT::kP10TypeOff[0] + pluts.lr[EvalT::fast_mod_6561(eff[p])];
+                            for (int p = 8;  p < 12; ++p) out_rows[k++] = EvalT::kP10TypeOff[1] + pluts.t2[EvalT::fast_mod_6561(eff[p])];
+                            for (int p = 12; p < 16; ++p) out_rows[k++] = EvalT::kP10TypeOff[2] + pluts.t3[EvalT::fast_mod_6561(eff[p])];
+                            for (int p = 32; p < 36; ++p) out_rows[k++] = EvalT::kP10TypeOff[3] + pluts.lr[EvalT::fast_mod_6561(eff[p])];
+                            for (int p = 36; p < 40; ++p) out_rows[k++] = EvalT::kP10TypeOff[4] + pluts.lr[EvalT::fast_mod_6561(eff[p])];
+                            for (int p = 40; p < 44; ++p) out_rows[k++] = EvalT::kP10TypeOff[5] + pluts.lr[EvalT::fast_mod_6561(eff[p])];
+                            for (int p = 44; p < 46; ++p) out_rows[k++] = EvalT::kP10TypeOff[6] + pluts.lr[EvalT::fast_mod_6561(eff[p])];
+                            for (int p = 46; p < 48; ++p) out_rows[k++] = EvalT::kP10TypeOff[7] + pluts.t11[eff[p]];
+                            for (int p = 48; p < 52; ++p) out_rows[k++] = EvalT::kP10TypeOff[8] + pluts.t12[EvalT::fast_mod_2187(eff[p])];
+                            for (int p = 52; p < 56; ++p) out_rows[k++] = EvalT::kP10TypeOff[9] + pluts.t13[eff[p]];
+                        } else {
+                            constexpr auto kP = EvalT::kFmPatIdx;
+                            for (int i = 0;  i < 4;  ++i) out_rows[k++] = c8_off[0] + canon8_compact[0][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
+                            for (int i = 4;  i < 8;  ++i) out_rows[k++] = c8_off[1] + canon8_compact[1][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
+                            for (int i = 8;  i < 12; ++i) out_rows[k++] = c8_off[2] + canon8_compact[2][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
+                            for (int i = 12; i < 14; ++i) out_rows[k++] = c8_off[3] + canon8_compact[3][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
+                            for (int i = 14; i < 16; ++i) out_rows[k++] = c8_off[4] + canon8_compact[4][eff[kP[static_cast<size_t>(i)]]];
+                            if (use_pat8) {
+                                for (int p = 36; p < 40; ++p) out_rows[k++] = ext_off[0] + ext_compact[0][EvalT::fm_idx_lr5(eff[p])];
+                                for (int p = 40; p < 44; ++p) out_rows[k++] = ext_off[1] + ext_compact[1][EvalT::fm_idx_lr5(eff[p])];
+                                for (int p = 52; p < 56; ++p) out_rows[k++] = ext_off[2] + ext_compact[2][eff[p]];
+                            }
                         }
+                    } else {
+                        constexpr auto kP = EvalT::kFmPatIdx;
+                        for (int i = 0;  i < 4;  ++i) out_rows[k++] = c8_off[0] + canon8_compact[0][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
+                        for (int i = 4;  i < 8;  ++i) out_rows[k++] = c8_off[1] + canon8_compact[1][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
+                        for (int i = 8;  i < 12; ++i) out_rows[k++] = c8_off[2] + canon8_compact[2][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
+                        for (int i = 12; i < 14; ++i) out_rows[k++] = c8_off[3] + canon8_compact[3][EvalT::fast_mod_6561(eff[kP[static_cast<size_t>(i)]])];
+                        for (int i = 14; i < 16; ++i) out_rows[k++] = c8_off[4] + canon8_compact[4][eff[kP[static_cast<size_t>(i)]]];
                     }
                     out_rows[k++] = row_surplus + static_cast<uint32_t>(dp);
                     out_rows[k++] = row_parity  + static_cast<uint32_t>(par_i);
@@ -701,7 +747,7 @@
                     }
                 };
 
-                auto forward_ds_only = [&](int st_id, const uint32_t frows[34],
+                auto forward_ds_only = [&](int st_id, const uint32_t frows[44],
                                            uint8_t my_mob, uint8_t opp_mob,
                                            float S[kRank], float s_clamped[kRank]) noexcept -> float {
                     const uint32_t r_wp = row_wpos + static_cast<uint32_t>(st_id);
@@ -760,7 +806,7 @@
                     return out;
                 };
 
-                auto push_ds_backward = [&](std::vector<DsRowGrad>& dg_out, int st_id, const uint32_t frows[34],
+                auto push_ds_backward = [&](std::vector<DsRowGrad>& dg_out, int st_id, const uint32_t frows[44],
                                             const float S[kRank], float g_val, const float* aux_S_ptr,
                                             float s_clamped[kRank],
                                             const float (*own_gv)[kRank] = nullptr,
@@ -826,14 +872,20 @@
                     dg_out.push_back(gwp);
                     dg_out.push_back(gwn);
                     dg_out.push_back(gb);
+                    const size_t base_dg = dg_out.size();
                     for (int j = 0; j < n_frows; ++j) {
                         DsRowGrad gv{};
                         gv.row = frows[j];
                         for (int f = 0; f < kRank; ++f) gv.g[f] = g_S[f];
-                        if (own_gv != nullptr && j < 16) {
-                            for (int f = 0; f < kRank; ++f) gv.g[f] += own_gv[j][f];
-                        }
                         dg_out.push_back(gv);
+                    }
+                    if (own_gv != nullptr) {
+                        for (int m = 0; m < 16; ++m) {
+                            const int j = use_p10 ? EvalT::kP10OwnFrowIdx[static_cast<size_t>(m)] : m;
+                            for (int f = 0; f < kRank; ++f) {
+                                dg_out[base_dg + static_cast<size_t>(j)].g[f] += own_gv[m][f];
+                            }
+                        }
                     }
                 };
 
@@ -862,7 +914,7 @@
                             const size_t s1 = b0 + (bn * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
                             uint16_t eff[kNumPatterns];
                             float g_grp[kNumGroups];
-                            uint32_t frows[34];
+                            uint32_t frows[44];
                             for (size_t i = s0; i < s1; ++i) {
                                 const uint64_t gidx = ds_order[i];
                                 const Sample32& s = at_merged(gidx);
@@ -931,7 +983,10 @@
                                     const Ownership16 own = ownership_at_merged(gidx);
                                     if (own.valid()) {
                                         const float* v_inst[16];
-                                        for (int k = 0; k < 16; ++k) v_inst[k] = ds_rows[frows[k]].w;
+                                        for (int k = 0; k < 16; ++k) {
+                                            const int fj = use_p10 ? EvalT::kP10OwnFrowIdx[static_cast<size_t>(k)] : k;
+                                            v_inst[k] = ds_rows[frows[fj]].w;
+                                        }
                                         float own_S[kRank], own_Q[kRank];
                                         (void)detail::eval_fm_ownership_aux_loss_grad<kRank>(
                                             s_clamped, q_zero, v_inst, own, wt * cfg.fm_own_weight, own_ltbl,
@@ -963,7 +1018,7 @@
                 }
 
             run_phase2_ds_joint_impl<kRank>(
-                ctx, use_mob, use_lin_mob, use_pw, use_l2, use_hl, use_own,
+                ctx, use_mob, use_lin_mob, use_pw, use_p10, use_l2, use_hl, use_own,
                 canon8_compact, c8_off,
                 row_surplus, row_parity, row_potmob, row_estab,
                 row_mymob, row_oppmob, row_wpos, row_wneg, row_bias, row_wpair,

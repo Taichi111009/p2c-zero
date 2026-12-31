@@ -7,6 +7,7 @@
         HugePageBuffer<FoldedFmTable> fm_table;
         HugePageBuffer<DualScreluTable> ds_table;
         HugePageBuffer<DualScreluTable32> ds_table32;
+        HugePageBuffer<DualScreluP10Table> ds_p10_table;
         struct CopyableAtomicU8 {
             std::atomic<uint8_t> val{0u};
             CopyableAtomicU8() noexcept = default;
@@ -43,8 +44,10 @@
             } else {
                 std::lock_guard<std::mutex> lk(rt_v3_mutex());
                 if (rt_v3_cache_) return rt_v3_cache_;
-                if (!has_dual_screlu32() || ds_pat_ext_ptr() != nullptr ||
-                    ds_l2_ptr() != nullptr) {
+                const bool is_p10 = has_dual_screlu_p10();
+                const bool is_ds32 = !is_p10 && has_dual_screlu32() &&
+                                     ds_pat_ext_ptr() == nullptr && ds_l2_ptr() == nullptr;
+                if (!is_p10 && !is_ds32) {
                     return nullptr;
                 }
                 const PatternTables& orig_tbl = kTables;
@@ -58,6 +61,7 @@
                 // Build per-type D4-symmetric center-first digit permutation: perm[tid][new_d] = orig_i
                 uint8_t perm[kNumTypes][10]{};
                 uint8_t pi8[5][8]{};
+                uint8_t p10_pi[kP10NumTypes][8]{};
                 for (int tid = 0; tid < kNumTypes; ++tid) {
                     const auto& ps = orig_tbl.pats[static_cast<size_t>([&]() {
                         for (int p = 0; p < kNumPatterns; ++p)
@@ -73,7 +77,27 @@
                             return ha < hb;
                         });
                     };
-                    if (tid == 0 || tid == 3) {
+                    if (is_p10) {
+                        if (tid == 0 || tid == 2 || tid == 3 || tid == 7 ||
+                            tid == 8 || tid == 9 || tid == 10) {
+                            // Extra 2 cells at low digits {0,1}; 8 P10 cells at high digits {2..9} -> exact /9
+                            sort_range(perm[tid], 8, 2);
+                            sort_range(perm[tid] + 2, 0, 8);
+                        } else if (tid == 12) {
+                            // Extra 2 cells {7,8} at low digits {0,1}; 7 P10 cells {0..6} at high digits {2..8} -> exact /9
+                            sort_range(perm[tid], 7, 2);
+                            sort_range(perm[tid] + 2, 0, 7);
+                        } else {
+                            sort_range(perm[tid], 0, k);
+                        }
+                        for (int pt = 0; pt < kP10NumTypes; ++pt) {
+                            if (kP10SrcType[static_cast<size_t>(pt)] == tid) {
+                                const int nk = kP10NumCells[static_cast<size_t>(pt)];
+                                const int base_d = (tid == 11 || tid == 13) ? 0 : 2;
+                                for (int j = 0; j < nk; ++j) p10_pi[pt][j] = perm[tid][base_d + j];
+                            }
+                        }
+                    } else if (tid == 0 || tid == 3) {
                         // Extra 2 cells at low digits {0,1}; 8 ds32 cells at high digits {2..9} -> exact /9 via *58255>>19
                         sort_range(perm[tid], 8, 2);
                         sort_range(perm[tid] + 2, 0, 8);
@@ -169,17 +193,46 @@
                     }
                 }
 
-                // Permute DualScreluTable32 v_pat[0..4]
-                rt->ds32.assign(1u, DualScreluTable32{});
-                std::memcpy(&rt->ds32[0], &ds_table32[0], sizeof(DualScreluTable32));
-                for (int ft = 0; ft < kFmNumTypes; ++ft) {
-                    uint8_t d[8]{};
-                    for (uint32_t s = 0; s < static_cast<uint32_t>(kFmStatesPerType); ++s) {
-                        uint32_t tmp = s;
-                        for (int i = 0; i < 8; ++i) { d[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
-                        uint32_t ns = 0u;
-                        for (int j = 0; j < 8; ++j) ns += static_cast<uint32_t>(d[pi8[ft][j]]) * pow3_arr[j];
-                        std::memcpy(rt->ds32[0].v_pat[ft][ns], ds_table32[0].v_pat[ft][s], 32u);
+                if (is_p10) {
+                    // Build CenterFirst P10CanonLuts (no duplicate copy of 969 KiB DualScreluP10Table!)
+                    const auto& orig_luts = p10_canon_luts();
+                    rt->p10_luts = std::make_unique<P10CanonLuts>();
+                    auto remap_lut = [&](const uint16_t* src, uint16_t* dst, const uint8_t* pi, int nk) {
+                        const uint32_t sc = pow3_arr[nk];
+                        uint8_t d[8]{};
+                        for (uint32_t s = 0; s < sc; ++s) {
+                            uint32_t tmp = s;
+                            for (int i = 0; i < nk; ++i) { d[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
+                            uint32_t ns = 0u;
+                            for (int j = 0; j < nk; ++j) ns += static_cast<uint32_t>(d[pi[j]]) * pow3_arr[j];
+                            dst[ns] = src[s];
+                        }
+                    };
+                    // Verify T0/T7/T8/T9/T10 share identical CenterFirst digit permutation for shared lr[] LUT
+                    for (int pt : {3, 4, 5, 6}) {
+                        for (int j = 0; j < 8; ++j) {
+                            if (p10_pi[pt][j] != p10_pi[0][j]) std::abort();
+                        }
+                    }
+                    remap_lut(orig_luts.lr.data(),  rt->p10_luts->lr.data(),  p10_pi[0], 8);
+                    remap_lut(orig_luts.t2.data(),  rt->p10_luts->t2.data(),  p10_pi[1], 8);
+                    remap_lut(orig_luts.t3.data(),  rt->p10_luts->t3.data(),  p10_pi[2], 8);
+                    remap_lut(orig_luts.t11.data(), rt->p10_luts->t11.data(), p10_pi[7], 8);
+                    remap_lut(orig_luts.t12.data(), rt->p10_luts->t12.data(), p10_pi[8], 7);
+                    remap_lut(orig_luts.t13.data(), rt->p10_luts->t13.data(), p10_pi[9], 8);
+                } else {
+                    // Permute DualScreluTable32 v_pat[0..4]
+                    rt->ds32.assign(1u, DualScreluTable32{});
+                    std::memcpy(&rt->ds32[0], &ds_table32[0], sizeof(DualScreluTable32));
+                    for (int ft = 0; ft < kFmNumTypes; ++ft) {
+                        uint8_t d[8]{};
+                        for (uint32_t s = 0; s < static_cast<uint32_t>(kFmStatesPerType); ++s) {
+                            uint32_t tmp = s;
+                            for (int i = 0; i < 8; ++i) { d[i] = static_cast<uint8_t>(tmp % 3u); tmp /= 3u; }
+                            uint32_t ns = 0u;
+                            for (int j = 0; j < 8; ++j) ns += static_cast<uint32_t>(d[pi8[ft][j]]) * pow3_arr[j];
+                            std::memcpy(rt->ds32[0].v_pat[ft][ns], ds_table32[0].v_pat[ft][s], 32u);
+                        }
                     }
                 }
                 rt_v3_cache_ = rt;
@@ -214,8 +267,12 @@
             return PatternVer >= 3 && !ds_table32.empty() && ds_table32[0].enabled != 0u;
         }
 
+        bool has_dual_screlu_p10() const noexcept {
+            return PatternVer == 3 && !ds_p10_table.empty() && ds_p10_table[0].enabled != 0u;
+        }
+
         bool has_dual_screlu() const noexcept {
-            return has_dual_screlu16() || has_dual_screlu32();
+            return has_dual_screlu16() || has_dual_screlu32() || has_dual_screlu_p10();
         }
 
         bool has_dual_screlu_l2() const noexcept { return false; }
@@ -257,7 +314,8 @@
                      + var_stages.size() * sizeof(VarStageTable)
                      + fm_table.size() * sizeof(FoldedFmTable)
                      + ds_table.size() * sizeof(DualScreluTable)
-                     + ds_table32.size() * sizeof(DualScreluTable32);
+                     + ds_table32.size() * sizeof(DualScreluTable32)
+                     + ds_p10_table.size() * sizeof(DualScreluP10Table);
             } else {
                 return stages.size() * sizeof(StageTable);
             }
@@ -415,6 +473,9 @@
                 if (!ds_table32.empty()) {
                     symmetrize_dual_screlu(ds_table32[0]);
                 }
+                if (!ds_p10_table.empty()) {
+                    symmetrize_dual_screlu_p10(ds_p10_table[0]);
+                }
                 if constexpr (PatternVer == 3) {
                     canon_pending_.val.store(1u, std::memory_order_release);
                     invalidate_runtime_v3();
@@ -435,17 +496,21 @@
                 payload += var_bytes;
                 csum = p2core_fnv1a64_update(csum, var_stages.data(), static_cast<size_t>(var_bytes));
             }
-            const bool save_ds32    = has_dual_screlu32();
+            const bool save_ds_p10  = has_dual_screlu_p10();
+            const bool save_ds32    = !save_ds_p10 && has_dual_screlu32();
             const bool save_ds_pat8 = save_ds32 && has_dual_screlu_pat8();
             const bool save_ds_l2   = save_ds32 && has_dual_screlu_l2();
-            const bool save_ds16    = !save_ds32 && has_dual_screlu16();
-            const bool save_ds      = save_ds32 || save_ds16;
+            const bool save_ds16    = !save_ds_p10 && !save_ds32 && has_dual_screlu16();
+            const bool save_ds      = save_ds_p10 || save_ds32 || save_ds16;
             const bool save_fm16    = !save_ds && has_folded_fm16();
             const bool save_fm8     = !save_ds && !save_fm16 && has_folded_fm8();
             const bool save_fm16_v2 = save_fm16 && has_folded_fm16_v2();
             const bool save_fm8_v2  = save_fm8 && has_folded_fm8_v2();
             if constexpr (PatternVer >= 3) {
-                if (save_ds32) {
+                if (save_ds_p10) {
+                    payload += sizeof(DualScreluP10Table);
+                    csum = p2core_fnv1a64_update(csum, ds_p10_table.data(), sizeof(DualScreluP10Table));
+                } else if (save_ds32) {
                     payload += sizeof(DualScreluTable32);
                     csum = p2core_fnv1a64_update(csum, ds_table32.data(), sizeof(DualScreluTable32));
                 } else if (save_ds16) {
@@ -467,7 +532,9 @@
             hdr.checksum_fnv1a64 = csum;
             if constexpr (PatternVer >= 3) {
                 hdr.reserved[0] |= kV3FlagStageShifts;
-                if (save_ds32) {
+                if (save_ds_p10) {
+                    hdr.reserved[1] |= kV3Flag1DualScreluP10;
+                } else if (save_ds32) {
                     hdr.reserved[0] |= kV3FlagDualScrelu32;
                     if (save_ds_pat8) hdr.reserved[0] |= kV3FlagDualScreluPat8;
                     if (save_ds_l2)   hdr.reserved[0] |= kV3FlagDualScreluL2;
@@ -490,7 +557,9 @@
                 ok = ok && (std::fwrite(var_stages.data(), sizeof(VarStageTable), static_cast<size_t>(n_stages), fp.get()) == static_cast<size_t>(n_stages));
             }
             if constexpr (PatternVer >= 3) {
-                if (save_ds32) {
+                if (save_ds_p10) {
+                    ok = ok && (std::fwrite(ds_p10_table.data(), sizeof(DualScreluP10Table), 1, fp.get()) == 1);
+                } else if (save_ds32) {
                     ok = ok && (std::fwrite(ds_table32.data(), sizeof(DualScreluTable32), 1, fp.get()) == 1);
                 } else if (save_ds16) {
                     ok = ok && (std::fwrite(ds_table.data(), sizeof(DualScreluTable), 1, fp.get()) == 1);
@@ -529,7 +598,11 @@
             const bool has_ds32    = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScrelu32) != 0u);
             const bool has_ds_l2   = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScreluL2) != 0u);
             const bool has_ds_pat8 = (PatternVer >= 3) && ((hdr.reserved[0] & kV3FlagDualScreluPat8) != 0u);
+            const bool has_ds_p10  = (PatternVer == 3) && ((hdr.reserved[1] & kV3Flag1DualScreluP10) != 0u);
+            if ((hdr.reserved[1] & ~kV3Flag1DualScreluP10) != 0u) return false;
+            if (PatternVer != 3 && (hdr.reserved[1] != 0u)) return false;
             if (has_fm8 || has_fm_v2 || has_ds_l2 || has_ds_pat8) return false;
+            if (has_ds_p10 && (has_ds || has_ds32 || has_fm16)) return false;
             if ((has_ds && has_ds32) || ((has_ds || has_ds32) && has_fm16)) return false;
             const uint64_t stages_bytes = static_cast<uint64_t>(hdr.num_stages) * sizeof(StageTable);
             uint64_t expected_payload = stages_bytes;
@@ -537,7 +610,9 @@
                 expected_payload += static_cast<uint64_t>(hdr.num_stages) * sizeof(VarStageTable);
             }
             if constexpr (PatternVer >= 3) {
-                if (has_ds32) {
+                if (has_ds_p10) {
+                    expected_payload += sizeof(DualScreluP10Table);
+                } else if (has_ds32) {
                     expected_payload += sizeof(DualScreluTable32);
                 } else if (has_ds) {
                     expected_payload += sizeof(DualScreluTable);
@@ -578,8 +653,15 @@
                 HugePageBuffer<FoldedFmTable8> tmp_fm8;
                 HugePageBuffer<DualScreluTable> tmp_ds;
                 HugePageBuffer<DualScreluTable32> tmp_ds32;
+                HugePageBuffer<DualScreluP10Table> tmp_ds_p10;
                 if constexpr (PatternVer >= 3) {
-                    if (has_ds32) {
+                    if (has_ds_p10) {
+                        tmp_ds_p10.resize(1);
+                        if (std::fread(tmp_ds_p10.data(), sizeof(DualScreluP10Table), 1, fp.get()) != 1) {
+                            return false;
+                        }
+                        csum = p2core_fnv1a64_update(csum, tmp_ds_p10.data(), sizeof(DualScreluP10Table));
+                    } else if (has_ds32) {
                         tmp_ds32.resize(1);
                         if (std::fread(tmp_ds32.data(), sizeof(DualScreluTable32), 1, fp.get()) != 1) {
                             return false;
@@ -667,6 +749,7 @@
                         }
                         return true;
                     };
+                    if (has_ds_p10 && !validate_ds(tmp_ds_p10[0])) return false;
                     if (has_ds32 && !validate_ds(tmp_ds32[0])) return false;
                     if (has_ds   && !validate_ds(tmp_ds[0]))   return false;
                     if (has_fm16 && !validate_fm(tmp_fm16[0])) return false;
@@ -674,19 +757,28 @@
                 }
                 stages     = std::move(tmp);
                 var_stages = std::move(tmp_v);
-                if (has_ds32) {
+                if (has_ds_p10) {
+                    ds_p10_table = std::move(tmp_ds_p10);
+                    ds_table32.clear();
+                    ds_table.clear();
+                    fm_table.clear();
+                } else if (has_ds32) {
                     ds_table32 = std::move(tmp_ds32);
+                    ds_p10_table.clear();
                     ds_table.clear();
                     fm_table.clear();
                 } else if (has_ds) {
                     ds_table = std::move(tmp_ds);
+                    ds_p10_table.clear();
                     ds_table32.clear();
                     fm_table.clear();
                 } else if (has_fm16) {
+                    ds_p10_table.clear();
                     ds_table.clear();
                     ds_table32.clear();
                     fm_table = std::move(tmp_fm16);
                 } else {
+                    ds_p10_table.clear();
                     ds_table.clear();
                     ds_table32.clear();
                     fm_table.clear();
@@ -695,6 +787,7 @@
                 fp.reset();
                 if (csum != hdr.checksum_fnv1a64) return false;
                 stages = std::move(tmp);
+                ds_p10_table.clear();
                 ds_table.clear();
                 ds_table32.clear();
                 fm_table.clear();

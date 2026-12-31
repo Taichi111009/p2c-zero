@@ -2187,6 +2187,204 @@ int main() {
         std::printf("[PASS] Phase E54 Step 1 32-dim saturation int64_t overflow regression (NEON == Scalar, no sign flip)\n");
     }
 
+    // Phase E55-A Step 2: 1-Bank D4-canonical 10-pattern DS32-P10 comprehensive verification
+    {
+        using Eval3 = p2c::eval::P2CoreV3Eval;
+        std::mt19937_64 rng_p10(0xE55A1010ULL);
+        for (int lin_mode = 0; lin_mode < 2; ++lin_mode) {
+            auto w = std::make_shared<Eval3::Weights>(60);
+            for (int st = 0; st < 60; ++st) {
+                auto& tab = w->stages[static_cast<size_t>(st)];
+                tab.linear_bias = static_cast<int32_t>(static_cast<int>(rng_p10() % 401ULL) - 200);
+                for (int i = 0; i < 13 * 59049; i += 17) {
+                    tab.w_i8[i] = static_cast<int8_t>(static_cast<int>(rng_p10() % 61ULL) - 30);
+                }
+                for (int i = 0; i < 6561 + 19683 + 6561; i += 13) {
+                    tab.w_i16[i] = static_cast<int16_t>(static_cast<int>(rng_p10() % 401ULL) - 200);
+                }
+                for (int i = 0; i < Eval3::kSurplusStates; ++i) tab.surplus[i] = static_cast<int16_t>((i - 32) * 3);
+                for (int i = 0; i < Eval3::kParityStates; ++i) tab.parity_lut[i] = static_cast<int16_t>((i & 3) * 11);
+                for (int i = 0; i < Eval3::kPotMobStates; ++i) tab.potmob_diff[i] = static_cast<int16_t>((i - 32) * 4);
+                for (int i = 0; i < Eval3::kEdgeStabStates; ++i) tab.edge_stab_diff[i] = static_cast<int16_t>((i - 16) * 5);
+            }
+            w->ds_p10_table.resize(1);
+            auto& ds = w->ds_p10_table[0];
+            ds.enabled       = 1u;
+            ds.use_exact_mob = 1u;
+            ds.use_pairwise  = 0u;
+            for (int r = 0; r < Eval3::kP10TotalPatStates; ++r) {
+                for (int f = 0; f < 32; ++f) {
+                    ds.v_pat[r][f] = static_cast<int8_t>(static_cast<int>(rng_p10() % 65ULL) - 32);
+                }
+            }
+            for (int i = 0; i < Eval3::kSurplusStates; ++i)
+                for (int f = 0; f < 32; ++f) ds.v_surplus[i][f] = static_cast<int8_t>(static_cast<int>(rng_p10() % 33ULL) - 16);
+            for (int i = 0; i < Eval3::kParityStates; ++i)
+                for (int f = 0; f < 32; ++f) ds.v_parity[i][f] = static_cast<int8_t>(static_cast<int>(rng_p10() % 33ULL) - 16);
+            for (int i = 0; i < Eval3::kPotMobStates; ++i)
+                for (int f = 0; f < 32; ++f) ds.v_potmob[i][f] = static_cast<int8_t>(static_cast<int>(rng_p10() % 33ULL) - 16);
+            for (int i = 0; i < Eval3::kEdgeStabStates; ++i)
+                for (int f = 0; f < 32; ++f) ds.v_estab[i][f] = static_cast<int8_t>(static_cast<int>(rng_p10() % 33ULL) - 16);
+            for (int m = 0; m < Eval3::kMobStates; ++m) {
+                for (int f = 0; f < 32; ++f) {
+                    ds.v_mymob[m][f]  = static_cast<int8_t>(static_cast<int>(rng_p10() % 33ULL) - 16);
+                    ds.v_oppmob[m][f] = static_cast<int8_t>(static_cast<int>(rng_p10() % 33ULL) - 16);
+                }
+            }
+            for (int st = 0; st < 60; ++st) {
+                ds.stage_enabled[st] = 1u;
+                auto& sd = ds.stages[st];
+                for (int f = 0; f < 32; ++f) {
+                    sd.bias[f]  = static_cast<int16_t>(static_cast<int>(rng_p10() % 201ULL) - 100);
+                    sd.w_pos[f] = static_cast<int16_t>(static_cast<int>(rng_p10() % 601ULL) - 300);
+                    sd.w_neg[f] = static_cast<int16_t>(static_cast<int>(rng_p10() % 601ULL) - 300);
+                }
+                if (lin_mode == 1) {
+                    for (int m = 0; m < Eval3::kMobStates; ++m) {
+                        sd.lin_mymob[m]  = static_cast<int16_t>(m * 7 - 80);
+                        sd.lin_oppmob[m] = static_cast<int16_t>(-m * 6 + 70);
+                    }
+                    for (int d = 0; d < Eval3::kMobDiffStates; ++d) {
+                        sd.lin_mob_diff[d] = static_cast<int16_t>((d - 32) * 5);
+                    }
+                }
+            }
+            w->symmetrize();
+
+            // .p2z roundtrip
+            const std::string p_p10 = "/tmp/p2c_test_e55a_p10.p2z";
+            std::remove(p_p10.c_str());
+            P2C_CHECK(w->save(p_p10));
+            auto w2 = std::make_shared<Eval3::Weights>();
+            P2C_CHECK(w2->load(p_p10));
+            P2C_CHECK(w2->has_dual_screlu_p10() && !w2->has_dual_screlu32() && !w2->has_dual_screlu16());
+            P2C_CHECK(std::memcmp(&w->ds_p10_table[0], &w2->ds_p10_table[0], sizeof(Eval3::DualScreluP10Table)) == 0);
+            std::remove(p_p10.c_str());
+
+            Eval3 ev(w2, true, false);
+            P2C_CHECK(ev.has_v3_pure_ds32());
+
+            // Random playout: NEON == Scalar == stack == d1_child == d1_batch == d2_lazy(pre_my_moves) + D4 8-sym invariance
+            for (int g = 0; g < 6; ++g) {
+                Board b = Board::initial();
+                ev.reset(b.P, b.O);
+                int ply = 0;
+                for (int step = 0; step < 32; ++step) {
+                    const uint64_t mv = bb::get_moves(b.P, b.O);
+                    if (mv == 0ULL) break;
+                    const int16_t sc_inc = ev.evaluate(b.P, b.O, ply).score;
+                    const int16_t sc_ev  = ev.evaluate_stateless(b.P, b.O, ply).score;
+                    const int16_t sc_ref = ev.evaluate_scalar_ref(b.P, b.O, ply).score;
+                    bool lhit = false;
+                    const int16_t sc_lazy = ev.evaluate_lazy(b.P, b.O, ply, -SCORE_MAX, SCORE_MAX, 4096, lhit).score;
+                    P2C_CHECK(sc_inc == sc_ref && sc_ev == sc_ref && sc_lazy == sc_ref && !lhit);
+
+                    // D4 8-symmetry invariance check
+                    if ((step & 3) == 0) {
+                        for (int sym = 1; sym < 8; ++sym) {
+                            uint64_t sP = 0ULL, sO = 0ULL;
+                            for (int q = 0; q < 64; ++q) {
+                                const int dq = p2c::eval::d4_sq(q, sym);
+                                if ((b.P >> q) & 1ULL) sP |= (1ULL << dq);
+                                if ((b.O >> q) & 1ULL) sO |= (1ULL << dq);
+                            }
+                            const int16_t sc_sym = ev.evaluate_stateless(sP, sO, ply).score;
+                            const int16_t sc_sym_ref = ev.evaluate_scalar_ref(sP, sO, ply).score;
+                            P2C_CHECK(sc_sym == sc_ref && sc_sym_ref == sc_ref);
+                        }
+                    }
+
+                    // d1_child, d1_batch, d2_lazy(pre_my_moves) exact match
+                    typename Eval3::PreInvertedState pre;
+                    ev.prepare_d1_state(pre);
+                    int best_ref = -SCORE_INF;
+                    uint64_t tmp = mv;
+                    int first_sq = -1;
+                    while (tmp) {
+                        const int sq = bb::ctz(tmp);
+                        tmp &= (tmp - 1ULL);
+                        if (first_sq < 0) first_sq = sq;
+                        const uint64_t fl = bb::calc_flip(b.P, b.O, sq);
+                        const uint64_t cP = b.O ^ fl;
+                        const uint64_t cO = b.P ^ fl ^ (1ULL << sq);
+                        if (cP == 0ULL) continue;
+                        const uint64_t cmv = bb::get_moves(cP, cO);
+                        const int16_t c_ref = ev.evaluate_scalar_ref(cP, cO, ply + 1).score;
+                        const int16_t c_d1  = ev.evaluate_d1_child(pre, sq, fl, cP, cO, ply + 1, -SCORE_MAX, SCORE_MAX, 4096, false, cmv).score;
+                        const int16_t c_d1f = ev.evaluate_d1_child(pre, sq, fl, cP, cO, ply + 1, -SCORE_MAX, SCORE_MAX, 4096, true, cmv).score;
+                        P2C_CHECK(c_d1 == c_ref && c_d1f == c_ref);
+                        if (-static_cast<int>(c_ref) > best_ref) best_ref = -static_cast<int>(c_ref);
+
+                        // d2_lazy check
+                        ev.make_move(b.P, b.O, sq, fl);
+                        typename Eval3::PreInvertedState d2_st;
+                        ev.prepare_d2_state(d2_st);
+                        const int16_t c_d2 = ev.eval_score_from_d2_state_lazy(ply + 1, d2_st, -1, 1, 16000, cmv);
+                        P2C_CHECK(c_d2 == c_ref);
+                        ev.unmake_move(b.P, b.O, sq, fl);
+                    }
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                    {
+                        uint64_t tiers[1] = {mv};
+                        uint64_t b_nodes = 0;
+                        int b_best = -SCORE_INF;
+                        uint8_t b_sq = 64u;
+                        const int ret = ev.eval_d1_nws_batch_v3_pure<false>(
+                            b.P, b.O, pre, ply + 1, SCORE_INF, 4096, tiers, 1, b_nodes, b_best, b_sq);
+                        if (ret != 2) {
+                            P2C_CHECK(ret == 0 && b_best == best_ref);
+                        }
+                    }
+#endif
+                    const uint64_t fl = bb::calc_flip(b.P, b.O, first_sq);
+                    ev.make_move(b.P, b.O, first_sq, fl);
+                    b = apply_move(b, first_sq, fl);
+                    ++ply;
+                }
+            }
+        }
+        // 32-dim simultaneous saturation overflow test on DS32-P10 (scalar & NEON)
+        for (int sign_mode = 0; sign_mode < 2; ++sign_mode) {
+            const int16_t s_bias = (sign_mode == 0) ? 1024 : -1024;
+            const int8_t  v_val  = (sign_mode == 0) ? 127 : -127;
+            const int16_t w_val  = (sign_mode == 0) ? 4096 : -4096;
+            auto w = std::make_shared<Eval3::Weights>(60);
+            w->ds_p10_table.resize(1);
+            auto& ds = w->ds_p10_table[0];
+            ds.enabled       = 1u;
+            ds.use_exact_mob = 1u;
+            ds.use_pairwise  = 1u;
+            ds.stage_enabled[5] = 1u;
+            for (int f = 0; f < 32; ++f) {
+                ds.stages[5].bias[f]  = s_bias;
+                ds.stages[5].w_pos[f] = w_val;
+                ds.stages[5].w_neg[f] = w_val;
+                for (int r = 0; r < Eval3::kP10TotalPatStates; ++r) ds.v_pat[r][f] = v_val;
+            }
+            for (int j = 0; j < 16; ++j) ds.stages[5].w_pair[j] = w_val;
+            uint16_t eff_z[Eval3::kNumPatterns]{};
+            const int32_t q3_sc = Eval3::eval_ds32_p10_q3_from_eff(ds, 5, eff_z, 10, 0, 32, 16, 4, 4);
+            const int64_t exp_dot = static_cast<int64_t>(w_val) * 32767LL * 48LL;
+            const int32_t exp_q3  = Eval3::asr64_8(exp_dot + 128LL);
+            P2C_CHECK(q3_sc == exp_q3);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            {
+                const uint16x8_t vz = vdupq_n_u16(0u);
+                const int32_t q3_neon = Eval3::eval_ds32_p10_pure_q3_from_regs(
+                    ds, 5, vz, vz, vz, vz, vz, Eval3::p10_canon_luts(), 10, 0, 32, 16, 4, 4, false);
+                P2C_CHECK(q3_neon == exp_q3);
+            }
+#endif
+            Eval3 ev(w, true, false);
+            Board b = Board::initial();
+            const int16_t sc_ev  = ev.evaluate_stateless(b.P, b.O, 5).score;
+            const int16_t sc_ref = ev.evaluate_scalar_ref(b.P, b.O, 5).score;
+            P2C_CHECK(sc_ev == sc_ref);
+            P2C_CHECK(sc_ev == (sign_mode == 0 ? SCORE_MAX : -SCORE_MAX));
+        }
+        std::printf("[PASS] Phase E55-A DS32-P10 (mob=1, lin_mob=0/1, NEON==Scalar==stack==d1_batch==d2_lazy, D4 8-sym, .p2z, 32-dim sat)\n");
+    }
+
 
     std::printf("All test_eval CI checks PASSED!\n");
     return 0;

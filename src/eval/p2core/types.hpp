@@ -100,6 +100,15 @@ public:
     static constexpr uint8_t kV3FlagDualScrelu32 = 32u;     // P2CoreHeader::reserved[0] bit 5 (H=32 Dual-SCReLU)
     static constexpr uint8_t kV3FlagDualScreluL2   = 64u;   // P2CoreHeader::reserved[0] bit 6 (requires DS32: L1(64)->L2(16)->1 + Skip)
     static constexpr uint8_t kV3FlagDualScreluPat8 = 128u;  // P2CoreHeader::reserved[0] bit 7 (requires DS32 & V3: +T8,T9,T13)
+    static constexpr uint8_t kV3Flag1DualScreluP10 = 1u;    // P2CoreHeader::reserved[1] bit 0 (H=32 10-type D4-canon Dual-SCReLU)
+    static constexpr int     kP10NumTypes          = 10;    // V3: T0,T2,T3,T7,T8,T9,T10,T11,T12,T13
+    static constexpr int     kP10NumInsts          = 36;    // 4+4+4+4+4+4+2+2+4+4
+    static constexpr int     kP10TotalPatStates    = 29808; // D4 canonical states across 10 types
+    static constexpr std::array<int, kP10NumTypes>      kP10SrcType    = {0, 2, 3, 7, 8, 9, 10, 11, 12, 13};
+    static constexpr std::array<int, kP10NumTypes>      kP10NumCells   = {8, 8, 8, 8, 8, 8,  8,  8,  7,  8};
+    static constexpr std::array<uint16_t, kP10NumTypes> kP10TypeOff    = {0, 3321, 6966, 10368, 13689, 17010, 20331, 23652, 25353, 26487};
+    static constexpr std::array<uint16_t, kP10NumTypes> kP10TypeStates = {3321, 3645, 3402, 3321, 3321, 3321, 3321, 1701, 1134, 3321};
+    static constexpr std::array<int, 16>                kP10OwnFrowIdx = {0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27};
     static constexpr int     kMobStates         = 32;      // Exact legal move count clamped to [0..31]
     static constexpr int     kMobDiffStates     = 65;      // 32 + my_mob - opp_mob in [1..63] subset of [0..64]
     static constexpr int     kFmRank            = 16; // k = 16 (2 NEON int16x8_t regs)
@@ -414,6 +423,104 @@ public:
     static_assert(sizeof(DualScreluTable32) == 1088320 && sizeof(DualScreluTable32) % 64 == 0,
                   "DualScreluTable32(H=32) must be 1,088,320 bytes");
 
+    struct alignas(64) DualScreluP10Table {
+        static constexpr int kRank = 32;
+        using StageDs = typename DualScreluTable32::StageDs;
+
+        int8_t  v_pat[kP10TotalPatStates][32]{};     // 953,856 B
+        int8_t  v_surplus[kSurplusStates][32]{};     //   2,080 B
+        int8_t  v_parity[kParityStates][32]{};       //     512 B
+        int8_t  v_potmob[kPotMobStates][32]{};       //   2,080 B
+        int8_t  v_estab[kEdgeStabStates][32]{};      //   1,056 B
+        int8_t  v_mymob[kMobStates][32]{};           //   1,024 B
+        int8_t  v_oppmob[kMobStates][32]{};          //   1,024 B -> 961,632 B
+        uint8_t emb_align_pad[32]{};                 //      32 B -> 961,664 B (64B aligned)
+        StageDs stages[kMaxStages]{};                //  30,720 B -> 992,384 B
+        uint8_t stage_enabled[kMaxStages]{};         //      60 B
+        uint8_t enabled       = 0u;                  //       1 B
+        uint8_t use_exact_mob = 1u;                  //       1 B
+        uint8_t use_pairwise  = 0u;                  //       1 B
+        uint8_t pad[1]{};                            //       1 B -> 992,448 B (969.2 KiB)
+    };
+    static_assert(sizeof(DualScreluP10Table) == 992448 && sizeof(DualScreluP10Table) % 64 == 0,
+                  "DualScreluP10Table must be 992,448 bytes (64-byte aligned)");
+
+    struct alignas(64) P10CanonLuts {
+        std::array<uint16_t, 6561> lr{};  // T0, T7, T8, T9, T10 -> [0, 3320]
+        std::array<uint16_t, 6561> t2{};  // T2                  -> [0, 3644]
+        std::array<uint16_t, 6561> t3{};  // T3                  -> [0, 3401]
+        std::array<uint16_t, 6561> t11{}; // T11                 -> [0, 1700]
+        std::array<uint16_t, 2187> t12{}; // T12 (7-cell)        -> [0, 1133]
+        std::array<uint16_t, 6561> t13{}; // T13                 -> [0, 3320]
+    };
+
+    static const P10CanonLuts& p10_canon_luts() noexcept {
+        static const P10CanonLuts luts = []() {
+            P10CanonLuts out{};
+            if constexpr (PatternVer == 3) {
+                const auto& tbl = tables();
+                uint32_t pow3[9];
+                pow3[0] = 1u;
+                for (int i = 1; i <= 8; ++i) pow3[i] = pow3[i - 1] * 3u;
+
+                auto build_one = [&](int tid, int k, uint16_t* dst, uint16_t expected_cnt) {
+                    const auto& ts = tbl.types[static_cast<size_t>(tid)];
+                    const uint32_t sc = pow3[k];
+                    std::vector<int32_t> remap(sc, -1);
+                    uint32_t cnt = 0u;
+                    uint8_t digits[8]{};
+                    for (uint32_t s = 0; s < sc; ++s) {
+                        uint32_t tmp = s;
+                        for (int i = 0; i < k; ++i) {
+                            digits[i] = static_cast<uint8_t>(tmp % 3u);
+                            tmp /= 3u;
+                        }
+                        uint32_t canon = s;
+                        for (int si = 1; si < ts.num_stab; ++si) {
+                            uint32_t ps = 0u;
+                            for (int i = 0; i < k; ++i) {
+                                ps += static_cast<uint32_t>(digits[ts.stab_perms[si][i]]) * pow3[i];
+                            }
+                            if (ps < canon) canon = ps;
+                        }
+                        if (remap[canon] < 0) remap[canon] = static_cast<int32_t>(cnt++);
+                        dst[s] = static_cast<uint16_t>(remap[canon]);
+                    }
+                    if (cnt != expected_cnt) std::abort();
+                };
+                build_one(0,  8, out.lr.data(),  3321u);
+                build_one(2,  8, out.t2.data(),  3645u);
+                build_one(3,  8, out.t3.data(),  3402u);
+                build_one(11, 8, out.t11.data(), 1701u);
+                build_one(12, 7, out.t12.data(), 1134u);
+                build_one(13, 8, out.t13.data(), 3321u);
+            }
+            return out;
+        }();
+        return luts;
+    }
+
+    static inline void symmetrize_dual_screlu_p10(DualScreluP10Table& ds) noexcept {
+        static constexpr uint8_t kParityCanon[kParityStates] = {
+            0, 1, 1, 3, 1, 5, 3, 7, 1, 3, 5, 7, 3, 7, 7, 15
+        };
+        int32_t p_sum[kParityStates][32]{};
+        uint32_t p_cnt[kParityStates]{};
+        for (int m = 0; m < kParityStates; ++m) {
+            const uint8_t c = kParityCanon[m];
+            ++p_cnt[c];
+            for (int f = 0; f < 32; ++f) p_sum[c][f] += ds.v_parity[m][f];
+        }
+        for (int m = 0; m < kParityStates; ++m) {
+            const uint8_t c = kParityCanon[m];
+            const double inv = 1.0 / static_cast<double>(p_cnt[c]);
+            for (int f = 0; f < 32; ++f) {
+                const long avg = std::lround(static_cast<double>(p_sum[c][f]) * inv);
+                ds.v_parity[m][f] = static_cast<int8_t>(std::clamp<long>(avg, -127L, 127L));
+            }
+        }
+    }
+
     static constexpr int kDsExtNumTypes = 3; // V3 only: T8 (Line3+2B), T9 (Line4+2B), T13 (Diag6+2C)
     static constexpr std::array<int, kDsExtNumTypes> kDsExtSrcType = {8, 9, 13};
     static constexpr int kDsL2Dim = 16;
@@ -663,5 +770,6 @@ public:
         HugePageBuffer<StageTable>    stages;
         HugePageBuffer<VarStageTable> var_stages;
         HugePageBuffer<DualScreluTable32> ds32;
+        std::unique_ptr<P10CanonLuts> p10_luts;
     };
 

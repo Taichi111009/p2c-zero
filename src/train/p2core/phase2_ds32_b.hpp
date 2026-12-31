@@ -8,7 +8,7 @@
               typename ExtractFn, typename ApplyFn, typename FwdFn, typename BwdFn>
     void run_phase2_ds_joint_impl(
         TrainCtx& ctx,
-        bool use_mob, bool use_lin_mob, bool use_pw, bool use_l2, bool use_hl, bool use_own,
+        bool use_mob, bool use_lin_mob, bool use_pw, bool use_p10, bool use_l2, bool use_hl, bool use_own,
         const std::array<std::vector<uint16_t>, EvalT::kFmNumTypes>& canon8_compact,
         const std::array<uint32_t, EvalT::kFmNumTypes>& c8_off,
         uint32_t row_surplus, uint32_t row_parity, uint32_t row_potmob, uint32_t row_estab,
@@ -284,7 +284,7 @@
                                 const size_t s0 = b0 + (bn * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
                                 const size_t s1 = b0 + (bn * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
                                 uint16_t eff[kNumPatterns];
-                                uint32_t frows[34];
+                                uint32_t frows[44]{};
                                 for (size_t i = s0; i < s1; ++i) {
                                     const uint64_t gidx = ds_order[i];
                                     const Sample32& s = at_merged(gidx);
@@ -353,7 +353,10 @@
                                         const Ownership16 own = ownership_at_merged(gidx);
                                         if (own.valid()) {
                                             const float* v_inst[16];
-                                            for (int k = 0; k < 16; ++k) v_inst[k] = ds_rows[frows[k]].w;
+                                            for (int k = 0; k < 16; ++k) {
+                                                const int fj = use_p10 ? EvalT::kP10OwnFrowIdx[static_cast<size_t>(k)] : k;
+                                                v_inst[k] = ds_rows[frows[fj]].w;
+                                            }
                                             float own_S[kRank], own_Q[kRank];
                                             (void)detail::eval_fm_ownership_aux_loss_grad<kRank>(
                                                 s_clamped, q_zero, v_inst, own, wt * cfg.fm_own_weight, own_ltbl,
@@ -397,7 +400,7 @@
                                     const size_t pk0 = (n_pr * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
                                     const size_t pk1 = (n_pr * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
                                     uint16_t e1[kNumPatterns], e2[kNumPatterns];
-                                    uint32_t fr1[34], fr2[34];
+                                    uint32_t fr1[44], fr2[44];
                                     for (size_t pk = pk0; pk < pk1; ++pk) {
                                         const uint64_t idx = jp_order[(jp_cursor + pk) % jp_sz];
                                         const bool is_old = (cfg.tail_window > 0ULL && idx < N1 && idx < tail_start);
@@ -699,7 +702,7 @@
                     trainer_pool->run([&](int tid) {
                         auto& va = t_vacc[static_cast<size_t>(tid)];
                         float g_grp[kNumGroups];
-                        uint32_t frows[34];
+                        uint32_t frows[44];
                         const size_t i0 = (vc_n * static_cast<size_t>(tid)) / static_cast<size_t>(n_threads);
                         const size_t i1 = (vc_n * static_cast<size_t>(tid + 1)) / static_cast<size_t>(n_threads);
                         for (size_t i = i0; i < i1; ++i) {
@@ -779,7 +782,7 @@
                         trainer_pool->run([&](int tid) {
                             detail::OwnAuxGradAcc<kRank> dummy_acc{};
                             uint16_t eff[kNumPatterns];
-                            uint32_t frows[34];
+                            uint32_t frows[44]{};
                             float S[kRank], sc[kRank];
                             float dummy_S[kRank], dummy_Q[kRank], dummy_gv[16][kRank];
                             const float* v_inst[16];
@@ -806,7 +809,10 @@
                                 EvalT::extract_indices(s.P, s.O, eff);
                                 extract_ds_rows(eff, dp, par_i, pot_i, est_i, mm, om, frows);
                                 (void)forward_ds_only(st_id, frows, mm, om, S, sc);
-                                for (int k = 0; k < 16; ++k) v_inst[k] = ds_rows[frows[k]].w;
+                                for (int k = 0; k < 16; ++k) {
+                                    const int fj = use_p10 ? EvalT::kP10OwnFrowIdx[static_cast<size_t>(k)] : k;
+                                    v_inst[k] = ds_rows[frows[fj]].w;
+                                }
                                 sum_m += detail::eval_fm_ownership_aux_loss_grad<kRank>(
                                     sc, q_zero, v_inst, own, 0.0f, own_ltbl,
                                     own_gw, own_gb, own_lw, own_lb, dummy_acc,
@@ -830,7 +836,7 @@
 
 
             export_dual_screlu_table<kRank>(
-                ctx, use_mob, use_lin_mob, use_pw, canon8_compact, c8_off,
+                ctx, use_mob, use_lin_mob, use_pw, use_p10, canon8_compact, c8_off,
                 row_surplus, row_parity, row_potmob, row_estab,
                 row_mymob, row_oppmob, row_wpos, row_wneg, row_bias, row_wpair,
                 st_en, en_cnt, ds_rows, ds_lin_mob);
