@@ -26,36 +26,36 @@ public:
             const int32x4_t z2_dot = vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
 #else
             auto dot64 = [&](const int8_t* w) noexcept -> int32_t {
-                int16x8_t s0 = vmull_s8(vget_low_s8(vld1q_s8(w +  0)), vget_low_s8(u0));
-                int16x8_t s1 = vmull_high_s8(vld1q_s8(w +  0), u0);
-                s0 = vmlal_s8(s0, vget_low_s8(vld1q_s8(w + 16)), vget_low_s8(u1));
-                s1 = vmlal_high_s8(s1, vld1q_s8(w + 16), u1);
+                const int8x16_t vw0 = vld1q_s8(w +  0);
+                const int8x16_t vw1 = vld1q_s8(w + 16);
+                const int8x16_t vw2 = vld1q_s8(w + 32);
+                const int8x16_t vw3 = vld1q_s8(w + 48);
+                int16x8_t s0 = vmull_s8(vget_low_s8(vw0), vget_low_s8(u0));
+                int16x8_t s1 = vmull_high_s8(vw0, u0);
+                s0 = vmlal_s8(s0, vget_low_s8(vw1), vget_low_s8(u1));
+                s1 = vmlal_high_s8(s1, vw1, u1);
                 int32x4_t a = vpadalq_s16(vpaddlq_s16(s0), s1);
-                int16x8_t s2 = vmull_s8(vget_low_s8(vld1q_s8(w + 32)), vget_low_s8(u2));
-                int16x8_t s3 = vmull_high_s8(vld1q_s8(w + 32), u2);
-                s2 = vmlal_s8(s2, vget_low_s8(vld1q_s8(w + 48)), vget_low_s8(u3));
-                s3 = vmlal_high_s8(s3, vld1q_s8(w + 48), u3);
+                int16x8_t s2 = vmull_s8(vget_low_s8(vw2), vget_low_s8(u2));
+                int16x8_t s3 = vmull_high_s8(vw2, u2);
+                s2 = vmlal_s8(s2, vget_low_s8(vw3), vget_low_s8(u3));
+                s3 = vmlal_high_s8(s3, vw3, u3);
                 a = vpadalq_s16(vpadalq_s16(a, s2), s3);
                 return vaddvq_s32(a);
             };
             const int32_t tmp[4] = { dot64(w0), dot64(w1), dot64(w2), dot64(w3) };
             const int32x4_t z2_dot = vld1q_s32(tmp);
 #endif
-            const int32x4_t z2    = vaddq_s32(z2_dot, vld1q_s32(l2s.b1 + j0));
-            const int32x4_t z2_cl = vmaxq_s32(vaddq_s32(z2, vdupq_n_s32(64)), vdupq_n_s32(0));
-            const int32x4_t c2    = vminq_s32(vshrq_n_s32(z2_cl, 7), vdupq_n_s32(256));
-            return vshrq_n_s32(vaddq_s32(vmulq_s32(c2, c2), vdupq_n_s32(2)), 2);
+            const int32x4_t z2 = vaddq_s32(z2_dot, vld1q_s32(l2s.b1 + j0));
+            const int32x4_t c2 = vminq_s32(vrshrq_n_s32(vmaxq_s32(z2, vdupq_n_s32(-64)), 7), vdupq_n_s32(256));
+            return vmulq_s32(c2, c2);
         };
-        const int16x8_t a2_lo = vcombine_s16(vmovn_s32(eval4(0)), vmovn_s32(eval4(4)));
-        const int16x8_t a2_hi = vcombine_s16(vmovn_s32(eval4(8)), vmovn_s32(eval4(12)));
+        const int16x8_t a2_lo = vrshrn_high_n_s32(vrshrn_n_s32(eval4(0), 2), eval4(4), 2);
+        const int16x8_t a2_hi = vrshrn_high_n_s32(vrshrn_n_s32(eval4(8), 2), eval4(12), 2);
         const int16x8_t w2_lo = vld1q_s16(l2s.w2 + 0);
         const int16x8_t w2_hi = vld1q_s16(l2s.w2 + 8);
-        const int32x4_t p0 = vmull_s16(vget_low_s16(w2_lo), vget_low_s16(a2_lo));
-        const int32x4_t p1 = vmull_high_s16(w2_lo, a2_lo);
-        const int32x4_t p2 = vmull_s16(vget_low_s16(w2_hi), vget_low_s16(a2_hi));
-        const int32x4_t p3 = vmull_high_s16(w2_hi, a2_hi);
-        int64x2_t sum64 = vpadalq_s32(vpaddlq_s32(p0), p1);
-        sum64 = vpadalq_s32(vpadalq_s32(sum64, p2), p3);
+        const int32x4_t p0 = vmlal_high_s16(vmull_s16(vget_low_s16(w2_lo), vget_low_s16(a2_lo)), w2_lo, a2_lo);
+        const int32x4_t p1 = vmlal_high_s16(vmull_s16(vget_low_s16(w2_hi), vget_low_s16(a2_hi)), w2_hi, a2_hi);
+        const int64x2_t sum64 = vpadalq_s32(vpaddlq_s32(p0), p1);
         return asr64_10(vaddvq_s64(sum64) + 512);
     }
 
@@ -192,8 +192,8 @@ public:
                 vmull_high_s16(s_hi, s_hi), 5);
             const uint16x8_t ge_lo = vcgeq_s16(s_lo, vzero);
             const uint16x8_t ge_hi = vcgeq_s16(s_hi, vzero);
-            const int8x16_t mag = vcombine_s8(vqrshrn_n_s16(sq_lo, 8), vqrshrn_n_s16(sq_hi, 8));
-            const uint8x16_t ge_b = vcombine_u8(vmovn_u16(ge_lo), vmovn_u16(ge_hi));
+            const int8x16_t mag = vqrshrn_high_n_s16(vqrshrn_n_s16(sq_lo, 8), sq_hi, 8);
+            const uint8x16_t ge_b = vmovn_high_u16(vmovn_u16(ge_lo), ge_hi);
             out_pos = vbslq_s8(ge_b, mag, vzero8);
             out_neg = vbslq_s8(ge_b, vzero8, mag);
             const int16x8_t w_lo_e = vbslq_s16(ge_lo, vld1q_s16(sd.w_pos + off),     vld1q_s16(sd.w_neg + off));

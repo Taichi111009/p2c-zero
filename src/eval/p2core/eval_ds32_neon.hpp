@@ -1037,8 +1037,8 @@ public:
                 const uint16x8_t ge_hi = vcgeq_s16(s_hi, vzero);
                 if constexpr (PatternVer == 3 && std::is_same_v<L2HeadT, DualScreluL2Table>) {
                     if (use_l2) {
-                        const int8x16_t mag = vcombine_s8(vqrshrn_n_s16(sq_lo, 8), vqrshrn_n_s16(sq_hi, 8));
-                        const uint8x16_t ge_b = vcombine_u8(vmovn_u16(ge_lo), vmovn_u16(ge_hi));
+                        const int8x16_t mag = vqrshrn_high_n_s16(vqrshrn_n_s16(sq_lo, 8), sq_hi, 8);
+                        const uint8x16_t ge_b = vmovn_high_u16(vmovn_u16(ge_lo), ge_hi);
                         out_pos = vbslq_s8(ge_b, mag, vzero8);
                         out_neg = vbslq_s8(ge_b, vzero8, mag);
                     }

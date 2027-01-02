@@ -640,8 +640,12 @@
                             }
                             auto& l2s = ds_l2[static_cast<size_t>(st)];
                             ++l2s.step;
-                            const float bc1_f = static_cast<float>(1.0 / (1.0 - std::pow(0.9, static_cast<double>(l2s.step))));
-                            const float bc2_f = static_cast<float>(1.0 / (1.0 - std::pow(0.999, static_cast<double>(l2s.step))));
+                            const float bc1_f = (l2s.step < 256u)
+                                ? ds_bc1_lut[l2s.step]
+                                : static_cast<float>(1.0 / (1.0 - std::pow(0.9, static_cast<double>(l2s.step))));
+                            const float bc2_f = (l2s.step < 4096u)
+                                ? ds_bc2_lut[l2s.step]
+                                : static_cast<float>(1.0 / (1.0 - std::pow(0.999, static_cast<double>(l2s.step))));
                             for (int j = 0; j < 16; ++j) {
                                 {
                                     const float gb = static_cast<float>(g_b1[j]) * inv_bn;

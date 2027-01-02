@@ -2652,7 +2652,7 @@ int main() {
                 Eval3::PreInvertedState st_d1{};
                 ev.prepare_d1_state(st_d1);
                 int ref_best = -SCORE_INF;
-                uint8_t ref_sq = MOVE_NONE;
+                [[maybe_unused]] uint8_t ref_sq = MOVE_NONE;
                 uint64_t m_it = mv;
                 while (m_it) {
                     const int s = bb::ctz(m_it);
