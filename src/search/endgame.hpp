@@ -3757,8 +3757,7 @@ inline int32_t shallow_mo_1ply_ab_v3(uint64_t cP, uint64_t cO, uint64_t opp_move
             if (gcP == 0ULL) {
                 sc_o = SCORE_MAX;
             } else {
-                const auto gc_st = eval::EndgameMoEval::step_from_inv_v3(inv_c, osq, ofl);
-                sc_o = -mo_eval->evaluate_state_v3_with_ptr(gc_st, mo_w, mo_b);
+                sc_o = -eval::EndgameMoEval::step_and_eval_v3(inv_c, osq, ofl, mo_w, mo_b);
             }
             if (sc_o > best) {
                 best = sc_o;
@@ -4063,10 +4062,10 @@ inline void score_endgame_moves_abort(EndgameMoveEntry list[MAX_MOVES], int n,
 
         int eval_term = 0;
         if (use_v3_delta) {
-            const auto cst = eval::EndgameMoEval::step_from_inv_v3(inv_st3_local, sq, fl);
-            if (out_child_mo != nullptr) out_child_mo[i] = cst;
             ++nodes;
-            const int32_t opp_eval = mo_eval->evaluate_state_v3_with_ptr(cst, mo_v3_w, mo_v3_b);
+            const int32_t opp_eval = eval::EndgameMoEval::step_and_eval_v3(
+                inv_st3_local, sq, fl, mo_v3_w, mo_v3_b,
+                (out_child_mo != nullptr) ? &out_child_mo[i] : nullptr);
             eval_term = (static_cast<int>(opp_eval) * eval_w) >> 7;
         }
         eval_terms[i] = eval_term;

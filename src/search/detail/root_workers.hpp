@@ -88,6 +88,8 @@
                 std::atomic<bool> never_stop{false};
                 ts.abort = AbortGuard{&never_stop, false, {}, false};
                 ts.clear_heuristics();
+                ts.cmh_scale_q4 = (cfg.cmh_scale > 0.0f)
+                    ? static_cast<int32_t>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)) : 0;
                 if (cfg.use_corr_hist && main_corr_hist_) {
                     ts.corr_hist = main_corr_hist_.get();
                     ts.corr_scale_q8 = static_cast<int32_t>(std::lround(static_cast<double>(cfg.corr_hist_scale) * 256.0));
@@ -661,6 +663,8 @@ private:
             ts.nodes = 0;
             ts.abort = AbortGuard{&stop_flag_, has_deadline, deadline, false};
             ts.clear_heuristics();
+            ts.cmh_scale_q4 = (cfg.cmh_scale > 0.0f)
+                ? static_cast<int32_t>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)) : 0;
             if (cfg.use_corr_hist) {
                 if (!local_corr_hist) local_corr_hist = std::make_unique<detail::CorrectionHistory>();
                 ts.corr_hist = local_corr_hist.get();

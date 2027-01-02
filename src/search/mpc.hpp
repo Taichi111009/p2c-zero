@@ -768,6 +768,7 @@ public:
     }
 
     static int predict_score(const MpcEntry& e, int shallow_score) noexcept {
+        if (e.a == 1.0f && e.b == 0.0f) return shallow_score;
         return static_cast<int>(std::lround(e.a * static_cast<float>(shallow_score) + e.b));
     }
 

@@ -110,8 +110,7 @@
         auto* const idx_arr  = scratch.idx_arr;
         const int sort_alpha = std::max(-SCORE_MAX, alpha - 384);
         const int child_beta_cut = -sort_alpha;
-        const int cmh_q4 = (cfg.cmh_scale > 0.0f && prev_sq < 64)
-            ? static_cast<int>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)) : 0;
+        const int cmh_q4 = (prev_sq < 64) ? ts.cmh_scale_q4 : 0;
 
         eval::EndgameMoEval::D1State eg_mo_st{};
         if (use_eg_mo_v2) {
@@ -265,9 +264,7 @@
             const int32_t mo_b = use_mo3
                 ? (use_eg_fast ? mo_eval_->stage_bias_v3(empties - 1) : mid_mo_eval_->stage_bias(ply + 1))
                 : 0;
-            const int cmh_q4 = (cfg.cmh_scale > 0.0f && prev_sq < 64)
-                ? ((cfg.cmh_scale == 1.0f) ? 16 : static_cast<int>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)))
-                : 0;
+            const int cmh_q4 = (prev_sq < 64) ? ts.cmh_scale_q4 : 0;
             const int* const hist_ply = ts.history[ply & 1].data();
             const int16_t* const cmh_row  = (cmh_q4 > 0) ? ts.cmh[ply & 1][prev_sq].data() : nullptr;
 
@@ -304,9 +301,9 @@
                     ? ((static_cast<int>(cmh_row[sq]) * cmh_q4) >> 4) : 0;
                 int ord;
                 if (use_mo3) {
-                    const auto c_st = eval::EndgameMoEval::step_from_inv_v3(inv_mo3, sq, fl);
-                    if (need_store_child_mo3) child_mo3[n] = c_st;
-                    const int child_eval = eval::EndgameMoEval::evaluate_state_v3_with_ptr(c_st, mo_w, mo_b);
+                    const int child_eval = eval::EndgameMoEval::step_and_eval_v3(
+                        inv_mo3, sq, fl, mo_w, mo_b,
+                        need_store_child_mo3 ? &child_mo3[n] : nullptr);
                     ord = -child_eval + (base >> 2) + (cmh_val >> 1);
                 } else {
                     ord = base + cmh_val;
@@ -486,9 +483,7 @@
         const int32_t eg_v3_b = use_eg_mo_v3 ? mo_eval_->stage_bias_v3(empties - 1) : 0;
         const int8_t* mid_v3_w = use_mid_mo ? mid_mo_eval_->stage_weights(ply + 1) : nullptr;
         const int32_t mid_v3_b = use_mid_mo ? mid_mo_eval_->stage_bias(ply + 1) : 0;
-        const int cmh_q4 = (cfg.cmh_scale > 0.0f && prev_sq < 64)
-            ? ((cfg.cmh_scale == 1.0f) ? 16 : static_cast<int>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)))
-            : 0;
+        const int cmh_q4 = (prev_sq < 64) ? ts.cmh_scale_q4 : 0;
         const bool fast_mo_path = !use_eval_mo || use_eg_mo_v3 || use_mid_mo;
 
         const int8_t* mo3_w = use_eg_mo_v3 ? eg_v3_w : mid_v3_w;
@@ -530,9 +525,9 @@
                 ? ((static_cast<int>(ts.cmh[ply & 1][prev_sq][sq]) * cmh_q4) >> 4) : 0;
             int ord;
             if (use_eval_mo) {
-                const auto c_st = eval::EndgameMoEval::step_from_inv_v3(inv_mo3, sq, fl);
-                if (need_store_child_mo3) child_mo3[i] = c_st;
-                const int child_eval = eval::EndgameMoEval::evaluate_state_v3_with_ptr(c_st, mo3_w, mo3_b);
+                const int child_eval = eval::EndgameMoEval::step_and_eval_v3(
+                    inv_mo3, sq, fl, mo3_w, mo3_b,
+                    need_store_child_mo3 ? &child_mo3[i] : nullptr);
                 ord = -child_eval + (base >> 2) + (cmh_val >> 1);
             } else {
                 ord = base + cmh_val;

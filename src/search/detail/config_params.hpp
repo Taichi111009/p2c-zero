@@ -698,6 +698,7 @@ struct ThreadState {
     LocalEndgameTT* local_tt = nullptr;
     CorrectionHistory* corr_hist = nullptr;
     int32_t corr_scale_q8 = 256;
+    int32_t cmh_scale_q4 = 0;
     const void* fg_mpc_cached = nullptr;
     float fg_mult_cached = -1.0f;
     std::array<int, 6> fg_margins{1600, 1600, 1600, 1600, 1600, 1600};

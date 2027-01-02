@@ -159,7 +159,7 @@
             bool may_static_cut = false;
             if (cfg.static_mpc && !is_eg_mpc && mpc_probe_depth == 0 && depth >= 8 && depth < empties) {
                 const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + cfg.static_mpc_d8_t_offset;
-                const int min_margin0 = static_cast<int>(std::ceil(t0 * std::hypot(me.sigma, s_0_to_ds)));
+                const int min_margin0 = static_cast<int>(std::ceil(t0 * std::sqrt(me.sigma * me.sigma + s_0_to_ds * s_0_to_ds)));
                 const int pred0 = MpcTable::predict_score(me, eval_sc1);
                 may_static_cut = (beta + min_margin0 <= SCORE_MAX && pred0 >= beta + min_margin0) ||
                                  (alpha - min_margin0 >= -SCORE_MAX && pred0 <= alpha - min_margin0);
@@ -193,7 +193,7 @@
                 bool may_static_cut = false;
                 if (cfg.static_mpc && !is_eg_mpc && mpc_probe_depth == 0 && depth >= 8 && depth < empties) {
                     const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + cfg.static_mpc_d8_t_offset;
-                    const int min_margin0 = static_cast<int>(std::ceil(t0 * std::hypot(me.sigma, s_0_to_ds)));
+                    const int min_margin0 = static_cast<int>(std::ceil(t0 * std::sqrt(me.sigma * me.sigma + s_0_to_ds * s_0_to_ds)));
                     const int pred0 = MpcTable::predict_score(me, eval_sc1);
                     may_static_cut = (beta + min_margin0 <= SCORE_MAX && pred0 >= beta + min_margin0) ||
                                      (alpha - min_margin0 >= -SCORE_MAX && pred0 <= alpha - min_margin0);
@@ -230,7 +230,7 @@
                 s_0_to_ds,
                 (leaf_sig_used > 0) ? static_cast<float>(leaf_sig_used) : mpc_->mean_leaf_sigma(ply / 10)
             );
-            const float sigma_0 = std::hypot(me.sigma, s_leaf);
+            const float sigma_0 = std::sqrt(me.sigma * me.sigma + s_leaf * s_leaf);
             const float t0 = std::max(cur_mid_t, cfg.mpc_t_base) + cfg.static_mpc_d8_t_offset;
             const int margin0 = static_cast<int>(std::ceil(t0 * sigma_0));
             const int pred0 = MpcTable::predict_score(me, static_eo.score);
@@ -420,8 +420,7 @@
         const uint8_t k0 = ts.killers[ply & 63][0];
         const uint8_t k1 = ts.killers[ply & 63][1];
         const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
-        const int cmh_q4 = (cfg.cmh_scale > 0.0f && prev_sq < 64)
-            ? static_cast<int>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)) : 0;
+        const int cmh_q4 = (prev_sq < 64) ? ts.cmh_scale_q4 : 0;
         uint64_t m = all_moves;
         while (m) {
             const int sq = bb::ctz(m);

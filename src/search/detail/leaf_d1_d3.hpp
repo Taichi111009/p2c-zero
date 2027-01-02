@@ -1225,8 +1225,7 @@
                     const uint8_t k0 = ts.killers[ply & 63][0];
                     const uint8_t k1 = ts.killers[ply & 63][1];
                     const uint8_t cm = (prev_sq < 64) ? ts.countermoves[ply & 1][prev_sq] : MOVE_NONE;
-                    const int cmh_q4 = (cfg.cmh_scale > 0.0f && prev_sq < 64)
-                        ? static_cast<int>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)) : 0;
+                    const int cmh_q4 = (prev_sq < 64) ? ts.cmh_scale_q4 : 0;
                     uint64_t m = moves;
                     while (m) {
                         const int msq = bb::ctz(m);
