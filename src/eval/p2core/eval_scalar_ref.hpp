@@ -774,6 +774,7 @@
     const StageTable* active_stages_ptr_ = nullptr;
     const VarStageTable* active_var_stages_ptr_ = nullptr;
     const DualScreluTable32* ds32_pure_ptr_ = nullptr;
+    const DualScreluL2Table* ds32_l2_ptr_ = nullptr;
     const DualScreluP10Table* ds32_p10_ptr_ = nullptr;
     const P10CanonLuts* p10_luts_ptr_ = nullptr;
     uint64_t ds32_stage_mask_ = 0ULL;

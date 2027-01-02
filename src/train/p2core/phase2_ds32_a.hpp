@@ -1,10 +1,10 @@
 // Responsibility: Phase 2 Dual-SCReLU (H=16/H=32) state structs, feature extraction,
 // sparse AdamW loop, and Phase 2.5 LP-FT Joint fine-tuning.
 
-    template <int kRank, typename DsRowsVec, typename DsMobVec>
+    template <int kRank, typename DsRowsVec, typename DsMobVec, typename DsL2Vec>
     void export_dual_screlu_table(
         TrainCtx& ctx,
-        bool use_mob, bool use_lin_mob, bool use_pw, bool use_p10,
+        bool use_mob, bool use_lin_mob, bool use_pw, bool use_p10, bool use_l2,
         const std::array<std::vector<uint16_t>, EvalT::kFmNumTypes>& canon8_compact,
         const std::array<uint32_t, EvalT::kFmNumTypes>& c8_off,
         uint32_t row_surplus, uint32_t row_parity, uint32_t row_potmob, uint32_t row_estab,
@@ -13,7 +13,8 @@
         const std::vector<uint8_t>& st_en,
         int en_cnt,
         DsRowsVec& ds_rows,
-        DsMobVec& ds_lin_mob) {
+        DsMobVec& ds_lin_mob,
+        const DsL2Vec& ds_l2) {
         if (en_cnt <= 0) return;
         constexpr int kFmTypes = EvalT::kFmNumTypes;
         const int n_stages = ctx.n_stages;
@@ -113,9 +114,32 @@
         EvalT::symmetrize_dual_screlu(ds);
         if constexpr (kRank == 32) {
             ctx.built_ds32 = std::move(ds_ptr);
+            if constexpr (EvalT::kPatternVer == 3) {
+                if (use_l2 && !ds_l2.empty()) {
+                    auto l2_ptr = std::make_unique<typename EvalT::DualScreluL2Table>();
+                    l2_ptr->enabled = 1u;
+                    for (int st = 0; st < n_stages; ++st) {
+                        if (st_en[static_cast<size_t>(st)] == 0u) continue;
+                        const auto& src = ds_l2[static_cast<size_t>(st)];
+                        auto& dst = l2_ptr->stages[st];
+                        for (int j = 0; j < EvalT::kDsL2Dim; ++j) {
+                            for (int i = 0; i < 64; ++i) {
+                                dst.w1[j][i] = static_cast<int8_t>(std::clamp<long>(
+                                    std::lround(static_cast<double>(src.w1[j][i]) * 64.0), -127L, 127L));
+                            }
+                            dst.b1[j] = static_cast<int32_t>(std::clamp<long>(
+                                std::lround(static_cast<double>(src.b1[j]) * 8192.0), -131072L, 131072L));
+                            dst.w2[j] = static_cast<int16_t>(std::clamp<long>(
+                                std::lround(static_cast<double>(src.w2[j]) * 1024.0), -4096L, 4096L));
+                        }
+                    }
+                    ctx.built_ds_l2 = std::move(l2_ptr);
+                }
+            }
         } else {
             ctx.built_ds = std::move(ds_ptr);
         }
+        (void)use_l2; (void)ds_l2;
         ctx.has_built_ds = true;
     }
 

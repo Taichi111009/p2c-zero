@@ -323,6 +323,19 @@ __attribute__((always_inline)) inline uint64x2_t rbit64q(uint64x2_t v) noexcept 
 //   +/-8, +/-7, +/-9 use 64-bit GPR Kogge-Stone.
 // Forced-inline variant dedicated to leaf kernels (e.g. eval_ds32_pure_q3_from_regs)
 // so they emit bl==0 without affecting L1I across the other 300+ call sites.
+__attribute__((always_inline)) constexpr inline uint64_t ks_pair_inline(uint64_t p, uint64_t mO, int s) noexcept {
+    uint64_t fl_p = mO & (p << s);
+    fl_p |= mO & (fl_p << s);
+    uint64_t fl_n = mO & (p >> s);
+    fl_n |= mO & (fl_n >> s);
+    const uint64_t adj_p = mO & (mO << s);
+    fl_p |= adj_p & (fl_p << (2 * s));
+    fl_n |= (adj_p & (fl_n >> s)) >> s;
+    fl_p |= adj_p & (fl_p << (2 * s));
+    fl_n |= (adj_p & (fl_n >> s)) >> s;
+    return (fl_p << s) | (fl_n >> s);
+}
+
 __attribute__((always_inline)) inline uint64_t get_moves_okuhara_inline(uint64_t P, uint64_t O) noexcept {
     constexpr uint64_t kMaskH = 0x7E7E7E7E7E7E7E7EULL;
     const uint64_t mO_h = O & kMaskH;
@@ -333,23 +346,10 @@ __attribute__((always_inline)) inline uint64_t get_moves_okuhara_inline(uint64_t
     const uint64_t rP    = rbit64(P);
     const uint64_t west  = rbit64(rmO_h + (rmO_h & (rP << 1)));
 
-    auto ks_pair = [](uint64_t p, uint64_t mO, int s) constexpr noexcept -> uint64_t {
-        uint64_t fl_p = mO & (p << s);
-        fl_p |= mO & (fl_p << s);
-        uint64_t fl_n = mO & (p >> s);
-        fl_n |= mO & (fl_n >> s);
-        const uint64_t adj_p = mO & (mO << s);
-        fl_p |= adj_p & (fl_p << (2 * s));
-        fl_n |= (adj_p & (fl_n >> s)) >> s;
-        fl_p |= adj_p & (fl_p << (2 * s));
-        fl_n |= (adj_p & (fl_n >> s)) >> s;
-        return (fl_p << s) | (fl_n >> s);
-    };
-
     const uint64_t raw = east | west
-                       | ks_pair(P, O,    8)
-                       | ks_pair(P, mO_h, 7)
-                       | ks_pair(P, mO_h, 9);
+                       | ks_pair_inline(P, O,    8)
+                       | ks_pair_inline(P, mO_h, 7)
+                       | ks_pair_inline(P, mO_h, 9);
     return raw & ~(P | O);
 }
 

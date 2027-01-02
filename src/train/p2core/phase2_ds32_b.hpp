@@ -836,10 +836,10 @@
 
 
             export_dual_screlu_table<kRank>(
-                ctx, use_mob, use_lin_mob, use_pw, use_p10, canon8_compact, c8_off,
+                ctx, use_mob, use_lin_mob, use_pw, use_p10, use_l2, canon8_compact, c8_off,
                 row_surplus, row_parity, row_potmob, row_estab,
                 row_mymob, row_oppmob, row_wpos, row_wneg, row_bias, row_wpair,
-                st_en, en_cnt, ds_rows, ds_lin_mob);
+                st_en, en_cnt, ds_rows, ds_lin_mob, ds_l2);
         }
     }
 

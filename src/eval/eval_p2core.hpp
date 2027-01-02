@@ -90,6 +90,7 @@ class P2CoreEvalBase {
 #include "eval/p2core/weights_io.hpp"
 #include "eval/p2core/eval_d1_batch.hpp"
 #include "eval/p2core/eval_linear_neon.hpp"
+#include "eval/p2core/eval_ds32_l2_neon.hpp"
 #include "eval/p2core/eval_ds32_neon.hpp"
 #include "eval/p2core/eval_p10_neon.hpp"
 #include "eval/p2core/eval_scalar_ref.hpp"

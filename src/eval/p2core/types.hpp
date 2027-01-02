@@ -525,6 +525,22 @@ public:
     static constexpr std::array<int, kDsExtNumTypes> kDsExtSrcType = {8, 9, 13};
     static constexpr int kDsL2Dim = 16;
 
+    // Phase E58-B: Zero-additional-load 2nd hidden layer on top of DS32 (64 -> 16 -> 1)
+    struct alignas(64) DualScreluL2Stage {
+        int8_t  w1[16][64]{};   // Q6: round(w1 * 64.0), range [-127, 127]
+        int32_t b1[16]{};       // Q13: round(b1 * 8192.0)
+        int16_t w2[16]{};       // Q10: round(w2 * 1024.0)
+        uint8_t pad[32]{};      // 64B alignment -> 1,152 B/stage (18 cache lines)
+    };
+    static_assert(sizeof(DualScreluL2Stage) == 1152, "DualScreluL2Stage must be 1152 bytes");
+
+    struct alignas(64) DualScreluL2Table {
+        uint8_t enabled = 0u;
+        uint8_t reserved[63]{};
+        DualScreluL2Stage stages[kMaxStages]{};
+    };
+    static_assert(sizeof(DualScreluL2Table) % 64 == 0, "DualScreluL2Table must be 64-byte aligned");
+
     struct alignas(8) P2CoreHeader {
         char     magic[8];        // "P2CORE64"
         uint32_t version;         // 1

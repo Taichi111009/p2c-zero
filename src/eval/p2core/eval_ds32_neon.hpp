@@ -1015,12 +1015,14 @@ public:
             const int16x8_t vzero = vdupq_n_s16(0);
 
             int8x16_t u0 = vdupq_n_s8(0), u1 = vdupq_n_s8(0), u2 = vdupq_n_s8(0), u3 = vdupq_n_s8(0);
-            const bool use_l2 = false; (void)l2_head; (void)use_l2;
+            const bool use_l2 = (PatternVer == 3 &&
+                                 std::is_same_v<L2HeadT, DualScreluL2Table> &&
+                                 l2_head != nullptr);
+            const int8x16_t vzero8 = vdupq_n_s8(0);
 
             auto half_dot = [&](int16x8_t a_lo, int16x8_t b_lo,
                                 int16x8_t a_hi, int16x8_t b_hi, int off,
                                 int8x16_t& out_pos, int8x16_t& out_neg) noexcept -> int32x4_t {
-            (void)out_pos; (void)out_neg;
                 int16x8_t s_lo = vaddq_s16(vaddq_s16(a_lo, b_lo), vld1q_s16(sd.bias + off));
                 int16x8_t s_hi = vaddq_s16(vaddq_s16(a_hi, b_hi), vld1q_s16(sd.bias + off + 8));
                 s_lo = vminq_s16(vmaxq_s16(s_lo, vmin), vmax);
@@ -1031,10 +1033,21 @@ public:
                 const int16x8_t sq_hi = vqrshrn_high_n_s32(
                     vqrshrn_n_s32(vmull_s16(vget_low_s16(s_hi), vget_low_s16(s_hi)), 5),
                     vmull_high_s16(s_hi, s_hi), 5);
-                if constexpr (false) { }
-                const int16x8_t w_lo_e = vbslq_s16(vcgeq_s16(s_lo, vzero),
+                const uint16x8_t ge_lo = vcgeq_s16(s_lo, vzero);
+                const uint16x8_t ge_hi = vcgeq_s16(s_hi, vzero);
+                if constexpr (PatternVer == 3 && std::is_same_v<L2HeadT, DualScreluL2Table>) {
+                    if (use_l2) {
+                        const int8x16_t mag = vcombine_s8(vqrshrn_n_s16(sq_lo, 8), vqrshrn_n_s16(sq_hi, 8));
+                        const uint8x16_t ge_b = vcombine_u8(vmovn_u16(ge_lo), vmovn_u16(ge_hi));
+                        out_pos = vbslq_s8(ge_b, mag, vzero8);
+                        out_neg = vbslq_s8(ge_b, vzero8, mag);
+                    }
+                } else {
+                    (void)out_pos; (void)out_neg;
+                }
+                const int16x8_t w_lo_e = vbslq_s16(ge_lo,
                                                    vld1q_s16(sd.w_pos + off), vld1q_s16(sd.w_neg + off));
-                const int16x8_t w_hi_e = vbslq_s16(vcgeq_s16(s_hi, vzero),
+                const int16x8_t w_hi_e = vbslq_s16(ge_hi,
                                                    vld1q_s16(sd.w_pos + off + 8), vld1q_s16(sd.w_neg + off + 8));
                 int32x4_t acc = vmlal_s16(vmull_s16(vget_low_s16(w_lo_e), vget_low_s16(sq_lo)),
                                           vget_low_s16(w_hi_e), vget_low_s16(sq_hi));
@@ -1054,7 +1067,13 @@ public:
             const int32x4_t acc1 = half_dot(a1_lo, b1_lo, a1_hi, b1_hi, 16, u1, u3);
             const int64_t dot = vaddvq_s64(vpadalq_s32(vpaddlq_s32(acc0), acc1));
             out = asr64_8(dot + 128);
-            if constexpr (false) { }
+            if constexpr (PatternVer == 3 && std::is_same_v<L2HeadT, DualScreluL2Table>) {
+                if (l2_head != nullptr && l2_head->enabled != 0u) {
+                    out += eval_ds32_l2_head_neon(l2_head->stages[st], u0, u1, u2, u3);
+                }
+            } else {
+                (void)l2_head; (void)use_l2; (void)vzero8;
+            }
         }
         if (ds.use_exact_mob != 0u) {
             const int mdiff = 32 + static_cast<int>(my_mob) - static_cast<int>(opp_mob);
@@ -1203,12 +1222,22 @@ public:
                     if (rt_v3_ && !rt_v3_->ds32.empty()) {
                         const auto& ds = rt_v3_->ds32[0];
                         if (ds.stage_enabled[st_id] != 0u) {
-                            total_q3 += eval_ds32_pure_q3_from_regs<true>(
-                                ds, st_id,
-                                vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
-                                vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
-                                pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, true),
-                                P, O, pre_my_moves);
+                            const auto* l2p = weights_->ds_l2_ptr();
+                            if (l2p != nullptr) {
+                                total_q3 += eval_ds32_l2_pure_q3_from_regs<true>(
+                                    ds, *l2p, st_id,
+                                    vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
+                                    vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
+                                    pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, true),
+                                    P, O, pre_my_moves);
+                            } else {
+                                total_q3 += eval_ds32_pure_q3_from_regs<true>(
+                                    ds, st_id,
+                                    vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
+                                    vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
+                                    pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, true),
+                                    P, O, pre_my_moves);
+                            }
                         }
                     } else {
                         total_q3 += run_ds(weights_->ds_table32[0]);
@@ -1281,12 +1310,21 @@ public:
                           + static_cast<int32_t>(meta.potmob_diff[pot_idx])
                           + static_cast<int32_t>(meta.edge_stab_diff[stab_idx]);
                 if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
-                    total_q3 += eval_ds32_pure_q3_from_regs<true>(
-                        *ds32_pure_ptr_, st_id,
-                        vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
-                        vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
-                        pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
-                        P, O, pre_my_moves);
+                    if (__builtin_expect(ds32_l2_ptr_ != nullptr, 0)) {
+                        total_q3 += eval_ds32_l2_pure_q3_from_regs<true>(
+                            *ds32_pure_ptr_, *ds32_l2_ptr_, st_id,
+                            vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
+                            vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
+                            pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
+                            P, O, pre_my_moves);
+                    } else {
+                        total_q3 += eval_ds32_pure_q3_from_regs<true>(
+                            *ds32_pure_ptr_, st_id,
+                            vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
+                            vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
+                            pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
+                            P, O, pre_my_moves);
+                    }
                 }
                 return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
             }
@@ -1364,12 +1402,22 @@ public:
                         if (rt_v3_ && !rt_v3_->ds32.empty()) {
                             const auto& ds = rt_v3_->ds32[0];
                             if (ds.stage_enabled[st_id] != 0u) {
-                                total_q3 += eval_ds32_pure_q3_from_regs<true>(
-                                    ds, st_id,
-                                    vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
-                                    vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
-                                    pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, true),
-                                    P, O, pre_my_moves);
+                                const auto* l2p = weights_->ds_l2_ptr();
+                                if (l2p != nullptr) {
+                                    total_q3 += eval_ds32_l2_pure_q3_from_regs<true>(
+                                        ds, *l2p, st_id,
+                                        vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
+                                        vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
+                                        pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, true),
+                                        P, O, pre_my_moves);
+                                } else {
+                                    total_q3 += eval_ds32_pure_q3_from_regs<true>(
+                                        ds, st_id,
+                                        vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
+                                        vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
+                                        pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, true),
+                                        P, O, pre_my_moves);
+                                }
                             }
                         } else {
                             total_q3 += run_ds(weights_->ds_table32[0]);
@@ -1428,12 +1476,21 @@ private:
                 }
                 out_lazy_hit = false;
                 if (((ds32_stage_mask_ >> st_id) & 1ULL) != 0ULL) {
-                    total_q3 += eval_ds32_pure_q3_from_regs<true>(
-                        *ds32_pure_ptr_, st_id,
-                        vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
-                        vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
-                        pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
-                        P, O, pre_my_moves);
+                    if (__builtin_expect(ds32_l2_ptr_ != nullptr, 0)) {
+                        total_q3 += eval_ds32_l2_pure_q3_from_regs<true>(
+                            *ds32_pure_ptr_, *ds32_l2_ptr_, st_id,
+                            vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
+                            vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
+                            pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
+                            P, O, pre_my_moves);
+                    } else {
+                        total_q3 += eval_ds32_pure_q3_from_regs<true>(
+                            *ds32_pure_ptr_, st_id,
+                            vreinterpretq_u64_u16(v[0]), vreinterpretq_u64_u16(v[1]),
+                            vreinterpretq_u64_u16(v[4]), vreinterpretq_u64_u16(v[5]),
+                            pack_ds_meta(disc_p, pmask, pot_idx, stab_idx, 0u, 0u, ds32_has_lin_mob_),
+                            P, O, pre_my_moves);
+                    }
                 }
                 return static_cast<int16_t>(std::clamp<int32_t>(asr32<3>(total_q3 + 4), -SCORE_MAX, SCORE_MAX));
             }

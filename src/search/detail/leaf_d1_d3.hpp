@@ -217,11 +217,15 @@
                 typename Eval::D1BatchOut b_out{&ts.nodes, &best, &best_sq};
                 const int rc = eval.has_v3_pure_p10()
                     ? (use_fg
-                        ? eval.template eval_d1_nws_batch_v3_pure<true, true>(P, O, d1_st, b_args, tiers, &b_out)
-                        : eval.template eval_d1_nws_batch_v3_pure<false, true>(P, O, d1_st, b_args, tiers, &b_out))
-                    : (use_fg
-                        ? eval.template eval_d1_nws_batch_v3_pure<true, false>(P, O, d1_st, b_args, tiers, &b_out)
-                        : eval.template eval_d1_nws_batch_v3_pure<false, false>(P, O, d1_st, b_args, tiers, &b_out));
+                        ? eval.template eval_d1_nws_batch_v3_pure<true, 1>(P, O, d1_st, b_args, tiers, &b_out)
+                        : eval.template eval_d1_nws_batch_v3_pure<false, 1>(P, O, d1_st, b_args, tiers, &b_out))
+                    : (eval.has_v3_pure_l2()
+                        ? (use_fg
+                            ? eval.template eval_d1_nws_batch_v3_pure<true, 2>(P, O, d1_st, b_args, tiers, &b_out)
+                            : eval.template eval_d1_nws_batch_v3_pure<false, 2>(P, O, d1_st, b_args, tiers, &b_out))
+                        : (use_fg
+                            ? eval.template eval_d1_nws_batch_v3_pure<true, 0>(P, O, d1_st, b_args, tiers, &b_out)
+                            : eval.template eval_d1_nws_batch_v3_pure<false, 0>(P, O, d1_st, b_args, tiers, &b_out)));
                 if (rc == 1) {
                     ts.update_killer(ply, best_sq);
                     ts.update_countermove(ply, prev_sq, best_sq);

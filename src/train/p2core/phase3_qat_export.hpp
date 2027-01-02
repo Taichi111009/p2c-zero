@@ -53,6 +53,7 @@
         auto& built_fm16 = ctx.built_fm16;
         auto& built_ds = ctx.built_ds;
         auto& built_ds32 = ctx.built_ds32;
+        auto& built_ds_l2 = ctx.built_ds_l2;
         auto& built_ds_p10 = ctx.built_ds_p10;
         auto& has_built_fm = ctx.has_built_fm;
         auto& has_built_ds = ctx.has_built_ds;
@@ -63,7 +64,7 @@
         const auto& tbl = EvalT::tables();
         (void)pmap; (void)glob_lvl; (void)c6_lvls; (void)mid22_lvls; (void)hier_folded;
         (void)val_idx; (void)train_pairs; (void)lifted_hmap; (void)val_cache; (void)ens_cache;
-        (void)built_fm16; (void)built_ds; (void)built_ds32;
+        (void)built_fm16; (void)built_ds; (void)built_ds32; (void)built_ds_l2; (void)built_ds_p10;
         (void)has_built_fm; (void)has_built_ds; (void)has_built_nl;
         (void)n_stages; (void)is_60; (void)n_threads; (void)tbl;
         auto at_merged = [&](uint64_t gidx) -> const Sample32& { return ctx.at_merged(gidx); };
@@ -897,6 +898,9 @@
                 qw->ds_p10_table.assign(1u, *built_ds_p10);
             } else if (built_ds32) {
                 qw->ds_table32.assign(1u, *built_ds32);
+                if (built_ds_l2) {
+                    qw->ds_l2_table.assign(1u, *built_ds_l2);
+                }
             } else if (built_ds) {
                 qw->ds_table.assign(1u, *built_ds);
             } else if (built_fm16) {

@@ -640,6 +640,7 @@ public:
         std::unique_ptr<typename EvalT::FoldedFmTable>      built_fm16;
         std::unique_ptr<typename EvalT::DualScreluTable>    built_ds;
         std::unique_ptr<typename EvalT::DualScreluTable32>  built_ds32;
+        std::unique_ptr<typename EvalT::DualScreluL2Table>  built_ds_l2;
         std::unique_ptr<typename EvalT::DualScreluP10Table> built_ds_p10;
         bool has_built_fm = false;
         bool has_built_ds = false;
@@ -795,7 +796,7 @@ public:
                                  uint8_t my_mob = 0u, uint8_t opp_mob = 0u) const noexcept {
             if constexpr (EvalT::kPatternVer >= 3) {
                 if (built_ds_p10) return EvalT::eval_ds32_p10_q3_from_eff(*built_ds_p10, st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
-                if (built_ds32)   return EvalT::eval_dual_screlu_q3_from_eff(*built_ds32, st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
+                if (built_ds32)   return EvalT::eval_dual_screlu_q3_from_eff(*built_ds32, st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob, static_cast<const void*>(nullptr), built_ds_l2.get());
                 if (built_ds)     return EvalT::eval_dual_screlu_q3_from_eff(*built_ds,   st_id, eff, dp, par_i, pot_i, est_i, my_mob, opp_mob);
                 if (built_fm16)   return EvalT::eval_folded_fm_q3_from_eff(*built_fm16, st_id, eff, dp, par_i, pot_i, est_i);
             } else {
