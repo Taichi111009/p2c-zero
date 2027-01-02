@@ -2,8 +2,8 @@
 
 ## 概要・現チャンピオン構成
 - ARM64 Neoverse N1（1 MiB Private L2, NEON）向け完全タブラ・ラサ Othello エンジン（C++17, `-fno-rtti`）。
-- 現チャンピオン: `p2core_v3`（`v38a_allgen7 H=32 Dual-SCReLU mob=1`, `f5f798e`, `fg=1.52`, `SC1.5`, `--eg-wld-first`, NoTracer Rich-PGO）
-  - 均衡 1,200 局対 Edax 4.7（3.0s 1T）: **`63.21% / +94.0 Elo`**（Holdout `63.25%` / XOT `63.17%`, 黒番 `67.50%`, 白番 `58.92%`, `AvgDiff=+1.43`, `ExactReach=100.0%`, `ExactErr(<=18e)=0/9738`）。
+- 現チャンピオン: `p2core_v3`（`v38a_allgen7 H=32 Dual-SCReLU mob=1`, `e9b0e38`, `fg=1.52`, `SC1.5`, `--eg-wld-first`, NoTracer Rich-PGO）
+  - 均衡 1,200 局対 Edax 4.7（3.0s 1T）: **`63.25% / +94.3 Elo`**（Holdout `62.08%` / XOT `64.42%`, 黒番 `68.42%`, 白番 `58.08%`, `AvgDiff=+1.43`, `ExactReach=100.0%`, `ExactErr(<=18e)=0/9734`, 中盤 `7.27 MNPS`）。
   - 重み: `runs/p2core_e56a_gen11_allgen7/p2core_v38a_allgen7_ds32_mob_h.p2z`
   - MPC: `runs/p2core_e56a_gen11_allgen7/p2core_v38a_allgen7_ds32_mob_h_g6_uampc.csv`
   - パラメータ: `runs/p2core_e46_clean_sc15_1200g/v27a_e46_clean_sc15.txt`
