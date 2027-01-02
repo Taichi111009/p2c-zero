@@ -5066,6 +5066,8 @@ inline int warmup_endgame_tt(uint64_t P, uint64_t O, int depth, int alpha, int b
     // Fast 1-ply leaf loop using 2-Q MoState3 (v3) or 0-unmake D1State (v2)
     if (depth == 1 && empties > 1 && mo_eval != nullptr && mo_eval->is_v3()) {
         const auto inv_st = eval::EndgameMoEval::invert_v3(eval::EndgameMoEval::init_state_v3(P, O));
+        const int8_t* mo_w = mo_eval->stage_weights_v3(empties - 1);
+        const int32_t mo_b = mo_eval->stage_bias_v3(empties - 1);
         int best1 = -SCORE_INF;
         uint64_t m = moves;
         while (m) {
@@ -5076,7 +5078,7 @@ inline int warmup_endgame_tt(uint64_t P, uint64_t O, int depth, int alpha, int b
             ++nodes;
             const int sc = (cP == 0ULL)
                 ? SCORE_MAX
-                : -mo_eval->evaluate_state_v3(eval::EndgameMoEval::step_from_inv_v3(inv_st, sq, fl), empties - 1);
+                : -eval::EndgameMoEval::step_and_eval_v3(inv_st, sq, fl, mo_w, mo_b);
             if (sc > best1) {
                 best1 = sc;
                 if (best1 >= beta) break;
@@ -5222,6 +5224,8 @@ inline int warmup_endgame_tt(uint64_t P, uint64_t O, int depth, int alpha, int b
             if (w_v2) {
                 eval::EndgameMoEval::prepare_d1_state(P, O, w_st);
             }
+            const int8_t* w_v3_w = w_v3 ? mo_eval->stage_weights_v3(empties - 1) : nullptr;
+            const int32_t w_v3_b = w_v3 ? mo_eval->stage_bias_v3(empties - 1) : 0;
             uint64_t m = moves;
             while (m) {
                 int sq = bb::ctz(m);
@@ -5238,7 +5242,7 @@ inline int warmup_endgame_tt(uint64_t P, uint64_t O, int depth, int alpha, int b
                     ord = (opp_mob << 15) - EG_SQUARE_VALUE[sq];
                     if (mo_eval != nullptr && depth >= 2) {
                         const int32_t ce = w_v3
-                            ? mo_eval->evaluate_state_v3(eval::EndgameMoEval::step_from_inv_v3(w_inv3, sq, fl), empties - 1)
+                            ? eval::EndgameMoEval::step_and_eval_v3(w_inv3, sq, fl, w_v3_w, w_v3_b)
                             : (w_v2
                                 ? mo_eval->evaluate_d1_child(w_st, sq, fl, empties - 1)
                                 : mo_eval->evaluate(cP, cO, empties - 1));

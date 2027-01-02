@@ -682,8 +682,8 @@ public:
                                     const int8_t* w, int32_t b,
                                     MoState3* out_child = nullptr) noexcept {
         static_assert(kV3NumPatterns == 14, "Unrolled accumulator expects 14 patterns");
-        const auto& tbl = tables_v3();
 #if defined(__ARM_NEON) || defined(__aarch64__)
+        const auto& tbl = tables_v3();
         auto ctz_or_64 = [](uint64_t x) noexcept -> uint64_t {
 #if defined(__aarch64__)
             uint64_t r;

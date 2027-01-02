@@ -429,12 +429,8 @@ public:
         return std::max(128.0f, sig_discs * 128.0f);
     }
 
-    float mid_sigma_units(int ply, int d, int ds) const noexcept {
-        const int p = std::clamp(ply, 0, 60);
-        if (d >= 0 && d <= kMaxDepth) {
-            if (ds == 0) return mid_sigma_ds0_lut_[p][d];
-            if (ds == eg_d2_shallow_depth(d)) return mid_sigma_rec_lut_[p][d];
-        }
+    [[gnu::noinline, gnu::cold]]
+    float mid_sigma_units_slow(int ply, int d, int ds) const noexcept {
         if (has_param_mid_) {
             return eval_param_mid_units(param_mid_, ply, d, ds);
         }
@@ -450,6 +446,16 @@ public:
             if (entries_[pb][d].valid) return entries_[pb][d].sigma;
         }
         return mean_leaf_sigma(ply / 10);
+    }
+
+    [[gnu::always_inline]]
+    inline float mid_sigma_units(int ply, int d, int ds) const noexcept {
+        const int p = std::clamp(ply, 0, 60);
+        if (__builtin_expect(d >= 0 && d <= kMaxDepth, 1)) {
+            if (ds == 0) return mid_sigma_ds0_lut_[p][d];
+            if (ds == eg_d2_shallow_depth(d)) return mid_sigma_rec_lut_[p][d];
+        }
+        return mid_sigma_units_slow(ply, d, ds);
     }
 
     float eg_sigma_units(int empties, int ds) const noexcept {
@@ -767,7 +773,8 @@ public:
         return std::clamp(fast_exp_ua(scaled), p.scale_min, p.scale_max);
     }
 
-    static int predict_score(const MpcEntry& e, int shallow_score) noexcept {
+    [[gnu::always_inline]]
+    static inline int predict_score(const MpcEntry& e, int shallow_score) noexcept {
         if (e.a == 1.0f && e.b == 0.0f) return shallow_score;
         return static_cast<int>(std::lround(e.a * static_cast<float>(shallow_score) + e.b));
     }

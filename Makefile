@@ -144,8 +144,8 @@ $(BUILD_DIR)/bench_eval: tests/bench_eval.cpp $(CORE_HDRS) $(EVAL_HDRS) $(SEARCH
 PGO_DIR := $(BUILD_DIR)/pgo_prof
 PGO_FLAGS := -fno-peel-loops -fno-tracer
 PGO_EDAX ?= /home/ubuntu/edax-reversi/bin/lEdax-armv8.2-a
-PGO_W ?= runs/p2core_e50_v31_d18re/p2core_v31a_h32_gen8_d18re_ds.p2z
-PGO_M ?= runs/p2core_e50_v31_d18re/p2core_v31a_h32_gen8_d18re_ds_g6_uampc.csv
+PGO_W ?= runs/p2core_e56a_gen11_allgen7/p2core_v38a_allgen7_ds32_mob_h.p2z
+PGO_M ?= runs/p2core_e56a_gen11_allgen7/p2core_v38a_allgen7_ds32_mob_h_g6_uampc.csv
 PGO_P ?= runs/p2core_e46_clean_sc15_1200g/v27a_e46_clean_sc15.txt
 PGO_EGMO ?= runs/p2core_e16b/eg_mo_v3_1st.egmo
 PGO_MIDMO ?= runs/p2core_e24b_midmo/mid_mo_v2_gen2.midmo

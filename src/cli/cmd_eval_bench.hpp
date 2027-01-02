@@ -68,9 +68,9 @@ inline int cmd_arena(const ArgParser& ap) {
     const auto scli = parse_common_search_cli(ap, false);
 
     p2c::arena::ArenaConfig cfg{};
-    cfg.depth               = ap.get_int("--depth", 4);
     cfg.time_limit_ms       = ap.get_int("--time-ms", 0);
     cfg.game_time_ms        = ap.get_int("--game-time-ms", 0);
+    cfg.depth               = ap.get_int("--depth", (cfg.game_time_ms > 0) ? 60 : 4);
     cfg.endgame_empties          = scli.endgame_empties;
     cfg.endgame_mpc_empties      = scli.endgame_mpc_empties;
     cfg.cand_endgame_mpc_empties = ap.get_int("--cand-endgame-mpc", -1);

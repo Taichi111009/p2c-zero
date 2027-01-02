@@ -71,59 +71,6 @@
         return best;
     }
 
-    // E18-B: 2-Q NEON 1-ply shallow lookahead MO using 6-stage MidMoEval (NO_SELECTIVITY, no TT writes)
-    [[gnu::noinline]]
-    int eval_1ply_mo_mid3(uint64_t cP, uint64_t cO, uint64_t c_moves, int child_ply,
-                          int child_beta_cut,
-                          const eval::EndgameMoEval::MoState3& child_st,
-                          const eval::MidMoEval& mid_mo, detail::ThreadState& ts) const noexcept {
-        ++ts.nodes;
-        if (c_moves == 0ULL) {
-            if (bb::get_moves(cO, cP) == 0ULL) {
-                return final_disc_diff(cP, cO) * SCORE_UNIT;
-            }
-            const auto pass_st = eval::EndgameMoEval::invert_v3(child_st);
-            return -static_cast<int>(mid_mo.evaluate_state(pass_st, child_ply));
-        }
-        const auto inv_c = eval::EndgameMoEval::invert_v3(child_st);
-        constexpr uint64_t kCorners = 0x8100000000000081ULL;
-        const uint64_t empty_c = (~(cP | cO)) & kCorners;
-        const uint64_t bad_x = ((empty_c & 0x0000000000000001ULL) << 9)
-                             | ((empty_c & 0x0000000000000080ULL) << 7)
-                             | ((empty_c & 0x0100000000000000ULL) >> 7)
-                             | ((empty_c & 0x8000000000000000ULL) >> 9);
-        const uint64_t tiers[3] = {
-            c_moves & kCorners,
-            c_moves & ~(kCorners | bad_x),
-            c_moves & bad_x
-        };
-        int best = -SCORE_INF;
-        const bb::FlipContextHybrid fctx(cP, cO);
-        const int8_t* mid_w = mid_mo.stage_weights(child_ply + 1);
-        const int32_t mid_b = mid_mo.stage_bias(child_ply + 1);
-        for (int t = 0; t < 3; ++t) {
-            uint64_t rem = tiers[t];
-            while (rem) {
-                const int r = bb::ctz(rem);
-                rem &= (rem - 1);
-                const uint64_t fl2 = fctx.calc_flip_unchecked(r);
-                if ((cO ^ fl2) == 0ULL) {
-                    return SCORE_MAX;
-                }
-                ++ts.nodes;
-                const auto gc_st = eval::EndgameMoEval::step_from_inv_v3(inv_c, r, fl2);
-                const int gc_sc = -static_cast<int>(mid_mo.evaluate_state_with_ptr(gc_st, mid_w, mid_b));
-                if (gc_sc > best) {
-                    best = gc_sc;
-                    if (best >= child_beta_cut) {
-                        return best;
-                    }
-                }
-            }
-        }
-        return best;
-    }
-
     [[gnu::noinline]]
     int eval_d1_leaf_pass(uint64_t P, uint64_t O, int sq, uint64_t fl,
                           uint64_t cP, uint64_t cO, int ply, int empties,

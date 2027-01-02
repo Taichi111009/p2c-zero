@@ -82,7 +82,7 @@
             const int dyn_beta_cut = (best_parent_eval > -SCORE_INF + 512)
                 ? std::min(child_beta_cut, -best_parent_eval + 384)
                 : child_beta_cut;
-            const int child_eval = eval_1ply_mo_mid3(
+            const int child_eval = detail::eval_1ply_mo_mid3(
                 cP, cO, list[idx].c_moves, ply + 1,
                 dyn_beta_cut, child_mo3[idx], *mid_mo_eval_, ts
             );

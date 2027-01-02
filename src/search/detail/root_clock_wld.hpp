@@ -88,8 +88,7 @@ public:
         std::atomic<bool> never_stop{false};
         ts.abort = AbortGuard{&never_stop, false, {}, false};
         ts.clear_heuristics();
-        ts.cmh_scale_q4 = (cfg.cmh_scale > 0.0f)
-            ? static_cast<int32_t>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)) : 0;
+        ts.init_cmh_scale(cfg);
         if (cfg.use_corr_hist && main_corr_hist_) {
             ts.corr_hist = main_corr_hist_.get();
             ts.corr_scale_q8 = static_cast<int32_t>(std::lround(static_cast<double>(cfg.corr_hist_scale) * 256.0));
@@ -139,8 +138,7 @@ public:
         std::atomic<bool> never_stop{false};
         ts.abort = AbortGuard{&never_stop, false, {}, false};
         ts.clear_heuristics();
-        ts.cmh_scale_q4 = (cfg.cmh_scale > 0.0f)
-            ? static_cast<int32_t>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)) : 0;
+        ts.init_cmh_scale(cfg);
         if (cfg.use_corr_hist && main_corr_hist_) {
             ts.corr_hist = main_corr_hist_.get();
             ts.corr_scale_q8 = static_cast<int32_t>(std::lround(static_cast<double>(cfg.corr_hist_scale) * 256.0));
@@ -283,6 +281,7 @@ public:
         std::atomic<bool> never_stop{false};
         ts.abort = AbortGuard{&never_stop, false, {}, false};
         ts.clear_heuristics();
+        ts.init_cmh_scale(cfg);
 
         int best_m = bb::ctz(bb::get_moves(P, O));
         for (int d = 1; d <= limit; ++d) {
@@ -327,6 +326,7 @@ public:
         std::atomic<bool> never_stop{false};
         ts.abort = AbortGuard{&never_stop, false, {}, false};
         ts.clear_heuristics();
+        ts.init_cmh_scale(cfg);
 
         int best_m = bb::ctz(bb::get_moves(P, O));
         const int sc = search_root(P, O, depth, ply, 0, cfg, ev, ts, best_m);
@@ -368,6 +368,7 @@ public:
         std::atomic<bool> never_stop{false};
         ts.abort = AbortGuard{&never_stop, false, {}, false};
         ts.clear_heuristics();
+        ts.init_cmh_scale(cfg);
 
         int best_m = bb::ctz(bb::get_moves(P, O));
         for (int d = 1; d <= limit; ++d) {
@@ -410,6 +411,7 @@ public:
         std::atomic<bool> never_stop{false};
         ts.abort = AbortGuard{&never_stop, false, {}, false};
         ts.clear_heuristics();
+        ts.init_cmh_scale(cfg);
 
         int best_m = bb::ctz(bb::get_moves(P, O));
         int score = std::clamp<int>(ev.evaluate(P, O, ply).score, -SCORE_MAX, SCORE_MAX);
@@ -614,8 +616,7 @@ public:
         main_ts.abort = AbortGuard{&stop_flag_, has_deadline, deadline, true};
         main_ts.fg_collector = fg_collector;
         main_ts.clear_heuristics();
-        main_ts.cmh_scale_q4 = (cfg.cmh_scale > 0.0f)
-            ? static_cast<int32_t>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0)) : 0;
+        main_ts.init_cmh_scale(cfg);
         if (cfg.use_local_tt && (exact_eg || wld_eg || sel_eg || ladder_stages || empties <= MpcTable::kEgMpcMaxEmpties)) {
             if (!main_local_tt_) main_local_tt_ = std::make_unique<LocalEndgameTT>();
             main_ts.local_tt = main_local_tt_.get();

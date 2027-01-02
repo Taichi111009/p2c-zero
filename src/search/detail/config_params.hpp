@@ -757,6 +757,12 @@ struct ThreadState {
         for (auto& side : cmh) for (auto& row : side) row.fill(0);
     }
 
+    inline void init_cmh_scale(const SearchConfig& cfg) noexcept {
+        cmh_scale_q4 = (cfg.cmh_scale > 0.0f)
+            ? static_cast<int32_t>(std::lround(static_cast<double>(cfg.cmh_scale) * 16.0))
+            : 0;
+    }
+
     void update_cmh(int ply, uint8_t prev_sq, uint8_t sq, int depth, bool is_cutoff = true) noexcept {
         if (prev_sq >= 64 || sq >= 64) return;
         int16_t& h = cmh[ply & 1][prev_sq][sq];
@@ -911,6 +917,59 @@ inline void apply_mpc_fg_overrides(Eval& ev, const MpcTable* mpc) noexcept {
         (void)ev;
         (void)mpc;
     }
+}
+
+// E18-B / E58-B: Non-template 2-Q NEON 1-ply shallow lookahead MO using 6-stage MidMoEval
+// (fused step_and_eval_v3, single instantiation shared across all SearchEngine<Eval> types)
+[[gnu::noinline]]
+inline int eval_1ply_mo_mid3(uint64_t cP, uint64_t cO, uint64_t c_moves, int child_ply,
+                             int child_beta_cut,
+                             const eval::EndgameMoEval::MoState3& child_st,
+                             const eval::MidMoEval& mid_mo, ThreadState& ts) noexcept {
+    ++ts.nodes;
+    if (c_moves == 0ULL) {
+        if (bb::get_moves(cO, cP) == 0ULL) {
+            return final_disc_diff(cP, cO) * SCORE_UNIT;
+        }
+        const auto pass_st = eval::EndgameMoEval::invert_v3(child_st);
+        return -static_cast<int>(mid_mo.evaluate_state(pass_st, child_ply));
+    }
+    const auto inv_c = eval::EndgameMoEval::invert_v3(child_st);
+    constexpr uint64_t kCorners = 0x8100000000000081ULL;
+    const uint64_t empty_c = (~(cP | cO)) & kCorners;
+    const uint64_t bad_x = ((empty_c & 0x0000000000000001ULL) << 9)
+                         | ((empty_c & 0x0000000000000080ULL) << 7)
+                         | ((empty_c & 0x0100000000000000ULL) >> 7)
+                         | ((empty_c & 0x8000000000000000ULL) >> 9);
+    const uint64_t tiers[3] = {
+        c_moves & kCorners,
+        c_moves & ~(kCorners | bad_x),
+        c_moves & bad_x
+    };
+    int best = -SCORE_INF;
+    const bb::FlipContextHybrid fctx(cP, cO);
+    const int8_t* mid_w = mid_mo.stage_weights(child_ply + 1);
+    const int32_t mid_b = mid_mo.stage_bias(child_ply + 1);
+    for (int t = 0; t < 3; ++t) {
+        uint64_t rem = tiers[t];
+        while (rem) {
+            const int r = bb::ctz(rem);
+            rem &= (rem - 1);
+            const uint64_t fl2 = fctx.calc_flip_unchecked(r);
+            if ((cO ^ fl2) == 0ULL) {
+                return SCORE_MAX;
+            }
+            ++ts.nodes;
+            const int gc_sc = -static_cast<int>(eval::EndgameMoEval::step_and_eval_v3(inv_c, r, fl2, mid_w, mid_b));
+            if (gc_sc > best) {
+                best = gc_sc;
+                if (best >= child_beta_cut) {
+                    return best;
+                }
+            }
+        }
+    }
+    return best;
 }
 
 } // namespace detail
